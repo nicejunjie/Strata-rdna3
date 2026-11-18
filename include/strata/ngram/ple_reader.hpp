@@ -91,6 +91,15 @@ public:
     void reset_stats();
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
+    /// [claude] q4r1 (probe_restore.hpp): the row cache as bytes (its geometry, keys, per-set replacement pointers and
+    /// rows), and back.  `cache_load` refuses an image of another geometry (false, the cache unchanged).  Call with no
+    /// ticket in flight (between requests); both take the reader's lock when the I/O thread runs.
+    /// Both first wait (up to 5 s, I/O thread) until no read is queued or in flight - a read completing later would insert
+    /// rows - and refuse (false, `why`) if one still is.
+    bool cache_save(std::vector<uint8_t>& image, std::string* why = nullptr) const;
+    bool cache_load(const std::vector<uint8_t>& image, std::string* why = nullptr);
+    /// FNV-1a over the keys, the replacement pointers and the fill count (not the row bytes, which the keys determine).
+    uint64_t cache_hash() const;
 
 private:
     struct Impl;

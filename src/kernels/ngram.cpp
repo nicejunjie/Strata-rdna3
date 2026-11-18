@@ -619,6 +619,29 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 
+// [claude] q4r1: the row cache image (the planner's start reads leave no PLE rows behind: probe_restore.hpp)
+bool PleTable::row_cache_save(std::vector<uint8_t>& image, std::string* why) const {
+    if (impl_ == nullptr || impl_->mode != PleIo::Direct || !impl_->reader.is_open() || impl_->reader.cache_capacity() == 0) {
+        if (why) *why = "no row cache (mmap mode or capacity 0)";
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->reader.cache_save(image, why);
+}
+bool PleTable::row_cache_load(const std::vector<uint8_t>& image, std::string* why) {
+    if (impl_ == nullptr || impl_->mode != PleIo::Direct || !impl_->reader.is_open() || impl_->reader.cache_capacity() == 0) {
+        if (why) *why = "no row cache";
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->reader.cache_load(image, why);
+}
+uint64_t PleTable::row_cache_hash() const {
+    if (impl_ == nullptr || impl_->mode != PleIo::Direct || !impl_->reader.is_open() || impl_->reader.cache_capacity() == 0) return 0;
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->reader.cache_hash();
+}
+
 std::string PleTable::io_report() const {
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
     const strata::ngram::ReaderStats s = impl_->reader.snapshot();

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <string>
 
 namespace strata::spec {
@@ -77,6 +78,11 @@ public:
     /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate().
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
+
+    /// [claude] q4r1: FNV-1a over every learned field (costs, MTP outcomes, lookup / chain counts, the probability table,
+    /// the round count, the bucket, robust).  Two policies with equal hashes decide alike; a policy restored from a copy
+    /// taken before any round hashes as a fresh one (the planner's start reads leave no draft state: probe_restore.hpp).
+    uint64_t state_hash() const;
 
 private:
     static int bucket(int match);

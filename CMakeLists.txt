@@ -314,6 +314,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(planner_c_test src/program/planner_c_test.cpp)
   target_include_directories(planner_c_test PRIVATE include)
 
+  # [claude] q4r1: the start reads leave no decode state (probe_restore.hpp) against a simulation of the tier; header-only, no GPU
+  add_executable(probe_restore_test src/program/probe_restore_test.cpp)
+  target_include_directories(probe_restore_test PRIVATE include)
+  add_test(NAME probe_restore_test COMMAND probe_restore_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)

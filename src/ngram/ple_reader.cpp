@@ -545,4 +545,76 @@ void PleReader::reset_stats() {
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
 
+// [claude] q4r1: the row cache image (probe_restore.hpp: the planner's start reads leave no PLE rows behind)
+namespace {
+struct CacheHead { uint64_t sets; uint32_t rb; uint32_t ways; uint64_t used; };
+}  // namespace
+// no read queued or in flight (the caller holds `lk` when the I/O thread runs): a completion inserts rows
+// (a generic lambda: Impl is private to PleReader, only its members name it)
+const auto ple_cache_idle = [](auto& m, std::unique_lock<std::mutex>& lk, std::string* why) -> bool {
+    if (m.threaded)
+        m.cv_done.wait_for(lk, std::chrono::seconds(5), [&] { return m.queue.empty() && !m.busy(); });
+    if (m.queue.empty() && !m.busy()) return true;
+    if (why) *why = "a PLE read is still in flight";
+    return false;
+};
+bool PleReader::cache_save(std::vector<uint8_t>& image, std::string* why) const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    if (!ple_cache_idle(m, lk, why)) return false;
+    const RowCache& c = m.cache;
+    const CacheHead h{c.sets, c.rb, WAYS, c.used};
+    const size_t nk = c.keys.size() * sizeof(uint32_t);
+    image.resize(sizeof h + nk + c.next.size() + c.data.size());
+    uint8_t* p = image.data();
+    std::memcpy(p, &h, sizeof h);
+    p += sizeof h;
+    if (nk) std::memcpy(p, c.keys.data(), nk);
+    p += nk;
+    if (!c.next.empty()) std::memcpy(p, c.next.data(), c.next.size());
+    p += c.next.size();
+    if (!c.data.empty()) std::memcpy(p, c.data.data(), c.data.size());
+    return true;
+}
+bool PleReader::cache_load(const std::vector<uint8_t>& image, std::string* why) {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    if (!ple_cache_idle(m, lk, why)) return false;
+    RowCache& c = m.cache;
+    CacheHead h{};
+    if (image.size() < sizeof h) { if (why) *why = "image too short"; return false; }
+    std::memcpy(&h, image.data(), sizeof h);
+    const size_t nk = c.keys.size() * sizeof(uint32_t);
+    if (h.sets != c.sets || h.rb != c.rb || h.ways != WAYS || image.size() != sizeof h + nk + c.next.size() + c.data.size()) {
+        if (why) *why = "image of another geometry";
+        return false;
+    }
+    const uint8_t* p = image.data() + sizeof h;
+    if (nk) std::memcpy(c.keys.data(), p, nk);
+    p += nk;
+    if (!c.next.empty()) std::memcpy(c.next.data(), p, c.next.size());
+    p += c.next.size();
+    if (!c.data.empty()) std::memcpy(c.data.data(), p, c.data.size());
+    c.used = h.used;
+    return true;
+}
+uint64_t PleReader::cache_hash() const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    const RowCache& c = m.cache;
+    uint64_t x = 0xcbf29ce484222325ull;
+    auto put = [&x](const void* q, size_t n) {
+        const unsigned char* b = static_cast<const unsigned char*>(q);
+        for (size_t i = 0; i < n; ++i) { x ^= (uint64_t) b[i]; x *= 0x100000001b3ull; }
+    };
+    put(&c.sets, sizeof c.sets);
+    put(&c.used, sizeof c.used);
+    if (!c.keys.empty()) put(c.keys.data(), c.keys.size() * sizeof(uint32_t));
+    if (!c.next.empty()) put(c.next.data(), c.next.size());
+    return x;
+}
+
 }  // namespace strata::ngram

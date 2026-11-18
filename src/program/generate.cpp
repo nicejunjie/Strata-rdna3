@@ -47,6 +47,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/program/planner_c.hpp"   // [claude] planner rev 5 shadow
+#include "strata/program/probe_restore.hpp"   // [claude] q4r1: the start reads leave no decode state
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -239,6 +240,7 @@ struct PlannerShadow {
     int probe_requests = 0, saved_stdout = -1;
     std::string ready_line;                   // READY waits until the start reads are done
     std::function<void()> finalize;           // derive (if not yet), apply, restore stdout, print READY
+    std::function<void()> restore;            // [claude] q4r1: put the decode state back to what it was before the start reads
     // review 14 F4: the probe phase is structural - the injected lines still queued (counted where next_line pops them), whether
     // the line running now is one of them (the fence), and a deadline past which finalize runs with what was counted
     int probes_queued = 0;
@@ -12488,6 +12490,10 @@ int main(int argc, char** argv) {
                     else std::snprintf(vb, sizeof vb, "vmstat over the probes: unknown");
                     g_shadow.cache_note += std::string("; ") + vb;
                 }
+                // [claude] q4r1 (probe_restore.hpp; review-fable-design condition 8): after derive, bracket and the vmstat record,
+                // before the cache write and READY - the reads are counted and derived, so nothing here can change X; the decode
+                // state they left (residency, routing counts, draft policy, PLE rows) goes back to what it was before them
+                if (g_shadow.restore) g_shadow.restore();
                 if (g_shadow.timed_out)
                     r.why += std::string(r.why.empty() ? "" : "; ") + "the 120 s probe deadline passed after " + std::to_string(g_shadow.probe_requests) + " probes";
                 g_shadow.done = true;
@@ -12543,6 +12549,213 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
+        // [claude] q4r1 (route 1, results/planner-20261112/next/q4r1/design.md + review-fable-design.md; probe_restore.hpp): the
+        // start reads leave no decode state behind.  Snapshot here - after the policy setup, after the probe lines are queued,
+        // before the first one runs (the request loop below runs them) - and restore from finalize, after the reads are
+        // derived and before the cache write, the outcome line and READY.  The reads themselves are the same requests as
+        // before, so their times, X and the record are unchanged.
+        // Test knobs only: STRATA_TEST_PROBE_RESTORE=<mask> (default 31 = all; 0 = the engine before q4r1),
+        // STRATA_TEST_PROBE_RESTORE_FAULT=1 (the first planned fill "fails": the INCOMPLETE path),
+        // STRATA_TEST_STATE_HASH=1 (the decode-state hash at READY on any load, free VRAM at READY and at each request start,
+        // and every restored slot read back).
+        namespace PRS = strata::program::probe_restore;
+        static const unsigned q4r1_mask = [] {
+            const char* v = std::getenv("STRATA_TEST_PROBE_RESTORE");
+            return v != nullptr ? (unsigned) std::strtoul(v, nullptr, 0) & (unsigned) PRS::kAll : (unsigned) PRS::kAll;
+        }();
+        static const bool q4r1_fault = [] { const char* v = std::getenv("STRATA_TEST_PROBE_RESTORE_FAULT"); return v != nullptr && v[0] == '1'; }();
+        static const bool q4r1_hash_on = [] { const char* v = std::getenv("STRATA_TEST_STATE_HASH"); return v != nullptr && v[0] == '1'; }();
+        auto decode_state_hash = [&]() -> uint64_t {   // residency, routing counts, draft policy, PLE row cache, rounds
+            uint64_t h = PRS::fnv1a_vec(PRS::kFnvBasis, host_res);
+            h = PRS::fnv1a_vec(h, drive.d.usage);
+            const uint64_t ph = policy.state_hash(), lh = ple_table.row_cache_hash();
+            h = PRS::fnv1a(h, &ph, sizeof ph);
+            h = PRS::fnv1a(h, &lh, sizeof lh);
+            return PRS::fnv1a(h, &rounds, sizeof rounds);
+        };
+        auto vram_free_mib = []() -> long long {
+            size_t f = 0, t = 0;
+            return cudaMemGetInfo(&f, &t) == cudaSuccess ? (long long) (f >> 20) : -1LL;
+        };
+        // entries of host_res that differ from the cache's own table (the load's profile fill; the tier never updates it)
+        auto res_vs_load = [&]() -> int64_t {
+            int64_t d = 0;
+            for (size_t i = 0; i < host_res.size(); ++i)
+                if (host_res[i] != xcache.slot_of((int64_t) i / g.n_expert, (int64_t) i % g.n_expert)) ++d;
+            return d;
+        };
+        struct ProbeSnap {
+            bool ple_ok = false;
+            std::vector<int32_t> res;
+            std::vector<float> usage;
+            strata::spec::DraftPolicy policy{1};
+            int64_t rounds = 0, res_vs_load = 0;
+            uint64_t hash = 0;
+            std::vector<uint8_t> ple;
+        } q4r1;
+        if (probing && q4r1_mask != 0) {
+            const char* skip = !stages.empty() || tp2 ? "a layer split / two cards"
+                               : peer.valid() ? "--peer-device"
+                               : remote_opt ? "--remote-expert-opt"
+                               : src.complement_ready() ? "the resident low-RAM mode"
+                               : kvg.on ? "the elastic K/V"
+                               : !o.expert_profile_save.empty() ? "--expert-profile-save"   // its heat learns from the reads
+                               : !xcache.valid() || host_res.empty() ? "no GPU expert cache"
+                               : nullptr;
+            if (skip != nullptr) {
+                const std::string why = skip;
+                g_shadow.restore = [why]() {
+                    std::fprintf(stderr, "strata planner restore: not run (%s): the start reads' decode state stays\n", why.c_str());
+                };
+            } else {
+                q4r1.res = host_res;
+                q4r1.usage = drive.d.usage;
+                q4r1.policy = policy;
+                q4r1.rounds = rounds;
+                q4r1.res_vs_load = res_vs_load();
+                std::string ple_why;
+                if (q4r1_mask & PRS::kPle) q4r1.ple_ok = ple_table.row_cache_save(q4r1.ple, &ple_why);
+                q4r1.hash = decode_state_hash();
+                g_shadow.restore = [&]() {
+                    const auto t0 = Clock::now();
+                    adapt_quiesce();     // nothing on the device, the tier's swaps landed, no asynchronous round in flight
+                    late_apply(true);    // and no late refill part outstanding (STRATA_REFILL_OVERLAP)
+                    std::string err, notes;
+                    size_t refilled = 0, emptied = 0, lost_n = 0, checked = 0;
+                    double bytes = 0;
+                    int64_t diff_after = -1, dres_bad = -1, slot_bad = 0;
+                    bool fallback = false;
+                    const auto& lay = strata::kernels::cpu::expert_layout();
+                    // one fill, refill_issue's call sequence (the blocking / parts variants, then note_async_read: #1237, the
+                    // stable blob may be a recycled staging buffer until the copy has read it)
+                    static const bool rparts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
+                    auto fill_one = [&](int32_t slot, int32_t idx, std::string& fe) -> bool {
+                        const int64_t l = idx / g.n_expert, e = idx % g.n_expert;
+                        strata::core::BlobPart parts[3];
+                        const int np = rparts && !refill_blocking() ? srcp->blob_parts(l, e, parts) : 0;
+                        if (np > 0) return xcache.fill_slot_queued_parts(slot, parts, np, fe);
+                        const uint8_t* b = srcp->blob_stable(l, e);
+                        const int64_t nb = (int64_t) lay.blob_bytes(l);
+                        if (b == nullptr) { fe = "no source blob"; return false; }
+                        if (!(refill_blocking() ? xcache.fill_slot_blocking(slot, b, fe, nb) : xcache.fill_slot_queued(slot, b, fe, nb))) return false;
+                        if (!refill_blocking()) srcp->note_async_read(b, nullptr);
+                        bytes += (double) nb;
+                        return true;
+                    };
+                    // the slot's bytes against the arena's (verify_slot reads the slot back)
+                    auto slot_ok = [&](int32_t slot, int32_t idx) -> bool {
+                        const int64_t l = idx / g.n_expert, e = idx % g.n_expert;
+                        const uint8_t* b = srcp->blob_stable(l, e);
+                        std::string ve;
+                        ++checked;
+                        return b != nullptr && xcache.verify_slot(slot, b, ve, (int64_t) lay.blob_bytes(l));
+                    };
+                    bool busy = !late.empty() || !pending.empty();
+                    for (const PfPart& p : pf_parts) busy = busy || !p.lent.empty();
+                    if ((q4r1_mask & PRS::kResidency) && busy) {
+                        err = "residency not restored: a swap, a late refill or a loan is still out after the quiesce";
+                    } else if (q4r1_mask & PRS::kResidency) {
+                        std::vector<PRS::Fill> fills;
+                        std::string why;
+                        if (!PRS::plan_fills(q4r1.res, host_res, xcache.slots(), fills, why)) {
+                            err = "residency not restored: " + why;
+                        } else {
+                            std::vector<int32_t> lost;
+                            for (size_t k = 0; k < fills.size(); ++k) {
+                                const PRS::Fill& f = fills[k];
+                                if (f.idx < 0) { ++emptied; continue; }
+                                std::string fe;
+                                if ((q4r1_fault && k == 0) || !fill_one(f.slot, f.idx, fe)) {
+                                    lost.push_back(f.idx);
+                                    if (err.empty()) err = q4r1_fault && k == 0 ? "STRATA_TEST_PROBE_RESTORE_FAULT" : fe;
+                                    continue;
+                                }
+                                ++refilled;
+                            }
+                            std::string se;
+                            if (!xcache.sync_queued(se)) {   // which copy failed is unknown: every filled slot is given up
+                                if (err.empty()) err = se;
+                                for (const PRS::Fill& f : fills) if (f.idx >= 0) lost.push_back(f.idx);
+                            }
+                            std::copy(q4r1.res.begin(), q4r1.res.end(), host_res.begin());   // in place: drive.d.host_res stays valid
+                            for (const int32_t i : lost) host_res[(size_t) i] = strata::core::kNotResident;   // a CPU miss, never a wrong slot
+                            std::sort(lost.begin(), lost.end());
+                            lost_n = (size_t) (std::unique(lost.begin(), lost.end()) - lost.begin());
+                            // read back: slot 0's owner and every 64th refilled slot (STRATA_TEST_STATE_HASH: every resident slot)
+                            std::vector<int32_t> own;
+                            std::string ow;
+                            PRS::owners(host_res, xcache.slots(), own, ow);
+                            if (q4r1_hash_on) {
+                                for (int64_t s = 0; s < xcache.slots(); ++s)
+                                    if (own[(size_t) s] >= 0 && !slot_ok((int32_t) s, own[(size_t) s])) ++slot_bad;
+                            } else {
+                                if (!own.empty() && own[0] >= 0 && !slot_ok(0, own[0])) ++slot_bad;
+                                size_t n = 0;
+                                for (const PRS::Fill& f : fills)
+                                    if (f.idx >= 0 && host_res[(size_t) f.idx] == f.slot && (n++ % 64) == 0 && !slot_ok(f.slot, f.idx)) ++slot_bad;
+                            }
+                            if (slot_bad > 0) {   // review-fable-design condition 4: every slot from the cache's own table, then INCOMPLETE
+                                fallback = true;
+                                if (err.empty()) err = std::to_string(slot_bad) + " slot(s) read back wrong: every slot refilled from the load fill";
+                                for (size_t i = 0; i < host_res.size(); ++i) {
+                                    const int32_t s = xcache.slot_of((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+                                    host_res[i] = strata::core::kNotResident;
+                                    std::string fe;
+                                    if (s >= 0 && fill_one(s, (int32_t) i, fe)) host_res[i] = s;
+                                }
+                                std::string fe2;
+                                if (!xcache.sync_queued(fe2)) std::fill(host_res.begin(), host_res.end(), strata::core::kNotResident);
+                            }
+                            const cudaError_t ue = res_upload();
+                            if (ue == cudaSuccess) {
+                                drive.d.res_dirty = false;
+                                drive.d.res_dirty_idx.clear();
+                                if (d_res != nullptr) {   // the device's table against the host's
+                                    std::vector<int32_t> back(host_res.size(), 0);
+                                    dres_bad = res_check(d_res, host_res, back, g.n_expert, -1);
+                                }
+                            } else if (err.empty()) {
+                                err = std::string("residency upload: ") + cudaGetErrorString(ue);
+                            }
+                            diff_after = res_vs_load();
+                        }
+                    }
+                    if ((q4r1_mask & PRS::kUsage) && drive.d.usage.size() == q4r1.usage.size())
+                        std::copy(q4r1.usage.begin(), q4r1.usage.end(), drive.d.usage.begin());
+                    if (q4r1_mask & PRS::kPolicy) policy = q4r1.policy;
+                    if (q4r1_mask & PRS::kCounters) { rounds = q4r1.rounds; adapt_nswaps = 0; }
+                    bool ple_done = false;
+                    if ((q4r1_mask & PRS::kPle) && q4r1.ple_ok) {
+                        std::string le;
+                        ple_done = ple_table.row_cache_load(q4r1.ple, &le);
+                        if (!ple_done && err.empty()) err = "the PLE row cache was not restored (" + le + ")";
+                    } else if ((q4r1_mask & PRS::kPle) && !ple_why.empty()) {
+                        notes = " | PLE row cache: " + ple_why;
+                    }
+                    const uint64_t h_now = decode_state_hash();
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    const bool bad = !err.empty() || lost_n > 0 || slot_bad > 0 || dres_bad > 0 ||
+                                     (diff_after >= 0 && diff_after > q4r1.res_vs_load) || (q4r1_mask == PRS::kAll && h_now != q4r1.hash && !fallback);
+                    std::fprintf(stderr, "strata planner restore: %s | slots refilled %zu of %lld (%.2f GiB), emptied %zu, lost %zu, "
+                                         "read back %zu bad %lld%s, device table bad %lld, table vs load fill %lld -> %lld | "
+                                         "routing counts %s, draft policy %s, PLE row cache %s | mask %u, %.1f ms | state %s -> %s%s%s%s\n",
+                                 bad ? "WARNING: restore INCOMPLETE" : "decode state at READY = before the start reads",
+                                 refilled, (long long) xcache.slots(), bytes / 1073741824.0, emptied, lost_n,
+                                 checked, (long long) slot_bad, fallback ? " (refilled from the load fill)" : "", (long long) dres_bad,
+                                 (long long) q4r1.res_vs_load, (long long) diff_after,
+                                 (q4r1_mask & PRS::kUsage) ? "reset" : "kept", (q4r1_mask & PRS::kPolicy) ? "reset" : "kept",
+                                 ple_done ? "reset" : (q4r1_mask & PRS::kPle) ? "not used" : "kept", q4r1_mask, ms,
+                                 PRS::hex16(q4r1.hash).c_str(), PRS::hex16(h_now).c_str(), notes.c_str(), err.empty() ? "" : " | ", err.c_str());
+                    if (q4r1_hash_on)
+                        std::fprintf(stderr, "strata state: %s at READY, %lld MiB VRAM free\n", PRS::hex16(h_now).c_str(), vram_free_mib());
+                    std::vector<int32_t>().swap(q4r1.res);   // the tables and ~100 MB of PLE image: not needed after READY
+                    std::vector<float>().swap(q4r1.usage);
+                    std::vector<uint8_t>().swap(q4r1.ple);
+                };
+            }
+        }
+        if (q4r1_hash_on && !probing)
+            std::fprintf(stderr, "strata state: %s at READY, %lld MiB VRAM free\n", PRS::hex16(decode_state_hash()).c_str(), vram_free_mib());
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
@@ -13395,6 +13608,7 @@ int main(int argc, char** argv) {
                 if (cudaMemGetInfo(&vf_b, &vt_b) == cudaSuccess) {
                     const int64_t vf = (int64_t) (vf_b >> 20);
                     g_req_vram_free_mib.store(vf);
+                    if (q4r1_hash_on) std::fprintf(stderr, "strata state: request start, %lld MiB VRAM free\n", (long long) vf);   // [claude] q4r1 test knob
                     static int64_t low_said_at = INT64_MAX;
                     if (vf < kVramSafeMib && vf + 128 <= low_said_at) {
                         low_said_at = vf;

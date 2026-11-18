@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -219,6 +220,11 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    /// [claude] q4r1 (probe_restore.hpp): the Direct reader's row cache as bytes, and back; false in Mmap mode (no
+    /// cache) or for an image of another geometry.  Between requests only.  `row_cache_hash`: 0 without a cache.
+    bool row_cache_save(std::vector<uint8_t>& image, std::string* why = nullptr) const;
+    bool row_cache_load(const std::vector<uint8_t>& image, std::string* why = nullptr);
+    uint64_t row_cache_hash() const;
 
 private:
     struct Impl;
