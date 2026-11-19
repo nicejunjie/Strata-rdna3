@@ -12643,10 +12643,16 @@ int main(int argc, char** argv) {
         if (probing) {
             static const bool pre_off = [] { const char* v = std::getenv("STRATA_TEST_PROBE_PRECAPTURE"); return v != nullptr && v[0] == '0'; }();
             if (!pre_off && stages.empty() && !tp2) {
-                for (const int t : PRS::precapture_order(ver.max_t(), S_mtp)) {
+                // review-fable-v0p: the drafter's graphs too, in their place between the verifier's (precapture_plan)
+                for (const PRS::Cap& c : PRS::precapture_plan(ver.max_t(), S_mtp)) {
                     std::string ce;
-                    if (t >= 1 && t <= ver.max_t() && !ver.capture_window(t, ce)) {
-                        std::fprintf(stderr, "strata planner restore: WARNING: the %d-token window was not captured before the start reads (%s)\n", t, ce.c_str());
+                    const bool ok = c.kind == 'V' ? ver.capture_window(c.t, ce)
+                                  : !use_mtp ? true
+                                  : c.kind == 'P' ? mtp.precapture_prefill(c.t, ce)
+                                  : c.kind == 'R' ? mtp.precapture_round(c.t, ce)
+                                  : mtp.precapture_steps(ce);
+                    if (!ok) {
+                        std::fprintf(stderr, "strata planner restore: WARNING: the %c%d graph was not captured before the start reads (%s)\n", c.kind, c.t, ce.c_str());
                         break;
                     }
                 }

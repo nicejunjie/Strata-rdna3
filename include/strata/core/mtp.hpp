@@ -71,6 +71,11 @@ public:
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     int max_t() const { return max_t_; }
+    /// [claude] planner9 (review-fable-v0p): capture the drafter's graphs now, as a first request's prompt window (prefill T rows),
+    /// draft round (T, not coupled) and steps (1 .. min(max_t-1, max_drafts)-1) would on first use.  No-ops for what exists.
+    bool precapture_prefill(int T, std::string& err);
+    bool precapture_round(int T, std::string& err);
+    bool precapture_steps(std::string& err);
     uint64_t vram_bytes() const { return vram_; }
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
     const QsaState& kv_state() const { return st_; }

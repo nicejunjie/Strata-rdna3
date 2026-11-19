@@ -1418,6 +1418,25 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
+// [claude] planner9 (review-fable-v0p): the drafter's first-request captures, ahead of the planner's start reads
+bool MtpDrafter::precapture_prefill(int T, std::string& err) {
+    const OnDevice on_device(device_);
+    if (T < 1 || T > max_t_) { err = "mtp: precapture_prefill out of range"; return false; }
+    return capture_prefill(T, err);
+}
+bool MtpDrafter::precapture_round(int T, std::string& err) {
+    const OnDevice on_device(device_);
+    if (T < 1 || T > max_t_) { err = "mtp: precapture_round out of range"; return false; }
+    return capture_round(T, false, err);
+}
+bool MtpDrafter::precapture_steps(std::string& err) {
+    const OnDevice on_device(device_);
+    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    for (int j = 1; j < max_steps; ++j)
+        if (!capture_step(j, false, err)) return false;
+    return true;
+}
+
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;

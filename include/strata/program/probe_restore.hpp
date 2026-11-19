@@ -90,6 +90,30 @@ inline std::vector<int> precapture_order(int max_t, int s_mtp) {
     return o;
 }
 
+/// [claude] planner9 (review-fable-v0p): the whole first-request capture sequence, the drafter's graphs between the verifier's,
+/// as production's first warm-up logs it with STRATA_VERIFY_NODES=1 (v0p/p4-nodes, Q4 --spec 4: max_t 6, S_mtp 4):
+///   V6 P6 | V1 P1 R1 S | V4 R3 R4 | V2 R2 | V3
+/// V = verify window, P = drafter prefill of T rows (the prompt read through windows: 43 = 7 x 6 + 1), R = draft round of T rows,
+/// S = the draft steps.  Below S_mtp 4 (the --spec 2 entry) only the verify windows are captured early (precapture_order): no
+/// drafter sequence has been logged there, and V0' passed it without one.
+struct Cap { char kind; int t; };
+inline std::vector<Cap> precapture_plan(int max_t, int s_mtp) {
+    std::vector<Cap> plan;
+    const std::vector<int> v = precapture_order(max_t, s_mtp);
+    if (s_mtp < 4) { for (int t : v) plan.push_back({'V', t}); return plan; }
+    std::vector<int> rounds;
+    auto round = [&](int t) { if (t >= 1 && t <= s_mtp && std::find(rounds.begin(), rounds.end(), t) == rounds.end()) { rounds.push_back(t); plan.push_back({'R', t}); } };
+    const int r = 43 % max_t;
+    for (int t : v) {
+        plan.push_back({'V', t});
+        if (t == max_t) plan.push_back({'P', t});
+        else if (t == r && r >= 1) { plan.push_back({'P', t}); round(1); plan.push_back({'S', 0}); }
+        else if (t == s_mtp) { round(s_mtp - 1); round(s_mtp); }
+        else round(t);
+    }
+    return plan;
+}
+
 /// [claude] planner9 (fix 1): whether the start-up loan must be sized again after the planner applied its limit - the prompt
 /// path is laid out for another staged limit, or its buffers sit elsewhere than the start-up loan (a start read laid them out).
 inline bool loan_resize_needed(int64_t layout_smin, int64_t smin_now, int32_t first_now, int32_t first) {
