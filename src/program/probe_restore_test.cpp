@@ -185,6 +185,16 @@ int main() {
               "hash: the length is hashed");
         check(PR::hex16(0x0123456789abcdefull) == "0123456789abcdef" && PR::hex16(0) == "0000000000000000", "hex16");
     }
+    {   // [claude] planner9: production's capture order (run 2 / run 3 production logs) and the loan re-size rule
+        check(PR::precapture_order(6, 4) == std::vector<int>({6, 1, 4, 2, 3}), "precapture: Q4 --spec 4 (max_t 6, drafter 4) -> 6 1 4 2 3 (run 3 P)");
+        check(PR::precapture_order(4, 2) == std::vector<int>({4, 3, 2, 1}), "precapture: --spec 2 (max_t 4, drafter 2) -> 4 3 2 1 (run 2 P)");
+        check(PR::precapture_order(1, 1) == std::vector<int>({1}) && PR::precapture_order(0, 0).empty(), "precapture: one row / none");
+        check(PR::precapture_order(8, 4).front() == 8 && PR::precapture_order(8, 4).size() <= 8, "precapture: a wider chain: the widest first, no repeats");
+        check(!PR::loan_resize_needed(8705, 8705, 100, 100), "loan: sized for the applied limit (the key) -> kept");
+        check(PR::loan_resize_needed(3072, 8705, 100, 100), "loan: sized at 3072 (keyless) -> sized again");
+        check(PR::loan_resize_needed(16641, 8705, 5000, 100), "loan: laid out by a start read -> sized again");
+        check(PR::loan_resize_needed(8705, 8705, 5000, 100), "loan: same limit, buffers elsewhere -> sized again");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

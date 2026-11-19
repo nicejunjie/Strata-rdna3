@@ -11,6 +11,7 @@
 // line and STRATA_TEST_STATE_HASH print.  probe_restore_test.cpp checks it against a simulation of the tier.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -69,6 +70,30 @@ inline std::string hex16(uint64_t h) {
     std::string s(16, '0');
     for (int i = 15; i >= 0; --i) { s[(size_t) i] = d[h & 15]; h >>= 4; }
     return s;
+}
+
+/// [claude] planner9 (fix 2; review-fable-planner9 condition 2): the order production's first request - the bench's 50-token warm-up,
+/// read through windows as 43 tokens and then 7 - captures the verify windows in: the widest, the 43-token part's last window
+/// (43 mod max_t), the 7-token part's (6 mod max_t past its first row), the drafter's window S_mtp, then 2 .. S_mtp-1, then 1.
+/// Q4 --spec 4 (max_t 6, S_mtp 4): 6 1 4 2 3 and --spec 2 (max_t 4, S_mtp 2): 4 3 2 1, as every run-2 / run-3 production load logs.
+/// Widths no first request uses (5 on Q4 --spec 4) are left to their first use, as production does.
+inline std::vector<int> precapture_order(int max_t, int s_mtp) {
+    std::vector<int> o;
+    if (max_t < 1) return o;
+    auto add = [&](int t) { if (t >= 1 && t <= max_t && std::find(o.begin(), o.end(), t) == o.end()) o.push_back(t); };
+    add(max_t);
+    add(43 % max_t);
+    add(6 % max_t);
+    if (s_mtp > 1) add(s_mtp);
+    for (int t = 2; t < s_mtp; ++t) add(t);
+    add(1);
+    return o;
+}
+
+/// [claude] planner9 (fix 1): whether the start-up loan must be sized again after the planner applied its limit - the prompt
+/// path is laid out for another staged limit, or its buffers sit elsewhere than the start-up loan (a start read laid them out).
+inline bool loan_resize_needed(int64_t layout_smin, int64_t smin_now, int32_t first_now, int32_t first) {
+    return layout_smin != smin_now || first_now != first;
 }
 
 /// The restore mask (STRATA_TEST_PROBE_RESTORE, a test knob: default all on; 0 = the engine before q4r1).

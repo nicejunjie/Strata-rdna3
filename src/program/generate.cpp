@@ -241,6 +241,7 @@ struct PlannerShadow {
     std::string ready_line;                   // READY waits until the start reads are done
     std::function<void()> finalize;           // derive (if not yet), apply, restore stdout, print READY
     std::function<void()> restore;            // [claude] q4r1: put the decode state back to what it was before the start reads
+    std::function<void()> after_apply;        // [claude] planner9: the start-up loan sized again for the limit just applied
     // review 14 F4: the probe phase is structural - the injected lines still queued (counted where next_line pops them), whether
     // the line running now is one of them (the fence), and a deadline past which finalize runs with what was counted
     int probes_queued = 0;
@@ -277,6 +278,7 @@ void planner_report(const strata::program::planner_c::Pack* p, const strata::pro
     const PC::Bracket* br = g_shadow.bracket.on ? &g_shadow.bracket : nullptr;   // review 16: set only after a derivation from 8 reads
     const int64_t lim = PC::apply_limit(p, g_shadow.facts, &r, key ? g_shadow.configured : -1, g_shadow.configured, level, note, br);
     Prefill::set_derived_stream_min(lim);
+    if (g_shadow.after_apply) g_shadow.after_apply();   // [claude] planner9: the start-up loan at the applied limit (prints first)
     const int64_t now = Prefill::legacy_stream_min_tokens();
     char tail[512];
     std::snprintf(tail, sizeof tail, "(level %d: %s) | X %lld configured %lld%s | crossings %lld %lld %lld ratio %.4f add %.1f ms start %.1f ms reads %d/%d%s%s",
@@ -12398,6 +12400,45 @@ int main(int argc, char** argv) {
         // their output to /dev/null - then derives, applies, and only then prints READY.  The server sees one READY, later.
         char ready_buf[64];
         std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
+        // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
+        // staged limit configured at start (3072 keyless); production sizes it with its key (8705).  Once the planner has applied
+        // its limit, the start-up loan and the prompt path's layout are sized again exactly as start-up does it (the last
+        // part_slots(chunk) slots, Prefill laid out over them at the applied limit) - before READY, so the engine at READY holds the
+        // loan and layout production starts with.  Nothing when the layout already has this limit (the key present: level 1).
+        g_shadow.after_apply = [&]() {
+            static const bool off = [] { const char* v = std::getenv("STRATA_TEST_LOAN_RESIZE"); return v != nullptr && v[0] == '0'; }();
+            if (off || pf_parts.size() != 1 || pf_parts[0].first < 0 || o.prefill_head_alias || pf_parts[0].sp == nullptr) return;
+            // review-fable-planner9 condition 1: the start reads leave their part's forced limit (PLAN_STAGED_MAX 16641) in
+            // g_stream_min_part; cleared here, so the loan is sized at the limit planner_report just applied (legacy_stream_min)
+            strata::prefill::Prefill::set_part_stream_min(0);
+            PfPart& p = pf_parts[0];
+            const int64_t smin = strata::prefill::Prefill::stream_all_min_tokens();
+            if (!strata::program::probe_restore::loan_resize_needed(p.sp->layout_stream_min(), smin, p.first_now, p.first)) return;
+            const int64_t live = p.cache->slots(), was = live - p.first;
+            const int64_t k = part_slots(p, o.prefill_chunk);
+            if (k <= 0 || k + 128 > live || (o.prefill_auto && k * 100 > kAutoLendPct * live)) {
+                std::fprintf(stderr, "strata serve: WARNING: the start-up loan stays at %lld slots: a %lld-token chunk needs %lld at the staged limit %lld\n",
+                             (long long) was, (long long) o.prefill_chunk, (long long) k, (long long) smin);
+                return;
+            }
+            if (!p.lent.empty()) {   // between requests every loan has been given back (refilled); a loan still out: leave it
+                std::fprintf(stderr, "strata serve: WARNING: the start-up loan stays at %lld slots: %zu rows are still lent\n", (long long) was, p.lent.size());
+                return;
+            }
+            const int32_t first = (int32_t) (live - k);
+            std::string re;
+            if (!p.sp->relayout(o.prefill_chunk, p.cache->device_slot(first), part_bytes(p, first), re)) {
+                std::fprintf(stderr, "strata serve: WARNING: the start-up loan stays at %lld slots (relayout: %s)\n", (long long) was, re.c_str());
+                return;
+            }
+            p.first = first;
+            p.first_now = first;
+            lend_first = first;
+            borrow = xcache.device_slot(first);
+            borrow_bytes = part_bytes(p, first);
+            std::fprintf(stderr, "strata serve: the prompt path borrows %lld CUDA0 cache slots (%.2f GiB), sized again for the staged limit %lld "
+                                 "the planner applied (was %lld)\n", (long long) k, (double) borrow_bytes / 1073741824.0, (long long) smin, (long long) was);
+        };
         bool probing = false;
         std::string no_probe;   // review 14 F2: why an eligible --planner load runs no probes
         bool cache_hit = false;
@@ -12593,6 +12634,24 @@ int main(int argc, char** argv) {
             uint64_t hash = 0;
             std::vector<uint8_t> ple;
         } q4r1;
+        // [claude] planner9 (design-planner9.md, fix 2): production captures its verify windows at its first request, before any long
+        // prompt lays out the prompt path's device buffers (a 50-token first request: the 6-, 1-, 4-, 2- and 3-token windows; the
+        // 5-token one at first use).  A miss start's reads used to lay the prompt buffers out first and capture the windows during
+        // their decode (1, 4, 2, 3), so the device allocations ended in another order and 8 MiB apart (116 MiB free during the
+        // requests against production's 108).  The windows are now captured before the first start read, in production's order:
+        // the widest (the prompt's window), 1, the drafter's window S_mtp, then 2 .. S_mtp-1.  STRATA_TEST_PROBE_PRECAPTURE=0: as before.
+        if (probing) {
+            static const bool pre_off = [] { const char* v = std::getenv("STRATA_TEST_PROBE_PRECAPTURE"); return v != nullptr && v[0] == '0'; }();
+            if (!pre_off && stages.empty() && !tp2) {
+                for (const int t : PRS::precapture_order(ver.max_t(), S_mtp)) {
+                    std::string ce;
+                    if (t >= 1 && t <= ver.max_t() && !ver.capture_window(t, ce)) {
+                        std::fprintf(stderr, "strata planner restore: WARNING: the %d-token window was not captured before the start reads (%s)\n", t, ce.c_str());
+                        break;
+                    }
+                }
+            }
+        }
         if (probing && q4r1_mask != 0) {
             const char* skip = !stages.empty() || tp2 ? "a layer split / two cards"
                                : peer.valid() ? "--peer-device"
