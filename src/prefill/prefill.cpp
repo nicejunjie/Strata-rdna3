@@ -3511,6 +3511,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return ple_gather(c0, b, ple_next_err);
             });
         bool ple_pending = ple_on;
+        // [claude] q4tpidle P2: on a TP read with the threaded issuer, the PLE rows go up on the COPY stream as soon as
+        // the host has them, ahead of the expert stream past layer 0 (the issuer holds at ple_cap until then), and the
+        // compute stream waits for them at layer 1.  Before, the upload sat on the compute stream behind layer 0's kernels
+        // and then behind the ~1.2 GB ring burst on the link: an 82 ms GPU gap at layer 1 on both cards (32K).  Same bytes,
+        // same buffers, same kernels.  STRATA_TEST_TPIDLE_P2=0: the upload on the compute stream as before.
+        std::atomic<size_t> ple_cap{SIZE_MAX};
+        bool ple_on_copy = false;
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
             if (!ple_pending) return true;
@@ -3522,6 +3529,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = ple_next_err;
                 return false;
             }
+            if (ple_on_copy && m.ple_pageable[ple_buf].empty()) {
+                if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) To * N * 4, cudaMemcpyHostToDevice, m.copy) != cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[ple_buf], m.copy) != cudaSuccess || cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess) {
+                    ple_cap.store(SIZE_MAX, std::memory_order_release);
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                ple_cap.store(SIZE_MAX, std::memory_order_release);
+            } else
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             if ((m.ple_pageable[ple_buf].empty()
                      ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) To * N * 4, cudaMemcpyHostToDevice, m.cs)
@@ -3869,6 +3885,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
         } issuer_join{&a_stop, &issuer};
         const bool threaded_issue = stream_all && issuer_on && !rmode;   // [claude] the routed walk appends to seq
+        {
+            static const bool p2 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P2"); return v == nullptr || v[0] != '0'; }();
+            const int64_t land_l = std::max<int64_t>(LB, 1);
+            if (p2 && tp && threaded_issue && ple_pending && land_l < (int64_t) seq_start.size() && (LE < 0 || land_l < LE)) {
+                ple_on_copy = true;
+                ple_cap.store(seq_start[(size_t) land_l], std::memory_order_release);
+            }
+        }
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
@@ -3878,8 +3902,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // of the compute, leaving the receive link room for the exchanges (1 = the whole ring, as before)
                 static const double ahead = [] { const char* v = std::getenv("STRATA_TP_PREFILL_AHEAD"); return v ? std::clamp(std::atof(v), 0.1, 1.0) : 1.0; }();
                 const size_t ring_ahead = tp ? std::max<size_t>(8, (size_t) ((double) m.ring * ahead)) : (size_t) m.ring;
+                // [claude] q4tpidle P1w (review-fable-p1 (c)): P1 points every slot of a TP expert batch at ONE use event;
+                // the slots of a batch are refilled one after another here, so the copy stream already waits on that
+                // record - a second wait on the same event index is skipped (HIP enqueues a marker per wait).  Safe: the
+                // event is re-recorded only after the issue of its own index + ring, past every alias of this record.
+                // STRATA_TEST_TPIDLE_P1W=0: a wait per slot.
+                static const bool p1w = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P1W"); return v == nullptr || v[0] != '0'; }();
+                int last_ev = -1;
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
-                    while (idx >= a_consumed.load(std::memory_order_acquire) + ring_ahead) {
+                    while (idx >= a_consumed.load(std::memory_order_acquire) + ring_ahead || idx >= ple_cap.load(std::memory_order_acquire)) {
                         if (a_stop.load(std::memory_order_acquire)) return;
                         std::this_thread::yield();
                     }
@@ -3891,7 +3922,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     double t_w = 0, t_s = 0, t_m = 0, t_r = 0;
                     auto lap = [&](double& acc, Clock::time_point& t) { const auto n = Clock::now(); acc = std::chrono::duration<double, std::milli>(n - t).count(); t = n; };
                     Clock::time_point tt = Clock::now();
-                    if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                    if (m.stage_live[sl]) {
+                        const int ev = m.used_of[sl];
+                        if (!(p1w && tp && ev == last_ev)) cudaStreamWaitEvent(m.copy, m.used[ev], 0);
+                        last_ev = ev;
+                    } else last_ev = -1;
                     lap(t_w, tt);
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);

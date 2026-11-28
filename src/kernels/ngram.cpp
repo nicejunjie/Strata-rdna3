@@ -1,3 +1,4 @@
+#include <chrono>
 // src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
@@ -572,11 +573,17 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 return true;
             }
         }
+        const auto tq0 = std::chrono::steady_clock::now();   // [claude] q4tpidle P2 probe (STRATA_PLE_TIMING)
         wait_prefetches();
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
+        const auto tq1 = std::chrono::steady_clock::now();
         for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+        if (static const bool dbg = std::getenv("STRATA_PLE_TIMING") != nullptr; dbg)
+            std::fprintf(stderr, "strata ple table: %zu rows read in %.1f ms, decoded in %.1f ms\n", n,
+                         std::chrono::duration<double, std::milli>(tq1 - tq0).count(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq1).count());
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
