@@ -183,7 +183,7 @@ inline int64_t tp_split(int64_t T) {
     return std::max<int64_t>(std::min<int64_t>(32, T), std::min<int64_t>((int64_t) ((double) T * f) / 32 * 32, T - 32));
 }
 // [claude] TP prefill: the exchanges of a layer (DpLink::tev / tseq slots)
-enum TpX { kXGin = 0, kXGout, kXQkv, kXMin, kXMsum, kXPle, kXPle2, kXEnd, kXGp0, kXGp1, kXGp2 };   // [claude] q4tpidle P3: kXGp* the GDN out pieces
+enum TpX { kXGin = 0, kXGout, kXQkv, kXMin, kXMsum, kXPle, kXPle2, kXEnd, kXGp0, kXGp1, kXGp2, kXGi0 };   // [claude] q4tpidle P3: kXGp* the GDN out pieces; P4: kXGi0 the GDN input's first half
 inline bool dp_share_env() {
     static const bool v = [] { const char* e = std::getenv("STRATA_DP_SHARE"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
@@ -1273,7 +1273,7 @@ struct Prefill::DpLink {
     std::vector<cudaEvent_t> ev_in[2], ev_pdone[2], ev_sum[2];
     // [claude] TP prefill: per (layer, exchange) the event path i recorded on its copy stream after that exchange's
     // copies, and the chunk (Prefill::tp_chunk_) it was for (-1: none yet)
-    static constexpr int kTpX = 11;   // [claude] q4tpidle P3: + the GDN out pieces kXGp0..2
+    static constexpr int kTpX = 12;   // [claude] q4tpidle P3 / P4: + the GDN out pieces kXGp0..2, the GDN input half kXGi0
     std::vector<cudaEvent_t> tev[2];
     std::vector<int64_t> tseq[2];
     ~DpLink() {
@@ -4501,9 +4501,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int r = dp_index_;
                         Impl& pm = *dp_peer_->impl_;
                         constexpr int64_t SH = 128, HKH = 8, CQ = 10240;   // head size, k-heads a half, the qkv channels (run_impl's C is the chunk)
+                        // [claude] q4tpidle P4 (review-fable-tpidle 2): this GPU's FP16 input rows go out FIRST, in two halves
+                        // with a post after the first, then the a/b projections and their rows; the receiver in-projects the
+                        // other GPU's first half as soon as it lands, then (after the full post) the a/b rows and the second
+                        // half.  Row pieces of the same GEMMs (hip_pf_gemm_rows: bit-identical).  STRATA_TEST_TPIDLE_P4=0:
+                        // the a/b projections first and one take before all the other GPU's rows (the earlier order).
+                        static const bool p4 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P4"); return v == nullptr || v[0] != '0'; }();
+                        auto half_of = [&](int64_t rows) -> int64_t { return (p4 && rows >= 256) ? rows / 2 / 32 * 32 : 0; };
+                        const int64_t hs = half_of(To), hp = half_of(Tp);   // this GPU's split of its rows / the other's of its own
+                        if (p4) {
+                            if (hs > 0 && (!tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (hs * N) * 2, err) || !tp_post(l, kXGi0, err))) return false;
+                            if (!tp_send(l, kXGin, pm.mixed_h + (o0 + hs) * N, mixedh_o + hs * N, (size_t) ((To - hs) * N) * 2, err)) return false;
+                        }
                         if (!bf16_proj(m.gemm, wa, mixedbf_o, m.ab + o0 * 2 * HV, To, v.name("ssm_alpha.weight"), err, 2 * HV, mixedbflo_o)) return false;
                         if (!bf16_proj(m.gemm, wb, mixedbf_o, m.ab + o0 * 2 * HV + HV, To, v.name("ssm_beta.weight"), err, 2 * HV, mixedbflo_o)) return false;
-                        if (!tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (To * N) * 2, err) ||
+                        if ((!p4 && !tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (To * N) * 2, err)) ||
                             !tp_send(l, kXGin, pm.tp_in_ab, m.ab + o0 * 2 * HV, (size_t) (To * 2 * HV) * 4, err) ||
                             !tp_post(l, kXGin, err))
                             return false;
@@ -4520,11 +4532,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return true;
                         };
                         if (!inproj(o0, To)) return false;
+                        if (hp > 0) {
+                            if (!tp_take(l, kXGi0, m.cs, err)) return false;
+                            if (!inproj(po0, hp)) return false;
+                        }
                         if (!tp_take(l, kXGin, m.cs, err)) return false;
                         if (cudaMemcpyAsync(m.ab + po0 * 2 * HV, m.tp_in_ab, (size_t) (Tp * 2 * HV) * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
                             err = "prefill TP: the a/b rows"; return false;
                         }
-                        if (!inproj(po0, Tp)) return false;
+                        if (!inproj(po0 + hp, Tp - hp)) return false;
                         pt.mark(kPfGdnConv, cs);
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                         if (!gdn_conv_tp(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, r, m.cs)) {
@@ -7581,7 +7597,8 @@ bool Prefill::tp_take(int64_t l, int x, void* stream, std::string& err, int64_t 
         if (L.abort) { err = "prefill TP: the other GPU's path stopped"; return false; }
     }
     cudaEvent_t w0 = nullptr, w1 = nullptr;
-    if (x >= kXGp0) x = kXGout;   // [claude] q4tpidle P3: the GDN out pieces count as "gdn out" in STRATA_TP_WAIT_TIMING (the event index i is taken above)
+    if (x == kXGi0) x = kXGin;   // [claude] q4tpidle P4: the GDN input half counts as "gdn in" in STRATA_TP_WAIT_TIMING
+    else if (x >= kXGp0) x = kXGout;   // [claude] q4tpidle P3: the GDN out pieces count as "gdn out" (the event index i is taken above)
     if (tpw && x >= 0 && x < 8) {
         m.tpw_host_ms[x] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
         if (m.tpw_used + 2 > m.tpw_ev.size()) {
