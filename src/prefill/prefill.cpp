@@ -2029,7 +2029,7 @@ bool Prefill::carve(size_t T, void* alloc) {
                 for (int64_t mr : {(int64_t) 0, (int64_t) 4160, (int64_t) -1}) {
                     g_mtp_rows = mr;
                     const uint64_t rn = loan_region(region_old, nw, T, m.f16_io, *m.g);
-                    for (int64_t x = 1; x <= 4160; ++x)
+                    for (int64_t x = 1; mr != 0 && x <= 4160; ++x)   // (mr 0: no drafter, no K/V batch to keep)
                         db += std::min<int64_t>(x, (int64_t) (region_old / pr) & ~(int64_t) 63) != std::min<int64_t>(x, (int64_t) (rn / pr) & ~(int64_t) 63);
                     for (int64_t to = 1; to <= (int64_t) tp_half_rows(T); ++to)
                         ds += std::min<int64_t>(to, (int64_t) (region_old / pt)) != std::min<int64_t>(to, (int64_t) (rn / pt));
