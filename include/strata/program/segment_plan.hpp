@@ -229,15 +229,40 @@ inline SegmentPlan legacy_plan(const PartFacts& f, const Thresholds& t) {
 /// today's refill head rule (generate.cpp late_issue): how many of a part's `rows` lent rows (in refill order) join
 /// before the first token.  `paced`: the refill at the prompt's end (not the DP early refill); `lent_chunk`: the
 /// chunk the part's loan was laid out for; `req_prompt_n`: the whole prompt's tokens.
+///
+/// [claude] 2026-11-28 per-context refill parity (results/pcr-20261128, review-fable-design.md): `late_cap` >= 0 caps the rows a
+/// TP read keeps late on this card (keep = min(HEAD_TP_KEEP, late_cap)).  The engine passes it only for a part the B-fresh rule
+/// moved from DP to TP (pcr_moved): late_cap = the late rows the replaced DP read leaves on this card / the loan's cards (sum
+/// parity: all cards together keep no more refill rows under decode than the DP read did).  late_cap < 0 (every other part):
+/// today's rule exactly.
 inline size_t head_rows(const Thresholds& t, size_t rows, int64_t lent_chunk, int64_t req_prompt_n, bool paced,
-                        bool dp_read_req, bool tpp_read_req) {
+                        bool dp_read_req, bool tpp_read_req, int64_t late_cap = -1) {
     int64_t head_want = t.head2 >= 0 && req_prompt_n >= t.head2_min ? t.head2 : t.head;
     if (t.head_big > 0 && lent_chunk > t.head_big_chunk) head_want = std::max(head_want, t.head_big);
     size_t head_n = paced && (!t.head_dp || dp_read_req) && req_prompt_n >= t.head_min ? std::min(rows, (size_t) head_want) : 0;
-    if (paced && tpp_read_req && t.head_tp_keep >= 0 && req_prompt_n >= t.head_tp_min && rows > (size_t) t.head_tp_keep)
-        head_n = std::max(head_n, rows - (size_t) t.head_tp_keep);
+    if (paced && tpp_read_req && t.head_tp_keep >= 0 && req_prompt_n >= t.head_tp_min) {
+        const int64_t keep = late_cap >= 0 ? std::min(t.head_tp_keep, late_cap) : t.head_tp_keep;
+        if (rows > (size_t) keep) head_n = std::max(head_n, rows - (size_t) keep);
+    }
     if (paced && t.head_big > 0 && lent_chunk > t.head_big_chunk) head_n = std::max(head_n, std::min(rows, (size_t) t.head_big));
     return head_n;
+}
+
+/// [claude] per-context refill parity: STRATA_TEST_PCR=0 (test knob): off, B-fresh's heads exactly
+inline bool pcr_test_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PCR"); return e == nullptr || e[0] != '0'; }();
+    return v;
+}
+/// a TP part that only the B-fresh limit gives to TP (today's rule, req = 0, reads it with DP or the pipeline): the parts whose
+/// refill is held to the replaced DP read's (head_rows late_cap).  dp_n, req and cap as tpp_takes.
+inline bool pcr_moved(int64_t dp_n, int64_t req, int64_t cap, const Thresholds& t) {
+    return pcr_test_on() && tpp_takes(dp_n, req, cap, t) && !tpp_takes(dp_n, 0, cap, t);
+}
+/// the late rows the DP read of a part leaves on a card whose DP loan lends `rows_dp` rows laid out for `dp_chunk` tokens (the DP
+/// head rule: paced, a DP read), shared by the TP loan's `cards` (integer floor).  The DP early card's late rows are not counted.
+inline int64_t pcr_late_cap(const Thresholds& t, size_t rows_dp, int64_t dp_chunk, int64_t req_prompt_n, int64_t cards) {
+    const int64_t late_dp = (int64_t) rows_dp - (int64_t) head_rows(t, rows_dp, dp_chunk, req_prompt_n, true, true, false);
+    return std::max<int64_t>(0, late_dp) / std::max<int64_t>(1, cards);
 }
 
 }  // namespace strata::program::segment_plan

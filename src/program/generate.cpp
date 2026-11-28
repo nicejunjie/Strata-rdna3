@@ -9039,6 +9039,7 @@ int main(int argc, char** argv) {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
             bool issued = false;           // its refill copies are queued (DP: early, while the other GPU reads)
+            int64_t late_cap = -1;         // [claude] per-context refill parity (segment_plan::head_rows): -1 = today's rule
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -14461,12 +14462,12 @@ int main(int argc, char** argv) {
             // [claude] planner step 1: the refill heads this request's parts took (per participant: lent rows, head rows),
             // and the time the head joins waited before the first token - printed once with the request's plan line
             struct PlanHeads { int n = 0; int dev[8] = {}; size_t rows[8] = {}; size_t head[8] = {}; bool paced[8] = {};
-                               double join_ms = 0; size_t joined = 0; bool sync = false; };
+                               int64_t late_cap[8] = {}; double join_ms = 0; size_t joined = 0; bool sync = false; };
             PlanHeads plan_heads;
-            auto plan_heads_note = [&](int dev, size_t rows, size_t head, bool paced) {
+            auto plan_heads_note = [&](int dev, size_t rows, size_t head, bool paced, int64_t late_cap) {
                 if (plan_heads.n >= 8) return;
                 plan_heads.dev[plan_heads.n] = dev; plan_heads.rows[plan_heads.n] = rows; plan_heads.head[plan_heads.n] = head;
-                plan_heads.paced[plan_heads.n] = paced; ++plan_heads.n;
+                plan_heads.paced[plan_heads.n] = paced; plan_heads.late_cap[plan_heads.n] = late_cap; ++plan_heads.n;
             };
             auto late_stream_of = [&](const PfPart& p) -> cudaStream_t {
                 if (p.dev < 0) return adapt_stream;
@@ -14550,9 +14551,12 @@ int main(int argc, char** argv) {
                 // [claude] planner step 1: the head rule moved verbatim to segment_plan::head_rows (the same thresholds,
                 // parsed once in legacy_thresholds(); the statics above stay as the readable record of what each means)
                 (void) late_head; (void) late_head_dp; (void) late_head_min; (void) late_head2; (void) late_head2_min;
+                // [claude] per-context refill parity: the cap lend() set for a part B-fresh moved to TP (after a TP read only)
+                const int64_t late_cap = tpp_read_req ? p.late_cap : -1;
+                p.late_cap = -1;
                 const size_t head_n = strata::program::segment_plan::head_rows(legacy_thresholds(), rows.size(), p.lent_chunk,
-                                                                               req_prompt_n, paced, dp_read_req, tpp_read_req);
-                plan_heads_note(p.dev, rows.size(), head_n, paced);
+                                                                               req_prompt_n, paced, dp_read_req, tpp_read_req, late_cap);
+                plan_heads_note(p.dev, rows.size(), head_n, paced, late_cap);
                 for (size_t t0 = 0, t = 0, step = head_n > 0 ? head_n : per; t0 < rows.size(); t0 += step, ++t, step = per) {
                     const bool is_head = head_n > 0 && t0 == 0;
                     LateTranche lt;
@@ -14734,9 +14738,52 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 bool any = false;
+                // [claude] 2026-11-28 per-context refill parity (results/pcr-20261128, review-fable-design.md): for a TP part that
+                // only the B-fresh limit gives to TP (segment_plan::pcr_moved), each card's DP loan - the slots lend() would take
+                // for DP's step, the same #2090 halving, laid out for the DP read (q4keep e393bb1e0) - is counted below from the
+                // card's own table; the TP read then keeps late at most (DP's late rows on that card) / (the loan's cards).
+                std::vector<int64_t> dp_need(pf_parts.size(), -1), dp_chunk(pf_parts.size(), 0);
+                int64_t pcr_cards = 0;
+                {
+                    namespace spn = strata::program::segment_plan;
+                    const int64_t dp_n = seg_facts.b0 - seg_facts.a0 - spn::dp_head(seg_facts.a0, seg_facts.idx_block);
+                    if (tp_read && !o.prefill_head_alias && dp_on &&
+                        spn::pcr_moved(dp_n, spn::bfresh_req(seg_facts), seg_facts.cap, legacy_thresholds()) &&
+                        spn::dp_takes(dp_n, o.prefill_chunk, legacy_thresholds())) {
+                        const int64_t dp_want = std::min(o.prefill_chunk, spn::dp_step_for(dp_n, o.prefill_chunk));
+                        if (strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(false);   // DP's layout (set again just below)
+                        for (size_t k = 0; k < pf_parts.size(); ++k) {
+                            const PfPart& p = pf_parts[k];
+                            if (p.first < 0) continue;
+                            ++pcr_cards;
+                            const strata::core::OnDevice on(p.dev);
+                            int64_t w = dp_want, need = part_slots(p, w);
+                            while ((need <= 0 || need + 128 > p.cache->slots()) && w > 256) {
+                                w = std::max<int64_t>(256, w / 2 / 256 * 256);
+                                need = part_slots(p, w);
+                            }
+                            if (need > 0 && need + 128 <= p.cache->slots()) { dp_need[k] = need; dp_chunk[k] = w; }
+                        }
+                    }
+                }
                 if (strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(tp_read);
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    {   // [claude] per-context refill parity: this card's DP loan rows - its table's resident pairs in DP's lent slots,
+                        // and pairs already lent there (a loan still out) - and its share of the late rows DP's head rule leaves
+                        const size_t k = (size_t) (&p - pf_parts.data());
+                        p.late_cap = -1;
+                        if (dp_need[k] > 0) {
+                            const int32_t first_dp = (int32_t) (p.cache->slots() - dp_need[k]);
+                            const std::vector<int32_t>& tb = tbl_of(p);
+                            size_t rows_dp = 0;
+                            for (int64_t l = p.lb; l < p.le; ++l)
+                                for (int64_t ex = 0; ex < g.n_expert; ++ex)
+                                    rows_dp += tb[(size_t) (l * g.n_expert + ex)] >= first_dp;
+                            for (const auto& [i, slot] : p.lent) rows_dp += slot >= first_dp;
+                            p.late_cap = strata::program::segment_plan::pcr_late_cap(legacy_thresholds(), rows_dp, dp_chunk[k], req_prompt_n, pcr_cards);
+                        }
+                    }
                     // [claude] TP prefill: a loan laid out for the other kind of read is laid out again
                     const bool tp_mismatch = strata::prefill::Prefill::tp_prefill_env() && p.sp->tp_layout_now() != tp_read;
                     // [claude] planner step 1b: a layout laid out for another staged threshold (a forced plan now or then)
@@ -15848,6 +15895,13 @@ int main(int argc, char** argv) {
                                                  plan_heads.head[i], plan_heads.rows[i], plan_heads.paced[i] ? "" : " early");
                 std::fprintf(stderr, "strata plan: heads %s | before the first token: %zu rows in %.1f ms (%s)\n", hb[0] ? hb : "-",
                              plan_heads.joined, plan_heads.join_ms, plan_heads.sync ? "refill" : "head join");
+                // [claude] per-context refill parity: the late cap per card a moved TP part's heads were held to (TP reads only)
+                char db[160] = ""; size_t dl = 0;
+                for (int i = 0; i < plan_heads.n && dl < sizeof(db) - 32; ++i)
+                    if (plan_heads.late_cap[i] >= 0)
+                        dl += (size_t) std::snprintf(db + dl, sizeof(db) - dl, "%sdev%d %lld", dl ? "," : "", plan_heads.dev[i],
+                                                     (long long) plan_heads.late_cap[i]);
+                if (dl > 0) std::fprintf(stderr, "strata plan: dp-parity late %s (HEAD_TP_KEEP %lld)\n", db, (long long) legacy_thresholds().head_tp_keep);
             }
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
