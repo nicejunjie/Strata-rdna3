@@ -1948,8 +1948,8 @@ uint64_t mtp_batch_per_row(const core::ModelGeometry& g) {
     return 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
            (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
 }
-uint64_t ple_batch_per_token(bool f16_io) {
-    return (uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * (bf16x2(f16_io) ? 4 : 2) + 4096;
+uint64_t ple_batch_per_token(bool wide) {   // wide: the BF16x2 rows (bf16x2(f16_io)); the ple_batch condition counts the narrow one
+    return (uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * (wide ? 4 : 2) + 4096;
 }
 // a compact region: at least the room that gives each region-sized batch the rows the earlier region gave it.  A batch of
 // B = min(rows, f(region)) is the same for every rows <= need when f(new) >= need and f(old) >= need, or when new == old;
@@ -1960,12 +1960,12 @@ uint64_t loan_region(uint64_t old_r, uint64_t new_r, size_t T, bool f16_io, cons
     const uint64_t pr = mtp_batch_per_row(g);
     if (g_mtp_rows < 0) return old_r;   // a window of every cell: the batch's rows are not bounded by the layout
     if (g_mtp_rows > 0) {
-        const uint64_t need = (uint64_t) std::min<int64_t>((int64_t) T, g_mtp_rows);
+        const uint64_t need = (uint64_t) g_mtp_rows;   // (Fable fix ruling C1: not min(T, .), the batch's rows are not bounded by the chunk)
         const uint64_t need64 = (need + 63) / 64 * 64;
         if (((old_r / pr) & ~(uint64_t) 63) >= need) r = std::max(r, need64 * pr);
         else r = old_r;
     }
-    const uint64_t pt = ple_batch_per_token(f16_io), th = tp_half_rows(T);
+    const uint64_t pt = ple_batch_per_token(bf16x2(f16_io)), th = tp_half_rows(T);   // (SB's own value; >= the condition's narrow one)
     if (old_r / pt >= th) r = std::max(r, th * pt);
     else r = old_r;
     return std::min(r, old_r);
@@ -2020,6 +2020,24 @@ bool Prefill::carve(size_t T, void* alloc) {
                                     m.max_blocks, m.sel_batch, m.attn_batch, s, qf_rows), moe_set_bytes(T, m.g->n_expert, fz, dm_rows)}), T, m.f16_io, *m.g);
         {   // [claude] loan-20261128 STRATA_TEST_LOAN_TRACE=1 (proof only): the three sets, old and as carved, per layout
             static const bool lt = [] { const char* e = std::getenv("STRATA_TEST_LOAN_TRACE"); return e != nullptr && e[0] == '1'; }();
+            if (lt && loan) {   // Fable fix ruling 1: B(old) == B(new) for rows 1..4160 and SB(old) == SB(new) for To <= tp_half_rows, mtp rows 0 / 4160 / -1
+                const uint64_t nw = std::max({gdn_set_bytes(T, yin), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, qf_rows),
+                                              moe_set_bytes(T, m.g->n_expert, fz, dm_rows)});
+                const int64_t keep_rows = g_mtp_rows;
+                long long db = 0, ds = 0;
+                const uint64_t pr = mtp_batch_per_row(*m.g), pt = ple_batch_per_token(bf16x2(m.f16_io)), pn = ple_batch_per_token(false);
+                for (int64_t mr : {(int64_t) 0, (int64_t) 4160, (int64_t) -1}) {
+                    g_mtp_rows = mr;
+                    const uint64_t rn = loan_region(region_old, nw, T, m.f16_io, *m.g);
+                    for (int64_t x = 1; x <= 4160; ++x)
+                        db += std::min<int64_t>(x, (int64_t) (region_old / pr) & ~(int64_t) 63) != std::min<int64_t>(x, (int64_t) (rn / pr) & ~(int64_t) 63);
+                    for (int64_t to = 1; to <= (int64_t) tp_half_rows(T); ++to)
+                        ds += std::min<int64_t>(to, (int64_t) (region_old / pt)) != std::min<int64_t>(to, (int64_t) (rn / pt));
+                    ds += (region_old / pn >= 64) != (rn / pn >= 64);
+                }
+                g_mtp_rows = keep_rows;
+                std::fprintf(stderr, "strata loan batch proof: T %zu: B differences %lld, SB / ple_batch differences %lld (mtp rows 0 / 4160 / -1)\n", T, db, ds);
+            }
             if (lt) {
                 const uint64_t g0 = gdn_set_bytes(T), q0 = qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s),
                                m0 = moe_set_bytes(T, m.g->n_expert, fz), g1 = gdn_set_bytes(T, yin),
@@ -3428,7 +3446,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }();
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
                            (PR.w.key_bf16 != nullptr || PR.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           m.region_bytes / ple_batch_per_token(false) >= 64;   // [claude] loan-20261128 C2: the one formula (narrow, as before)
     const int32_t prev0[2] = {prev[0], prev[1]};
     // STRATA_PREFILL_RAMP=1: a prompt of two or more full chunks reads a half-size first chunk (the remainder then makes
     // a short last one), so a layer split's later stage starts sooner and the first stage idles less at the end - the
@@ -4453,7 +4471,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const auto t_ple = Clock::now();
                 const strata::kernels::PleWeights& pw = PR.w;
                 constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-                const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+                const uint64_t per_token = ple_batch_per_token(bf16x2(m.f16_io));   // [claude] loan-20261128 C2: the one formula
                 const int64_t SB = std::min<int64_t>(To, (int64_t) (m.region_bytes / per_token));
                 // [claude] TP prefill: this path's rows; the history conv runs in token order, so the second path's waits
                 // for the first's history after its rows, and the first's next chunk for the second's
