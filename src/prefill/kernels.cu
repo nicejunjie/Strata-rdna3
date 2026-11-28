@@ -3931,6 +3931,16 @@ void ids_dummy_range(const int32_t* ids, int32_t* out, int64_t n, int64_t r0, in
     ids_dummy_range_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(ids, out, n, r0, r1, ne);
     check("ids_dummy_range");
 }
+// [claude] loan-20261128 STRATA_TEST_LOAN_WORST (canary only): every pair on the dummy goes to expert `to` (this card's)
+__global__ void ids_replace_kernel(int32_t* ids, int64_t n, int from, int to) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && ids[i] == from) ids[i] = to;
+}
+void ids_replace(int32_t* ids, int64_t n, int from, int to, void* stream) {
+    if (n <= 0) return;
+    ids_replace_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(ids, n, from, to);
+    check("ids_replace");
+}
 void help_remap(const int32_t* ids, const uint8_t* flag, int want, int32_t* out, int64_t n, int ne, void* stream) {
     if (n <= 0) return;
     help_remap_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(ids, flag, want, out, n, ne);
