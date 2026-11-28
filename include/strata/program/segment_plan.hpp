@@ -103,7 +103,10 @@ inline bool bfresh_test_on() {
     return v;
 }
 inline int64_t tp_hi_for(int64_t req, int64_t cap, const Thresholds& t) {
-    if (!bfresh_test_on() || t.head_big <= 0 || t.head_min <= 0 || req <= 0 || req >= t.head_min) return t.tp_hi;
+    // [claude] 2026-11-28 (results/pcr-20261128/review-fable-design.md ruling 3): only a pack whose HEAD_BIG escalates its regular head
+    // (HEAD_BIG > HEAD > 0: Q4 2688 > 1344) runs the big-chunk head policy B-fresh derives from; a pack that uses HEAD_BIG as a smaller
+    // fill-in head below HEAD_MIN (IQ3 A1: 1088 < 2688) keeps its TP_PREFILL_MAX (planner_rows_test guards the shipped tables)
+    if (!bfresh_test_on() || t.head_big <= 0 || t.head <= 0 || t.head_big <= t.head || t.head_min <= 0 || req <= 0 || req >= t.head_min) return t.tp_hi;
     return std::max(t.tp_hi, std::min(cap, t.head_big_chunk / 256 * 256));
 }
 /// the whole-prompt fact the B-fresh limit reads for a part: 0 (today's rule) for a planned segment, a picture prompt or a part laid out
