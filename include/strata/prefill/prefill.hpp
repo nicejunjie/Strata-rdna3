@@ -335,6 +335,9 @@ public:
     /// not (every other read's: no TP bytes in their loans); tp_layout_now: this path's current layout has them
     static void set_tp_layout(bool on);
     bool tp_layout_now() const;
+    /// [claude] loan-20261128: the most prompt rows the drafter's K/V batch takes (--mtp-window + 64; 0: no drafter;
+    /// -1: unknown = every row).  A compact TP region keeps room for that batch at the size the earlier layout gave it.
+    static void set_mtp_rows(int64_t rows);
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,

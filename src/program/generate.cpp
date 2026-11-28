@@ -4785,6 +4785,9 @@ int main(int argc, char** argv) {
     // a cache from, or --no-prefill-borrow - do the buffers take a reserve, and then this estimate stands in
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
+    // [claude] loan-20261128: the drafter's prompt K/V batch rows (Prefill::mtp_kv_batch: the window + 64 before it), before any
+    // bytes_needed / init: a compact TP region keeps room for that batch (bit-identical drafter K/V)
+    strata::prefill::Prefill::set_mtp_rows(o.mtp.empty() ? 0 : o.mtp_window > 0 ? o.mtp_window + 64 : -1);
     const bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
