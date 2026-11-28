@@ -3931,15 +3931,21 @@ void ids_dummy_range(const int32_t* ids, int32_t* out, int64_t n, int64_t r0, in
     ids_dummy_range_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(ids, out, n, r0, r1, ne);
     check("ids_dummy_range");
 }
-// [claude] loan-20261128 STRATA_TEST_LOAN_WORST (canary only): every pair on the dummy goes to expert `to` (this card's)
-__global__ void ids_replace_kernel(int32_t* ids, int64_t n, int from, int to) {
+// [claude] loan-20261128 STRATA_TEST_LOAN_WORST (canary only): every pair on the dummy (id ne) goes to one of this card's experts
+// (flag[e] == want), spread by the pair's index, so a pass has all its rows valid with ordinary rows per expert
+__global__ void ids_spread_kernel(int32_t* ids, int64_t n, int ne, const uint8_t* flag, int want) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n && ids[i] == from) ids[i] = to;
+    if (i >= n || ids[i] != ne) return;
+    const int e0 = (int) (i % ne);
+    for (int j = 0; j < ne; ++j) {
+        const int e = (e0 + j) % ne;
+        if ((int) flag[e] == want) { ids[i] = e; return; }
+    }
 }
-void ids_replace(int32_t* ids, int64_t n, int from, int to, void* stream) {
+void ids_spread(int32_t* ids, int64_t n, int ne, const uint8_t* flag, int want, void* stream) {
     if (n <= 0) return;
-    ids_replace_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(ids, n, from, to);
-    check("ids_replace");
+    ids_spread_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(ids, n, ne, flag, want);
+    check("ids_spread");
 }
 void help_remap(const int32_t* ids, const uint8_t* flag, int want, int32_t* out, int64_t n, int ne, void* stream) {
     if (n <= 0) return;

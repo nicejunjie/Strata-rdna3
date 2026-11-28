@@ -662,7 +662,7 @@ inline double tp_prefill_nr() {   // (run_tp's STRATA_TP_PREFILL_NR)
 inline bool loan_layout(size_t T, bool f16_io) { return !loan_off() && own_rows_layout(T, f16_io); }
 // STRATA_TEST_LOAN_CANARY=1 (canary only): kLoanCanary bytes after a compact Dm and after a compact H, filled before each TP
 // MoE layer and checked after its combine; STRATA_TEST_LOAN_WORST=1 (with it; answers are garbage): every pair of a pass on
-// this card's first expert of the layer, so a pass has Tp * K / To * K valid rows (the bound)
+// this card's experts (spread by index), so a pass has Tp * K / To * K valid rows (the bound)
 constexpr size_t kLoanCanary = 2u << 20;
 inline bool loan_canary() {
     static const bool v = [] { const char* e = std::getenv("STRATA_TEST_LOAN_CANARY"); return e != nullptr && e[0] == '1'; }();
@@ -5194,12 +5194,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         help_remap(m.ids, m.tp_keep + (size_t) l * NE, 1, m.tp_ids, T * K, (int) NE, m.cs);
                         // [claude] loan-20261128 STRATA_TEST_LOAN_CANARY / _WORST (test only): the guard bytes after Dm / H, and
-                        // every pair on this card's first expert of the layer (a pass then has its full Tp * K / To * K rows)
+                        // every pair spread over this card's experts of the layer (a pass then has its full Tp * K / To * K rows)
                         int32_t loan_e0 = -1;
                         if (m.canary[0] != nullptr) {
                             for (int64_t e = 0; e < NE && loan_e0 < 0; ++e) if (tp_mine_[(size_t) l * NE + e]) loan_e0 = (int32_t) e;
                             for (uint8_t* cp : m.canary) if (cp) cudaMemsetAsync(cp, 0x5A, kLoanCanary, m.cs);
-                            if (loan_worst() && loan_e0 >= 0) strata::prefill::ids_replace(m.tp_ids, T * K, (int) NE, loan_e0, m.cs);
+                            if (loan_worst() && loan_e0 >= 0) strata::prefill::ids_spread(m.tp_ids, T * K, (int) NE, m.tp_keep + (size_t) l * NE, 1, m.cs);
                         }
                         // this GPU's experts in id order, in batches of at most kMaxBatch experts of which at most a third of the
                         // ring is streamed (as the one-card walk); the other GPU's are not here (no rows: the dummy expert)
@@ -5312,7 +5312,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const auto tq_p2 = Clock::now();
                         if (moe_split) {   // the second pass: this GPU's own tokens while the sums cross the link
                             help_remap(m.ids, m.tp_keep + (size_t) l * NE, 1, m.tp_ids, T * K, (int) NE, m.cs);
-                            if (loan_worst() && loan_e0 >= 0) strata::prefill::ids_replace(m.tp_ids, T * K, (int) NE, loan_e0, m.cs);
+                            if (loan_worst() && loan_e0 >= 0) strata::prefill::ids_spread(m.tp_ids, T * K, (int) NE, m.tp_keep + (size_t) l * NE, 1, m.cs);
                             strata::prefill::ids_dummy_range(m.tp_ids, m.tp_ids, T * K, po0 * K, (po0 + Tp) * K, (int) NE, m.cs);
                             fused::group(m.tp_ids, T * K, (int) K, (int) NE + 1, m.GU, m.slot_dev, m.src_dev, m.cs);
                             pt.mark(kPfGemmGU, cs);
