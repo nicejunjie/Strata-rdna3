@@ -183,7 +183,7 @@ inline int64_t tp_split(int64_t T) {
     return std::max<int64_t>(std::min<int64_t>(32, T), std::min<int64_t>((int64_t) ((double) T * f) / 32 * 32, T - 32));
 }
 // [claude] TP prefill: the exchanges of a layer (DpLink::tev / tseq slots)
-enum TpX { kXGin = 0, kXGout, kXQkv, kXMin, kXMsum, kXPle, kXPle2, kXEnd };
+enum TpX { kXGin = 0, kXGout, kXQkv, kXMin, kXMsum, kXPle, kXPle2, kXEnd, kXGp0, kXGp1, kXGp2 };   // [claude] q4tpidle P3: kXGp* the GDN out pieces
 inline bool dp_share_env() {
     static const bool v = [] { const char* e = std::getenv("STRATA_DP_SHARE"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
@@ -1273,7 +1273,7 @@ struct Prefill::DpLink {
     std::vector<cudaEvent_t> ev_in[2], ev_pdone[2], ev_sum[2];
     // [claude] TP prefill: per (layer, exchange) the event path i recorded on its copy stream after that exchange's
     // copies, and the chunk (Prefill::tp_chunk_) it was for (-1: none yet)
-    static constexpr int kTpX = 8;
+    static constexpr int kTpX = 11;   // [claude] q4tpidle P3: + the GDN out pieces kXGp0..2
     std::vector<cudaEvent_t> tev[2];
     std::vector<int64_t> tseq[2];
     ~DpLink() {
@@ -4544,13 +4544,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // tokens (default 1024, on the 32-token grid): each is packed and sent as soon as the recurrence
                         // has it, so only the last one's copy is exposed (the recurrence in more calls: the same chunks, bits)
                         static const int64_t pipe_t = [] { const char* v = std::getenv("STRATA_TP_PREFILL_PIPE"); return std::max<int64_t>(256, v ? std::atoll(v) : 1024) / 32 * 32; }();
+                        // [claude] q4tpidle P3 (review-fable-tpidle 2): the half's outputs for the other GPU's rows are posted
+                        // in up to 4 pieces (on the pipe sub-range grid, the same sends), and the receiver takes, unpacks and
+                        // out-projects each piece as it lands - the out-projection of the first pieces hides the last one's
+                        // transfer.  Row pieces of the same GEMM (pfg kernels: a row's K order does not depend on M; every
+                        // piece >= 64 rows): the same bits (tests/hip/pf_gemm_rows.cpp).  STRATA_TEST_TPIDLE_P3=0: one post.
+                        static const bool p3 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P3"); return v == nullptr || v[0] != '0'; }();
+                        // the piece ends of a range of nt rows: the first sub-range end at or past nt (j + 1) / 4 (deduplicated)
+                        auto piece_ends = [&](int64_t nt) {
+                            std::vector<int64_t> ends;
+                            const int np = (p3 && nt >= 4 * pipe_t) ? 4 : 1;
+                            int64_t j = 1;
+                            for (int64_t s0 = 0; s0 < nt;) {
+                                const int64_t sn = (nt - s0 <= pipe_t + pipe_t / 2) ? nt - s0 : pipe_t;
+                                s0 += sn;
+                                if (s0 == nt) { ends.push_back(nt); break; }
+                                if (j < np && s0 * np >= nt * j) { ends.push_back(s0); while (j < np && s0 * np >= nt * j) ++j; }
+                            }
+                            return ends;
+                        };
                         auto rec_send = [&](int64_t t0, int64_t nt, bool send) -> bool {
+                            const std::vector<int64_t> ends = send ? piece_ends(nt) : std::vector<int64_t>{};
+                            size_t pc = 0;
                             for (int64_t s0 = 0; s0 < nt;) {
                                 const int64_t sn = (nt - s0 <= pipe_t + pipe_t / 2) ? nt - s0 : pipe_t;
                                 if (!rec(t0 + s0, sn)) return false;
                                 if (send) {
                                     tp_y16_pack(m.y_h + (t0 + s0) * ly, ly, sn, r, m.tp_out + s0 * (ZV / 2), m.cs);
                                     if (!tp_send(l, kXGout, pm.tp_in_y + s0 * (ZV / 2), m.tp_out + s0 * (ZV / 2), (size_t) (sn * (ZV / 2)) * 2, err)) return false;
+                                    if (pc + 1 < ends.size() && s0 + sn == ends[pc]) {
+                                        if (!tp_post(l, kXGp0 + (int) pc, err)) return false;
+                                        ++pc;
+                                    }
                                 }
                                 s0 += sn;
                             }
@@ -4558,10 +4583,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         };
                         if (!rec_send(0, tsplit, r == 1)) return false;
                         if (!rec_send(tsplit, T - tsplit, r == 0)) return false;
-                        if (!tp_take(l, kXGout, m.cs, err)) return false;
-                        tp_y16_unpack(m.tp_in_y, To, 1 - r, m.y_h + o0 * ly, ly, m.cs);
-                        pt.mark(kPfGdnOut, cs);
-                        if (!native_proj(m.gemm, wo, m.y_h + o0 * ly, m.bo + o0 * N, To, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+                        {
+                            const std::vector<int64_t> ends = piece_ends(To);   // the other GPU's pieces of this GPU's rows
+                            int64_t b0 = 0;
+                            for (size_t pc = 0; pc < ends.size(); ++pc) {
+                                if (!tp_take(l, pc + 1 < ends.size() ? kXGp0 + (int) pc : kXGout, m.cs, err)) return false;
+                                const int64_t nr = ends[pc] - b0;
+                                tp_y16_unpack(m.tp_in_y + b0 * (ZV / 2), nr, 1 - r, m.y_h + (o0 + b0) * ly, ly, m.cs);
+                                if (pc == 0) pt.mark(kPfGdnOut, cs);
+                                if (!native_proj(m.gemm, wo, m.y_h + (o0 + b0) * ly, m.bo + (o0 + b0) * N, nr, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+                                b0 = ends[pc];
+                            }
+                        }
                         ++gdn_index;
                     } else {
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
@@ -5000,17 +5033,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t NEx = m.g->n_expert;
                         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
                         const auto& f = lay.fmt[(size_t) l];
+                        // [claude] q4tpidle P5 (review-fable-tpidle 2): the expert input rows (the largest part of the MoE
+                        // input exchange, 84 MB at 32K) are converted and sent BEFORE the router, so their copy crosses the
+                        // link while the router GEMM and the routing run; ids / weights follow on the same copy stream and
+                        // the one post after them is unchanged.  Same kernels on the same inputs.  STRATA_TEST_TPIDLE_P5=0:
+                        // the conversion and the send after the routing (the earlier order).
+                        static const bool p5 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P5"); return v == nullptr || v[0] != '0'; }();
+                        const size_t rb = fused::f16_on() ? (size_t) N * 2 : fused::act_bytes(1, N);   // one token's input
+                        uint8_t* const Xq8 = static_cast<uint8_t*>(m.Xq);
+                        const size_t thp = tp_half_rows((size_t) pm.T), thm = tp_half_rows((size_t) m.T);
+                        auto send_x = [&]() -> bool {
+                            if (fused::f16_on()) fused::act_f16(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
+                            else fused::quantize_act_native(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
+                            return tp_send(l, kXMin, pm.tp_in_min, Xq8 + o0 * rb, (size_t) To * rb, err);
+                        };
+                        if (p5 && !send_x()) return false;
                         if (!bf16_proj(m.gemm, wr, mixedbf_o, m.logits + o0 * NEx, To, v.name("ffn_gate_inp.weight"), err, 0, mixedbflo_o)) return false;
                         route(m.logits + o0 * NEx, m.ids + o0 * K, m.w + o0 * K, To, NEx, m.cs);
                         if (m.hist_dev != nullptr) strata::prefill::route_hist(m.ids + o0 * K, To * K, m.hist_dev + l * NE, NE, m.cs);
                         pt.mark(kPfGather, cs);
-                        const size_t rb = fused::f16_on() ? (size_t) N * 2 : fused::act_bytes(1, N);   // one token's input
-                        uint8_t* const Xq8 = static_cast<uint8_t*>(m.Xq);
-                        if (fused::f16_on()) fused::act_f16(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
-                        else fused::quantize_act_native(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
-                        const size_t thp = tp_half_rows((size_t) pm.T), thm = tp_half_rows((size_t) m.T);
-                        if (!tp_send(l, kXMin, pm.tp_in_min, Xq8 + o0 * rb, (size_t) To * rb, err) ||
-                            !tp_send(l, kXMin, pm.tp_in_min + thp * rb, m.ids + o0 * K, (size_t) (To * K) * 4, err) ||
+                        if (!p5 && !send_x()) return false;
+                        if (!tp_send(l, kXMin, pm.tp_in_min + thp * rb, m.ids + o0 * K, (size_t) (To * K) * 4, err) ||
                             !tp_send(l, kXMin, pm.tp_in_min + thp * rb + thp * K * 4, m.w + o0 * K, (size_t) (To * K) * 4, err) ||
                             !tp_post(l, kXMin, err))
                             return false;
@@ -7538,6 +7581,7 @@ bool Prefill::tp_take(int64_t l, int x, void* stream, std::string& err, int64_t 
         if (L.abort) { err = "prefill TP: the other GPU's path stopped"; return false; }
     }
     cudaEvent_t w0 = nullptr, w1 = nullptr;
+    if (x >= kXGp0) x = kXGout;   // [claude] q4tpidle P3: the GDN out pieces count as "gdn out" in STRATA_TP_WAIT_TIMING (the event index i is taken above)
     if (tpw && x >= 0 && x < 8) {
         m.tpw_host_ms[x] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
         if (m.tpw_used + 2 > m.tpw_ev.size()) {
