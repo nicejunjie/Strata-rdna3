@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 
@@ -93,6 +94,29 @@ inline int64_t tpp_chunk_for(int64_t n, int64_t cap, const Thresholds& t) {
     const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
     return std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
 }
+/// [claude] B-fresh (results/q4tpidle-20261127/bfresh/review-fable-derivation.md): on a pack that runs the big-chunk head policy
+/// (HEAD_BIG > 0), a whole prompt of `req` tokens below HEAD_MIN may read a TP part up to the big-chunk line
+/// (min(cap, floor256(HEAD_BIG_CHUNK)), one chunk) - exactly where HEAD_BIG's head join would begin.  No key, no env: the
+/// existing rows decide.  req = 0 (unknown / a forced plan): today's TP_PREFILL_MAX.  STRATA_TEST_BFRESH=0 (test knob): off.
+inline bool bfresh_test_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_BFRESH"); return e == nullptr || e[0] != '0'; }();
+    return v;
+}
+inline int64_t tp_hi_for(int64_t req, int64_t cap, const Thresholds& t) {
+    if (!bfresh_test_on() || t.head_big <= 0 || t.head_min <= 0 || req <= 0 || req >= t.head_min) return t.tp_hi;
+    return std::max(t.tp_hi, std::min(cap, t.head_big_chunk / 256 * 256));
+}
+/// the whole-prompt fact the B-fresh limit reads for a part: 0 (today's rule) for a planned segment, a picture prompt or a part laid out
+/// after a TP refusal - flagged parts keep today's lend and read decisions exactly (bfresh_proof)
+inline int64_t bfresh_req(const struct PartFacts& f);
+inline bool tpp_takes(int64_t n, int64_t req, int64_t cap, const Thresholds& t) {
+    return t.tp_on && n >= t.tp_lo && n <= tp_hi_for(req, cap, t);
+}
+inline int64_t tpp_chunk_for(int64_t n, int64_t cap, int64_t req, const Thresholds& t) {
+    const int64_t C = std::min(cap, n > t.tp_hi ? tp_hi_for(req, cap, t) : t.tp_chunk);
+    const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
+    return std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
+}
 inline int64_t pipe_chunk_for(int64_t n, const Thresholds& t) {
     if (n >= t.pipe_half_min && n <= t.pipe_half_max) return ((n + 1) / 2 + 255) / 256 * 256;
     return t.pipe_chunk;
@@ -127,7 +151,9 @@ struct PartFacts {
     int64_t split_small = 0, split_small_max = 0;   ///< #340 STRATA_SPLIT_SMALL_OWN
     int64_t exact = 0;                  ///< a planned segment read on: the loan it was read with (0: none)
     bool planned = false;               ///< --prefill-pipe planned this segment (read_part's `planned`)
+    int64_t req_prompt_n = 0;           ///< [claude] B-fresh: the whole prompt's tokens (0: unknown -> today's TP_PREFILL_MAX)
 };
+inline int64_t bfresh_req(const PartFacts& f) { return (f.planned || f.tpp_pictures || f.lend_no_tp) ? 0 : f.req_prompt_n; }
 
 /// what the serve lend() lays out for the part, and the path read_part takes (computed once per part)
 struct SegmentPlan {
@@ -158,8 +184,8 @@ inline void lend_side(SegmentPlan& s, const PartFacts& f, const Thresholds& t) {
     if (f.dp_on) {
         lp = Path::Pipe;
         const int64_t dp_n = tokens - dp_head(f.a0, f.idx_block);
-        if (tpp_takes(dp_n, t) && !f.tpp_pictures && !f.lend_no_tp) {
-            want_full = std::min(f.cap, tpp_chunk_for(dp_n, f.cap, t));
+        if (tpp_takes(dp_n, bfresh_req(f), f.cap, t) && !f.tpp_pictures && !f.lend_no_tp) {
+            want_full = std::min(f.cap, tpp_chunk_for(dp_n, f.cap, bfresh_req(f), t));
             tp_read = true;
             lp = Path::TP;
         } else if (dp_takes(dp_n, f.cap, t)) {
@@ -182,9 +208,9 @@ inline void read_side(SegmentPlan& s, const PartFacts& f, const Thresholds& t) {
     s.head = dp_head(f.a0, f.idx_block);
     s.dp_n = f.b0 - f.a0 - s.head;
     s.read_chunk = 0;
-    if (!f.planned && f.dp_on && tpp_takes(s.dp_n, t)) {
+    if (!f.planned && f.dp_on && tpp_takes(s.dp_n, bfresh_req(f), f.cap, t)) {
         s.path = Path::TP;
-        s.read_chunk = std::min(f.cap, tpp_chunk_for(s.dp_n, f.cap, t));
+        s.read_chunk = std::min(f.cap, tpp_chunk_for(s.dp_n, f.cap, bfresh_req(f), t));
     } else if (!f.planned && f.dp_on && dp_takes(s.dp_n, f.cap, t)) {
         s.path = Path::DP;
         s.read_chunk = f.cap;

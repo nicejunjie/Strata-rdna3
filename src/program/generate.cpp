@@ -14722,6 +14722,7 @@ int main(int argc, char** argv) {
                     f.tpp_pictures = strata::prefill::Prefill::tp_ownrows_env() && sp.embd_rows != nullptr;
                     f.lend_no_tp = lend_no_tp; f.head_alias = o.prefill_head_alias;
                     f.split_small = split_small; f.split_small_max = split_small_max; f.exact = exact;
+                    f.req_prompt_n = g_plan_forced ? 0 : req_prompt_n;   // [claude] B-fresh (segment_plan::tp_hi_for; a forced plan keeps its exact TP_MAX)
                     seg_cur = spn::SegmentPlan{};
                     spn::lend_side(seg_cur, f, legacy_thresholds());
                     seg_cur_set = true;
@@ -14926,6 +14927,7 @@ int main(int argc, char** argv) {
                     spn::PartFacts f = seg_cur_set && seg_facts.a0 == a0 && seg_facts.b0 == b0 ? seg_facts : spn::PartFacts{};
                     f.a0 = a0; f.b0 = b0; f.cap = o.prefill_chunk; f.dp_on = dp_on; f.layer_split = !stages.empty();
                     f.idx_block = strata::kernels::qsa_real_shapes().idx_block; f.planned = planned;
+                    f.req_prompt_n = g_plan_forced ? 0 : req_prompt_n;   // [claude] B-fresh
                     if (!(seg_cur_set && seg_facts.a0 == a0 && seg_facts.b0 == b0)) seg_cur = spn::SegmentPlan{};
                     spn::read_side(seg_cur, f, legacy_thresholds());
                     seg_facts = f;
