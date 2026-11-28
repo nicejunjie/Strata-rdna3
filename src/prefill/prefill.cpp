@@ -1247,6 +1247,7 @@ struct Prefill::Impl {
     std::vector<int> tpw_x;
     size_t tpw_used = 0;
     double tpw_host_ms[8] = {};
+    double tpw_wi_ms = 0, tpw_p1_ms = 0, tpw_p2_ms = 0, tpw_moe_ms = 0;   // [claude] q4tpidle: host ms in wait_issued / TP MoE pass 1 / pass 2 / whole TP MoE half
     uint8_t* tp_keep = nullptr;
     size_t tp_keep_n = 0;
     int32_t* tp_ids = nullptr;   // carved (tp_layout): the routing, the other GPU's experts on the dummy
@@ -3311,6 +3312,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t T = std::min(step_at(c0), n - c0);
         int64_t o = 0;   // [claude] TP prefill: this path's rows of the chunk only
         if (tp) { const int64_t a = tp_split(T); o = dp_index_ == 0 ? 0 : a; T = dp_index_ == 0 ? a : T - a; c0 += o; }
+        const auto tl0 = Clock::now();   // [claude] q4tpidle step 0b: STRATA_PLE_TIMING's whole-gather time
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -3323,8 +3325,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tg0 = Clock::now();
         const bool gok = PR.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
         if (static const bool dbg = std::getenv("STRATA_PLE_TIMING") != nullptr; dbg)   // [claude] debug: the gather's own time
-            std::fprintf(stderr, "strata ple gather: path %d, %lld rows from %lld in %.1f ms\n", tp ? dp_index_ : -1, (long long) T,
-                         (long long) c0, ms_since(tg0));
+            std::fprintf(stderr, "strata ple gather: path %d, %lld rows from %lld in %.1f ms (rows %.1f ms before; thread started %.3f s)\n", tp ? dp_index_ : -1, (long long) T,
+                         (long long) c0, ms_since(tg0), std::chrono::duration<double, std::milli>(tg0 - tl0).count(),
+                         std::chrono::duration<double>(tl0.time_since_epoch()).count());
         return gok;
     };
     std::string ple_next_err;
@@ -3513,6 +3516,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (!ple_pending) return true;
             ple_pending = false;
             const auto t_ple = Clock::now();
+            if (static const bool dbg = std::getenv("STRATA_PLE_TIMING") != nullptr; dbg)
+                std::fprintf(stderr, "strata ple land: path %d waits at %.3f s\n", tp ? dp_index_ : -1, std::chrono::duration<double>(t_ple.time_since_epoch()).count());
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
@@ -3918,6 +3923,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
             const auto tw = Clock::now();
+            struct WiAcc { double& a; Clock::time_point t; ~WiAcc() { a += ms_since(t); } } wi_acc{m.tpw_wi_ms, tw};
             bool said = false;
             while (a_issued.load(std::memory_order_acquire) <= k) {
                 std::this_thread::yield();
@@ -5013,13 +5019,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const uint8_t* const mine = tp_mine_.data() + (size_t) l * NE;
                         std::vector<fused::Batch> done_b;
                         std::vector<std::pair<size_t, size_t>> done_k;
+                        const auto tq_p1 = Clock::now();   // [claude] q4tpidle: host time of the passes (STRATA_TP_WAIT_TIMING line)
                         auto run_batch = [&](const fused::Batch& bt) {
                             if (fused::f16_on())
                                 fused::experts_native_f16(bt, ng, (int) NE + 1, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             else
                                 fused::experts_native(bt, ng, (int) NE + 1, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                         };
+                        // [claude] q4tpidle P1 (review-fable-tpidle 2, measured 11-27: the cost is the host, not the issuer):
+                        // ONE use event a batch - its last slot's, every slot of the batch pointing at it through used_of, as
+                        // the one-card group release does - instead of one cudaEventRecord a slot (~200 a layer at ~70 us of
+                        // host each: pass 2 took the launch thread 16 ms a layer at 32K and the GPU idled between the expert
+                        // groups).  The release point (give_back per batch) and every kernel are unchanged.  Safe: the
+                        // issuer enqueues its wait for an earlier slot of the batch before that last slot's next use can
+                        // re-record the event: a wait is captured at enqueue (hip_event.cpp streamWait), the issuer runs in
+                        // index order and the batch is launched only after wait_issued(k1 - 1), so every wait for an index
+                        // up to k1 - 1 is enqueued before this record, and the event's next record follows the issue of
+                        // index rel + ring, after every alias's new copy.  This holds for slots <= rel only: a batch that
+                        // straddles the ring end aliases its slots before the wrap to slot ring - 1 (its own last index
+                        // before the wrap), the rest to rel (review-fable-p1 (a)).
+                        // STRATA_TEST_TPIDLE_P1=0: an event a slot (the earlier code).
+                        static const bool p1 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P1"); return v == nullptr || v[0] != '0'; }();
                         auto release_k = [&](size_t k0, size_t k1) {
+                            if (p1 && k1 > k0) {
+                                const size_t R = (size_t) m.ring;
+                                const size_t wrap = (k0 / R + 1) * R;   // the first index of the next ring trip
+                                if (wrap < k1) {
+                                    cudaEventRecord(m.used[R - 1], m.cs);
+                                    for (size_t kk = k0; kk < wrap; ++kk) m.used_of[kk % R] = (int) (R - 1);
+                                }
+                                const int rel = (int) ((k1 - 1) % R);
+                                cudaEventRecord(m.used[rel], m.cs);
+                                for (size_t kk = std::max(k0, wrap < k1 ? wrap : k0); kk < k1; ++kk) m.used_of[kk % R] = rel;
+                            } else
                             for (size_t kk = k0; kk < k1; ++kk) {
                                 cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
                                 m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
@@ -5062,9 +5094,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             else release_k(k0, k);
                         }
                         if (k != kend) { err = "prefill TP: the layer's streamed experts were not all used"; return false; }
+                        m.tpw_p1_ms += ms_since(tq_p1);
                         pt.mark(kPfCombine, cs);
                         help_sum16(m.Dm, m.slot_dev + po0 * K, m.w + po0 * K, m.tp_ids + po0 * K, (int) NE, m.tp_out, Tp, m.cs);
                         if (!tp_send(l, kXMsum, pm.tp_in_sum, m.tp_out, (size_t) (Tp * N) * 2, err) || !tp_post(l, kXMsum, err)) return false;
+                        const auto tq_p2 = Clock::now();
                         if (moe_split) {   // the second pass: this GPU's own tokens while the sums cross the link
                             help_remap(m.ids, m.tp_keep + (size_t) l * NE, 1, m.tp_ids, T * K, (int) NE, m.cs);
                             strata::prefill::ids_dummy_range(m.tp_ids, m.tp_ids, T * K, po0 * K, (po0 + Tp) * K, (int) NE, m.cs);
@@ -5076,6 +5110,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             pt.mark(kPfCombine, cs);
                         }
+                        m.tpw_p2_ms += ms_since(tq_p2);
                         if (!tp_take(l, kXMsum, m.cs, err)) return false;
                         moe_combine_help16(m.Dm, m.slot_dev + o0 * K, m.w + o0 * K, m.tp_ids + o0 * K, (int) NE, m.shared + o0 * N,
                                            m.sg + o0, m.tp_in_sum, m.bo + o0 * N, To, m.cs);
@@ -6968,8 +7003,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::snprintf(wb, sizeof wb, " %s %.1f / %.1f (%d)", xn[k], gpu[k], m.tpw_host_ms[k], cnt[k]);
                 wl += wb; gt += gpu[k]; ht += m.tpw_host_ms[k]; m.tpw_host_ms[k] = 0;
             }
-            std::fprintf(stderr, "strata prefill timing: device %d TP waits (GPU stalled ms / host waited ms (n)): total %.1f / %.1f:%s\n",
-                         m.device, gt, ht, wl.c_str());
+            std::fprintf(stderr, "strata prefill timing: device %d TP waits (GPU stalled ms / host waited ms (n)): total %.1f / %.1f:%s"
+                                 " | host: wait_issued %.1f, MoE pass 1 %.1f, pass 2 %.1f ms\n",
+                         m.device, gt, ht, wl.c_str(), m.tpw_wi_ms, m.tpw_p1_ms, m.tpw_p2_ms);
+            m.tpw_wi_ms = m.tpw_p1_ms = m.tpw_p2_ms = 0;
             m.tpw_used = 0;
         }
         // [claude] what this run's experts came from (a TP card holds half of every layer's hot experts)
