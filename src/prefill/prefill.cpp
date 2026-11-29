@@ -1994,7 +1994,12 @@ uint64_t loan_region(uint64_t old_r, uint64_t new_r, size_t T, bool f16_io, cons
     uint64_t r = new_r;
     const uint64_t pr = mtp_batch_per_row(g);
     if (g_mtp_rows < 0) return old_r;   // a window of every cell: the batch's rows are not bounded by the layout
-    if (g_mtp_rows > 0) {
+    // [claude] mtpfloor-20261129 (results/mtpfloor-20261129): no drafter-rows floor.  Prefill::draft_kv sizes its batch from
+    // region_bytes and loops over batches, so a smaller region only splits the drafter's prompt K/V batch (4160 rows at 8192:
+    // 2 batches of <= 2304); the floor kept that batch (and so the drafter's bits) as before the loan at the cost of 290-508 MB
+    // more lent a card at 5-10K.  The PLE batch floor below stays.  STRATA_TEST_MTPFLOOR=1 (A/B only): the floor as in L1 / L2.
+    static const bool mtp_floor = [] { const char* e = std::getenv("STRATA_TEST_MTPFLOOR"); return e != nullptr && e[0] == '1'; }();
+    if (g_mtp_rows > 0 && mtp_floor) {
         const uint64_t need = (uint64_t) g_mtp_rows;   // (Fable fix ruling C1: not min(T, .), the batch's rows are not bounded by the chunk)
         const uint64_t need64 = (need + 63) / 64 * 64;
         if (((old_r / pr) & ~(uint64_t) 63) >= need) r = std::max(r, need64 * pr);
