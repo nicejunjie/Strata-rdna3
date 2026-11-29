@@ -12,6 +12,8 @@ tests check at every chunk boundary:
   * the pieces concatenated parse to the call's arguments, exactly as the whole answer does;
   * a call the output ended inside is still not a call, and its pieces still do not parse (#211);
   * no piece ends inside a string's escape sequence;
+  * a value whose last characters share a feed with its `</parameter>` still lets the parameters
+    written after it stream;
   * a value whose text does not open like JSON goes out whole once complete, as before.
 
     python -m unittest serve.test_tool_args_streaming -v
@@ -96,6 +98,52 @@ class AnArrayArgumentStreams(unittest.TestCase):
                 pieces = "".join(streamed(run(text, step)))
                 self.assertNotIn("\n", pieces)
                 self.assertEqual(json.loads(pieces), {"items": [1, 2]})
+
+
+class TheValueAndItsCloserArriveInOneFeed(unittest.TestCase):
+    """The last characters of a streamed value and its `</parameter>` in the same feed.
+
+    A value's closing token is confirmed by its closer, so the feed that brings `</parameter>` is
+    also the one that sends what had not gone out.  The scanner must then step over the whole
+    value and the closing tag: stepping by what the value's view consumed instead leaves the scan
+    pointer inside `</parameter>`, the tags after it stop being tags, and every parameter written
+    after the streamed one never reaches the client.  The final `tool_call` is still correct, so
+    only a client reading the stream sees a call with an argument missing.  A chunking that always
+    puts a newline between a value and its closer - which is how a model writes one, and how every
+    other test here feeds it - confirms the value before the closer arrives and misses this.
+    """
+
+    PRE = "<tool_call>\n<function=readFiles>\n<parameter=items>\n"
+    POST = "\n</parameter>\n<parameter=note>\nhi\n</parameter>\n</function>\n</tool_call>"
+
+    def two_feeds(self, head, tail):
+        """The call in two feeds: the first ends inside the array, the second carries the rest of
+        the array and its closing tag."""
+        p = OutputParser(thinking=False, tools=TOOLS, stream_tools=True)
+        return p.feed(self.PRE + head) + p.feed(tail + self.POST)
+
+    def test_the_parameters_after_it_still_stream(self):
+        for head, tail, want in (("[1,2,", "3]", [1, 2, 3]),
+                                 ('[{"a":', "1}, 2]", [{"a": 1}, 2]),
+                                 ("[1,2,", "3]\n\n", [1, 2, 3]),
+                                                                                                   ('{"a": [', "1]}", {"a": [1]})):
+            with self.subTest(head=head, tail=tail):
+                evs = self.two_feeds(head, tail)
+                got = "".join(streamed(evs))
+                self.assertEqual(json.loads(got), {"items": want, "note": "hi"},
+                                 "the parameter after the streamed one did not reach the stream")
+                self.assertNotIn("</parameter>", got, "a closing tag reached the stream as arguments")
+                calls = [e.call for e in evs if e.kind == "tool_call"]
+                self.assertEqual([c.arguments for c in calls], [{"items": want, "note": "hi"}])
+
+    def test_the_whole_call_at_every_split_in_two(self):
+        """Every place the call can be cut in two, so no chunking of the value's tail is missed."""
+        for cut in range(BODY.index("["), len(BODY)):
+            with self.subTest(cut=cut):
+                p = OutputParser(thinking=False, tools=TOOLS, stream_tools=True)
+                evs = p.feed(BODY[:cut]) + p.feed(BODY[cut:]) + p.finish()
+                self.assertEqual(json.loads("".join(streamed(evs))), ARGS)
+                self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [ARGS])
 
 
 class CutInsideAnArray(unittest.TestCase):

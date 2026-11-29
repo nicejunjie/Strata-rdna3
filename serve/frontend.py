@@ -1339,9 +1339,9 @@ class OutputParser:
                     return out                # behind and loses the tail, leaving the pieces short
                 if isinstance(self.sraw, _RawValue):
                     # Most of it left the stream already: send only the tail that had not gone out.
-                    n, piece = self.sraw.piece(rest[:end], final=True)
+                    _, piece = self.sraw.piece(rest[:end], final=True)
                     args(piece)
-                    self.sp += end - n + len(PARAM_END)
+                    self.sp += end + len(PARAM_END)
                     self.ss = "between"
                     continue
                 value = rest[:end]
