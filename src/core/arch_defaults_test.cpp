@@ -228,6 +228,32 @@ int main() {
         apply_arch_defaults("gfx1100", false, 1, false);
         CHECK(std::string(std::getenv("STRATA_PF_NO_GATED")) == "0" && std::string(std::getenv("STRATA_PREFILL_EQUAL")) == "1");
         unset("STRATA_PF_NO_GATED");
+        // [claude] derive-20261129 G1: the TP pair's derived defaults, and nowhere else
+        CHECK(has(a2, "STRATA_PF_FUSED_KQ", "1") && has(a2, "STRATA_PREFILL_CPU_SHARE", "auto"));
+        CHECK(has(a2, "STRATA_REFILL_HEAD_TP_MIN", "8449"));                                     // 2 * kDpMinLast + 1
+        CHECK(!has(a1, "STRATA_PF_FUSED_KQ", "1") && !has(a1, "STRATA_REFILL_HEAD_TP_MIN", "8449"));   // one card: no tier B
+        CHECK(has(a1, "STRATA_PREFILL_CPU_SHARE", "0.6") && !has(a1, "STRATA_PREFILL_CPU_SHARE", "auto"));  // tier C unchanged
+        for (const auto& t : {gfx1100_default_env("gfx1100", 2, false), gfx1100_default_env("gfx1100", 1, true),
+                              gfx1100_default_env("gfx1100", 0, true)})                      // two cards without TP, one card, count unknown
+            for (const auto& kv : t) CHECK(kv.first != "STRATA_PF_FUSED_KQ" && kv.first != "STRATA_REFILL_HEAD_TP_MIN" &&
+                                           !(kv.first == "STRATA_PREFILL_CPU_SHARE" && kv.second == "auto"));
+        {   // each key once in the pair's table (setenv(.., 0): a duplicate would silently keep the first)
+            size_t kq = 0, share = 0, htm = 0;
+            for (const auto& kv : a2) { kq += kv.first == "STRATA_PF_FUSED_KQ"; share += kv.first == "STRATA_PREFILL_CPU_SHARE"; htm += kv.first == "STRATA_REFILL_HEAD_TP_MIN"; }
+            CHECK(kq == 1 && share == 1 && htm == 1);
+        }
+        put("STRATA_PREFILL_CPU_SHARE", "0.6"); put("STRATA_PF_FUSED_KQ", "0");   // Q4's explicit share; an explicit KQ off
+        apply_arch_defaults("gfx1100", false, 2, true);
+        CHECK(std::string(std::getenv("STRATA_PREFILL_CPU_SHARE")) == "0.6" && std::string(std::getenv("STRATA_PF_FUSED_KQ")) == "0");
+        CHECK(std::string(std::getenv("STRATA_REFILL_HEAD_TP_MIN")) == "8449");
+        unset("STRATA_PREFILL_CPU_SHARE"); unset("STRATA_PF_FUSED_KQ"); unset("STRATA_REFILL_HEAD_TP_MIN");
+        apply_arch_defaults("gfx1100", false, 2, true);                             // IQ3 / IQ4 after the keys are deleted
+        CHECK(std::string(std::getenv("STRATA_PREFILL_CPU_SHARE")) == "auto" && std::string(std::getenv("STRATA_PF_FUSED_KQ")) == "1");
+        unset("STRATA_PREFILL_CPU_SHARE"); unset("STRATA_PF_FUSED_KQ"); unset("STRATA_REFILL_HEAD_TP_MIN");
+        put("STRATA_GFX1100_DEFAULTS", "0");
+        apply_arch_defaults("gfx1100", false, 2, true);
+        CHECK(std::getenv("STRATA_PF_FUSED_KQ") == nullptr && std::getenv("STRATA_PREFILL_CPU_SHARE") == nullptr);
+        unset("STRATA_GFX1100_DEFAULTS");
     }
     return fails ? 1 : 0;
 }

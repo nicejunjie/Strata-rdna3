@@ -2,6 +2,7 @@
 #include "strata/core/arch_defaults.hpp"
 
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/program/segment_plan.hpp"   // kDpMinLast: STRATA_REFILL_HEAD_TP_MIN = 2 * kDpMinLast + 1
 
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +83,10 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
         {"STRATA_TOPK_SPLIT_MIN", "98304"}, {"STRATA_VERIFY_QDEDUP", "1"}, {"STRATA_WAIT_FUSE", "1"},
     };
     if (tensor_parallel && n_devices >= 2) {   // tier B: the TP pair
+        // [claude] derive-20261129 G1 (results/derive-20261129/build/notes.md): STRATA_REFILL_HEAD_TP_MIN is the first length
+        // above DP's two-chunk floor (2 * kDpMinLast = 8448), not a hand number; the value stays 8449.
+        static_assert(2 * strata::program::segment_plan::kDpMinLast + 1 == 8449, "REFILL_HEAD_TP_MIN moved: re-gate it");
+        static const std::string head_tp_min = std::to_string(2 * strata::program::segment_plan::kDpMinLast + 1);
         const std::vector<std::pair<std::string, std::string>> b = {
             {"STRATA_CKPT_POOL", "1"}, {"STRATA_CKPT_THREADS", "1"}, {"STRATA_DP_PREFILL", "1"}, {"STRATA_MEGAKERNEL", "1"},
             {"STRATA_MTP_DRAFT_ALL", "1"}, {"STRATA_MTP_GR_R8", "1"}, {"STRATA_MTP_MULTICOPY", "1"}, {"STRATA_MTP_QFUSE", "1"},
@@ -90,9 +95,14 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
             {"STRATA_PREFILL_STREAM_MIN", "480"}, {"STRATA_FUSED_ROUTED", "1"}, {"STRATA_FUSED_CPU_FRAC", "0.6"},
             {"STRATA_REFILL_OVERLAP", "1"}, {"STRATA_REFILL_SDMA", "1"}, {"STRATA_REFILL_EARLY_TP", "1"},
             {"STRATA_REFILL_JOIN", "landed"}, {"STRATA_REFILL_JOIN_NOW", "1"}, {"STRATA_REFILL_TRANCHE_SLOTS", "128"},
-            {"STRATA_REFILL_HEAD_TP_MIN", "8449"}, {"STRATA_TP_ALIAS_MAP", "rows"}, {"STRATA_TP_BACK_SKIP", "1"},
+            {"STRATA_REFILL_HEAD_TP_MIN", head_tp_min}, {"STRATA_TP_ALIAS_MAP", "rows"}, {"STRATA_TP_BACK_SKIP", "1"},
             {"STRATA_TP_PRECOPY", "1"}, {"STRATA_TP_MOVE_NOPOOL", "1"}, {"STRATA_TP_NOMEMSET", "1"}, {"STRATA_TP_PREFILL", "1"},
             {"STRATA_TP_PREFILL_OWNROWS", "1"}, {"STRATA_TP_SHARE_DP", "1"},
+            // [claude] derive-20261129 G1: what every two-card layer entry set by hand.  PF_FUSED_KQ=1: the fused prompt
+            // experts take the K-quant / Q8_0 / Q5_1 layers too (moe_fused_iq.cu kq_on); a pack without such an expert layer
+            // (IQ3_S: gate/up 18 / 21 / 22 / 23, down 20 / 42) reads the same kernels either way.  PREFILL_CPU_SHARE=auto: the
+            // measured share (prefill.cpp cpu_share_explicit); an explicit value (Q4's 0.6, 0 = off) is kept as for every switch.
+            {"STRATA_PF_FUSED_KQ", "1"}, {"STRATA_PREFILL_CPU_SHARE", "auto"},
         };
         t.insert(t.end(), b.begin(), b.end());
     } else if (!tensor_parallel && n_devices == 1) {   // tier C: one card

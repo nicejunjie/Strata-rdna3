@@ -54,7 +54,13 @@ int main(int argc, char** argv) {
             CHECK(d["STRATA_TP_PREFILL_CHUNK"] == "28672" && d["STRATA_DP_PIPE_CHUNK"] == "18432");
             CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 16384\n", r, err));   // IQ3-like: the rule gives the default
             d = run(r, {});
-            CHECK(d["STRATA_TP_PREFILL_CHUNK"] == "16384" && !d.count("STRATA_DP_PIPE_CHUNK"));
+            CHECK(d["STRATA_TP_PREFILL_CHUNK"] == "16384" && d["STRATA_DP_PIPE_CHUNK"] == "8448");   // [claude] derive-20261129 batch 1: no DP_MIN row -> 2 * kDpMinLast
+            CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 17408\nrow2 STRATA_DP_PIPE_CHUNK 8448\n", r, err));   // today's IQ3 table: its own row kept
+            d = run(r, {}, &ap);
+            CHECK(d["STRATA_DP_PIPE_CHUNK"] == "8448" && ap.size() == 3 && ap[1].source == "table");
+            CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 17408\n", r, err));
+            d = run(r, {{"STRATA_DP_PIPE_CHUNK", "9000"}});   // env wins
+            CHECK(d["STRATA_DP_PIPE_CHUNK"] == "9000");
             CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 20481\n", r, err));
             CHECK(run(r, {})["STRATA_TP_PREFILL_CHUNK"] == "20736");                // rounds up to 256
         }

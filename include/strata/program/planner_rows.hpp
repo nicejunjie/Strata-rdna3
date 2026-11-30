@@ -91,6 +91,17 @@ inline std::vector<Applied> derive(const std::vector<Row>& rows, const std::func
     constexpr long long kDpFloor = 2 * strata::program::segment_plan::kDpMinLast;   // dp_min_tokens()'s floor
     for (const Rule& u : {Rule{"STRATA_TP_PREFILL_MAX", "STRATA_TP_PREFILL_CHUNK", 256, 0, 0},
                           Rule{"STRATA_DP_MIN", "STRATA_DP_PIPE_CHUNK", 1024, kDpFloor, 2}}) {
+        // [claude] derive-20261129 batch 1 (results/derive-20261129, review-fable-order.md): a two-card path table (a TP_PREFILL_MAX
+        // row) without a DP_MIN row (DP
+        // only for declined parts) and without a DP_PIPE_CHUNK row gets the pipe chunk at the DP floor itself, 2 * kDpMinLast
+        // (8448: IQ3's copied row) - the smallest chunk DP's two-chunk rule can take, so a declined part above it is DP's
+        if (u.base == std::string("STRATA_DP_MIN") && in_table("STRATA_TP_PREFILL_MAX") && !in_table(u.base) && !in_table(u.key) &&
+            get(u.key) == nullptr) {
+            const std::string d = std::to_string(kDpFloor);
+            set(u.key, d.c_str());
+            out.push_back({u.key, d, "derived"});
+            continue;
+        }
         if (!in_table(u.base) || get(u.key) != nullptr) continue;
         const char* bv = get(u.base);
         if (bv == nullptr || *bv == '\0') continue;
