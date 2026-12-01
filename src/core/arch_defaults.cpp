@@ -114,6 +114,20 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
     return t;
 }
 
+// [claude] mmqrule-20261201 (rule-MMQ sec. 7): the same gates as gfx1100_default_env's tier B, for a default that needs the pack
+// (the MMQ tile cap: decided after the pack is read, see generate.cpp); a bare tier-B entry would cap the K-quant packs too.
+bool gfx1100_tp_pair_tier(const char* gcn_arch, int n_devices, bool tensor_parallel) {
+    if (gcn_arch == nullptr || n_devices < 2 || !tensor_parallel || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1100")) return false;
+    const char* off = std::getenv("STRATA_GFX1100_DEFAULTS");
+    return !(off != nullptr && off[0] == '0');
+}
+
+namespace {
+bool g_tp_pair_applied = false;
+}
+
+bool gfx1100_tp_pair_applied() { return g_tp_pair_applied; }
+
 bool igpu_prompt_defaults_arch(const char* gcn_arch) {
     return strata::kernels::gfx_arch_is(gcn_arch, "gfx1103") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1150") ||
            strata::kernels::gfx_arch_is(gcn_arch, "gfx1151");
@@ -172,6 +186,7 @@ static void set_default(const std::pair<std::string, std::string>& kv) {
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated, int n_devices, bool tensor_parallel) {
     std::vector<std::string> set;
     std::vector<std::string> g;   // (the gfx1100 table: its own line, joined to the list at the end)
+    g_tp_pair_applied = gfx1100_tp_pair_tier(integrated ? nullptr : gcn_arch, n_devices, tensor_parallel);
     {
         for (const auto& kv : gfx1100_default_env(integrated ? nullptr : gcn_arch, n_devices, tensor_parallel)) {
             if (std::getenv(kv.first.c_str()) != nullptr) continue;

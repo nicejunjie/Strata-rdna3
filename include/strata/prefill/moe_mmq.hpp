@@ -83,6 +83,14 @@ struct Product {
     const WeightTab* tab = nullptr;
 };
 
+/// [claude] mmqrule-20261201 (rule-MMQ sec. 7): fixes the process-global MMQ tile cap (STRATA_PREFILL_MMQ_TILE_ROWS:
+/// llama.cpp picks the tile width for min(rows, cap); the grid stays on the rows) once, after the pack is read and before
+/// the first product.  A set env value wins ("0" = the optimiser); else `engine_default` (core::mmq_tile_cap_default).
+/// The first call decides; a product run before any call decides with default 0 (the old env-only behaviour).
+void decide_tile_cap(int engine_default);
+/// The cap decided (-1 = not decided yet).
+int tile_cap();
+
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
 class Context {
 public:

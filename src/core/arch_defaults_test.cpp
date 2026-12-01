@@ -255,5 +255,58 @@ int main() {
         CHECK(std::getenv("STRATA_PF_FUSED_KQ") == nullptr && std::getenv("STRATA_PREFILL_CPU_SHARE") == nullptr);
         unset("STRATA_GFX1100_DEFAULTS");
     }
+    {   // [claude] mmqrule-20261201 (rule-MMQ sec. 7 gate 1): the MMQ tile cap rule.  Type sets = the packs' native_experts.txt
+        // (gate/up and down ggml ids): IQ3 qwen-iq3_s, IQ4 unsloth-ud-iq4_xs, Q4 unsloth-ud-q4_k_xl
+        unset("STRATA_GFX1100_DEFAULTS"); unset("STRATA_PREFILL_MMQ_TILE_ROWS");
+        const std::vector<int> iq3 = {18, 21, 22, 23, 20, 42}, iq4 = {21, 23, 20, 8}, q4 = {12, 13, 7, 8}, q2 = {42};
+        auto cap = [](const char* arch, bool integrated, int n, bool tp, const std::vector<int>& ty) {
+            apply_arch_defaults(arch, integrated, n, tp);
+            const char* e = std::getenv("STRATA_PREFILL_MMQ_TILE_ROWS");
+            return mmq_tile_cap_choose(e, mmq_tile_cap_default(gfx1100_tp_pair_applied(), ty));
+        };
+        auto clear = [] {   // apply_arch_defaults setenv's the tables; each case starts from the bare environment
+            for (const auto& kv : gfx1100_default_env("gfx1100", 2, true)) unset(kv.first.c_str());
+            for (const auto& kv : gfx1100_default_env("gfx1100", 1, false)) unset(kv.first.c_str());
+        };
+        clear(); CHECK(cap("gfx1100", false, 2, true, iq3) == 32);     // IQ3 pair
+        clear(); CHECK(cap("gfx1100", false, 2, true, iq4) == 32);     // IQ4 pair
+        clear(); CHECK(cap("gfx1100", false, 2, true, q4) == 0);       // Q4 (K-quants): the optimiser
+        clear(); CHECK(cap("gfx1100", false, 2, true, q2) == 0);       // canonical Q2_0 layout: no IQ type
+        clear(); CHECK(cap("gfx1100", false, 1, false, iq3) == 0);     // one card
+        clear(); CHECK(cap("gfx1100", false, 1, true, iq3) == 0);      // one card with the TP flag
+        clear(); CHECK(cap("gfx1100", false, 2, false, iq3) == 0);     // two cards without TP
+        clear(); CHECK(cap("gfx1100", false, 0, true, iq3) == 0);      // count unknown
+        clear(); CHECK(cap("gfx1100", true, 2, true, iq3) == 0);       // integrated
+        clear(); CHECK(cap("gfx1101", false, 2, true, iq3) == 0);      // another architecture
+        clear(); CHECK(cap("gfx1151", false, 2, true, iq3) == 0);
+        clear(); CHECK(cap("gfx1100:sramecc-:xnack-", false, 2, true, iq4) == 32);
+        put("STRATA_GFX1100_DEFAULTS", "0");
+        clear(); CHECK(cap("gfx1100", false, 2, true, iq3) == 0);      // the table off
+        unset("STRATA_GFX1100_DEFAULTS");
+        put("STRATA_PREFILL_MMQ_TILE_ROWS", "0");
+        clear(); CHECK(cap("gfx1100", false, 2, true, iq3) == 0);      // env "0" wins: the optimiser
+        put("STRATA_PREFILL_MMQ_TILE_ROWS", "64");
+        clear(); CHECK(cap("gfx1100", false, 2, true, iq4) == 64);     // env "64" wins (IQ4 until its gate passes)
+        clear(); CHECK(cap("gfx1100", false, 2, true, q4) == 64);      // ... on any pack, as today
+        clear(); CHECK(cap("gfx1100", false, 1, false, iq3) == 64);
+        put("STRATA_PREFILL_MMQ_TILE_ROWS", "32");
+        clear(); CHECK(cap("gfx1100", false, 2, true, iq3) == 32);     // IQ3 today (env 32) = IQ3 after (default 32)
+        put("STRATA_PREFILL_MMQ_TILE_ROWS", "");
+        clear(); CHECK(cap("gfx1100", false, 2, true, iq3) == 32);     // empty = unset, as before
+        put("STRATA_PREFILL_MMQ_TILE_ROWS", "48");
+        CHECK(mmq_tile_cap_choose(std::getenv("STRATA_PREFILL_MMQ_TILE_ROWS"), 32) == -1);   // refused, as before
+        unset("STRATA_PREFILL_MMQ_TILE_ROWS");
+        for (int t = 0; t < 64; ++t) CHECK(ggml_type_is_iq(t) == ((t >= 16 && t <= 23) || t == 29));
+        for (int t : {7, 8, 12, 13, 14, 42}) CHECK(mmq_tile_cap_default(true, {t}) == 0);
+        // the predicate is tier B's: gfx1100_tp_pair_tier <=> the table holds the pair's tier-B entries
+        for (int n = 0; n <= 3; ++n)
+            for (bool tp : {false, true}) {
+                bool b = false;
+                for (const auto& kv : gfx1100_default_env("gfx1100", n, tp)) b = b || kv.first == "STRATA_TP_PREFILL";
+                CHECK(gfx1100_tp_pair_tier("gfx1100", n, tp) == b);
+            }
+        clear();
+        std::printf("arch_defaults_test: MMQ tile cap rule checked\n");
+    }
     return fails ? 1 : 0;
 }

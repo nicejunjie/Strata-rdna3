@@ -3746,6 +3746,17 @@ int main(int argc, char** argv) {
             (void) strata::prefill::mmq::supported(f.d_type);
 #endif
         }
+#if defined(STRATA_PREFILL_MMQ)
+        {   // [claude] mmqrule-20261201 (results/derive-20261129/cpuitems/rule-MMQ.md sec. 7, R-MMQ): the MMQ tile cap, decided
+            // once here (the pack is read, no product has run): 32 on a gfx1100 TP pair whose pack has an IQ-type expert layer,
+            // else 0; STRATA_PREFILL_MMQ_TILE_ROWS, when set, wins ("0" included).  Policy: an engine constant (D7), not derived.
+            std::vector<int> types;
+            for (const auto& f : lay.fmt) { types.push_back(f.gu_type); types.push_back(f.d_type); }
+            if (!lay.native) types.push_back(42);   // the canonical Q2_0 layout
+            strata::prefill::mmq::decide_tile_cap(
+                strata::core::mmq_tile_cap_default(strata::core::gfx1100_tp_pair_applied(), types));
+        }
+#endif
         // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
         // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
         // a two-GPU layer split and peer decode, sm_120) and on HIP gfx1151.  Other HIP architectures run the same
