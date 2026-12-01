@@ -27,59 +27,60 @@
 
 ## RDNA3 / RX 7900 XTX fork
 
-Measured on one or two **RX 7900 XTX** (24 GB each, PCIe 4.0 x8) with a Ryzen 9 9950X3D2 and 128 GB of RAM, release
-`claude-20261102-p16k` on two GPUs (16K prompts measured on it; the other lengths take the same path as on
-`claude-20261102-rg24`, where they were measured) and `claude-20261101-rg23` on one (production from 2026-11-02), with
-every expert computed (no expert skipping).
+Measured on **2026-12-01** on one or two **RX 7900 XTX** (24 GB each, PCIe 4.0 x8) with a Ryzen 9 9950X3D2 and 128 GB
+of RAM, on the maintainer's production engines of that day, with every expert computed (no expert skipping).
 
-> **About the release names in this section** (`claude-20261101-rg23`, `claude-20261102-rg24`, `claude-20261102-p16k`, ...):
-> they are engine builds on the maintainer's own machine, named by date, and are not published as GitHub releases or tags.
-> To run this fork, build it from `main`; there are no release tags. The charts below were measured on the builds named
-> above. Production as of 2026-11-20 runs `claude-20261116-rows2` on two GPUs (branch `rows2-20261116`, one commit on
-> `main`) and the prompt-planner builds of the rg23 line on one GPU (`claude-20261115-planner5` / `-planner6`,
-> `claude-20261119-planner9b`; the line is published as branch `planner-rg23-20261112`).
+> **Which code the numbers ran on.** The engines are built on the maintainer's machine and are not published as GitHub
+> releases or tags; to run this fork, build it from `main`. The 2-GPU engine of the 2026-12-01 numbers is `main` plus
+> 18 later commits that are not on `main` yet (tensor-parallel prompt scheduling, the smaller TP loan, the deal budget
+> b\* at load and the MMQ tile rule, listed below). The 1-GPU engine is the cost-model planner line (branch
+> `planner-rg23-20261112`) plus crash and exit fixes that are not published either. On `main`, the settings in
+> [`docs/RDNA3_SETTINGS.md`](docs/RDNA3_SETTINGS.md) set the same paths and thresholds by hand; the speed of the unpublished
+> 2-GPU commits (a few % of TTFT on tensor-parallel prompt reads) is not in it.
 
 **Your numbers will differ with the CPU and RAM.** On one GPU the CPU computes the experts the card does not hold, so a
 CPU with fewer cores or slower RAM than the 16-core 9950X3D2 with DDR5-6000 reads prompts and decodes slower (an 8-core
 9800X3D measured about 5% lower prefill at 32K, issue #13). Decode also depends on the kind of text (code drafts are
 accepted more often) and warms up over the first requests while the expert cache adapts.
 
-Lines are the median of 3 trials (9 for UD-Q4_K_XL on 2 GPUs except 16K; the faint band
-is the trial range); every request was checked for exact input length, 256 output tokens and correct retrieval, with no
-prompt cache.
+Lines are the median of 3 trials (the faint band is the trial range); all 324 requests (162 English, 162 code) were
+checked for exact input length, 256 output tokens and correct retrieval, with no prompt cache.
 
 **What the prompts are.** Each prompt is N tokens of synthetic warehouse records with 3 hidden codes. The model returns
 the codes, then writes either an inventory-auditing guide (**English prose**) or a Python inventory-auditing module
 (**Python code**). Decode speed depends on the text: the model's MTP head drafts ahead, and code drafts are accepted more
-often (about 79 % vs 61 %), so code decodes 15-37 % faster on the same hardware. Compare tok/s only on the same kind
+often (about 79 % vs 62 %), so code decodes 15-37 % faster on the same hardware. Compare tok/s only on the same kind
 of text.
 
 <p align="center"><img src="docs/media/rdna3/prefill.png" width="49%" alt="Flash-Next prefill speed, 1 and 2 RX 7900 XTX"> <img src="docs/media/rdna3/vs-rtx4090.png" width="49%" alt="1 and 2 RX 7900 XTX against a public RTX 4090 run on the same requests"></p>
 <p align="center"><img src="docs/media/rdna3/decode-acceptance-english.png" width="49%" alt="English prose: decode speed and MTP acceptance"> <img src="docs/media/rdna3/decode-acceptance-code.png" width="49%" alt="Python code: decode speed and MTP acceptance"></p>
 
-| Flash-Next, tokens/s | prefill 32K / 128K / ≈256K | decode, English prose 32K / 128K / ≈256K | decode, Python code 32K / 128K / ≈256K |
+| Flash-Next, tokens/s (2026-12-01) | prefill 32K / 128K / ≈256K | decode, English prose 32K / 128K / ≈256K | decode, Python code 32K / 128K / ≈256K |
 |---|---|---|---|
-| IQ3_S, 2 GPUs | 6,760 / 6,778 / 6,405 | 129.8 / 141.1 / 127.4 | 169.9 / 162.7 / 161.8 |
-| IQ3_S, 1 GPU | 3,541 / 3,553 / 3,311 | 114.1 / 112.9 / 111.8 | 139.3 / 142.7 / 138.1 |
-| UD-IQ4_XS, 2 GPUs | 7,060 / 7,082 / 6,586 | 127.8 / 126.8 / 129.9 | 167.1 / 159.1 / 158.4 |
-| UD-IQ4_XS, 1 GPU | 3,455 / 3,480 / 3,251 | 94.2 / 91.9 / 89.0 | 122.3 / 120.6 / 117.3 |
-| UD-Q4_K_XL, 2 GPUs | 5,770 / 7,089 / 6,604 | 116.6 / 113.5 / 113.5 | 142.5 / 141.3 / 141.2 |
-| UD-Q4_K_XL, 1 GPU | 3,613 / 3,676 / 3,442 | 78.3 / 80.9 / 72.1 | 95.6 / 98.3 / 95.6 |
+| IQ3_S, 2 GPUs | 6,978 / 6,845 / 6,453 | 143.3 / 139.4 / 133.1 | 170.3 / 168.2 / 167.7 |
+| IQ3_S, 1 GPU | 3,608 / 3,637 / 3,398 | 110.2 / 115.1 / 110.3 | 143.0 / 140.3 / 132.7 |
+| UD-IQ4_XS, 2 GPUs | 7,034 / 7,088 / 6,593 | 129.2 / 128.4 / 121.9 | 169.1 / 160.3 / 155.5 |
+| UD-IQ4_XS, 1 GPU | 3,558 / 3,682 / 3,439 | 92.2 / 96.2 / 91.5 | 124.7 / 121.8 / 117.2 |
+| UD-Q4_K_XL, 2 GPUs | 6,322 / 7,106 / 6,624 | 121.1 / 118.3 / 116.7 | 150.6 / 150.8 / 154.2 |
+| UD-Q4_K_XL, 1 GPU | 3,688 / 3,748 / 3,502 | 75.0 / 79.9 / 72.2 | 91.8 / 95.4 / 91.3 |
 
-Fastest measured decode: IQ3_S on 2 GPUs writing code, 189 tok/s (4K context). On 2 GPUs all three quants decode
-tensor parallel (UD-Q4_K_XL since 2026-11-02, before that a pipelined layer split); prompts take one of three paths by
-length (below). UD-IQ4_XS and IQ3_S 2-GPU code cells other than 16K are rg23 sweeps (rg24 / p16k change only prompt reads,
-from 3K tokens). At 16K on 2 GPUs prefill is IQ3_S 4,904, UD-IQ4_XS 5,034 and UD-Q4_K_XL 5,000 tok/s (English; 1.56x /
-1.71x / 1.77x one GPU, was 1.52x / 1.45x / 1.29x before p16k).
+Fastest measured decode: IQ3_S on 2 GPUs writing code, 194 tok/s (4K context). On 2 GPUs all three quants decode
+tensor parallel; prompts take one of three paths by length (below). At 16K on 2 GPUs prefill is IQ3_S 5,933,
+UD-IQ4_XS 6,004 and UD-Q4_K_XL 5,781 tok/s (English; 1.84x / 2.00x / 2.00x one GPU). Two GPUs beat one in every
+measured cell: prefill 1.71-2.62x, decode 1.13-1.72x.
 
 ### How the two cards are used
 
 | | IQ3_S, UD-IQ4_XS (2 GPUs) | UD-Q4_K_XL (2 GPUs) |
 |---|---|---|
 | Decode | tensor parallel (`--tensor-parallel 2`) | tensor parallel (since 2026-11-02; before: layer split + `--pipeline-windows 2`) |
-| Short prompts | one chunk through the layer split, the idle card computing part of the other's experts | same |
-| Mid-length prompts | tensor-parallel prefill in one chunk, 3,072 (IQ3_S) / 5,120 (UD-IQ4_XS) to 18,432 tokens, with the refill head | one chunk below 10,240 tokens, then tensor-parallel prefill in one chunk to 28,672 tokens with the refill head |
+| Short prompts | one chunk through the layer split, the idle card computing part of the other's experts | same, below 7,680 tokens |
+| Mid-length prompts | tensor-parallel prefill in one chunk, 2,305 to 17,408 tokens (IQ3_S) / 4,609 to 22,016 (UD-IQ4_XS), with the refill head | tensor-parallel prefill in one chunk, 7,680 to 28,672 tokens, with the refill head |
 | Long prompts | data parallel | data parallel |
+
+The thresholds are those of 2026-12-01: they come from the planner table (`--planner`) and the engine's derivations
+(below), not from fixed per-length settings. The sections that follow describe how each path was built and give the
+measurements of the day it landed.
 
 **Tensor-parallel decode.** Every layer runs on both cards: attention is split by head, the routed experts are split by
 expert id across the two cards' expert caches, and the cards exchange their partial results once a layer over PCIe 4.0
@@ -126,8 +127,8 @@ tensor-parallel read of at least 8,449 tokens each card waits, before the first 
 coldest 900 (IQ3_S) / 800 (UD-IQ4_XS) / 1,400 (UD-Q4_K_XL) (`STRATA_REFILL_HEAD_TP_KEEP`, `STRATA_REFILL_HEAD_TP_MIN`),
 about 0.2-0.35 s, so the decode starts with no more experts missing than after a data-parallel read. The refill goes
 hottest first (an eighth of the borrowed slots holds ~60 % of the prompt's expert rows), and one big chunk saves more
-than the wait costs. Tensor-parallel prefill now reads one chunk up to 18,432 tokens on IQ3_S / UD-IQ4_XS and from 10,240
-to 28,672 on UD-Q4_K_XL. Against rg24 in interleaved pairs: IQ3_S +7.5 % at 12K and +2.9 % at 16K, UD-IQ4_XS +26 % / +17.5 %,
+than the wait costs. With the head (November 2), tensor-parallel prefill read one chunk up to 18,432 tokens on IQ3_S /
+UD-IQ4_XS and from 10,240 to 28,672 on UD-Q4_K_XL (the ranges of 2026-12-01 are in the table above). Against rg24 in interleaved pairs: IQ3_S +7.5 % at 12K and +2.9 % at 16K, UD-IQ4_XS +26 % / +17.5 %,
 UD-Q4_K_XL +19 / +37 / +31 / +14 % at 12K / 16K / 20K / 24K, decode windows equal or faster, 8K unchanged.
 UD-Q4_K_XL was excluded before because on its layer split each card held only its own layers' experts and the read was
 link-bound; on the tensor-parallel layout each card holds part of every layer, the streamed experts split evenly over
@@ -136,31 +137,55 @@ the two links, and the 16K read is 43 % faster even without the head.
 **Against an RTX 4090** (IQ3_S, the exact requests of the public
 [nvidia-4090-flash-next-inference](https://github.com/AnnoyingTechnology/nvidia-4090-flash-next-inference) run of
 2026-10-04 on a 24 GB RTX 4090, replayed here): decode at 32K / 128K is 119 / 108 tok/s on the 4090, 117 / 117 on one
-7900 XTX and 142 / 140 on two; fresh 32K prefill 4,672 vs 3,541 and 6,760 tok/s. Against stock Strata on the same card
-(UD-IQ4_XS, 32K): prefill 1,151 -> 3,455 tok/s on one GPU and 1,727 -> 7,060 on two.
+7900 XTX and 142 / 140 on two (the decode replay was measured on 2026-11-01 and not repeated); fresh 32K prefill 4,672
+vs 3,608 and 6,978 tok/s (2026-12-01). Against stock Strata on the same card (UD-IQ4_XS, 32K, stock as measured
+before; fork 2026-12-01): prefill 1,151 -> 3,558 tok/s on one GPU and 1,727 -> 7,034 on two.
 
-**What the fork adds** (all gfx1100 HIP; most are opt-in environment switches, so stock behaviour is unchanged):
-- Decode: tensor-parallel decode on two cards for IQ3_S / UD-IQ4_XS / UD-Q4_K_XL, with its VRAM copies aliased
-  (`STRATA_TP_ALIAS`, `STRATA_TP_SHARE_DP`, `STRATA_TP_ALIAS_MAP=rows`); RDNA hyper-connection reads (int8 /
-  int8-activation, fused down+up with a grid barrier); multi-column Q4_K/Q5_K/Q6_K/IQ4_XS GEMVs; fused router publish,
-  fused waits and CPU-row combine; a register top-k for QSA at 262K capacity, split across many CTAs past 96K
-  (`STRATA_TOPK_SPLIT_MIN=98304`, 256K decode 5-9 % faster per window); adaptive expert cache swaps every window;
-  `--pcie-frac 0` for layer split; long-context verify graphs captured at start on the pipelined layer split.
-- Prefill: matrix-core (WMMA) prompt attention and QSA selection (imported from
+**What the fork adds** (all gfx1100 HIP). On an RX 7900 XTX the measured switches are on by default: the engine applies
+its gfx1100 table at start and prints it (`STRATA_GFX1100_DEFAULTS=0` turns the table off; a switch set in the
+environment always wins). The table applies to gfx1100 only.
+- Two cards: tensor-parallel decode for IQ3_S / UD-IQ4_XS / UD-Q4_K_XL (every layer on both cards: attention by head,
+  routed experts by id, one exchange a layer), with its VRAM copies aliased (`STRATA_TP_ALIAS`, `STRATA_TP_SHARE_DP`,
+  `STRATA_TP_ALIAS_MAP=rows`); tensor-parallel prefill for mid-length prompts with a refill head before the first
+  token; data-parallel prefill for long prompts; the cross-card MoE combine sums the peer's partial in FP16 (measured
+  against FP32: error ~1e-4 a layer and an end-to-end divergence within that of an ordinary expert-placement change,
+  while FP32 would cost 2-7 % TTFT).
+- TP loan: a prompt chunk borrows expert-cache slots from the decode cache, and they are refilled hottest first. The
+  prompt buffers of the tensor-parallel layout are carved compact (a card's own rows only, shared regions interleaved,
+  no fixed draft-batch floor), so a read borrows fewer slots: 17 % fewer at 32K on UD-Q4_K_XL, and each of the three
+  steps cut TTFT by about 1-2 %. Not on `main` yet.
+- Deal budget b\*: how many expert pairs tensor-parallel decode splits across the cards was a hand-set number per quant.
+  The engine now computes it at load as the largest budget whose selected pairs all stay resident on both cards
+  (b\* = 5,464 / 8,643 / 7,188 for UD-Q4_K_XL / IQ3_S / UD-IQ4_XS here). Not on `main` yet; on `main` set it in the
+  planner table (`docs/RDNA3_SETTINGS.md`).
+- Cost-model planner: the prompt-path thresholds (where tensor-parallel prefill starts and stops, chunk sizes, the CPU
+  share limit on one GPU) are no longer per-length switches. On one GPU they come from a cost model fitted to a measured
+  profile of the host (`--planner`; branch `planner-rg23-20261112`, not on `main`). On two GPUs they sit in a
+  9-11-row table per quant (`--planner`): chunk sizes and the deal budget are derived by the engine, the path limits come from fixed rules over measured cells, and the refill-head rows are a
+  stated decode-first policy. Of the 48 two-GPU keys of 2026-11-29, 21 are now derived, 20 policy, 3 deleted and 4 still
+  hand-set (each with its reason in the table).
+- MTP speculative decoding (the draft head itself is upstream): draft depth and floor chosen by measurement
+  (`--spec 4 --spec-min-p 0.5`), fused draft-step kernels and adaptive expert-cache swaps every window.
+- Decode kernels: RDNA hyper-connection reads (int8 / int8-activation, fused down+up with a grid barrier); multi-column
+  Q4_K/Q5_K/Q6_K/IQ4_XS GEMVs; fused router publish, fused waits and CPU-row combine; a register top-k for QSA at 262K
+  capacity, split across many CTAs past 96K; `--pcie-frac 0`.
+- Prefill kernels: matrix-core (WMMA) prompt attention and QSA selection (imported from
   [xyzzing/Strata](https://github.com/xyzzing/Strata)); the chunked GDN recurrence on FP16 matrix cores; FP16 pair
-  expert kernels (empty-column skip, 3 blocks a WGP, FP16 IQ codebooks); prompt hyper-connection kernels (upmix at 512
-  threads, vectorised write+norm); K-quant MMQ; a dual-GPU data-parallel prompt path (`STRATA_DP_PREFILL=1`, chunk
-  8448 on IQ3_S); tensor-parallel prefill on IQ3_S / UD-IQ4_XS for 3K-18K and UD-Q4_K_XL for 10K-28K prompts (`STRATA_TP_PREFILL=1`) with a tensor-parallel-only refill head (`STRATA_REFILL_HEAD_TP_KEEP`); a routed CPU+GPU expert walk for short prompts on the Q4 layer split; LDS-staged attention.
-- Loading: on Linux the expert arena is read with O_DIRECT when the page cache could not keep it (a 72 GB Q4 arena
-  loads at ~1.9 instead of ~1.0 GiB/s).
+  expert kernels (empty-column skip, 3 blocks a WGP, FP16 IQ codebooks); prompt hyper-connection kernels; K-quant MMQ
+  with a tile-row cap (32 on a two-card IQ pack, decided by the engine; not on `main` yet); a routed CPU+GPU expert walk
+  for short prompts; LDS-staged attention.
+- Loading and idle: on Linux the expert arena is read with O_DIRECT when the page cache could not keep it (a 72 GB Q4
+  arena loads at ~1.9 instead of ~1.0 GiB/s); an idle engine parks ROCr's utility queue, so two idle cards draw 5 + 13 W
+  instead of 98 + 91 W.
 - CPU: IQ AVX-512 init stays safe on AVX2-only hosts (PR #1).
 - Fixes: MTP top-2 accounting, a one-token-window commit, a host deadlock in fused prefill batches, a graph-capture
-  failure on the first decode past 98K on the Q4 layer split.
+  failure on the first decode past 98K on the Q4 layer split, a GPU fault at engine exit.
 
-**Reproduce it:** [`rdna3/README.md`](rdna3/README.md) goes from a clean Linux install to these six setups: pinned
+**Reproduce it:** [`rdna3/README.md`](rdna3/README.md) goes from a clean Linux install to the six setups: pinned
 toolchain (`./setup.sh --build` installs ROCm, rocWMMA and llama.cpp at fixed versions and compiles the engine with
-the fork's options), the six measured setups as ready configs (`rdna3/run.py`), and the benchmark that produced the
-numbers (`rdna3/bench.py`, compared against `rdna3/reference.json`).
+the fork's options), the six setups as ready configs (`rdna3/run.py`), and the benchmark that produced the numbers
+(`rdna3/bench.py`, compared against `rdna3/reference.json`). The configs and the reference there are those of
+2026-11-02; the settings of the 2026-12-01 numbers are in [`docs/RDNA3_SETTINGS.md`](docs/RDNA3_SETTINGS.md).
 
 **Manual build** (what `./setup.sh --build` runs on gfx1100; ROCm from its `.venv`, rocWMMA headers at `1ab208f4`):
 
@@ -179,9 +204,9 @@ cmake --build build -j
 (32K: ~4,170 instead of ~4,770 tok/s).  IQ3/IQ4 are unaffected.  `CMAKE_PREFIX_PATH` lets CMake find `libhsa-runtime64`: without it the binary
 builds with `STRATA_NO_HSA` and `STRATA_REFILL_SDMA=1` silently stays on `hipMemcpyAsync` (the configure step now warns).
 
-**Settings used for the numbers above:** the exact environment and command line of each of the six setups are in
-[`docs/RDNA3_SETTINGS.md`](docs/RDNA3_SETTINGS.md).  The tuned paths are environment switches (`STRATA_GR_RDNA=1`,
-`STRATA_HIP_WMMA=1`, `STRATA_DP_PREFILL=1`, ...); without them the engine behaves as upstream.
+**Settings used for the numbers above:** the command line, environment and planner table of each of the six setups
+are in [`docs/RDNA3_SETTINGS.md`](docs/RDNA3_SETTINGS.md), with what to change on `main`. On gfx1100 the tuned paths
+are engine defaults; `STRATA_GFX1100_DEFAULTS=0` turns them off.
 
 Fork notes: [`AIBOX_RDNA3.txt`](AIBOX_RDNA3.txt), [`docs/AIBOX_FORK.txt`](docs/AIBOX_FORK.txt). License: MIT, as upstream.
 
