@@ -157,6 +157,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <string>
 #include <set>
 #include "strata/program/planner_rows.hpp"
+#include "strata/program/tp_deal.hpp"
 #include "strata/core/trace_clock.hpp"
 #include <vector>
 
@@ -2581,6 +2582,8 @@ int main(int argc, char** argv) {
     // before any parse site reads a key, with the arch defaults' rule: an explicit environment value wins, else the row,
     // else the engine default.  A table holding today's values is behaviour-identical by construction.  A table that
     // cannot be read or is refused applies nothing (one line); the environment alone decides, as before.
+    // [claude] dealb-20261201: where STRATA_TP_DEAL_BUDGET came from, for the deal's start-up line ("env" unless a row set it)
+    std::string tp_deal_budget_from = "env";
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) != "--planner") continue;
         namespace PR = strata::program::planner_rows;
@@ -2607,6 +2610,7 @@ int main(int argc, char** argv) {
         // line is as before
         std::string said; int from_table = 0, derived = 0;
         for (const auto& a : ap) {
+            if (a.key == "STRATA_TP_DEAL_BUDGET" && a.source == "table") tp_deal_budget_from = "table";
             said += " " + a.key.substr(7) + "=" + a.value + (a.source == "env" ? "(env)" : a.source == "derived" ? "(derived)" : "");
             from_table += a.source == "table"; derived += a.source == "derived";
         }
@@ -5447,6 +5451,17 @@ int main(int argc, char** argv) {
     // the experts no GPU holds over ALL the layers (with CUDA0's share alone, a copy that did not fit kept only layers
     // 0..K-1's experts and read every later layer's from the files)
     std::vector<std::pair<int32_t, int32_t>> profile_all;
+    // [claude] dealb-20261201: the deal's budget when nothing sets it - b*, computed once both cards' cache rooms are known
+    // (CUDA0's sizing below reads CUDA1's room first), before either cache is filled.  `tpd` carries the deal's settings there.
+    struct TpDealState {
+        bool on = false;          // the deal ran (two-card TP by id)
+        bool derive = false;      // the budget is b* (no env value, no table row; or STRATA_TEST_DEAL_BSTAR=1)
+        bool done = false;        // the final deal is in the lists (an explicit budget: at once; b*: after the scan)
+        std::string mode, src;    // STRATA_TP_DEAL; the budget's source for the start-up line
+        double ratio = 0.5;
+        int64_t budget = 0;
+        size_t n0 = 0, n1 = 0;    // pairs selected per card
+    } tpd;
     // TENSOR PARALLEL by id (--tensor-parallel 2): both caches hold every layer - the ranking dealt out alternately, so
     // each card holds half of every layer's hot experts (decided here, before the caches are sized: tp_on follows)
     const bool tp2_want = o.tensor_parallel == 2 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
@@ -5464,39 +5479,35 @@ int main(int argc, char** argv) {
             // each half (default 6800, about a card's cache); the rest of the ranking follows in rank order.
             static const std::string deal = [] { const char* v = std::getenv("STRATA_TP_DEAL"); return std::string(v ? v : "half"); }();
             static const int64_t budget = [] { const char* v = std::getenv("STRATA_TP_DEAL_BUDGET"); return v ? std::atoll(v) : 6800; }();
+            // [claude] dealb-20261201 (rule-D.md sec. 5, review-fable-batch8.md X1-X3): no env value and no table row -> the
+            // budget is b* (the largest with every selected pair resident on both cards), computed at CUDA0's sizing below;
+            // until then the lists hold the deal at the compiled 6800 (read before that only for their length, which no cache
+            // size reaches).  An env value or a table row wins as before.  STRATA_TEST_DEAL_BSTAR (a test knob): =1 b* even then;
+            // =0 never b* (no value set: the compiled 6800, as before this build).
+            static const int test_bstar = [] { const char* v = std::getenv("STRATA_TEST_DEAL_BSTAR"); return v == nullptr || v[0] == '\0' ? -1 : v[0] == '1' ? 1 : 0; }();
+            const bool set_b = std::getenv("STRATA_TP_DEAL_BUDGET") != nullptr;
             // STRATA_TP_DEAL_RATIO: card 1's share of each layer's selected pairs (default 0.5).  Card 0 also waits for the
             // CPU rows and rings the host, so a little more of the GPU expert work on card 1 balances the pair.
             static const double ratio = [] { const char* v = std::getenv("STRATA_TP_DEAL_RATIO"); return v ? std::atof(v) : 0.5; }();
-            std::vector<std::pair<int32_t, int32_t>> sel[2], tail[2];
-            std::vector<int64_t> per_layer((size_t) g.n_layers, 0);
-            int64_t taken[2] = {0, 0}, tail_n = 0;
-            const int64_t q_layer = std::max<int64_t>(1, 2 * budget / std::max<int64_t>(g.n_layers, 1));
-            for (const auto& pr : profile) {
-                const int64_t l = pr.first;
-                const int half = l < split_at[0] ? 0 : 1;
-                bool pick;
-                if (deal == "layer") pick = per_layer[(size_t) l] < q_layer;
-                else if (deal == "global") pick = taken[0] + taken[1] < 2 * budget;
-                else pick = taken[half] < budget;
-                if (pick) {
-                    // alternate within the layer, offset by layer ("split": the layer split's own placement, a test)
-                    const int64_t k = per_layer[(size_t) l] + (l & 1);   // the layer's rank among its selected (offset by layer)
-                    const int card = deal == "split" ? half
-                                   : ((int64_t) std::floor((double) (k + 1) * ratio) > (int64_t) std::floor((double) k * ratio)) ? 1 : 0;
-                    sel[card].push_back(pr);
-                    ++per_layer[(size_t) l];
-                    ++taken[half];
-                } else {
-                    tail[(size_t) (tail_n++ & 1)].push_back(pr);
-                }
-            }
+            const strata::program::tp_deal::Deal dl = strata::program::tp_deal::deal(profile, split_at[0], g.n_layers, deal, budget, ratio);
             for (int c = 0; c < 2; ++c) {
                 auto& dst = c == 0 ? mine : stages[0]->profile;
-                dst = sel[c];
-                dst.insert(dst.end(), tail[c].begin(), tail[c].end());
+                dst = dl.list(c);
             }
-            std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
-                         deal.c_str(), sel[0].size(), sel[1].size(), (long long) budget);
+            tpd.on = true;
+            tpd.derive = test_bstar == 1 || (!set_b && test_bstar != 0);
+            tpd.done = !tpd.derive;
+            tpd.mode = deal;
+            tpd.ratio = ratio;
+            tpd.budget = budget;
+            tpd.src = !tpd.derive ? (set_b ? tp_deal_budget_from : std::string("compiled default (STRATA_TEST_DEAL_BSTAR=0)"))
+                    : set_b ? "derived b* (STRATA_TEST_DEAL_BSTAR=1; " + tp_deal_budget_from + " " + std::to_string(budget) + " not used)"
+                            : std::string("derived b*");
+            tpd.n0 = dl.sel[0].size();
+            tpd.n1 = dl.sel[1].size();
+            if (!tpd.derive)
+                std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                             deal.c_str(), dl.sel[0].size(), dl.sel[1].size(), (long long) budget);
         } else
         for (size_t i = 0; i < profile.size(); ++i) {
             const auto& pr = profile[i];
@@ -6850,6 +6861,34 @@ int main(int argc, char** argv) {
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        if (tpd.on && tpd.derive && !tpd.done) {
+            // [claude] dealb-20261201: b*, now that both rooms are known and before either cache is filled.  CUDA0's cap is the
+            // one this loop uses; CUDA1's room is the reading its own sizing makes below (stage_room(dev, true, false): nothing
+            // is allocated on CUDA1 between here and there - CUDA0's cache opens and fills, and the start-up line prints the
+            // final slots of both).  Then the deal again at b* (deal() unchanged), into both lists.
+            namespace TD = strata::program::tp_deal;
+            const int64_t room1 = stage_room(stages[0]->dev, true, false);
+            std::vector<int64_t> stride((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                stride[(size_t) l] = strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l), slot_guard);
+            const auto bt0 = std::chrono::steady_clock::now();
+            const TD::BStar bs = TD::bstar(profile_all, split_at[0], g.n_layers, tpd.mode, tpd.ratio, stride, (int64_t) cap, room1);
+            const double bt = std::chrono::duration<double>(std::chrono::steady_clock::now() - bt0).count();
+            const TD::Deal dl = TD::deal(profile_all, split_at[0], g.n_layers, tpd.mode, bs.at.b, tpd.ratio);
+            profile = dl.list(0);
+            stages[0]->profile = dl.list(1);
+            tpd.budget = bs.at.b;
+            tpd.n0 = dl.sel[0].size();
+            tpd.n1 = dl.sel[1].size();
+            tpd.done = true;
+            std::fprintf(stderr, "strata generate: tensor parallel deal budget b* = %lld: the largest with every selected pair "
+                                 "resident on both cards (CUDA0 cap %lld B, CUDA1 room %lld B; scanned down from %lld, %lld "
+                                 "budgets, %.2f s; predicted slots %lld / %lld)\n",
+                         (long long) bs.at.b, (long long) cap, (long long) room1, (long long) bs.hi, (long long) bs.steps, bt,
+                         (long long) bs.at.s0, (long long) bs.at.s1);
+            std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                         tpd.mode.c_str(), dl.sel[0].size(), dl.sel[1].size(), (long long) bs.at.b);
+        }
         for (const auto& pr : profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
@@ -6864,6 +6903,12 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
+    }
+    if (tpd.on && !tpd.done) {   // [claude] dealb-20261201: b* needs CUDA0's sized loop (a native pack, a profile, a cache)
+        tpd.done = true;
+        tpd.src = "compiled default (b* needs a native pack's sized CUDA0 cache)";
+        std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                     tpd.mode.c_str(), tpd.n0, tpd.n1, (long long) tpd.budget);
     }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
@@ -7192,6 +7237,14 @@ int main(int argc, char** argv) {
     }
     if (multi_gpu)
         std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
+    if (tpd.on && !stages.empty()) {
+        // [claude] dealb-20261201: one line - the budget, its source, N + M, both caches' final slots (rule-D.md sec. 5, X1)
+        const int64_t s0 = xcache.slots(), s1 = stages[0]->cache.slots();
+        std::fprintf(stderr, "strata generate: tensor parallel deal budget %lld (%s): %zu + %zu pairs selected, final slots "
+                             "CUDA0 %lld / CUDA1 %lld, every selected pair resident: %s\n",
+                     (long long) tpd.budget, tpd.src.c_str(), tpd.n0, tpd.n1, (long long) s0, (long long) s1,
+                     (int64_t) tpd.n0 <= s0 && (int64_t) tpd.n1 <= s1 ? "yes" : "no");
+    }
 
     // ---- LAYER 2: exact startability probe on the live free figures.  Every session, cache and batch slot is
     // carved by now, so `cudaMemGetInfo` reads what serve's own_fits (5855-5869) will read.  Run serve's own
