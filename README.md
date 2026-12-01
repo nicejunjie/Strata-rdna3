@@ -136,9 +136,8 @@ the two links, and the 16K read is 43 % faster even without the head.
 
 **Against an RTX 4090** (IQ3_S, the exact requests of the public
 [nvidia-4090-flash-next-inference](https://github.com/AnnoyingTechnology/nvidia-4090-flash-next-inference) run of
-2026-10-04 on a 24 GB RTX 4090, replayed here): decode at 32K / 128K is 119 / 108 tok/s on the 4090, 117 / 117 on one
-7900 XTX and 142 / 140 on two (the decode replay was measured on 2026-11-01 and not repeated); fresh 32K prefill 4,672
-vs 3,608 and 6,978 tok/s (2026-12-01). Against stock Strata on the same card (UD-IQ4_XS, 32K, stock as measured
+2026-10-04 on a 24 GB RTX 4090, replayed here): decode at 32K / 128K is 119 / 108 tok/s on the 4090, 115 / 117 on one
+7900 XTX and 148 / 142 on two; fresh 32K prefill 4,672 vs 3,608 and 6,978 tok/s (our side all measured 2026-12-01). Against stock Strata on the same card (UD-IQ4_XS, 32K, stock as measured
 before; fork 2026-12-01): prefill 1,151 -> 3,558 tok/s on one GPU and 1,727 -> 7,034 on two.
 
 **What the fork adds** (all gfx1100 HIP). On an RX 7900 XTX the measured switches are on by default: the engine applies
