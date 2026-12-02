@@ -31,12 +31,11 @@ Measured on **2026-12-01** on one or two **RX 7900 XTX** (24 GB each, PCIe 4.0 x
 of RAM, on the maintainer's production engines of that day, with every expert computed (no expert skipping).
 
 > **Which code the numbers ran on.** The engines are built on the maintainer's machine and are not published as GitHub
-> releases or tags; to run this fork, build it from `main`. The 2-GPU engine of the 2026-12-01 numbers is `main` plus
-> 18 later commits that are not on `main` yet (tensor-parallel prompt scheduling, the smaller TP loan, the deal budget
-> b\* at load and the MMQ tile rule, listed below). The 1-GPU engine is the cost-model planner line (branch
-> `planner-rg23-20261112`) plus crash and exit fixes that are not published either. On `main`, the settings in
-> [`docs/RDNA3_SETTINGS.md`](docs/RDNA3_SETTINGS.md) set the same paths and thresholds by hand; the speed of the unpublished
-> 2-GPU commits (a few % of TTFT on tensor-parallel prompt reads) is not in it.
+> releases or tags; to run this fork, build it from `main`. Since 2026-12-01 the 2-GPU engine of these numbers is `main`
+> itself (tensor-parallel prompt scheduling, the smaller TP loan, the deal budget b\* at load and the MMQ tile rule are
+> merged; `main` builds the same device code and gives bit-identical outputs). The 1-GPU engine is still the cost-model
+> planner line (branch `planner-rg23-20261112`) plus crash and exit fixes that are not on `main`; on `main`, the 1-GPU
+> settings in [`docs/RDNA3_SETTINGS.md`](docs/RDNA3_SETTINGS.md) set the same paths and thresholds by hand.
 
 **Your numbers will differ with the CPU and RAM.** On one GPU the CPU computes the experts the card does not hold, so a
 CPU with fewer cores or slower RAM than the 16-core 9950X3D2 with DDR5-6000 reads prompts and decodes slower (an 8-core
@@ -152,11 +151,10 @@ environment always wins). The table applies to gfx1100 only.
 - TP loan: a prompt chunk borrows expert-cache slots from the decode cache, and they are refilled hottest first. The
   prompt buffers of the tensor-parallel layout are carved compact (a card's own rows only, shared regions interleaved,
   no fixed draft-batch floor), so a read borrows fewer slots: 17 % fewer at 32K on UD-Q4_K_XL, and each of the three
-  steps cut TTFT by about 1-2 %. Not on `main` yet.
+  steps cut TTFT by about 1-2 %.
 - Deal budget b\*: how many expert pairs tensor-parallel decode splits across the cards was a hand-set number per quant.
   The engine now computes it at load as the largest budget whose selected pairs all stay resident on both cards
-  (b\* = 5,464 / 8,643 / 7,188 for UD-Q4_K_XL / IQ3_S / UD-IQ4_XS here). Not on `main` yet; on `main` set it in the
-  planner table (`docs/RDNA3_SETTINGS.md`).
+  (b\* = 5,464 / 8,643 / 7,188 for UD-Q4_K_XL / IQ3_S / UD-IQ4_XS here).
 - Cost-model planner: the prompt-path thresholds (where tensor-parallel prefill starts and stops, chunk sizes, the CPU
   share limit on one GPU) are no longer per-length switches. On one GPU they come from a cost model fitted to a measured
   profile of the host (`--planner`; branch `planner-rg23-20261112`, not on `main`). On two GPUs they sit in a
@@ -171,7 +169,7 @@ environment always wins). The table applies to gfx1100 only.
 - Prefill kernels: matrix-core (WMMA) prompt attention and QSA selection (imported from
   [xyzzing/Strata](https://github.com/xyzzing/Strata)); the chunked GDN recurrence on FP16 matrix cores; FP16 pair
   expert kernels (empty-column skip, 3 blocks a WGP, FP16 IQ codebooks); prompt hyper-connection kernels; K-quant MMQ
-  with a tile-row cap (32 on a two-card IQ pack, decided by the engine; not on `main` yet); a routed CPU+GPU expert walk
+  with a tile-row cap (32 on a two-card IQ pack, decided by the engine); a routed CPU+GPU expert walk
   for short prompts; LDS-staged attention.
 - Loading and idle: on Linux the expert arena is read with O_DIRECT when the page cache could not keep it (a 72 GB Q4
   arena loads at ~1.9 instead of ~1.0 GiB/s); an idle engine parks ROCr's utility queue, so two idle cards draw 5 + 13 W

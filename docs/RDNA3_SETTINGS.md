@@ -17,23 +17,19 @@ setup): `TP_PREFILL_CHUNK` and `DP_PIPE_CHUNK` are derived from those rows by th
 compute rates, not portable); it sets where the CPU stops sharing a prompt's experts: 4,609 (IQ3_S), 6,145 (UD-IQ4_XS)
 and 8,705 (UD-Q4_K_XL) tokens here.
 
-**Engines.** 2 GPUs: `main` plus 18 commits not yet on `main` (TP prompt-read scheduling, the compact TP loan, the
-derived IQ3_S `DP_PIPE_CHUNK`, TP-pair defaults `STRATA_PF_FUSED_KQ=1` and `STRATA_PREFILL_CPU_SHARE=auto`, the
+**Engines.** 2 GPUs: `main` (since 2026-12-01 it carries the TP prompt-read scheduling, the compact TP loan, the
+derived IQ3_S `DP_PIPE_CHUNK`, the TP-pair defaults `STRATA_PF_FUSED_KQ=1` and `STRATA_PREFILL_CPU_SHARE=auto`, the
 load-time deal budget b\*, and the MMQ tile cap 32 on a TP pair with an IQ pack). 1 GPU: the planner line (branch
-`planner-rg23-20261112`) plus crash and exit fixes not yet published.
+`planner-rg23-20261112`) plus crash and exit fixes not on `main`.
 
 **On `main` today**, to get the same paths and thresholds:
-- 2 GPUs: add `STRATA_PF_FUSED_KQ=1`, `STRATA_PREFILL_CPU_SHARE=auto` (IQ3_S, UD-IQ4_XS; UD-Q4_K_XL already sets
-  0.6) and, on IQ3_S, `STRATA_PREFILL_MMQ_TILE_ROWS=32`; add the row `row2 STRATA_TP_DEAL_BUDGET <b*>` with the b\*
-  above (without it `main` uses a compiled 6,800), and on IQ3_S `row2 STRATA_DP_PIPE_CHUNK 8448`.
-- 1 GPU: `main` has no cost-model planner; drop `--planner` and set `STRATA_PREFILL_CPU_SHARE_MAX` to the limit above
-  (4609 / 6145 / 8705).
-- The unpublished 2-GPU commits that change speed but no setting (prompt-read scheduling, the compact loan) have no
-  switch on `main`.
+- 2 GPUs: nothing to add; use the two-card planner tables (`--planner`, rows below) and the engine's defaults.
+- 1 GPU: `main` has no one-card cost-model planner; drop `--planner` and set `STRATA_PREFILL_CPU_SHARE_MAX` to the limit
+  above (4609 / 6145 / 8705).
 
-UD-Q4_K_XL on 2 GPUs: the sweep of 2026-12-01 ran with the engine's `STRATA_PREFILL_CPU_SHARE=auto`; production went
-back to the explicit 0.6 shown below the same day, after an intermittent slow first request at a new prompt size was
-traced to auto together with the load-time b\*. Sustained speed with 0.6 was re-checked unchanged.
+UD-Q4_K_XL on 2 GPUs: the sweep of 2026-12-01 ran with the engine's `STRATA_PREFILL_CPU_SHARE=auto`. An intermittent
+slow first request at a new prompt size was traced the same day to the kernel's proactive memory compaction (fixed on
+the host with `vm.compaction_proactiveness=0`), not to auto; production stays on auto after a re-gate.
 
 Sampling defaults (the server's, for fields a request leaves out): temperature 0.6, top_p 0.95, top_k 20 and
 presence_penalty 0 - also the fork's model-card default for Qwen3.8-Flash-Next since 2026-11-02 (upstream: 1.5 with
@@ -266,7 +262,6 @@ STRATA_HIP_WMMA=1
 STRATA_SELECT_WMMA=1
 STRATA_UNBUFFERED_LOAD=1
 GPU_MAX_HW_QUEUES=8
-STRATA_PREFILL_CPU_SHARE=0.6
 strata \
   --serve \
   --pack <pack dir> \
