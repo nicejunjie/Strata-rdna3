@@ -12,10 +12,14 @@
 
 #include "strata/prefill/mmq_kq_abi.hpp"
 
+#include "strata/core/arch_defaults.hpp"   // mmq_tile_cap_choose (rule-MMQ)
+
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace strata::prefill::mmq {
 namespace {
@@ -524,6 +528,26 @@ void quantize_scatter(const float* x, const int32_t* slot, const int32_t* src, v
     ck(cudaGetLastError(), "quantize_scatter");
 }
 
+// [claude] mmqrule-20261201 (results/derive-20261129/cpuitems/rule-MMQ.md sec. 7): the cap is decided once per process
+// (generate.cpp, after the pack is read: core::mmq_tile_cap_default), not read lazily at the first product.
+namespace {
+std::atomic<int> g_tile_cap{-1};
+std::mutex g_tile_cap_mu;
+}  // namespace
+
+void decide_tile_cap(int engine_default) {
+    std::lock_guard<std::mutex> lk(g_tile_cap_mu);
+    if (g_tile_cap.load(std::memory_order_relaxed) >= 0) return;
+    const char* e = std::getenv("STRATA_PREFILL_MMQ_TILE_ROWS");
+    const int n = strata::core::mmq_tile_cap_choose(e, engine_default);
+    if (n < 0) { std::fprintf(stderr, "Invalid STRATA_PREFILL_MMQ_TILE_ROWS\n"); std::exit(1); }
+    if (e != nullptr && *e != '\0') std::fprintf(stderr, "strata: experimental MMQ tile row cap %d\n", n);
+    else if (n > 0) std::fprintf(stderr, "strata: MMQ tile row cap %d (TP-pair default)\n", n);
+    g_tile_cap.store(n, std::memory_order_release);
+}
+
+int tile_cap() { return g_tile_cap.load(std::memory_order_acquire); }
+
 Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -535,16 +559,11 @@ void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = type_blck((int) t), bpr = p.w_cols / qk;
-    static const int tile_cap = [] {
-        const char* e = std::getenv("STRATA_PREFILL_MMQ_TILE_ROWS");
-        if (!e || !*e) return 0;
-        const int n = std::atoi(e);
-        if (n != 0 && n != 16 && n != 32 && n != 64 && n != 96 && n != 128) {
-            std::fprintf(stderr, "Invalid STRATA_PREFILL_MMQ_TILE_ROWS\n"); std::exit(1);
-        }
-        std::fprintf(stderr, "strata: experimental MMQ tile row cap %d\n", n);
-        return n;
-    }();
+    int tile_cap = g_tile_cap.load(std::memory_order_acquire);
+    if (tile_cap < 0) {   // no decide_tile_cap() before this product (benches, tests): the env alone, as before rule-MMQ
+        decide_tile_cap(0);
+        tile_cap = g_tile_cap.load(std::memory_order_acquire);
+    }
     // Only changes tile selection, never the actual grid extent or expert bounds.
     const int64_t opt_rows = tile_cap > 0 && p.max_rows > tile_cap ? tile_cap : p.max_rows;
     const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,

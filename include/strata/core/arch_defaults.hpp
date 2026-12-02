@@ -11,6 +11,7 @@
 // A switch the user set (to anything) is never overridden; STRATA_GFX1151_DEFAULTS=0 turns the whole table off.
 #pragma once
 
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -54,5 +55,35 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
 std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char* gcn_arch, int n_devices, bool tensor_parallel);
 
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated = false, int n_devices = 0, bool tensor_parallel = false);
+
+// [claude] mmqrule-20261201 (results/derive-20261129/cpuitems/rule-MMQ.md sec. 7, R-MMQ frozen): the prompt MMQ tile cap
+// (STRATA_PREFILL_MMQ_TILE_ROWS) as an engine default.  Policy: an engine constant (D7: flat optimum over 16..64 on IQ3), not
+// derived from a pack fact; only WHERE it applies comes from facts (the TP pair and an IQ-type expert layer in the pack).
+
+/// The gfx1100 table's tier B gates (gfx1100_default_env's TP pair): discrete gfx1100 (`gcn_arch` nullptr for an integrated
+/// card), `tensor_parallel` with at least two cards, STRATA_GFX1100_DEFAULTS not 0.  Reads the environment.
+bool gfx1100_tp_pair_tier(const char* gcn_arch, int n_devices, bool tensor_parallel);
+/// What the last apply_arch_defaults() call decided for gfx1100_tp_pair_tier (false before any call).
+bool gfx1100_tp_pair_applied();
+
+/// ggml type ids of the i-quants: IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ1_S 19, IQ4_NL 20, IQ3_S 21, IQ2_S 22, IQ4_XS 23, IQ1_M 29.
+inline bool ggml_type_is_iq(int t) { return (t >= 16 && t <= 23) || t == 29; }
+inline constexpr int kMmqTileCapTpPair = 32;
+/// The engine's default MMQ tile cap: kMmqTileCapTpPair on a TP pair (`tp_pair` = gfx1100_tp_pair_applied()) whose pack
+/// has at least one expert layer (gate/up or down) of an IQ type, else 0 (llama.cpp's tile-count optimiser: K-quant
+/// packs, one card, two cards without TP).  `expert_types`: every layer's gate/up and down ggml type.
+inline int mmq_tile_cap_default(bool tp_pair, const std::vector<int>& expert_types) {
+    if (!tp_pair) return 0;
+    for (int t : expert_types)
+        if (ggml_type_is_iq(t)) return kMmqTileCapTpPair;
+    return 0;
+}
+/// The cap in force: a set, non-empty STRATA_PREFILL_MMQ_TILE_ROWS (`env`) always wins, "0" included (= the optimiser);
+/// else `engine_default`.  -1 = an env value outside 0 / 16 / 32 / 64 / 96 / 128 (the caller refuses it).
+inline int mmq_tile_cap_choose(const char* env, int engine_default) {
+    if (env == nullptr || *env == '\0') return engine_default;
+    const int n = std::atoi(env);
+    return (n == 0 || n == 16 || n == 32 || n == 64 || n == 96 || n == 128) ? n : -1;
+}
 
 }  // namespace strata::core

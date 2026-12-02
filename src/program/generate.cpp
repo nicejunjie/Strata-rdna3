@@ -157,6 +157,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <string>
 #include <set>
 #include "strata/program/planner_rows.hpp"
+#include "strata/program/tp_deal.hpp"
 #include "strata/core/trace_clock.hpp"
 #include <vector>
 
@@ -2581,6 +2582,8 @@ int main(int argc, char** argv) {
     // before any parse site reads a key, with the arch defaults' rule: an explicit environment value wins, else the row,
     // else the engine default.  A table holding today's values is behaviour-identical by construction.  A table that
     // cannot be read or is refused applies nothing (one line); the environment alone decides, as before.
+    // [claude] dealb-20261201: where STRATA_TP_DEAL_BUDGET came from, for the deal's start-up line ("env" unless a row set it)
+    std::string tp_deal_budget_from = "env";
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) != "--planner") continue;
         namespace PR = strata::program::planner_rows;
@@ -2607,6 +2610,7 @@ int main(int argc, char** argv) {
         // line is as before
         std::string said; int from_table = 0, derived = 0;
         for (const auto& a : ap) {
+            if (a.key == "STRATA_TP_DEAL_BUDGET" && a.source == "table") tp_deal_budget_from = "table";
             said += " " + a.key.substr(7) + "=" + a.value + (a.source == "env" ? "(env)" : a.source == "derived" ? "(derived)" : "");
             from_table += a.source == "table"; derived += a.source == "derived";
         }
@@ -3742,6 +3746,17 @@ int main(int argc, char** argv) {
             (void) strata::prefill::mmq::supported(f.d_type);
 #endif
         }
+#if defined(STRATA_PREFILL_MMQ)
+        {   // [claude] mmqrule-20261201 (results/derive-20261129/cpuitems/rule-MMQ.md sec. 7, R-MMQ): the MMQ tile cap, decided
+            // once here (the pack is read, no product has run): 32 on a gfx1100 TP pair whose pack has an IQ-type expert layer,
+            // else 0; STRATA_PREFILL_MMQ_TILE_ROWS, when set, wins ("0" included).  Policy: an engine constant (D7), not derived.
+            std::vector<int> types;
+            for (const auto& f : lay.fmt) { types.push_back(f.gu_type); types.push_back(f.d_type); }
+            if (!lay.native) types.push_back(42);   // the canonical Q2_0 layout
+            strata::prefill::mmq::decide_tile_cap(
+                strata::core::mmq_tile_cap_default(strata::core::gfx1100_tp_pair_applied(), types));
+        }
+#endif
         // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
         // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
         // a two-GPU layer split and peer decode, sm_120) and on HIP gfx1151.  Other HIP architectures run the same
@@ -4785,6 +4800,9 @@ int main(int argc, char** argv) {
     // a cache from, or --no-prefill-borrow - do the buffers take a reserve, and then this estimate stands in
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
+    // [claude] loan-20261128: the drafter's prompt K/V batch rows (Prefill::mtp_kv_batch: the window + 64 before it), before any
+    // bytes_needed / init: a compact TP region keeps room for that batch (bit-identical drafter K/V)
+    strata::prefill::Prefill::set_mtp_rows(o.mtp.empty() ? 0 : o.mtp_window > 0 ? o.mtp_window + 64 : -1);
     const bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
@@ -5444,6 +5462,17 @@ int main(int argc, char** argv) {
     // the experts no GPU holds over ALL the layers (with CUDA0's share alone, a copy that did not fit kept only layers
     // 0..K-1's experts and read every later layer's from the files)
     std::vector<std::pair<int32_t, int32_t>> profile_all;
+    // [claude] dealb-20261201: the deal's budget when nothing sets it - b*, computed once both cards' cache rooms are known
+    // (CUDA0's sizing below reads CUDA1's room first), before either cache is filled.  `tpd` carries the deal's settings there.
+    struct TpDealState {
+        bool on = false;          // the deal ran (two-card TP by id)
+        bool derive = false;      // the budget is b* (no env value, no table row; or STRATA_TEST_DEAL_BSTAR=1)
+        bool done = false;        // the final deal is in the lists (an explicit budget: at once; b*: after the scan)
+        std::string mode, src;    // STRATA_TP_DEAL; the budget's source for the start-up line
+        double ratio = 0.5;
+        int64_t budget = 0;
+        size_t n0 = 0, n1 = 0;    // pairs selected per card
+    } tpd;
     // TENSOR PARALLEL by id (--tensor-parallel 2): both caches hold every layer - the ranking dealt out alternately, so
     // each card holds half of every layer's hot experts (decided here, before the caches are sized: tp_on follows)
     const bool tp2_want = o.tensor_parallel == 2 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
@@ -5461,39 +5490,35 @@ int main(int argc, char** argv) {
             // each half (default 6800, about a card's cache); the rest of the ranking follows in rank order.
             static const std::string deal = [] { const char* v = std::getenv("STRATA_TP_DEAL"); return std::string(v ? v : "half"); }();
             static const int64_t budget = [] { const char* v = std::getenv("STRATA_TP_DEAL_BUDGET"); return v ? std::atoll(v) : 6800; }();
+            // [claude] dealb-20261201 (rule-D.md sec. 5, review-fable-batch8.md X1-X3): no env value and no table row -> the
+            // budget is b* (the largest with every selected pair resident on both cards), computed at CUDA0's sizing below;
+            // until then the lists hold the deal at the compiled 6800 (read before that only for their length, which no cache
+            // size reaches).  An env value or a table row wins as before.  STRATA_TEST_DEAL_BSTAR (a test knob): =1 b* even then;
+            // =0 never b* (no value set: the compiled 6800, as before this build).
+            static const int test_bstar = [] { const char* v = std::getenv("STRATA_TEST_DEAL_BSTAR"); return v == nullptr || v[0] == '\0' ? -1 : v[0] == '1' ? 1 : 0; }();
+            const bool set_b = std::getenv("STRATA_TP_DEAL_BUDGET") != nullptr;
             // STRATA_TP_DEAL_RATIO: card 1's share of each layer's selected pairs (default 0.5).  Card 0 also waits for the
             // CPU rows and rings the host, so a little more of the GPU expert work on card 1 balances the pair.
             static const double ratio = [] { const char* v = std::getenv("STRATA_TP_DEAL_RATIO"); return v ? std::atof(v) : 0.5; }();
-            std::vector<std::pair<int32_t, int32_t>> sel[2], tail[2];
-            std::vector<int64_t> per_layer((size_t) g.n_layers, 0);
-            int64_t taken[2] = {0, 0}, tail_n = 0;
-            const int64_t q_layer = std::max<int64_t>(1, 2 * budget / std::max<int64_t>(g.n_layers, 1));
-            for (const auto& pr : profile) {
-                const int64_t l = pr.first;
-                const int half = l < split_at[0] ? 0 : 1;
-                bool pick;
-                if (deal == "layer") pick = per_layer[(size_t) l] < q_layer;
-                else if (deal == "global") pick = taken[0] + taken[1] < 2 * budget;
-                else pick = taken[half] < budget;
-                if (pick) {
-                    // alternate within the layer, offset by layer ("split": the layer split's own placement, a test)
-                    const int64_t k = per_layer[(size_t) l] + (l & 1);   // the layer's rank among its selected (offset by layer)
-                    const int card = deal == "split" ? half
-                                   : ((int64_t) std::floor((double) (k + 1) * ratio) > (int64_t) std::floor((double) k * ratio)) ? 1 : 0;
-                    sel[card].push_back(pr);
-                    ++per_layer[(size_t) l];
-                    ++taken[half];
-                } else {
-                    tail[(size_t) (tail_n++ & 1)].push_back(pr);
-                }
-            }
+            const strata::program::tp_deal::Deal dl = strata::program::tp_deal::deal(profile, split_at[0], g.n_layers, deal, budget, ratio);
             for (int c = 0; c < 2; ++c) {
                 auto& dst = c == 0 ? mine : stages[0]->profile;
-                dst = sel[c];
-                dst.insert(dst.end(), tail[c].begin(), tail[c].end());
+                dst = dl.list(c);
             }
-            std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
-                         deal.c_str(), sel[0].size(), sel[1].size(), (long long) budget);
+            tpd.on = true;
+            tpd.derive = test_bstar == 1 || (!set_b && test_bstar != 0);
+            tpd.done = !tpd.derive;
+            tpd.mode = deal;
+            tpd.ratio = ratio;
+            tpd.budget = budget;
+            tpd.src = !tpd.derive ? (set_b ? tp_deal_budget_from : std::string("compiled default (STRATA_TEST_DEAL_BSTAR=0)"))
+                    : set_b ? "derived b* (STRATA_TEST_DEAL_BSTAR=1; " + tp_deal_budget_from + " " + std::to_string(budget) + " not used)"
+                            : std::string("derived b*");
+            tpd.n0 = dl.sel[0].size();
+            tpd.n1 = dl.sel[1].size();
+            if (!tpd.derive)
+                std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                             deal.c_str(), dl.sel[0].size(), dl.sel[1].size(), (long long) budget);
         } else
         for (size_t i = 0; i < profile.size(); ++i) {
             const auto& pr = profile[i];
@@ -6847,6 +6872,34 @@ int main(int argc, char** argv) {
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        if (tpd.on && tpd.derive && !tpd.done) {
+            // [claude] dealb-20261201: b*, now that both rooms are known and before either cache is filled.  CUDA0's cap is the
+            // one this loop uses; CUDA1's room is the reading its own sizing makes below (stage_room(dev, true, false): nothing
+            // is allocated on CUDA1 between here and there - CUDA0's cache opens and fills, and the start-up line prints the
+            // final slots of both).  Then the deal again at b* (deal() unchanged), into both lists.
+            namespace TD = strata::program::tp_deal;
+            const int64_t room1 = stage_room(stages[0]->dev, true, false);
+            std::vector<int64_t> stride((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                stride[(size_t) l] = strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l), slot_guard);
+            const auto bt0 = std::chrono::steady_clock::now();
+            const TD::BStar bs = TD::bstar(profile_all, split_at[0], g.n_layers, tpd.mode, tpd.ratio, stride, (int64_t) cap, room1);
+            const double bt = std::chrono::duration<double>(std::chrono::steady_clock::now() - bt0).count();
+            const TD::Deal dl = TD::deal(profile_all, split_at[0], g.n_layers, tpd.mode, bs.at.b, tpd.ratio);
+            profile = dl.list(0);
+            stages[0]->profile = dl.list(1);
+            tpd.budget = bs.at.b;
+            tpd.n0 = dl.sel[0].size();
+            tpd.n1 = dl.sel[1].size();
+            tpd.done = true;
+            std::fprintf(stderr, "strata generate: tensor parallel deal budget b* = %lld: the largest with every selected pair "
+                                 "resident on both cards (CUDA0 cap %lld B, CUDA1 room %lld B; scanned down from %lld, %lld "
+                                 "budgets, %.2f s; predicted slots %lld / %lld)\n",
+                         (long long) bs.at.b, (long long) cap, (long long) room1, (long long) bs.hi, (long long) bs.steps, bt,
+                         (long long) bs.at.s0, (long long) bs.at.s1);
+            std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                         tpd.mode.c_str(), dl.sel[0].size(), dl.sel[1].size(), (long long) bs.at.b);
+        }
         for (const auto& pr : profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
@@ -6861,6 +6914,12 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
+    }
+    if (tpd.on && !tpd.done) {   // [claude] dealb-20261201: b* needs CUDA0's sized loop (a native pack, a profile, a cache)
+        tpd.done = true;
+        tpd.src = "compiled default (b* needs a native pack's sized CUDA0 cache)";
+        std::fprintf(stderr, "strata generate: tensor parallel deal \"%s\": %zu + %zu pairs selected (budget %lld a half), the rest in rank order\n",
+                     tpd.mode.c_str(), tpd.n0, tpd.n1, (long long) tpd.budget);
     }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
@@ -7189,6 +7248,14 @@ int main(int argc, char** argv) {
     }
     if (multi_gpu)
         std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
+    if (tpd.on && !stages.empty()) {
+        // [claude] dealb-20261201: one line - the budget, its source, N + M, both caches' final slots (rule-D.md sec. 5, X1)
+        const int64_t s0 = xcache.slots(), s1 = stages[0]->cache.slots();
+        std::fprintf(stderr, "strata generate: tensor parallel deal budget %lld (%s): %zu + %zu pairs selected, final slots "
+                             "CUDA0 %lld / CUDA1 %lld, every selected pair resident: %s\n",
+                     (long long) tpd.budget, tpd.src.c_str(), tpd.n0, tpd.n1, (long long) s0, (long long) s1,
+                     (int64_t) tpd.n0 <= s0 && (int64_t) tpd.n1 <= s1 ? "yes" : "no");
+    }
 
     // ---- LAYER 2: exact startability probe on the live free figures.  Every session, cache and batch slot is
     // carved by now, so `cudaMemGetInfo` reads what serve's own_fits (5855-5869) will read.  Run serve's own
@@ -9039,6 +9106,7 @@ int main(int argc, char** argv) {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
             bool issued = false;           // its refill copies are queued (DP: early, while the other GPU reads)
+            int64_t late_cap = -1;         // [claude] per-context refill parity (segment_plan::head_rows): -1 = today's rule
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -14486,12 +14554,12 @@ int main(int argc, char** argv) {
             // [claude] planner step 1: the refill heads this request's parts took (per participant: lent rows, head rows),
             // and the time the head joins waited before the first token - printed once with the request's plan line
             struct PlanHeads { int n = 0; int dev[8] = {}; size_t rows[8] = {}; size_t head[8] = {}; bool paced[8] = {};
-                               double join_ms = 0; size_t joined = 0; bool sync = false; };
+                               int64_t late_cap[8] = {}; double join_ms = 0; size_t joined = 0; bool sync = false; };
             PlanHeads plan_heads;
-            auto plan_heads_note = [&](int dev, size_t rows, size_t head, bool paced) {
+            auto plan_heads_note = [&](int dev, size_t rows, size_t head, bool paced, int64_t late_cap) {
                 if (plan_heads.n >= 8) return;
                 plan_heads.dev[plan_heads.n] = dev; plan_heads.rows[plan_heads.n] = rows; plan_heads.head[plan_heads.n] = head;
-                plan_heads.paced[plan_heads.n] = paced; ++plan_heads.n;
+                plan_heads.paced[plan_heads.n] = paced; plan_heads.late_cap[plan_heads.n] = late_cap; ++plan_heads.n;
             };
             auto late_stream_of = [&](const PfPart& p) -> cudaStream_t {
                 if (p.dev < 0) return adapt_stream;
@@ -14575,9 +14643,12 @@ int main(int argc, char** argv) {
                 // [claude] planner step 1: the head rule moved verbatim to segment_plan::head_rows (the same thresholds,
                 // parsed once in legacy_thresholds(); the statics above stay as the readable record of what each means)
                 (void) late_head; (void) late_head_dp; (void) late_head_min; (void) late_head2; (void) late_head2_min;
+                // [claude] per-context refill parity: the cap lend() set for a part B-fresh moved to TP (after a TP read only)
+                const int64_t late_cap = tpp_read_req ? p.late_cap : -1;
+                p.late_cap = -1;
                 const size_t head_n = strata::program::segment_plan::head_rows(legacy_thresholds(), rows.size(), p.lent_chunk,
-                                                                               req_prompt_n, paced, dp_read_req, tpp_read_req);
-                plan_heads_note(p.dev, rows.size(), head_n, paced);
+                                                                               req_prompt_n, paced, dp_read_req, tpp_read_req, late_cap);
+                plan_heads_note(p.dev, rows.size(), head_n, paced, late_cap);
                 for (size_t t0 = 0, t = 0, step = head_n > 0 ? head_n : per; t0 < rows.size(); t0 += step, ++t, step = per) {
                     const bool is_head = head_n > 0 && t0 == 0;
                     LateTranche lt;
@@ -14747,6 +14818,7 @@ int main(int argc, char** argv) {
                     f.tpp_pictures = strata::prefill::Prefill::tp_ownrows_env() && sp.embd_rows != nullptr;
                     f.lend_no_tp = lend_no_tp; f.head_alias = o.prefill_head_alias;
                     f.split_small = split_small; f.split_small_max = split_small_max; f.exact = exact;
+                    f.req_prompt_n = g_plan_forced ? 0 : req_prompt_n;   // [claude] B-fresh (segment_plan::tp_hi_for; a forced plan keeps its exact TP_MAX)
                     seg_cur = spn::SegmentPlan{};
                     spn::lend_side(seg_cur, f, legacy_thresholds());
                     seg_cur_set = true;
@@ -14758,9 +14830,52 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 bool any = false;
+                // [claude] 2026-11-28 per-context refill parity (results/pcr-20261128, review-fable-design.md): for a TP part that
+                // only the B-fresh limit gives to TP (segment_plan::pcr_moved), each card's DP loan - the slots lend() would take
+                // for DP's step, the same #2090 halving, laid out for the DP read (q4keep e393bb1e0) - is counted below from the
+                // card's own table; the TP read then keeps late at most (DP's late rows on that card) / (the loan's cards).
+                std::vector<int64_t> dp_need(pf_parts.size(), -1), dp_chunk(pf_parts.size(), 0);
+                int64_t pcr_cards = 0;
+                {
+                    namespace spn = strata::program::segment_plan;
+                    const int64_t dp_n = seg_facts.b0 - seg_facts.a0 - spn::dp_head(seg_facts.a0, seg_facts.idx_block);
+                    if (tp_read && !o.prefill_head_alias && dp_on &&
+                        spn::pcr_moved(dp_n, spn::bfresh_req(seg_facts), seg_facts.cap, legacy_thresholds()) &&
+                        spn::dp_takes(dp_n, o.prefill_chunk, legacy_thresholds())) {
+                        const int64_t dp_want = std::min(o.prefill_chunk, spn::dp_step_for(dp_n, o.prefill_chunk));
+                        if (strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(false);   // DP's layout (set again just below)
+                        for (size_t k = 0; k < pf_parts.size(); ++k) {
+                            const PfPart& p = pf_parts[k];
+                            if (p.first < 0) continue;
+                            ++pcr_cards;
+                            const strata::core::OnDevice on(p.dev);
+                            int64_t w = dp_want, need = part_slots(p, w);
+                            while ((need <= 0 || need + 128 > p.cache->slots()) && w > 256) {
+                                w = std::max<int64_t>(256, w / 2 / 256 * 256);
+                                need = part_slots(p, w);
+                            }
+                            if (need > 0 && need + 128 <= p.cache->slots()) { dp_need[k] = need; dp_chunk[k] = w; }
+                        }
+                    }
+                }
                 if (strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(tp_read);
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    {   // [claude] per-context refill parity: this card's DP loan rows - its table's resident pairs in DP's lent slots,
+                        // and pairs already lent there (a loan still out) - and its share of the late rows DP's head rule leaves
+                        const size_t k = (size_t) (&p - pf_parts.data());
+                        p.late_cap = -1;
+                        if (dp_need[k] > 0) {
+                            const int32_t first_dp = (int32_t) (p.cache->slots() - dp_need[k]);
+                            const std::vector<int32_t>& tb = tbl_of(p);
+                            size_t rows_dp = 0;
+                            for (int64_t l = p.lb; l < p.le; ++l)
+                                for (int64_t ex = 0; ex < g.n_expert; ++ex)
+                                    rows_dp += tb[(size_t) (l * g.n_expert + ex)] >= first_dp;
+                            for (const auto& [i, slot] : p.lent) rows_dp += slot >= first_dp;
+                            p.late_cap = strata::program::segment_plan::pcr_late_cap(legacy_thresholds(), rows_dp, dp_chunk[k], req_prompt_n, pcr_cards);
+                        }
+                    }
                     // [claude] TP prefill: a loan laid out for the other kind of read is laid out again
                     const bool tp_mismatch = strata::prefill::Prefill::tp_prefill_env() && p.sp->tp_layout_now() != tp_read;
                     // [claude] planner step 1b: a layout laid out for another staged threshold (a forced plan now or then)
@@ -14951,6 +15066,7 @@ int main(int argc, char** argv) {
                     spn::PartFacts f = seg_cur_set && seg_facts.a0 == a0 && seg_facts.b0 == b0 ? seg_facts : spn::PartFacts{};
                     f.a0 = a0; f.b0 = b0; f.cap = o.prefill_chunk; f.dp_on = dp_on; f.layer_split = !stages.empty();
                     f.idx_block = strata::kernels::qsa_real_shapes().idx_block; f.planned = planned;
+                    f.req_prompt_n = g_plan_forced ? 0 : req_prompt_n;   // [claude] B-fresh
                     if (!(seg_cur_set && seg_facts.a0 == a0 && seg_facts.b0 == b0)) seg_cur = spn::SegmentPlan{};
                     spn::read_side(seg_cur, f, legacy_thresholds());
                     seg_facts = f;
@@ -15871,6 +15987,13 @@ int main(int argc, char** argv) {
                                                  plan_heads.head[i], plan_heads.rows[i], plan_heads.paced[i] ? "" : " early");
                 std::fprintf(stderr, "strata plan: heads %s | before the first token: %zu rows in %.1f ms (%s)\n", hb[0] ? hb : "-",
                              plan_heads.joined, plan_heads.join_ms, plan_heads.sync ? "refill" : "head join");
+                // [claude] per-context refill parity: the late cap per card a moved TP part's heads were held to (TP reads only)
+                char db[160] = ""; size_t dl = 0;
+                for (int i = 0; i < plan_heads.n && dl < sizeof(db) - 32; ++i)
+                    if (plan_heads.late_cap[i] >= 0)
+                        dl += (size_t) std::snprintf(db + dl, sizeof(db) - dl, "%sdev%d %lld", dl ? "," : "", plan_heads.dev[i],
+                                                     (long long) plan_heads.late_cap[i]);
+                if (dl > 0) std::fprintf(stderr, "strata plan: dp-parity late %s (HEAD_TP_KEEP %lld)\n", db, (long long) legacy_thresholds().head_tp_keep);
             }
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "

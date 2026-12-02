@@ -183,7 +183,7 @@ inline int64_t tp_split(int64_t T) {
     return std::max<int64_t>(std::min<int64_t>(32, T), std::min<int64_t>((int64_t) ((double) T * f) / 32 * 32, T - 32));
 }
 // [claude] TP prefill: the exchanges of a layer (DpLink::tev / tseq slots)
-enum TpX { kXGin = 0, kXGout, kXQkv, kXMin, kXMsum, kXPle, kXPle2, kXEnd };
+enum TpX { kXGin = 0, kXGout, kXQkv, kXMin, kXMsum, kXPle, kXPle2, kXEnd, kXGp0, kXGp1, kXGp2, kXGi0 };   // [claude] q4tpidle P3: kXGp* the GDN out pieces; P4: kXGi0 the GDN input's first half
 inline bool dp_share_env() {
     static const bool v = [] { const char* e = std::getenv("STRATA_DP_SHARE"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
@@ -632,6 +632,86 @@ inline size_t own_rows(size_t T, bool f16_io) { return own_rows_layout(T, f16_io
 inline size_t r_rows(size_t T, bool f16_io) {
     return own_rows_layout(T, f16_io) ? std::min(T, std::max(tp_half_rows(T), (size_t) kTpReportRows)) : T;
 }
+// [claude] loan-20261128 (results/loan-20261128/design.md, review-fable-design.md): a TP read's shared region (the max of
+// the GDN / QSA / MoE scratch sets, 2/3 of every TP loan) sized to what a TP read touches, on an own-rows TP layout only:
+//  - GDN: y (the recurrence's FP32 output) and y_h (its FP16 norm) live inside qkv, which is dead once gdn_conv_tp has run
+//    (its last reader; the recurrence reads hbuf): 24576 + 12416 <= 40960 bytes a token.
+//  - QSA: Qf holds this path's rows only (the three TP sites address it at o0; run_impl uses a local pointer).
+//  - MoE: Dm and H hold tp_half_rows(T) * K routed rows: with the two-pass split every pass groups the rows outside it on
+//    the dummy expert (sorted last, never written or read), so a pass has at most max(To, Tp) * K valid rows.  Only where
+//    two passes are proven at layout time (loan_moe2): MOE_SPLIT on, the default expert assignment (STRATA_TP_PREFILL_NR
+//    0.5 or < 0: at most n_expert / 2 streamed experts a card and layer), and a ring of at least n_expert / 2 + 1 slots.
+// Same kernels on the same inputs.  STRATA_TEST_LOAN=0: the earlier layout.  STRATA_TEST_LOAN_FULL=1 (bit check only):
+// the loan keeps the earlier size, the buffers are laid out compact inside it (both arms lend the same slots).
+inline bool loan_off() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_LOAN"); return e != nullptr && e[0] == '0'; }();
+    return v;
+}
+inline bool loan_full_count() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_LOAN_FULL"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+inline bool tp_moe_split_on() {   // (run_impl's STRATA_TP_MOE_SPLIT)
+    static const bool v = [] { const char* e = std::getenv("STRATA_TP_MOE_SPLIT"); return e == nullptr || e[0] != '0'; }();
+    return v;
+}
+inline double tp_prefill_nr() {   // (run_tp's STRATA_TP_PREFILL_NR)
+    static const double v = [] { const char* e = std::getenv("STRATA_TP_PREFILL_NR"); return e ? std::min(std::atof(e), 1.0) : 0.5; }();
+    return v;
+}
+inline bool loan_layout(size_t T, bool f16_io) { return !loan_off() && own_rows_layout(T, f16_io); }
+// STRATA_TEST_LOAN_PARTS=<mask> (bisect only; default 63): 1 = y / y_h inside qkv, 2 = Qf own rows, 4 = Dm / H routed rows,
+// [claude] l2-20261129: 8 = hbuf / y in the other head half's columns of qkv / z (supersedes 1), 16 = QSA q / q_idx / attn /
+// attn_h / sel_ids own rows, 32 = the MoE's router logits and shared-expert buffers (sgate / sup / sh_h / shared / sg) own rows
+inline int loan_parts() {
+    static const int v = [] { const char* e = std::getenv("STRATA_TEST_LOAN_PARTS"); return e ? std::atoi(e) : 63; }();
+    return v;
+}
+// STRATA_TEST_LOAN_CANARY=1 (canary only): kLoanCanary bytes after a compact Dm and after a compact H, filled before each TP
+// MoE layer and checked after its combine; STRATA_TEST_LOAN_WORST=1 (with it; answers are garbage): every pair of a pass on
+// this card's experts (spread by index), so a pass has Tp * K / To * K valid rows (the bound)
+constexpr size_t kLoanCanary = 2u << 20;
+inline bool loan_canary() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_LOAN_CANARY"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+inline bool loan_worst() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_LOAN_WORST"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+inline bool loan_moe2(size_t T, bool f16_io, int64_t n_expert) {
+    const double nr = tp_prefill_nr();
+    return loan_layout(T, f16_io) && tp_moe_split_on() && (nr == 0.5 || nr < 0.0) && n_expert >= 2 &&
+           (int64_t) ring_slots(T) >= n_expert / 2 + 1;
+}
+// the routed rows Dm / H hold, and the rows Qf holds
+inline size_t loan_dm_rows(size_t T, bool f16_io, int64_t n_expert) { return loan_moe2(T, f16_io, n_expert) ? tp_half_rows(T) * (size_t) K : T * (size_t) K; }
+inline size_t loan_qf_rows(size_t T, bool f16_io) { return loan_layout(T, f16_io) ? tp_half_rows(T) : T; }
+// [claude] l2-20261129 (results/l2-20261129/design.md): on an own-rows TP layout card r's GDN kernels (the TPH instances: conv,
+// hist, prep, scan, out norm; the in-projection's native_rows) touch only its head half's 1024-float column blocks
+// 1024 r + 2048 k of qkv / hbuf (k < 5) and z / y (k < 3), at the full strides.  So hbuf lives in qkv's other-half columns and
+// y in z's (one allocation each with 1024 floats of slack: card 0 at +0 / +1024, card 1 at +1024 / +0) - the same kernels and
+// strides, disjoint elements; y_h keeps a buffer of its own.  QSA's q / q_idx / attn / attn_h / sel_ids are written and read at
+// this path's rows only in the TP branch (as Qf): they hold tp_half_rows(T) rows from its first row; so do the MoE's router logits
+// and shared-expert buffers (bit 32: the TP branch's sites are all at o0 for To rows; review-fable-design.md sec. 6).
+// A non-TP chunk on such a layout (the K/V block head generate.cpp reads before run_tp) runs rows 0..T: run_impl refuses
+// T > tp_half_rows(T_layout) at chunk start, and the one-card GDN branch finds hbuf / y in the second half of qkv / z's rows
+// (carve: m.hbuf = qkv + (T_layout / 2) C, m.y = z + (T_layout / 2) ZV; full width, disjoint from rows 0..T_layout / 2).
+// Depends on the TPH kernels touching only their half's columns (kernels.cu tp_cblk / tp_vh: gdn_conv_l2 / hist, chunk prep /
+// scan, out norm); a later TP GDN kernel that touches full width must turn bit 8 off.
+// One shape for carve and bytes_needed_impl: gdn mode 0 = every buffer, 1 = y / y_h inside qkv (L1), 2 = the interleave.
+struct LoanShape { size_t dm_rows, qf_rows, qr_rows, sh_rows; int gmode; };
+inline LoanShape loan_shape(bool loan, size_t T, bool f16_io, int64_t n_expert) {
+    const int p = loan_parts();
+    return {loan && (p & 4) ? loan_dm_rows(T, f16_io, n_expert) : T * (size_t) K, loan && (p & 2) ? loan_qf_rows(T, f16_io) : T,
+            loan && (p & 16) ? loan_qf_rows(T, f16_io) : T, loan && (p & 32) ? loan_qf_rows(T, f16_io) : T,
+            !loan ? 0 : (p & 8) ? 2 : (p & 1) ? 1 : 0};
+}
+constexpr int64_t kGdnIlCols = 1024;   // a head half's column block (8 heads x 128): the interleave's offset and slack
+// (review-fable-design.md R4: the column sets of the two halves are the 1024-blocks 1024 r + 2048 k of a C = 5 x 2048 qkv row
+// and a ZV = 3 x 2048 z row, so +-1024 maps one half's set onto the other's)
+static_assert(C == 5 * 2 * kGdnIlCols && ZV == 3 * 2 * kGdnIlCols, "the interleave assumes C = 5 x 2048 and ZV = 3 x 2048 columns");
+int64_t g_mtp_rows = -1;   // Prefill::set_mtp_rows (-1: unknown = every row; 0: no drafter)
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -1069,6 +1149,14 @@ struct Prefill::Impl {
     // points emb/bo, R, grs, xn16, lo, lo16, inj, mixed, mixed_bf at a chunk's first own row and back)
     bool own_rows = false;
     int64_t own_cap = 0, r_cap = 0;
+    // [claude] loan-20261128: a compact TP region (carve): y / y_h inside qkv, Qf's rows, Dm / H's routed rows, H's floats
+    bool loan = false, qf_own = false;
+    int64_t dm_rows = 0, qf_rows = 0;
+    bool qr_own = false, gdn_il = false, sh_own = false;   // [claude] l2-20261129: QSA / MoE own-row buffers, the GDN column interleave
+    int64_t qr_rows = 0, sh_rows = 0;
+    size_t h_floats = 0;
+    uint8_t* canary[2] = {nullptr, nullptr};   // STRATA_TEST_LOAN_CANARY
+    int64_t canary_bad = 0, canary_layers = 0;
     float *emb_a = nullptr, *R_a = nullptr, *grs_a = nullptr, *lo_a = nullptr, *inj_a = nullptr, *mixed_a = nullptr;
     uint16_t *xn16_a = nullptr, *lo16_a = nullptr, *mixed_bf_a = nullptr;
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
@@ -1247,6 +1335,7 @@ struct Prefill::Impl {
     std::vector<int> tpw_x;
     size_t tpw_used = 0;
     double tpw_host_ms[8] = {};
+    double tpw_wi_ms = 0, tpw_p1_ms = 0, tpw_p2_ms = 0, tpw_moe_ms = 0;   // [claude] q4tpidle: host ms in wait_issued / TP MoE pass 1 / pass 2 / whole TP MoE half
     uint8_t* tp_keep = nullptr;
     size_t tp_keep_n = 0;
     int32_t* tp_ids = nullptr;   // carved (tp_layout): the routing, the other GPU's experts on the dummy
@@ -1272,7 +1361,7 @@ struct Prefill::DpLink {
     std::vector<cudaEvent_t> ev_in[2], ev_pdone[2], ev_sum[2];
     // [claude] TP prefill: per (layer, exchange) the event path i recorded on its copy stream after that exchange's
     // copies, and the chunk (Prefill::tp_chunk_) it was for (-1: none yet)
-    static constexpr int kTpX = 8;
+    static constexpr int kTpX = 12;   // [claude] q4tpidle P3 / P4: + the GDN out pieces kXGp0..2, the GDN input half kXGi0
     std::vector<cudaEvent_t> tev[2];
     std::vector<int64_t> tseq[2];
     ~DpLink() {
@@ -1402,20 +1491,29 @@ constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 // of the largest holds them all.  That is ~260 KB of the ~680 KB a prompt token cost - which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
-uint64_t gdn_set_bytes(size_t T) {
+uint64_t gdn_set_bytes(size_t T, int gmode = 0) {   // [claude] loan-20261128 / l2-20261129: LoanShape's gdn mode
     Alloc a; a.count_only = true; bool ok = true;
+    if (gmode == 2) {   // qkv (+ hbuf in its other half), z (+ y), ab, gate, beta, y_h: carve's order
+        a.take<float>(T * C + kGdnIlCols, ok); a.take<float>(T * ZV + kGdnIlCols, ok); a.take<float>(T * 2 * HV, ok);
+        a.take<float>(T * HV, ok); a.take<float>(T * HV, ok); a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+        return a.used;
+    }
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
-    a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok);
-    a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+    a.take<float>(T * HV, ok); a.take<float>(T * C, ok);
+    if (gmode != 1) { a.take<float>(T * ZV, ok); a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok); }
     return a.used;
 }
+// [claude] loan-20261128: y at qkv, y_h right after it (256-aligned), both inside qkv's T x C floats
+inline size_t loan_yh_offset(size_t T) { return ((T * ZV * 4) + 255) & ~(size_t) 255; }
+inline bool loan_y_fits(size_t T) { return loan_yh_offset(T) + T * (ZV + (pf_pad() ? ZV_PAD : 0)) * 2 <= T * C * 4; }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const strata::kernels::QsaShapes& s) {
+                       const strata::kernels::QsaShapes& s, size_t qf_rows = SIZE_MAX, size_t qr_rows = SIZE_MAX) {   // [claude] loan-20261128: Qf rows; l2-20261129: own-row buffers' rows
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok);
-    a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
-    a.take<int32_t>(T * (size_t) cap, ok);
+    const size_t Tq = std::min(T, qr_rows);
+    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(std::min(T, qf_rows) * 12288, ok); a.take<float>(Tq * ZV, ok);
+    a.take<float>(T * 128, ok); a.take<float>(Tq * 512, ok); a.take<float>(Tq * ZV, ok);
+    a.take<uint16_t>(Tq * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+    a.take<int32_t>(Tq * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
     return a.used;
@@ -1554,31 +1652,39 @@ bool fused_layout(size_t T, bool src) {
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
 struct MoeBufs { size_t gu, h, xq, hq; };
-MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
+// [claude] loan-20261128: `rows` = the routed rows H holds (T * K, or loan_dm_rows on a compact TP layout, which is fused)
+MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, size_t rows = SIZE_MAX) {
+    rows = std::min(rows, T * (size_t) K);
     if (!fused) return {T * K * 1280, T * K * 640, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), 640)};
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
     // [claude] STRATA_PF_F16: H as FP16 [T K][640] and the activations as FP16 [T][N]
     const bool f16 = fused::f16_on();
     // (n_expert + 1: the layer split's fused help groups the other card's pairs under a dummy expert)
     return {std::max(ts * K * 1280, (fused::group_bytes((int64_t) (T * K), (int) n_expert + 1) + 3) / 4),
-            std::max({ts * K * 640, (fused::act_bytes((int64_t) (T * K), 640) + 3) / 4, f16 ? T * K * 640 / 2 : (size_t) 0}),
+            std::max({ts * K * 640, (fused::act_bytes((int64_t) rows, 640) + 3) / 4, f16 ? rows * 640 / 2 : (size_t) 0}),
             std::max({mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N), f16 ? T * N * 2 : (size_t) 0}),
             mmq::q8_bytes((int64_t) (ts * K), 640)};
 }
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
+uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, size_t dm_rows = SIZE_MAX, size_t sh_rows = SIZE_MAX) {   // [claude] loan-20261128: Dm / H rows; l2-20261129: logits / shared-expert rows
     const MmqPlan& mp = mmq_plan();
-    const MoeBufs mb = moe_bufs(T, n_expert, fused);
+    dm_rows = std::min(dm_rows, T * (size_t) K);
+    const size_t Ts = std::min(T, sh_rows);
+    const MoeBufs mb = moe_bufs(T, n_expert, fused, dm_rows);
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
+    a.take<float>(Ts * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     if (fp16_bufs(mp)) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(mb.gu, ok);
     if (fp16_bufs(mp)) a.take<uint16_t>(T * K * 640, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * 640, ok);
-    a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    a.take<float>(dm_rows * N, ok);
+    const bool cn = loan_canary() && dm_rows < T * (size_t) K;   // [claude] loan-20261128 canaries (test only)
+    if (cn) a.take<uint8_t>(kLoanCanary, ok);
+    a.take<float>(Ts * 640, ok);
+    a.take<float>(Ts * 640, ok); a.take<uint16_t>(Ts * 640, ok); a.take<float>(Ts * N, ok); a.take<float>(Ts, ok);
     if (mp.any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
+        if (cn) a.take<uint8_t>(kLoanCanary, ok);
         a.take<uint8_t>(mb.hq, ok);
         a.take<float>(T * K, ok); a.take<float>(T * K, ok); a.take<float>(MMQ_GROUP * 4, ok);
         a.take<float>(T * K, ok);
@@ -1867,6 +1973,45 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 
 // Every device buffer of a chunk of T tokens, from the Alloc `alloc` (after the GEMM scratch and workspace): `init`
 // once, and `relayout` for a request's own chunk.  The order is `bytes_needed`'s.
+// [claude] loan-20261128: the drafter's prompt K/V batch's bytes a row (Prefill::mtp_kv_batch) and the PLE block's a token (run_impl):
+// both batches are sized from region_bytes, so a compact region keeps the room they had in the earlier layout (loan_region)
+uint64_t mtp_batch_per_row(const core::ModelGeometry& g) {
+    static const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v && v[0] == '1'; }();
+    constexpr int kQ8_0 = 8;
+    const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
+    const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);
+    return 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
+           (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
+}
+uint64_t ple_batch_per_token(bool wide) {   // wide: the BF16x2 rows (bf16x2(f16_io)); the ple_batch condition counts the narrow one
+    return (uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * (wide ? 4 : 2) + 4096;
+}
+// a compact region: at least the room that gives each region-sized batch the rows the earlier region gave it.  A batch of
+// B = min(rows, f(region)) is the same for every rows <= need when f(new) >= need and f(old) >= need, or when new == old;
+// so: need rows fit the old region -> new >= need rows' bytes (+ a 64-row step for the MTP rounding); else the old region.
+uint64_t loan_region(uint64_t old_r, uint64_t new_r, size_t T, bool f16_io, const core::ModelGeometry& g) {
+    if (new_r >= old_r) return old_r;
+    uint64_t r = new_r;
+    const uint64_t pr = mtp_batch_per_row(g);
+    if (g_mtp_rows < 0) return old_r;   // a window of every cell: the batch's rows are not bounded by the layout
+    // [claude] mtpfloor-20261129 (results/mtpfloor-20261129): no drafter-rows floor.  Prefill::draft_kv sizes its batch from
+    // region_bytes and loops over batches, so a smaller region only splits the drafter's prompt K/V batch (4160 rows at 8192:
+    // 2 batches of <= 2304); the floor kept that batch (and so the drafter's bits) as before the loan at the cost of 290-508 MB
+    // more lent a card at 5-10K.  The PLE batch floor below stays.  STRATA_TEST_MTPFLOOR=1 (A/B only): the floor as in L1 / L2.
+    static const bool mtp_floor = [] { const char* e = std::getenv("STRATA_TEST_MTPFLOOR"); return e != nullptr && e[0] == '1'; }();
+    if (g_mtp_rows > 0 && mtp_floor) {
+        const uint64_t need = (uint64_t) g_mtp_rows;   // (Fable fix ruling C1: not min(T, .), the batch's rows are not bounded by the chunk)
+        const uint64_t need64 = (need + 63) / 64 * 64;
+        if (((old_r / pr) & ~(uint64_t) 63) >= need) r = std::max(r, need64 * pr);
+        else r = old_r;
+    }
+    const uint64_t pt = ple_batch_per_token(bf16x2(f16_io)), th = tp_half_rows(T);   // (SB's own value; >= the condition's narrow one)
+    if (old_r / pt >= th) r = std::max(r, th * pt);
+    else r = old_r;
+    return std::min(r, old_r);
+}
+void Prefill::set_mtp_rows(int64_t rows) { g_mtp_rows = rows; }
+
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -1901,39 +2046,99 @@ bool Prefill::carve(size_t T, void* alloc) {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
         m.fused_bufs = fz;
-        const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz);
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz)});
+        // [claude] loan-20261128: the TP read's region (loan_layout; Dm / H only where two passes are proven)
+        const bool loan = loan_layout(T, m.f16_io) && loan_y_fits(T);
+        const LoanShape ls = loan_shape(loan, T, m.f16_io, m.g->n_expert);   // [claude] l2-20261129: one shape, bytes_needed_impl's too
+        const size_t dm_rows = ls.dm_rows, qf_rows = ls.qf_rows, qr_rows = ls.qr_rows, sh_rows = ls.sh_rows;
+        const int yin = ls.gmode;
+        m.sh_rows = (int64_t) sh_rows; m.sh_own = sh_rows < T;
+        m.loan = loan; m.dm_rows = (int64_t) dm_rows; m.qf_rows = (int64_t) qf_rows; m.qf_own = qf_rows < T;
+        m.qr_rows = (int64_t) qr_rows; m.qr_own = qr_rows < T; m.gdn_il = yin == 2;
+        const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, dm_rows);
+        m.h_floats = mb.h;
+        const uint64_t region_old = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s),
+                                              moe_set_bytes(T, m.g->n_expert, fz)});
+        const uint64_t region = !loan ? region_old : loan_region(region_old, std::max({gdn_set_bytes(T, yin), qsa_set_bytes(T, m.cap,
+                                    m.max_blocks, m.sel_batch, m.attn_batch, s, qf_rows, qr_rows), moe_set_bytes(T, m.g->n_expert, fz, dm_rows, sh_rows)}), T, m.f16_io, *m.g);
+        {   // [claude] loan-20261128 STRATA_TEST_LOAN_TRACE=1 (proof only): the three sets, old and as carved, per layout
+            static const bool lt = [] { const char* e = std::getenv("STRATA_TEST_LOAN_TRACE"); return e != nullptr && e[0] == '1'; }();
+            if (lt && loan) {   // Fable fix ruling 1: B(old) == B(new) for rows 1..4160 and SB(old) == SB(new) for To <= tp_half_rows, mtp rows 0 / 4160 / -1
+                const uint64_t nw = std::max({gdn_set_bytes(T, yin), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, qf_rows, qr_rows),
+                                              moe_set_bytes(T, m.g->n_expert, fz, dm_rows, sh_rows)});
+                const int64_t keep_rows = g_mtp_rows;
+                long long db = 0, ds = 0;
+                const uint64_t pr = mtp_batch_per_row(*m.g), pt = ple_batch_per_token(bf16x2(m.f16_io)), pn = ple_batch_per_token(false);
+                for (int64_t mr : {(int64_t) 0, (int64_t) 4160, (int64_t) -1}) {
+                    g_mtp_rows = mr;
+                    const uint64_t rn = loan_region(region_old, nw, T, m.f16_io, *m.g);
+                    for (int64_t x = 1; mr != 0 && x <= 4160; ++x)   // (mr 0: no drafter, no K/V batch to keep)
+                        db += std::min<int64_t>(x, (int64_t) (region_old / pr) & ~(int64_t) 63) != std::min<int64_t>(x, (int64_t) (rn / pr) & ~(int64_t) 63);
+                    for (int64_t to = 1; to <= (int64_t) tp_half_rows(T); ++to)
+                        ds += std::min<int64_t>(to, (int64_t) (region_old / pt)) != std::min<int64_t>(to, (int64_t) (rn / pt));
+                    ds += (region_old / pn >= 64) != (rn / pn >= 64);
+                }
+                g_mtp_rows = keep_rows;
+                std::fprintf(stderr, "strata loan batch proof: T %zu: B differences %lld, SB / ple_batch differences %lld (mtp rows 0 / 4160 / -1)\n", T, db, ds);
+            }
+            if (lt) {
+                const uint64_t g0 = gdn_set_bytes(T), q0 = qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s),
+                               m0 = moe_set_bytes(T, m.g->n_expert, fz), g1 = gdn_set_bytes(T, yin),
+                               q1 = qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, qf_rows, qr_rows),
+                               m1 = moe_set_bytes(T, m.g->n_expert, fz, dm_rows, sh_rows);
+                std::fprintf(stderr, "strata loan: T %zu tp %d own %d loan %d moe2 %d ring %d dm_rows %zu qf_rows %zu qr_rows %zu sh_rows %zu gmode %d | old gdn %llu qsa %llu "
+                                     "moe %llu | new gdn %llu qsa %llu moe %llu | region %llu -> %llu (%s binds)\n",
+                             T, (int) tp_layout(T), (int) own_rows_layout(T, m.f16_io), (int) loan,
+                             (int) loan_moe2(T, m.f16_io, m.g->n_expert), ring_slots(T), dm_rows, qf_rows, qr_rows, sh_rows, yin,
+                             (unsigned long long) g0, (unsigned long long) q0, (unsigned long long) m0, (unsigned long long) g1,
+                             (unsigned long long) q1, (unsigned long long) m1, (unsigned long long) std::max({g0, q0, m0}),
+                             (unsigned long long) region, region > std::max({g1, q1, m1}) ? "a batch floor" : g1 >= q1 && g1 >= m1 ? "gdn" : q1 >= m1 ? "qsa" : "moe");
+            }
+        }
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
+        if (yin == 2) {   // [claude] l2-20261129: hbuf / y in the other half's columns of qkv / z (the TP branch's locals)
+            m.qkv = a.take<float>(T * C + kGdnIlCols, ok); m.z = a.take<float>(T * ZV + kGdnIlCols, ok); m.ab = a.take<float>(T * 2 * HV, ok);
+            m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok);
+            m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+            // the one-card branch's hbuf / y (a non-TP chunk of <= T / 2 rows: the K/V block head before a TP read): the second half of rows
+            m.hbuf = m.qkv ? m.qkv + (T / 2) * C : nullptr; m.y = m.z ? m.z + (T / 2) * ZV : nullptr;
+        } else {
         m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-        m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+        if (yin == 1) {   // [claude] loan-20261128: inside qkv (dead after the conv)
+            m.y = m.qkv; m.y_h = m.qkv ? (uint16_t*) ((uint8_t*) m.qkv + loan_yh_offset(T)) : nullptr;
+        } else {
+            m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+        }
+        }   // [claude] (l2-20261129: yin != 2)
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
-        m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
-        m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
-        m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
+        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(qf_rows * 12288, ok);
+        m.q = b.take<float>(qr_rows * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(qr_rows * 512, ok);
+        m.attn = b.take<float>(qr_rows * ZV, ok); m.attn_h = b.take<uint16_t>(qr_rows * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+        m.sel_ids = b.take<int32_t>(qr_rows * (size_t) m.cap, ok);   // [claude] l2-20261129: qr_rows (T, or this path's rows)
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
-        m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
+        m.logits = c.take<float>(sh_rows * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         const MmqPlan& mp = mmq_plan();
         m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
         m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(T * K * 640, ok) : nullptr;
-        m.Dm = c.take<float>(T * K * N, ok);
-        m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
-        m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+        m.Dm = c.take<float>(dm_rows * N, ok);
+        const bool cn = loan_canary() && dm_rows < T * (size_t) K;   // [claude] loan-20261128 canaries (test only)
+        m.canary[0] = cn ? c.take<uint8_t>(kLoanCanary, ok) : nullptr; m.canary[1] = nullptr;
+        m.sgate = c.take<float>(sh_rows * 640, ok); m.sup = c.take<float>(sh_rows * 640, ok); m.sh_h = c.take<uint16_t>(sh_rows * 640, ok);
+        m.shared = c.take<float>(sh_rows * N, ok); m.sg = c.take<float>(sh_rows, ok);   // [claude] l2-20261129: sh_rows (T, or this path's rows)
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
+            if (cn) m.canary[1] = c.take<uint8_t>(kLoanCanary, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
             m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
             m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
@@ -2096,8 +2301,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // its K/V stay close to what the drafter computes itself; STRATA_MTP_BATCH_F16=1: FP16 GEMMs (the A/B)
     static const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v && v[0] == '1'; }();
     const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);   // #420
-    const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
-                             (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
+    const uint64_t per_row = mtp_batch_per_row(g);   // [claude] loan-20261128: the one formula (carve's region floor uses it)
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
         B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
@@ -2374,12 +2578,13 @@ bool Prefill::bind_fused_helper(int64_t T) {
     }
     if (!any) return no("no layer of this stage runs the fused kernels");
     Impl& h = *helper_->impl_;
+    if (h.loan) return no("the helper's layout is a compact TP loan");   // [claude] loan-20261128 (F3)
     if (h.T < T || h.ring <= STAGE || h.Xq == nullptr || h.GU == nullptr || h.H == nullptr ||
         h.Dm == nullptr || h.ids == nullptr || h.w == nullptr || h.slot_dev == nullptr || h.src_dev == nullptr ||
         h.bo == nullptr)
         return no(h.T < T ? "the helper's layout is smaller" : "the helper's buffers");
     // the sums come back into this stage's H (free once its own experts of the layer are done): T x N FP16
-    if ((size_t) moe_bufs((size_t) m.T, m.g->n_expert, m.fused_bufs).h * 4 < (size_t) T * N * 2 || m.H == nullptr)
+    if (m.h_floats * 4 < (size_t) T * N * 2 || m.H == nullptr)   // [claude] loan-20261128: H's carved floats
         return no("H cannot hold the sums");
     if (h.cs == nullptr || h.copy == nullptr) return no("the helper's streams");
     PeerPrefill& P = *m.help_pp;
@@ -2451,6 +2656,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
         if (lay.native && fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type)) return false;
     }
     Impl& h = *helper_->impl_;
+    if (h.loan) return false;   // [claude] loan-20261128 (F3): a compact TP loan helps no stage
     // the helper's buffers must be laid out for this chunk (the serve path lends every stage's at once)
     if (h.T < T || h.mixed == nullptr || h.Xq == nullptr || h.Hq == nullptr || h.GU == nullptr || h.H == nullptr ||
         h.Dm == nullptr || h.src_dev == nullptr || h.ids_identity == nullptr || h.bounds_dev == nullptr ||
@@ -2878,8 +3084,16 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, src))}), ok);
+    {   // [claude] loan-20261128: carve's region (STRATA_TEST_LOAN_FULL=1: the earlier count, laid out compact inside it)
+        const bool loan = !loan_full_count() && loan_layout(T, f16_io) && loan_y_fits(T);
+        const LoanShape ls = loan_shape(loan, T, f16_io, g.n_expert);   // [claude] l2-20261129: carve's shape
+        const size_t dm_rows = ls.dm_rows, qf_rows = ls.qf_rows, qr_rows = ls.qr_rows;
+        const int yin = ls.gmode;
+        const uint64_t region_old = std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+                                              moe_set_bytes(T, g.n_expert, fused_layout(T, src))});
+        o.take<uint8_t>((size_t) (!loan ? region_old : loan_region(region_old, std::max({gdn_set_bytes(T, yin), qsa_set_bytes(T, cap, max_blocks,
+                                  256, 32, s, qf_rows, qr_rows), moe_set_bytes(T, g.n_expert, fused_layout(T, src), dm_rows, ls.sh_rows)}), T, f16_io, g)), ok);
+    }
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -3282,7 +3496,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }();
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
                            (PR.w.key_bf16 != nullptr || PR.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           m.region_bytes / ple_batch_per_token(false) >= 64;   // [claude] loan-20261128 C2: the one formula (narrow, as before)
     const int32_t prev0[2] = {prev[0], prev[1]};
     // STRATA_PREFILL_RAMP=1: a prompt of two or more full chunks reads a half-size first chunk (the remainder then makes
     // a short last one), so a layer split's later stage starts sooner and the first stage idles less at the end - the
@@ -3311,6 +3525,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t T = std::min(step_at(c0), n - c0);
         int64_t o = 0;   // [claude] TP prefill: this path's rows of the chunk only
         if (tp) { const int64_t a = tp_split(T); o = dp_index_ == 0 ? 0 : a; T = dp_index_ == 0 ? a : T - a; c0 += o; }
+        const auto tl0 = Clock::now();   // [claude] q4tpidle step 0b: STRATA_PLE_TIMING's whole-gather time
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -3323,8 +3538,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tg0 = Clock::now();
         const bool gok = PR.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
         if (static const bool dbg = std::getenv("STRATA_PLE_TIMING") != nullptr; dbg)   // [claude] debug: the gather's own time
-            std::fprintf(stderr, "strata ple gather: path %d, %lld rows from %lld in %.1f ms\n", tp ? dp_index_ : -1, (long long) T,
-                         (long long) c0, ms_since(tg0));
+            std::fprintf(stderr, "strata ple gather: path %d, %lld rows from %lld in %.1f ms (rows %.1f ms before; thread started %.3f s)\n", tp ? dp_index_ : -1, (long long) T,
+                         (long long) c0, ms_since(tg0), std::chrono::duration<double, std::milli>(tg0 - tl0).count(),
+                         std::chrono::duration<double>(tl0.time_since_epoch()).count());
         return gok;
     };
     std::string ple_next_err;
@@ -3370,6 +3586,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const int64_t o0 = tp && dp_index_ == 1 ? tsplit : 0, To = tp ? (dp_index_ == 0 ? tsplit : T - tsplit) : T;
         const int64_t po0 = tp ? (dp_index_ == 0 ? tsplit : 0) : 0, Tp = T - To;
         (void) Tp; (void) po0;
+        // [claude] loan-20261128 / l2-20261129 (review-fable-design.md R1 / F2): every own-row region buffer (Qf, the QSA and MoE
+        // own-row sets) holds this chunk's rows of this path, and a non-TP chunk on the interleaved layout fits the rows below hbuf / y
+        if ((m.qf_own && To > m.qf_rows) || (m.qr_own && To > m.qr_rows) || (m.sh_own && To > m.sh_rows) || (m.gdn_il && !tp && T > m.T / 2)) {
+            err = std::string(tp ? "prefill TP (read)" : "prefill") + ": a chunk of " + std::to_string((long long) T) + " tokens needs " +
+                  std::to_string((long long) To) + " rows of a compact TP region holding " + std::to_string((long long) std::min({m.qf_rows, m.qr_rows, m.sh_rows})) +
+                  " (layout " + std::to_string((long long) m.T) + ")";
+            return false;
+        }
         if (m.own_rows) {   // [claude] STRATA_TP_PREFILL_OWNROWS: this chunk's own rows are the buffers' first rows
             // R from the first row this path reports (the drafter's path: the prompt's last rows the first path sends)
             const int64_t want_r = std::clamp<int64_t>(tp_report_from_ - p0, 0, T);
@@ -3508,15 +3732,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return ple_gather(c0, b, ple_next_err);
             });
         bool ple_pending = ple_on;
+        // [claude] q4tpidle P2: on a TP read with the threaded issuer, the PLE rows go up on the COPY stream as soon as
+        // the host has them, ahead of the expert stream past layer 0 (the issuer holds at ple_cap until then), and the
+        // compute stream waits for them at layer 1.  Before, the upload sat on the compute stream behind layer 0's kernels
+        // and then behind the ~1.2 GB ring burst on the link: an 82 ms GPU gap at layer 1 on both cards (32K).  Same bytes,
+        // same buffers, same kernels.  STRATA_TEST_TPIDLE_P2=0: the upload on the compute stream as before.
+        std::atomic<size_t> ple_cap{SIZE_MAX};
+        bool ple_on_copy = false;
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
             if (!ple_pending) return true;
             ple_pending = false;
             const auto t_ple = Clock::now();
+            if (static const bool dbg = std::getenv("STRATA_PLE_TIMING") != nullptr; dbg)
+                std::fprintf(stderr, "strata ple land: path %d waits at %.3f s\n", tp ? dp_index_ : -1, std::chrono::duration<double>(t_ple.time_since_epoch()).count());
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
+            if (ple_on_copy && m.ple_pageable[ple_buf].empty()) {
+                if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) To * N * 4, cudaMemcpyHostToDevice, m.copy) != cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[ple_buf], m.copy) != cudaSuccess || cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess) {
+                    ple_cap.store(SIZE_MAX, std::memory_order_release);
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                ple_cap.store(SIZE_MAX, std::memory_order_release);
+            } else
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             if ((m.ple_pageable[ple_buf].empty()
                      ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) To * N * 4, cudaMemcpyHostToDevice, m.cs)
@@ -3864,6 +4106,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
         } issuer_join{&a_stop, &issuer};
         const bool threaded_issue = stream_all && issuer_on && !rmode;   // [claude] the routed walk appends to seq
+        {
+            static const bool p2 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P2"); return v == nullptr || v[0] != '0'; }();
+            const int64_t land_l = std::max<int64_t>(LB, 1);
+            if (p2 && tp && threaded_issue && ple_pending && land_l < (int64_t) seq_start.size() && (LE < 0 || land_l < LE)) {
+                ple_on_copy = true;
+                ple_cap.store(seq_start[(size_t) land_l], std::memory_order_release);
+            }
+        }
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
@@ -3873,8 +4123,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // of the compute, leaving the receive link room for the exchanges (1 = the whole ring, as before)
                 static const double ahead = [] { const char* v = std::getenv("STRATA_TP_PREFILL_AHEAD"); return v ? std::clamp(std::atof(v), 0.1, 1.0) : 1.0; }();
                 const size_t ring_ahead = tp ? std::max<size_t>(8, (size_t) ((double) m.ring * ahead)) : (size_t) m.ring;
+                // [claude] q4tpidle P1w (review-fable-p1 (c)): P1 points every slot of a TP expert batch at ONE use event;
+                // the slots of a batch are refilled one after another here, so the copy stream already waits on that
+                // record - a second wait on the same event index is skipped (HIP enqueues a marker per wait).  Safe: the
+                // event is re-recorded only after the issue of its own index + ring, past every alias of this record.
+                // STRATA_TEST_TPIDLE_P1W=0: a wait per slot.
+                static const bool p1w = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P1W"); return v == nullptr || v[0] != '0'; }();
+                int last_ev = -1;
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
-                    while (idx >= a_consumed.load(std::memory_order_acquire) + ring_ahead) {
+                    while (idx >= a_consumed.load(std::memory_order_acquire) + ring_ahead || idx >= ple_cap.load(std::memory_order_acquire)) {
                         if (a_stop.load(std::memory_order_acquire)) return;
                         std::this_thread::yield();
                     }
@@ -3886,7 +4143,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     double t_w = 0, t_s = 0, t_m = 0, t_r = 0;
                     auto lap = [&](double& acc, Clock::time_point& t) { const auto n = Clock::now(); acc = std::chrono::duration<double, std::milli>(n - t).count(); t = n; };
                     Clock::time_point tt = Clock::now();
-                    if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                    if (m.stage_live[sl]) {
+                        const int ev = m.used_of[sl];
+                        if (!(p1w && tp && ev == last_ev)) cudaStreamWaitEvent(m.copy, m.used[ev], 0);
+                        last_ev = ev;
+                    } else last_ev = -1;
                     lap(t_w, tt);
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -3918,6 +4179,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
             const auto tw = Clock::now();
+            struct WiAcc { double& a; Clock::time_point t; ~WiAcc() { a += ms_since(t); } } wi_acc{m.tpw_wi_ms, tw};
             bool said = false;
             while (a_issued.load(std::memory_order_acquire) <= k) {
                 std::this_thread::yield();
@@ -4267,7 +4529,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const auto t_ple = Clock::now();
                 const strata::kernels::PleWeights& pw = PR.w;
                 constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-                const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+                const uint64_t per_token = ple_batch_per_token(bf16x2(m.f16_io));   // [claude] loan-20261128 C2: the one formula
                 const int64_t SB = std::min<int64_t>(To, (int64_t) (m.region_bytes / per_token));
                 // [claude] TP prefill: this path's rows; the history conv runs in token order, so the second path's waits
                 // for the first's history after its rows, and the first's next chunk for the second's
@@ -4460,9 +4722,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int r = dp_index_;
                         Impl& pm = *dp_peer_->impl_;
                         constexpr int64_t SH = 128, HKH = 8, CQ = 10240;   // head size, k-heads a half, the qkv channels (run_impl's C is the chunk)
+                        // [claude] l2-20261129: the interleaved layout's locals (LoanShape): qkv / hbuf and z / y share an allocation,
+                        // card 0 at +0 / +kGdnIlCols, card 1 at +kGdnIlCols / +0 - each card's columns land in the other's gaps
+                        static_assert(HKH * SH == kGdnIlCols, "the interleave offset is a head half's column block");
+                        float* const qkv_o = m.gdn_il ? m.qkv + (r == 0 ? 0 : kGdnIlCols) : m.qkv;
+                        float* const hb_o = m.gdn_il ? m.qkv + (r == 0 ? kGdnIlCols : 0) : m.hbuf;
+                        float* const z_o = m.gdn_il ? m.z + (r == 0 ? 0 : kGdnIlCols) : m.z;
+                        float* const y_o = m.gdn_il ? m.z + (r == 0 ? kGdnIlCols : 0) : m.y;
+                        // [claude] q4tpidle P4 (review-fable-tpidle 2): this GPU's FP16 input rows go out FIRST, in two halves
+                        // with a post after the first, then the a/b projections and their rows; the receiver in-projects the
+                        // other GPU's first half as soon as it lands, then (after the full post) the a/b rows and the second
+                        // half.  Row pieces of the same GEMMs (hip_pf_gemm_rows: bit-identical).  STRATA_TEST_TPIDLE_P4=0:
+                        // the a/b projections first and one take before all the other GPU's rows (the earlier order).
+                        static const bool p4 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P4"); return v == nullptr || v[0] != '0'; }();
+                        auto half_of = [&](int64_t rows) -> int64_t { return (p4 && rows >= 256) ? rows / 2 / 32 * 32 : 0; };
+                        const int64_t hs = half_of(To), hp = half_of(Tp);   // this GPU's split of its rows / the other's of its own
+                        if (p4) {
+                            if (hs > 0 && (!tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (hs * N) * 2, err) || !tp_post(l, kXGi0, err))) return false;
+                            if (!tp_send(l, kXGin, pm.mixed_h + (o0 + hs) * N, mixedh_o + hs * N, (size_t) ((To - hs) * N) * 2, err)) return false;
+                        }
                         if (!bf16_proj(m.gemm, wa, mixedbf_o, m.ab + o0 * 2 * HV, To, v.name("ssm_alpha.weight"), err, 2 * HV, mixedbflo_o)) return false;
                         if (!bf16_proj(m.gemm, wb, mixedbf_o, m.ab + o0 * 2 * HV + HV, To, v.name("ssm_beta.weight"), err, 2 * HV, mixedbflo_o)) return false;
-                        if (!tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (To * N) * 2, err) ||
+                        if ((!p4 && !tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (To * N) * 2, err)) ||
                             !tp_send(l, kXGin, pm.tp_in_ab, m.ab + o0 * 2 * HV, (size_t) (To * 2 * HV) * 4, err) ||
                             !tp_post(l, kXGin, err))
                             return false;
@@ -4472,29 +4753,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int64_t qr[5] = {r * HKH * SH, (16 + r * HKH) * SH, (32 + r * HKH) * SH, (48 + r * HKH) * SH,
                                                    (64 + r * HKH) * SH};
                             for (const int64_t r0 : qr)
-                                if (!native_rows(m.gemm, wqkv, X, m.qkv + t0 * CQ, nt, r0, HKH * SH, CQ, v.name("attn_qkv.weight"), err)) return false;
+                                if (!native_rows(m.gemm, wqkv, X, qkv_o + t0 * CQ, nt, r0, HKH * SH, CQ, v.name("attn_qkv.weight"), err)) return false;
                             const int64_t zr[3] = {(r * HKH) * SH, (16 + r * HKH) * SH, (32 + r * HKH) * SH};
                             for (const int64_t r0 : zr)
-                                if (!native_rows(m.gemm, wg, X, m.z + t0 * ZV, nt, r0, HKH * SH, ZV, v.name("attn_gate.weight"), err)) return false;
+                                if (!native_rows(m.gemm, wg, X, z_o + t0 * ZV, nt, r0, HKH * SH, ZV, v.name("attn_gate.weight"), err)) return false;
                             return true;
                         };
                         if (!inproj(o0, To)) return false;
+                        if (hp > 0) {
+                            if (!tp_take(l, kXGi0, m.cs, err)) return false;
+                            if (!inproj(po0, hp)) return false;
+                        }
                         if (!tp_take(l, kXGin, m.cs, err)) return false;
                         if (cudaMemcpyAsync(m.ab + po0 * 2 * HV, m.tp_in_ab, (size_t) (Tp * 2 * HV) * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
                             err = "prefill TP: the a/b rows"; return false;
                         }
-                        if (!inproj(po0, Tp)) return false;
+                        if (!inproj(po0 + hp, Tp - hp)) return false;
                         pt.mark(kPfGdnConv, cs);
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                        if (!gdn_conv_tp(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, r, m.cs)) {
+                        if (!gdn_conv_tp(conv, qkv_o, (const float*) wc->data, hb_o, T, EPS, r, m.cs)) {
                             err = "prefill TP: the GDN conv's head half did not run"; return false;
                         }
                         pt.mark(kPfGdnRec, cs);
                         const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                         const int64_t ly = ld_y > 0 ? ld_y : ZV;
                         auto rec = [&](int64_t t0, int64_t nt) -> bool {
-                            if (gdn_recurrence_tp(state, m.hbuf + t0 * CQ, m.gate + t0 * HV, m.beta + t0 * HV, m.z + t0 * ZV,
-                                                  (const float*) wnm->data, EPS, m.y + t0 * ZV, m.y_h + t0 * ly, nt, m.cs, ld_y, r))
+                            if (gdn_recurrence_tp(state, hb_o + t0 * CQ, m.gate + t0 * HV, m.beta + t0 * HV, z_o + t0 * ZV,
+                                                  (const float*) wnm->data, EPS, y_o + t0 * ZV, m.y_h + t0 * ly, nt, m.cs, ld_y, r))
                                 return true;
                             err = "prefill TP: the GDN recurrence's head half did not run";
                             return false;
@@ -4503,13 +4788,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // tokens (default 1024, on the 32-token grid): each is packed and sent as soon as the recurrence
                         // has it, so only the last one's copy is exposed (the recurrence in more calls: the same chunks, bits)
                         static const int64_t pipe_t = [] { const char* v = std::getenv("STRATA_TP_PREFILL_PIPE"); return std::max<int64_t>(256, v ? std::atoll(v) : 1024) / 32 * 32; }();
+                        // [claude] q4tpidle P3 (review-fable-tpidle 2): the half's outputs for the other GPU's rows are posted
+                        // in up to 4 pieces (on the pipe sub-range grid, the same sends), and the receiver takes, unpacks and
+                        // out-projects each piece as it lands - the out-projection of the first pieces hides the last one's
+                        // transfer.  Row pieces of the same GEMM (pfg kernels: a row's K order does not depend on M; every
+                        // piece >= 64 rows): the same bits (tests/hip/pf_gemm_rows.cpp).  STRATA_TEST_TPIDLE_P3=0: one post.
+                        static const bool p3 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P3"); return v == nullptr || v[0] != '0'; }();
+                        // the piece ends of a range of nt rows: the first sub-range end at or past nt (j + 1) / 4 (deduplicated)
+                        auto piece_ends = [&](int64_t nt) {
+                            std::vector<int64_t> ends;
+                            const int np = (p3 && nt >= 4 * pipe_t) ? 4 : 1;
+                            int64_t j = 1;
+                            for (int64_t s0 = 0; s0 < nt;) {
+                                const int64_t sn = (nt - s0 <= pipe_t + pipe_t / 2) ? nt - s0 : pipe_t;
+                                s0 += sn;
+                                if (s0 == nt) { ends.push_back(nt); break; }
+                                if (j < np && s0 * np >= nt * j) { ends.push_back(s0); while (j < np && s0 * np >= nt * j) ++j; }
+                            }
+                            return ends;
+                        };
                         auto rec_send = [&](int64_t t0, int64_t nt, bool send) -> bool {
+                            const std::vector<int64_t> ends = send ? piece_ends(nt) : std::vector<int64_t>{};
+                            size_t pc = 0;
                             for (int64_t s0 = 0; s0 < nt;) {
                                 const int64_t sn = (nt - s0 <= pipe_t + pipe_t / 2) ? nt - s0 : pipe_t;
                                 if (!rec(t0 + s0, sn)) return false;
                                 if (send) {
                                     tp_y16_pack(m.y_h + (t0 + s0) * ly, ly, sn, r, m.tp_out + s0 * (ZV / 2), m.cs);
                                     if (!tp_send(l, kXGout, pm.tp_in_y + s0 * (ZV / 2), m.tp_out + s0 * (ZV / 2), (size_t) (sn * (ZV / 2)) * 2, err)) return false;
+                                    if (pc + 1 < ends.size() && s0 + sn == ends[pc]) {
+                                        if (!tp_post(l, kXGp0 + (int) pc, err)) return false;
+                                        ++pc;
+                                    }
                                 }
                                 s0 += sn;
                             }
@@ -4517,10 +4827,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         };
                         if (!rec_send(0, tsplit, r == 1)) return false;
                         if (!rec_send(tsplit, T - tsplit, r == 0)) return false;
-                        if (!tp_take(l, kXGout, m.cs, err)) return false;
-                        tp_y16_unpack(m.tp_in_y, To, 1 - r, m.y_h + o0 * ly, ly, m.cs);
-                        pt.mark(kPfGdnOut, cs);
-                        if (!native_proj(m.gemm, wo, m.y_h + o0 * ly, m.bo + o0 * N, To, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+                        {
+                            const std::vector<int64_t> ends = piece_ends(To);   // the other GPU's pieces of this GPU's rows
+                            int64_t b0 = 0;
+                            for (size_t pc = 0; pc < ends.size(); ++pc) {
+                                if (!tp_take(l, pc + 1 < ends.size() ? kXGp0 + (int) pc : kXGout, m.cs, err)) return false;
+                                const int64_t nr = ends[pc] - b0;
+                                tp_y16_unpack(m.tp_in_y + b0 * (ZV / 2), nr, 1 - r, m.y_h + (o0 + b0) * ly, ly, m.cs);
+                                if (pc == 0) pt.mark(kPfGdnOut, cs);
+                                if (!native_proj(m.gemm, wo, m.y_h + (o0 + b0) * ly, m.bo + (o0 + b0) * N, nr, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+                                b0 = ends[pc];
+                            }
+                        }
                         ++gdn_index;
                     } else {
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
@@ -4570,14 +4888,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         !tp_post(l, kXQkv, err))
                         return false;
                     pt.mark(kPfQsaQ, cs);
-                    if (!native_proj(m.gemm, wq, mixedh_o, m.Qf + o0 * 12288, To, v.name("attn_q.weight"), err)) return false;
-                    if (!bf16_proj(m.gemm, wiq, mixedbf_o, m.q_idx + o0 * 512, To, v.name("indexer.q_proj.weight"), err, 0, mixedbflo_o)) return false;
-                    split_q(m.Qf + o0 * 12288, m.q + o0 * ZV, To, m.cs);
-                    rms_rows(m.q + o0 * ZV, (const float*) wqn->data, To * 24, 256, 256, EPS, m.cs);
-                    rope(m.q + o0 * ZV, To, 24, 256, 6144, p0 + o0, strata::kernels::rope_scaling(), m.cs);
-                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q + o0 * ZV, To * 24, m.cs);
-                    rms_rows(m.q_idx + o0 * 512, (const float*) wiqn->data, To * 4, 128, 128, EPS, m.cs);
-                    rope(m.q_idx + o0 * 512, To, 4, 128, 512, p0 + o0, strata::kernels::rope_scaling(), m.cs);
+                    // [claude] loan-20261128: a compact layout's Qf holds this path's rows from its first row (F4: a local pointer)
+                    if (m.qf_own && To > m.qf_rows) { err = "prefill TP: Qf holds fewer rows than this path's"; return false; }
+                    float* const Qf_o = m.qf_own ? m.Qf : m.Qf + o0 * 12288;
+                    // [claude] l2-20261129: q / q_idx / attn / attn_h / sel_ids hold this path's rows from its first row (qr_own);
+                    // every TP site addresses them at rows [o0, o0 + To): x_o is row o0, row t0 is x_o + (t0 - o0) x stride
+                    const int64_t qb = m.qr_own ? 0 : o0;
+                    float* const q_o = m.q + qb * ZV;
+                    float* const qi_o = m.q_idx + qb * 512;
+                    float* const at_o = m.attn + qb * ZV;
+                    int32_t* const si_o = m.sel_ids + qb * m.cap;
+                    if (!native_proj(m.gemm, wq, mixedh_o, Qf_o, To, v.name("attn_q.weight"), err)) return false;
+                    if (!bf16_proj(m.gemm, wiq, mixedbf_o, qi_o, To, v.name("indexer.q_proj.weight"), err, 0, mixedbflo_o)) return false;
+                    split_q(Qf_o, q_o, To, m.cs);
+                    rms_rows(q_o, (const float*) wqn->data, To * 24, 256, 256, EPS, m.cs);
+                    rope(q_o, To, 24, 256, 6144, p0 + o0, strata::kernels::rope_scaling(), m.cs);
+                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(q_o, To * 24, m.cs);
+                    rms_rows(qi_o, (const float*) wiqn->data, To * 4, 128, 128, EPS, m.cs);
+                    rope(qi_o, To, 4, 128, 512, p0 + o0, strata::kernels::rope_scaling(), m.cs);
                     if (!tp_take(l, kXQkv, m.cs, err)) return false;
                     if (cudaMemcpyAsync(m.Kc + po0 * 512, m.tp_in_qkv, (size_t) (Tp * 512) * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
                         cudaMemcpyAsync(m.Vc + po0 * 512, m.tp_in_qkv + thm * 512, (size_t) (Tp * 512) * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
@@ -4675,13 +5003,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active))
-                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                        m.sel_ids + t0 * m.cap, m.cs, active);
+                                                        si_o + (t0 - o0) * m.cap, m.cs, active);
                     }
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
@@ -4691,21 +5019,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
-                    if (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q + o0 * ZV, pools, m.sel_ids + o0 * m.cap,
+                    if (old_attn || !strata::kernels::qsa_prompt_attn_batch(q_o, pools, si_o,
                                                                             m.steps_dev + o0 * strata::kernels::kStepCount, m.cap, s,
-                                                                            m.attn + o0 * ZV, To, m.cs))
+                                                                            at_o, To, m.cs))
                         for (int64_t t0 = o0; t0 < o0 + To; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, o0 + To - t0);
-                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                            strata::kernels::qsa_decode_attn_batch(q_o + (t0 - o0) * ZV, pools, si_o + (t0 - o0) * m.cap,
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
-                                                                   s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                                                   s, m.attn_scratch, at_o + (t0 - o0) * ZV, nb, m.cs);
                         }
-                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn + o0 * ZV, To * 24, m.cs);
+                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(at_o, To * 24, m.cs);
                     pt.mark(kPfQsaOut, cs);
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     const int64_t la = ld_a > 0 ? ld_a : ZV;
-                    gate_attn(m.attn + o0 * ZV, m.Qf + o0 * 12288, m.attn_h + o0 * la, To, m.cs, ld_a);
-                    if (!native_proj(m.gemm, wo, m.attn_h + o0 * la, m.bo + o0 * N, To, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                    uint16_t* const ah_o = m.attn_h + qb * la;
+                    gate_attn(at_o, Qf_o, ah_o, To, m.cs, ld_a);
+                    if (!native_proj(m.gemm, wo, ah_o, m.bo + o0 * N, To, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                     } else {   // [claude] (TP prefill: the one-card read below)
@@ -4959,28 +5288,46 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t NEx = m.g->n_expert;
                         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
                         const auto& f = lay.fmt[(size_t) l];
-                        if (!bf16_proj(m.gemm, wr, mixedbf_o, m.logits + o0 * NEx, To, v.name("ffn_gate_inp.weight"), err, 0, mixedbflo_o)) return false;
-                        route(m.logits + o0 * NEx, m.ids + o0 * K, m.w + o0 * K, To, NEx, m.cs);
-                        if (m.hist_dev != nullptr) strata::prefill::route_hist(m.ids + o0 * K, To * K, m.hist_dev + l * NE, NE, m.cs);
-                        pt.mark(kPfGather, cs);
+                        // [claude] q4tpidle P5 (review-fable-tpidle 2): the expert input rows (the largest part of the MoE
+                        // input exchange, 84 MB at 32K) are converted and sent BEFORE the router, so their copy crosses the
+                        // link while the router GEMM and the routing run; ids / weights follow on the same copy stream and
+                        // the one post after them is unchanged.  Same kernels on the same inputs.  STRATA_TEST_TPIDLE_P5=0:
+                        // the conversion and the send after the routing (the earlier order).
+                        static const bool p5 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P5"); return v == nullptr || v[0] != '0'; }();
                         const size_t rb = fused::f16_on() ? (size_t) N * 2 : fused::act_bytes(1, N);   // one token's input
                         uint8_t* const Xq8 = static_cast<uint8_t*>(m.Xq);
-                        if (fused::f16_on()) fused::act_f16(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
-                        else fused::quantize_act_native(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
                         const size_t thp = tp_half_rows((size_t) pm.T), thm = tp_half_rows((size_t) m.T);
-                        if (!tp_send(l, kXMin, pm.tp_in_min, Xq8 + o0 * rb, (size_t) To * rb, err) ||
-                            !tp_send(l, kXMin, pm.tp_in_min + thp * rb, m.ids + o0 * K, (size_t) (To * K) * 4, err) ||
+                        auto send_x = [&]() -> bool {
+                            if (fused::f16_on()) fused::act_f16(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
+                            else fused::quantize_act_native(mixed_o, To, N, Xq8 + o0 * rb, m.cs);
+                            return tp_send(l, kXMin, pm.tp_in_min, Xq8 + o0 * rb, (size_t) To * rb, err);
+                        };
+                        if (p5 && !send_x()) return false;
+                        // [claude] l2-20261129: router logits and the shared expert's buffers at this path's rows from their first row (sh_own)
+                        const int64_t sb = m.sh_own ? 0 : o0;
+                        float* const lg_o = m.logits + sb * NEx;
+                        float* const sgt_o = m.sgate + sb * 640;
+                        float* const sup_o = m.sup + sb * 640;
+                        uint16_t* const shh_o = m.sh_h + sb * 640;
+                        float* const shr_o = m.shared + sb * N;
+                        float* const sg_o = m.sg + sb;
+                        if (!bf16_proj(m.gemm, wr, mixedbf_o, lg_o, To, v.name("ffn_gate_inp.weight"), err, 0, mixedbflo_o)) return false;
+                        route(lg_o, m.ids + o0 * K, m.w + o0 * K, To, NEx, m.cs);
+                        if (m.hist_dev != nullptr) strata::prefill::route_hist(m.ids + o0 * K, To * K, m.hist_dev + l * NE, NE, m.cs);
+                        pt.mark(kPfGather, cs);
+                        if (!p5 && !send_x()) return false;
+                        if (!tp_send(l, kXMin, pm.tp_in_min + thp * rb, m.ids + o0 * K, (size_t) (To * K) * 4, err) ||
                             !tp_send(l, kXMin, pm.tp_in_min + thp * rb + thp * K * 4, m.w + o0 * K, (size_t) (To * K) * 4, err) ||
                             !tp_post(l, kXMin, err))
                             return false;
                         pt.mark(kPfRouter, cs);
-                        if (!native_proj(m.gemm, wsg, mixedh_o, m.sgate + o0 * 640, To, v.name("ffn_gate_shexp.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wsu, mixedh_o, m.sup + o0 * 640, To, v.name("ffn_up_shexp.weight"), err)) return false;
-                        swiglu_pair(m.sgate + o0 * 640, m.sup + o0 * 640, m.sh_h + o0 * 640, To, m.cs);
-                        if (!native_proj(m.gemm, wsd, m.sh_h + o0 * 640, m.shared + o0 * N, To, v.name("ffn_down_shexp.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wsg, mixedh_o, sgt_o, To, v.name("ffn_gate_shexp.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wsu, mixedh_o, sup_o, To, v.name("ffn_up_shexp.weight"), err)) return false;
+                        swiglu_pair(sgt_o, sup_o, shh_o, To, m.cs);
+                        if (!native_proj(m.gemm, wsd, shh_o, shr_o, To, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                        m.gemm.bf16(mixedbf_o, (const uint16_t*) wgi->data, m.sg + o0, To, 1, N);
-                        if (mixedbflo_o) m.gemm.bf16(mixedbflo_o, (const uint16_t*) wgi->data, m.sg + o0, To, 1, N, 0, 1.0f);
+                        m.gemm.bf16(mixedbf_o, (const uint16_t*) wgi->data, sg_o, To, 1, N);
+                        if (mixedbflo_o) m.gemm.bf16(mixedbflo_o, (const uint16_t*) wgi->data, sg_o, To, 1, N, 0, 1.0f);
                         if (!tp_take(l, kXMin, m.cs, err)) return false;
                         pt.mark(kPfGather, cs);
                         if (cudaMemcpyAsync(Xq8 + po0 * rb, m.tp_in_min, (size_t) Tp * rb, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
@@ -4989,6 +5336,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             err = "prefill TP: the expert input rows"; return false;
                         }
                         help_remap(m.ids, m.tp_keep + (size_t) l * NE, 1, m.tp_ids, T * K, (int) NE, m.cs);
+                        // [claude] loan-20261128 STRATA_TEST_LOAN_CANARY / _WORST (test only): the guard bytes after Dm / H, and
+                        // every pair spread over this card's experts of the layer (a pass then has its full Tp * K / To * K rows)
+                        int32_t loan_e0 = -1;
+                        if (m.canary[0] != nullptr) {
+                            for (int64_t e = 0; e < NE && loan_e0 < 0; ++e) if (tp_mine_[(size_t) l * NE + e]) loan_e0 = (int32_t) e;
+                            for (uint8_t* cp : m.canary) if (cp) cudaMemsetAsync(cp, 0x5A, kLoanCanary, m.cs);
+                            if (loan_worst() && loan_e0 >= 0) strata::prefill::ids_spread(m.tp_ids, T * K, (int) NE, m.tp_keep + (size_t) l * NE, 1, m.cs);
+                        }
                         // this GPU's experts in id order, in batches of at most kMaxBatch experts of which at most a third of the
                         // ring is streamed (as the one-card walk); the other GPU's are not here (no rows: the dummy expert)
                         const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
@@ -5006,6 +5361,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // one pass when they exceed it).  16K reads: IQ3 / IQ4 / Q4 +1.8 / +2.5 / +3.4% (p5i).
                         static const bool moe_split_env = [] { const char* v = std::getenv("STRATA_TP_MOE_SPLIT"); return v == nullptr || v[0] != '0'; }();
                         const bool moe_split = moe_split_env && Tp > 0 && To > 0 && kend - k <= (size_t) m.ring;
+                        // [claude] loan-20261128: a compact Dm / H holds max(To, Tp) * K rows: two passes (proven at layout
+                        // time by loan_moe2), or one side empty
+                        if (m.dm_rows < T * K && ((!moe_split && Tp > 0 && To > 0) || std::max(To, Tp) * K > m.dm_rows)) {
+                            err = "prefill TP: a compact MoE layout met a one-pass layer"; return false;
+                        }
                         // (pass 1 puts this GPU's own rows on the dummy expert in place; pass 2 remaps every row again, then the
                         // other GPU's rows: no extra buffer)
                         if (moe_split) strata::prefill::ids_dummy_range(m.tp_ids, m.tp_ids, T * K, o0 * K, (o0 + To) * K, (int) NE, m.cs);
@@ -5013,13 +5373,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const uint8_t* const mine = tp_mine_.data() + (size_t) l * NE;
                         std::vector<fused::Batch> done_b;
                         std::vector<std::pair<size_t, size_t>> done_k;
+                        const auto tq_p1 = Clock::now();   // [claude] q4tpidle: host time of the passes (STRATA_TP_WAIT_TIMING line)
                         auto run_batch = [&](const fused::Batch& bt) {
                             if (fused::f16_on())
                                 fused::experts_native_f16(bt, ng, (int) NE + 1, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             else
                                 fused::experts_native(bt, ng, (int) NE + 1, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                         };
+                        // [claude] q4tpidle P1 (review-fable-tpidle 2, measured 11-27: the cost is the host, not the issuer):
+                        // ONE use event a batch - its last slot's, every slot of the batch pointing at it through used_of, as
+                        // the one-card group release does - instead of one cudaEventRecord a slot (~200 a layer at ~70 us of
+                        // host each: pass 2 took the launch thread 16 ms a layer at 32K and the GPU idled between the expert
+                        // groups).  The release point (give_back per batch) and every kernel are unchanged.  Safe: the
+                        // issuer enqueues its wait for an earlier slot of the batch before that last slot's next use can
+                        // re-record the event: a wait is captured at enqueue (hip_event.cpp streamWait), the issuer runs in
+                        // index order and the batch is launched only after wait_issued(k1 - 1), so every wait for an index
+                        // up to k1 - 1 is enqueued before this record, and the event's next record follows the issue of
+                        // index rel + ring, after every alias's new copy.  This holds for slots <= rel only: a batch that
+                        // straddles the ring end aliases its slots before the wrap to slot ring - 1 (its own last index
+                        // before the wrap), the rest to rel (review-fable-p1 (a)).
+                        // STRATA_TEST_TPIDLE_P1=0: an event a slot (the earlier code).
+                        static const bool p1 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P1"); return v == nullptr || v[0] != '0'; }();
                         auto release_k = [&](size_t k0, size_t k1) {
+                            if (p1 && k1 > k0) {
+                                const size_t R = (size_t) m.ring;
+                                const size_t wrap = (k0 / R + 1) * R;   // the first index of the next ring trip
+                                if (wrap < k1) {
+                                    cudaEventRecord(m.used[R - 1], m.cs);
+                                    for (size_t kk = k0; kk < wrap; ++kk) m.used_of[kk % R] = (int) (R - 1);
+                                }
+                                const int rel = (int) ((k1 - 1) % R);
+                                cudaEventRecord(m.used[rel], m.cs);
+                                for (size_t kk = std::max(k0, wrap < k1 ? wrap : k0); kk < k1; ++kk) m.used_of[kk % R] = rel;
+                            } else
                             for (size_t kk = k0; kk < k1; ++kk) {
                                 cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
                                 m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
@@ -5062,11 +5448,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             else release_k(k0, k);
                         }
                         if (k != kend) { err = "prefill TP: the layer's streamed experts were not all used"; return false; }
+                        m.tpw_p1_ms += ms_since(tq_p1);
                         pt.mark(kPfCombine, cs);
                         help_sum16(m.Dm, m.slot_dev + po0 * K, m.w + po0 * K, m.tp_ids + po0 * K, (int) NE, m.tp_out, Tp, m.cs);
                         if (!tp_send(l, kXMsum, pm.tp_in_sum, m.tp_out, (size_t) (Tp * N) * 2, err) || !tp_post(l, kXMsum, err)) return false;
+                        const auto tq_p2 = Clock::now();
                         if (moe_split) {   // the second pass: this GPU's own tokens while the sums cross the link
                             help_remap(m.ids, m.tp_keep + (size_t) l * NE, 1, m.tp_ids, T * K, (int) NE, m.cs);
+                            if (loan_worst() && loan_e0 >= 0) strata::prefill::ids_spread(m.tp_ids, T * K, (int) NE, m.tp_keep + (size_t) l * NE, 1, m.cs);
                             strata::prefill::ids_dummy_range(m.tp_ids, m.tp_ids, T * K, po0 * K, (po0 + Tp) * K, (int) NE, m.cs);
                             fused::group(m.tp_ids, T * K, (int) K, (int) NE + 1, m.GU, m.slot_dev, m.src_dev, m.cs);
                             pt.mark(kPfGemmGU, cs);
@@ -5076,9 +5465,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             pt.mark(kPfCombine, cs);
                         }
+                        m.tpw_p2_ms += ms_since(tq_p2);
                         if (!tp_take(l, kXMsum, m.cs, err)) return false;
-                        moe_combine_help16(m.Dm, m.slot_dev + o0 * K, m.w + o0 * K, m.tp_ids + o0 * K, (int) NE, m.shared + o0 * N,
-                                           m.sg + o0, m.tp_in_sum, m.bo + o0 * N, To, m.cs);
+                        moe_combine_help16(m.Dm, m.slot_dev + o0 * K, m.w + o0 * K, m.tp_ids + o0 * K, (int) NE, shr_o,
+                                           sg_o, m.tp_in_sum, m.bo + o0 * N, To, m.cs);
+                        if (m.canary[0] != nullptr) {   // [claude] loan-20261128 STRATA_TEST_LOAN_CANARY: the guard bytes untouched?
+                            thread_local std::vector<uint8_t> hb(kLoanCanary);   // (both cards' threads)
+                            for (uint8_t* cp : m.canary) {
+                                if (!cp) continue;
+                                if (cudaMemcpyAsync(hb.data(), cp, kLoanCanary, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                                    cudaStreamSynchronize(m.cs) != cudaSuccess) { err = "prefill TP: the loan canary copy"; return false; }
+                                for (uint8_t v : hb) m.canary_bad += v != 0x5A;
+                            }
+                            if (++m.canary_layers % 48 == 0 || m.canary_bad)
+                                std::fprintf(stderr, "strata loan canary: device %d layer %lld T %lld To %lld Tp %lld dm_rows %lld: %lld bad bytes over %lld layers%s\n",
+                                             m.device, (long long) l, (long long) T, (long long) To, (long long) Tp, (long long) m.dm_rows,
+                                             (long long) m.canary_bad, (long long) m.canary_layers, loan_worst() ? " (worst routing)" : "");
+                        }
                     } else {   // [claude] (TP prefill: the one-card read below)
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
@@ -6599,7 +7002,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // (the CPU's rows, the last rows_cpu of GU and H, are never written by the GPU: not checked)
                         const int64_t gpu_rows = T * K - rows_cpu;
                         const int64_t bgu = fused_l ? 0 : bad(m.GU, gpu_rows * 1280), bdm = bad(m.Dm, T * K * N),
-                                      bbo = bad(m.bo, T * N);
+                                      bbo = bad(m.bo, T * N);   // (Dm: a non-TP read never runs on a compact layout)
                         const int64_t bh = m.H && !fused_l ? bad(m.H, gpu_rows * 640) : -1;
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bh > 0) && reported != stats_.chunks) {
@@ -6968,8 +7371,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::snprintf(wb, sizeof wb, " %s %.1f / %.1f (%d)", xn[k], gpu[k], m.tpw_host_ms[k], cnt[k]);
                 wl += wb; gt += gpu[k]; ht += m.tpw_host_ms[k]; m.tpw_host_ms[k] = 0;
             }
-            std::fprintf(stderr, "strata prefill timing: device %d TP waits (GPU stalled ms / host waited ms (n)): total %.1f / %.1f:%s\n",
-                         m.device, gt, ht, wl.c_str());
+            std::fprintf(stderr, "strata prefill timing: device %d TP waits (GPU stalled ms / host waited ms (n)): total %.1f / %.1f:%s"
+                                 " | host: wait_issued %.1f, MoE pass 1 %.1f, pass 2 %.1f ms\n",
+                         m.device, gt, ht, wl.c_str(), m.tpw_wi_ms, m.tpw_p1_ms, m.tpw_p2_ms);
+            m.tpw_wi_ms = m.tpw_p1_ms = m.tpw_p2_ms = 0;
             m.tpw_used = 0;
         }
         // [claude] what this run's experts came from (a TP card holds half of every layer's hot experts)
@@ -7466,6 +7871,8 @@ bool Prefill::tp_take(int64_t l, int x, void* stream, std::string& err, int64_t 
         if (L.abort) { err = "prefill TP: the other GPU's path stopped"; return false; }
     }
     cudaEvent_t w0 = nullptr, w1 = nullptr;
+    if (x == kXGi0) x = kXGin;   // [claude] q4tpidle P4: the GDN input half counts as "gdn in" in STRATA_TP_WAIT_TIMING
+    else if (x >= kXGp0) x = kXGout;   // [claude] q4tpidle P3: the GDN out pieces count as "gdn out" (the event index i is taken above)
     if (tpw && x >= 0 && x < 8) {
         m.tpw_host_ms[x] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
         if (m.tpw_used + 2 > m.tpw_ev.size()) {
@@ -7495,7 +7902,7 @@ bool Prefill::tp_gdn_back(std::string& err) {
     const uint64_t floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                             (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const size_t bytes = (size_t) (F->gdn_alloc * floats) * 4;
-    if (bytes > (size_t) ym.T * K * N * 4) { err = "prefill TP: no room for the GDN hand-back"; return false; }
+    if (bytes > (size_t) ym.dm_rows * N * 4) { err = "prefill TP: no room for the GDN hand-back"; return false; }   // [claude] loan-20261128: Dm's carved rows
     {
         const core::OnDevice on(m.device);
         if (cudaMemcpyPeerAsync(ym.Dm, ym.device, F->gdn_state, m.device, bytes, m.cs) != cudaSuccess ||

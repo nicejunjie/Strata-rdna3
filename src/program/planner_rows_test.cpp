@@ -1,9 +1,13 @@
 // src/program/planner_rows_test.cpp - [claude] phase 3 Deploy A: CPU test of planner_rows.hpp.
 // Build: c++ -std=c++17 -Iinclude src/program/planner_rows_test.cpp -o planner_rows_test
 // Run:   ./planner_rows_test                         (unit cases)
+//        ./planner_rows_test --bfresh-guard CAP WANT TABLE ...   ([claude] pcr ruling 3: for every shipped 2-GPU table, the
+//                                                      B-fresh limit tp_hi_for over every whole-prompt req 1..HEAD_MIN-1 at CAP
+//                                                      must be WANT (0 = never above TP_PREFILL_MAX); a table edit that widens it fails)
 //        ./planner_rows_test TABLE KEY=VALUE ...      (parity: the rows applied to an empty environment give exactly the
 //                                                      threshold keys of KEY=VALUE ..., today's config env; nothing more)
 #include "strata/program/planner_rows.hpp"
+#include "strata/program/segment_plan.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -50,7 +54,13 @@ int main(int argc, char** argv) {
             CHECK(d["STRATA_TP_PREFILL_CHUNK"] == "28672" && d["STRATA_DP_PIPE_CHUNK"] == "18432");
             CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 16384\n", r, err));   // IQ3-like: the rule gives the default
             d = run(r, {});
-            CHECK(d["STRATA_TP_PREFILL_CHUNK"] == "16384" && !d.count("STRATA_DP_PIPE_CHUNK"));
+            CHECK(d["STRATA_TP_PREFILL_CHUNK"] == "16384" && d["STRATA_DP_PIPE_CHUNK"] == "8448");   // [claude] derive-20261129 batch 1: no DP_MIN row -> 2 * kDpMinLast
+            CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 17408\nrow2 STRATA_DP_PIPE_CHUNK 8448\n", r, err));   // today's IQ3 table: its own row kept
+            d = run(r, {}, &ap);
+            CHECK(d["STRATA_DP_PIPE_CHUNK"] == "8448" && ap.size() == 3 && ap[1].source == "table");
+            CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 17408\n", r, err));
+            d = run(r, {{"STRATA_DP_PIPE_CHUNK", "9000"}});   // env wins
+            CHECK(d["STRATA_DP_PIPE_CHUNK"] == "9000");
             CHECK(PR::parse("row2 STRATA_TP_PREFILL_MAX 20481\n", r, err));
             CHECK(run(r, {})["STRATA_TP_PREFILL_CHUNK"] == "20736");                // rounds up to 256
         }
@@ -91,6 +101,31 @@ int main(int argc, char** argv) {
             CHECK(!d.count("STRATA_TP_PREFILL_CHUNK") && !d.count("STRATA_DP_PIPE_CHUNK"));
         }
         std::printf("planner_rows_test: unit cases %s\n", fails ? "FAILED" : "passed");
+        return fails ? 1 : 0;
+    }
+    if (std::string(argv[1]) == "--bfresh-guard" && argc >= 5) {   // [claude] pcr ruling 3
+        namespace SP = strata::program::segment_plan;
+        const int64_t cap = std::atoll(argv[2]), want = std::atoll(argv[3]);
+        for (int i = 4; i < argc; ++i) {
+            std::ifstream f(argv[i]); std::stringstream ss; ss << f.rdbuf();
+            std::vector<PR::Row> r; std::string err;
+            if (!PR::parse(ss.str(), r, err)) { std::printf("bfresh guard %s: table refused: %s\n", argv[i], err.c_str()); ++fails; continue; }
+            auto e = run(r, {});
+            auto I = [&](const char* k, int64_t d) { auto it = e.find(k); return it == e.end() ? d : (int64_t) std::atoll(it->second.c_str()); };
+            SP::Thresholds t; t.tp_on = true;
+            t.tp_hi = I("STRATA_TP_PREFILL_MAX", t.tp_hi); t.head = I("STRATA_REFILL_HEAD", 0); t.head_min = I("STRATA_REFILL_HEAD_MIN", 0);
+            t.head_big = I("STRATA_REFILL_HEAD_BIG", 0); t.head_big_chunk = I("STRATA_REFILL_HEAD_BIG_CHUNK", t.head_big_chunk);
+            int64_t hi = 0;
+            for (int64_t req = 1; req < std::max<int64_t>(2, t.head_min); req += (req < 70000 ? 1 : 97)) {
+                const int64_t h = SP::tp_hi_for(req, cap, t);
+                if (h > t.tp_hi) hi = std::max(hi, h);
+            }
+            const bool ok = hi == want;
+            if (!ok) ++fails;
+            std::printf("bfresh guard %s: TP_MAX %lld, HEAD %lld, HEAD_BIG %lld, HEAD_BIG_CHUNK %lld, HEAD_MIN %lld -> B-fresh limit %lld (want %lld) %s\n",
+                        argv[i], (long long) t.tp_hi, (long long) t.head, (long long) t.head_big, (long long) t.head_big_chunk, (long long) t.head_min,
+                        (long long) hi, (long long) want, ok ? "OK" : "FAIL");
+        }
         return fails ? 1 : 0;
     }
     std::ifstream f(argv[1]); std::stringstream ss; ss << f.rdbuf();

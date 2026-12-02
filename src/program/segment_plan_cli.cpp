@@ -46,6 +46,10 @@ int main() {
             else if (k == "layer_split") f.layer_split = v != 0;
             else if (k == "split_small") f.split_small = v;
             else if (k == "split_small_max") f.split_small_max = v;
+            else if (k == "req") f.req_prompt_n = v;                          // [claude] B-fresh
+            else if (k == "head_big") t.head_big = v;
+            else if (k == "head_min") t.head_min = v;
+            else if (k == "head_big_chunk") t.head_big_chunk = v;
             else { bad = true; break; }
         }
         if (bad) { std::printf("ERR %s\n", kv.c_str()); continue; }

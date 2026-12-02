@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 
@@ -93,6 +94,32 @@ inline int64_t tpp_chunk_for(int64_t n, int64_t cap, const Thresholds& t) {
     const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
     return std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
 }
+/// [claude] B-fresh (results/q4tpidle-20261127/bfresh/review-fable-derivation.md): on a pack that runs the big-chunk head policy
+/// (HEAD_BIG > 0), a whole prompt of `req` tokens below HEAD_MIN may read a TP part up to the big-chunk line
+/// (min(cap, floor256(HEAD_BIG_CHUNK)), one chunk) - exactly where HEAD_BIG's head join would begin.  No key, no env: the
+/// existing rows decide.  req = 0 (unknown / a forced plan): today's TP_PREFILL_MAX.  STRATA_TEST_BFRESH=0 (test knob): off.
+inline bool bfresh_test_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_BFRESH"); return e == nullptr || e[0] != '0'; }();
+    return v;
+}
+inline int64_t tp_hi_for(int64_t req, int64_t cap, const Thresholds& t) {
+    // [claude] 2026-11-28 (results/pcr-20261128/review-fable-design.md ruling 3): only a pack whose HEAD_BIG escalates its regular head
+    // (HEAD_BIG > HEAD > 0: Q4 2688 > 1344) runs the big-chunk head policy B-fresh derives from; a pack that uses HEAD_BIG as a smaller
+    // fill-in head below HEAD_MIN (IQ3 A1: 1088 < 2688) keeps its TP_PREFILL_MAX (planner_rows_test guards the shipped tables)
+    if (!bfresh_test_on() || t.head_big <= 0 || t.head <= 0 || t.head_big <= t.head || t.head_min <= 0 || req <= 0 || req >= t.head_min) return t.tp_hi;
+    return std::max(t.tp_hi, std::min(cap, t.head_big_chunk / 256 * 256));
+}
+/// the whole-prompt fact the B-fresh limit reads for a part: 0 (today's rule) for a planned segment, a picture prompt or a part laid out
+/// after a TP refusal - flagged parts keep today's lend and read decisions exactly (bfresh_proof)
+inline int64_t bfresh_req(const struct PartFacts& f);
+inline bool tpp_takes(int64_t n, int64_t req, int64_t cap, const Thresholds& t) {
+    return t.tp_on && n >= t.tp_lo && n <= tp_hi_for(req, cap, t);
+}
+inline int64_t tpp_chunk_for(int64_t n, int64_t cap, int64_t req, const Thresholds& t) {
+    const int64_t C = std::min(cap, n > t.tp_hi ? tp_hi_for(req, cap, t) : t.tp_chunk);
+    const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
+    return std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
+}
 inline int64_t pipe_chunk_for(int64_t n, const Thresholds& t) {
     if (n >= t.pipe_half_min && n <= t.pipe_half_max) return ((n + 1) / 2 + 255) / 256 * 256;
     return t.pipe_chunk;
@@ -127,7 +154,9 @@ struct PartFacts {
     int64_t split_small = 0, split_small_max = 0;   ///< #340 STRATA_SPLIT_SMALL_OWN
     int64_t exact = 0;                  ///< a planned segment read on: the loan it was read with (0: none)
     bool planned = false;               ///< --prefill-pipe planned this segment (read_part's `planned`)
+    int64_t req_prompt_n = 0;           ///< [claude] B-fresh: the whole prompt's tokens (0: unknown -> today's TP_PREFILL_MAX)
 };
+inline int64_t bfresh_req(const PartFacts& f) { return (f.planned || f.tpp_pictures || f.lend_no_tp) ? 0 : f.req_prompt_n; }
 
 /// what the serve lend() lays out for the part, and the path read_part takes (computed once per part)
 struct SegmentPlan {
@@ -158,8 +187,8 @@ inline void lend_side(SegmentPlan& s, const PartFacts& f, const Thresholds& t) {
     if (f.dp_on) {
         lp = Path::Pipe;
         const int64_t dp_n = tokens - dp_head(f.a0, f.idx_block);
-        if (tpp_takes(dp_n, t) && !f.tpp_pictures && !f.lend_no_tp) {
-            want_full = std::min(f.cap, tpp_chunk_for(dp_n, f.cap, t));
+        if (tpp_takes(dp_n, bfresh_req(f), f.cap, t) && !f.tpp_pictures && !f.lend_no_tp) {
+            want_full = std::min(f.cap, tpp_chunk_for(dp_n, f.cap, bfresh_req(f), t));
             tp_read = true;
             lp = Path::TP;
         } else if (dp_takes(dp_n, f.cap, t)) {
@@ -182,9 +211,9 @@ inline void read_side(SegmentPlan& s, const PartFacts& f, const Thresholds& t) {
     s.head = dp_head(f.a0, f.idx_block);
     s.dp_n = f.b0 - f.a0 - s.head;
     s.read_chunk = 0;
-    if (!f.planned && f.dp_on && tpp_takes(s.dp_n, t)) {
+    if (!f.planned && f.dp_on && tpp_takes(s.dp_n, bfresh_req(f), f.cap, t)) {
         s.path = Path::TP;
-        s.read_chunk = std::min(f.cap, tpp_chunk_for(s.dp_n, f.cap, t));
+        s.read_chunk = std::min(f.cap, tpp_chunk_for(s.dp_n, f.cap, bfresh_req(f), t));
     } else if (!f.planned && f.dp_on && dp_takes(s.dp_n, f.cap, t)) {
         s.path = Path::DP;
         s.read_chunk = f.cap;
@@ -203,15 +232,40 @@ inline SegmentPlan legacy_plan(const PartFacts& f, const Thresholds& t) {
 /// today's refill head rule (generate.cpp late_issue): how many of a part's `rows` lent rows (in refill order) join
 /// before the first token.  `paced`: the refill at the prompt's end (not the DP early refill); `lent_chunk`: the
 /// chunk the part's loan was laid out for; `req_prompt_n`: the whole prompt's tokens.
+///
+/// [claude] 2026-11-28 per-context refill parity (results/pcr-20261128, review-fable-design.md): `late_cap` >= 0 caps the rows a
+/// TP read keeps late on this card (keep = min(HEAD_TP_KEEP, late_cap)).  The engine passes it only for a part the B-fresh rule
+/// moved from DP to TP (pcr_moved): late_cap = the late rows the replaced DP read leaves on this card / the loan's cards (sum
+/// parity: all cards together keep no more refill rows under decode than the DP read did).  late_cap < 0 (every other part):
+/// today's rule exactly.
 inline size_t head_rows(const Thresholds& t, size_t rows, int64_t lent_chunk, int64_t req_prompt_n, bool paced,
-                        bool dp_read_req, bool tpp_read_req) {
+                        bool dp_read_req, bool tpp_read_req, int64_t late_cap = -1) {
     int64_t head_want = t.head2 >= 0 && req_prompt_n >= t.head2_min ? t.head2 : t.head;
     if (t.head_big > 0 && lent_chunk > t.head_big_chunk) head_want = std::max(head_want, t.head_big);
     size_t head_n = paced && (!t.head_dp || dp_read_req) && req_prompt_n >= t.head_min ? std::min(rows, (size_t) head_want) : 0;
-    if (paced && tpp_read_req && t.head_tp_keep >= 0 && req_prompt_n >= t.head_tp_min && rows > (size_t) t.head_tp_keep)
-        head_n = std::max(head_n, rows - (size_t) t.head_tp_keep);
+    if (paced && tpp_read_req && t.head_tp_keep >= 0 && req_prompt_n >= t.head_tp_min) {
+        const int64_t keep = late_cap >= 0 ? std::min(t.head_tp_keep, late_cap) : t.head_tp_keep;
+        if (rows > (size_t) keep) head_n = std::max(head_n, rows - (size_t) keep);
+    }
     if (paced && t.head_big > 0 && lent_chunk > t.head_big_chunk) head_n = std::max(head_n, std::min(rows, (size_t) t.head_big));
     return head_n;
+}
+
+/// [claude] per-context refill parity: STRATA_TEST_PCR=0 (test knob): off, B-fresh's heads exactly
+inline bool pcr_test_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PCR"); return e == nullptr || e[0] != '0'; }();
+    return v;
+}
+/// a TP part that only the B-fresh limit gives to TP (today's rule, req = 0, reads it with DP or the pipeline): the parts whose
+/// refill is held to the replaced DP read's (head_rows late_cap).  dp_n, req and cap as tpp_takes.
+inline bool pcr_moved(int64_t dp_n, int64_t req, int64_t cap, const Thresholds& t) {
+    return pcr_test_on() && tpp_takes(dp_n, req, cap, t) && !tpp_takes(dp_n, 0, cap, t);
+}
+/// the late rows the DP read of a part leaves on a card whose DP loan lends `rows_dp` rows laid out for `dp_chunk` tokens (the DP
+/// head rule: paced, a DP read), shared by the TP loan's `cards` (integer floor).  The DP early card's late rows are not counted.
+inline int64_t pcr_late_cap(const Thresholds& t, size_t rows_dp, int64_t dp_chunk, int64_t req_prompt_n, int64_t cards) {
+    const int64_t late_dp = (int64_t) rows_dp - (int64_t) head_rows(t, rows_dp, dp_chunk, req_prompt_n, true, true, false);
+    return std::max<int64_t>(0, late_dp) / std::max<int64_t>(1, cards);
 }
 
 }  // namespace strata::program::segment_plan
