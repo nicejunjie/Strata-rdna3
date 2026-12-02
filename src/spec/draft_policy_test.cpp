@@ -114,6 +114,46 @@ int main() {
               "chain: stale full size is re-probed despite a profitable shorter chain");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
     }
+    {
+        // [claude] q4r1: a copy taken before any round, assigned back after the planner's start reads trained the policy,
+        // decides as a fresh one and hashes as one; every learned field moves the hash
+        DraftPolicy fresh(4), live(4);
+        live.set_robust(true);
+        fresh.set_robust(true);
+        const DraftPolicy snap = live;
+        check(snap.state_hash() == fresh.state_hash(), "q4r1: a fresh copy hashes as a fresh policy");
+        unsigned x = 12345;
+        auto rnd = [&x](unsigned n) { x = x * 1103515245u + 12345u; return (x >> 16) % n; };
+        for (int i = 0; i < 512; ++i) {
+            const int t = 1 + (int) rnd(4);
+            float pr[3] = {0.9f, 0.7f, 0.4f};
+            live.set_context((long long) rnd(30000));
+            if (rnd(3) == 0) live.observe(true, t, (int) rnd((unsigned) t), (int) rnd(40), cost(t));
+            else live.observe(false, t, (int) rnd((unsigned) t), 0, cost(t) * (0.9 + 0.01 * rnd(20)));
+            live.observe_probs(pr, t - 1 < 3 ? t - 1 : 3, (int) rnd((unsigned) t));
+            if (rnd(5) == 0) live.observe_chain(t, 1 + (int) rnd(3), (int) rnd(5), (int) rnd(40), cost(t + 2));
+        }
+        check(live.state_hash() != fresh.state_hash(), "q4r1: 512 rounds move the hash");
+        live = snap;
+        check(live.state_hash() == fresh.state_hash(), "q4r1: restored from the snapshot = fresh (hash)");
+        bool same = live.cost_table_text() == fresh.cost_table_text();
+        for (int t = 1; t <= 4; ++t) same &= live.cost_ms(t) == fresh.cost_ms(t);
+        for (int m : {0, 8, 16, 40}) {
+            same &= live.lookup_rate(m) == fresh.lookup_rate(m) && live.chain_rate(m) == fresh.chain_rate(m);
+            for (int k = 0; k <= 4; ++k) {
+                const DraftPolicy::Pick a = live.choose(4, k, m), b = fresh.choose(4, k, m);
+                same &= a.lookup == b.lookup && a.t == b.t;
+            }
+        }
+        for (double pp : {0.1, 0.5, 0.95}) same &= live.draft_rate(pp) == fresh.draft_rate(pp);
+        check(same, "q4r1: restored from the snapshot = fresh (choices, costs, rates)");
+        DraftPolicy one(4);
+        one.set_robust(true);
+        one.observe(false, 2, 1, 0, 30.0);
+        check(one.state_hash() != fresh.state_hash(), "q4r1: one round moves the hash");
+        DraftPolicy nr(4);
+        check(nr.state_hash() != fresh.state_hash(), "q4r1: robust is in the hash");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

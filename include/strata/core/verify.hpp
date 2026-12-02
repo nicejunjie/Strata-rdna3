@@ -335,6 +335,14 @@ public:
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
     bool capture_all(std::string& err);
+    /// [claude] planner9: capture ONE window size now, as its first use in run() does at the start of a conversation: the graph
+    /// variant chosen for position 0 (refresh_ar / refresh_long), the window, then the commit graph (review-fable-planner9 condition 3).
+    /// A no-op for what is captured already.  Never with a window in flight.
+    bool capture_window(int T, std::string& err) {
+        refresh_ar();
+        refresh_long(0);
+        return capture(T, err) && capture_commit(err);
+    }
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     /// Stage a window ahead of its launch (positions, and the PLE rows from `ple_prev` = the two tokens before the
     /// window as they WILL be, their pages prefetched).  A later `pl_launch` of the same window (T, pos0, tokens, and

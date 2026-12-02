@@ -394,6 +394,44 @@ int selftest(const std::string& dir, uint32_t rb) {
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
     }
+    // [claude] q4r1: the row cache image (the planner's start reads leave no PLE rows behind).  Save, read past the
+    // cache's capacity (keys and replacement pointers move), load: the hash, the size and the hits are the saved ones
+    // again, and the rows the image holds are served without a read.  An image of another geometry is refused.
+    for (bool thr : {false, true}) {
+        ng::PleReader rd, other;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 4096, err, thr, rb), "image open: %s", err.c_str());
+        CHECK(other.open(path, HEADER, N, 16, 2048, err, thr, rb), "image open (other): %s", err.c_str());
+        std::vector<uint32_t> first(512);
+        for (auto& r : first) r = rng() % N;
+        check_rows(rd, first, N, rb, "image: before");
+        std::vector<uint8_t> img, img2;
+        rd.cache_save(img);
+        const uint64_t h0 = rd.cache_hash(), n0 = rd.cache_size();
+        std::vector<uint32_t> bulk(30000);
+        for (auto& r : bulk) r = rng() % N;
+        check_rows(rd, bulk, N, rb, "image: the start reads");
+        CHECK(rd.cache_hash() != h0, "image: the cache did not change");
+        CHECK(rd.cache_load(img), "image: load refused");
+        CHECK(rd.cache_hash() == h0 && rd.cache_size() == n0, "image: hash / size differ after the load");
+        rd.cache_save(img2);
+        CHECK(img2 == img, "image: a second save differs from the first");
+        const uint64_t reads0 = rd.snapshot().reads;
+        check_rows(rd, first, N, rb, "image: after");   // every row of `first` the image kept is served from it
+        uint64_t kept = 0;
+        {
+            ng::PleReader probe;
+            CHECK(probe.open(path, HEADER, N, 16, 4096, err, thr, rb), "image open (probe): %s", err.c_str());
+            CHECK(probe.cache_load(img), "image: load into an equal reader refused");
+            CHECK(probe.cache_hash() == h0, "image: an equal reader hashes differently");
+            const uint64_t r1 = probe.snapshot().reads;
+            check_rows(probe, first, N, rb, "image: equal reader");
+            kept = probe.snapshot().reads - r1;
+        }
+        CHECK(rd.snapshot().reads - reads0 == kept, "image: rows re-read after the load (%llu, want %llu)",
+              (unsigned long long) (rd.snapshot().reads - reads0), (unsigned long long) kept);
+        CHECK(!other.cache_load(img), "image: an image of another geometry was accepted");
+    }
     // fault injection: a 3 ms delay must be observed, and must not change the bytes
     for (bool thr : {false, true}) {
         ng::PleReader rd;

@@ -1,6 +1,8 @@
 // src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
 #include "strata/spec/draft_policy.hpp"
 
+#include "strata/program/probe_restore.hpp"
+
 #include <algorithm>
 #include <cstdio>
 
@@ -274,6 +276,30 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     const int b = bucket(match), ok = accepted - (t_mtp - 1);
     cok_[b] = kDecay * cok_[b] + ok;
     cbad_[b] = kDecay * cbad_[b] + (ok < k ? 1.0 : 0.0);
+}
+
+uint64_t DraftPolicy::state_hash() const {   // [claude] q4r1
+    namespace PR = strata::program::probe_restore;
+    uint64_t h = PR::kFnvBasis;
+    auto put = [&h](const void* p, size_t n) { h = PR::fnv1a(h, p, n); };
+    put(&max_t_, sizeof max_t_);
+    put(&margin_, sizeof margin_);
+    for (const auto& a : cost_) put(a.data(), a.size() * sizeof(double));
+    for (const auto& a : cost_n_) put(a.data(), a.size() * sizeof(double));
+    put(&bk_, sizeof bk_);
+    put(mtp_tok_.data(), mtp_tok_.size() * sizeof(double));
+    put(mtp_n_.data(), mtp_n_.size() * sizeof(double));
+    put(ok_.data(), ok_.size() * sizeof(double));
+    put(bad_.data(), bad_.size() * sizeof(double));
+    put(cok_.data(), cok_.size() * sizeof(double));
+    put(cbad_.data(), cbad_.size() * sizeof(double));
+    put(&rounds_, sizeof rounds_);
+    const unsigned char rb = robust_ ? 1 : 0;
+    put(&rb, 1);
+    put(pa_ok_.data(), pa_ok_.size() * sizeof(double));
+    put(pa_n_.data(), pa_n_.size() * sizeof(double));
+    for (const auto& a : last_) put(a.data(), a.size() * sizeof(double));
+    return h;
 }
 
 }  // namespace strata::spec
