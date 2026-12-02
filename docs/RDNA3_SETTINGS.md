@@ -19,13 +19,13 @@ and 8,705 (UD-Q4_K_XL) tokens here.
 
 **Engines.** 2 GPUs: `main` (since 2026-12-01 it carries the TP prompt-read scheduling, the compact TP loan, the
 derived IQ3_S `DP_PIPE_CHUNK`, the TP-pair defaults `STRATA_PF_FUSED_KQ=1` and `STRATA_PREFILL_CPU_SHARE=auto`, the
-load-time deal budget b\*, and the MMQ tile cap 32 on a TP pair with an IQ pack). 1 GPU: the planner line (branch
-`planner-rg23-20261112`) plus crash and exit fixes not on `main`.
+load-time deal budget b\*, and the MMQ tile cap 32 on a TP pair with an IQ pack). 1 GPU: `main` too (since 2026-12-02 it carries
+the one-card cost-model planner with its crash and exit fixes; `--planner` takes the one-card profile).
 
 **On `main` today**, to get the same paths and thresholds:
 - 2 GPUs: nothing to add; use the two-card planner tables (`--planner`, rows below) and the engine's defaults.
-- 1 GPU: `main` has no one-card cost-model planner; drop `--planner` and set `STRATA_PREFILL_CPU_SHARE_MAX` to the limit
-  above (4609 / 6145 / 8705).
+- 1 GPU: `--planner` with a profile measured on your own host (the cost model then sets the CPU-share limit; 4609 /
+  6145 / 8705 are this host's). Without a profile, drop `--planner` and set `STRATA_PREFILL_CPU_SHARE_MAX` to a limit.
 
 UD-Q4_K_XL on 2 GPUs: the sweep of 2026-12-01 ran with the engine's `STRATA_PREFILL_CPU_SHARE=auto`. An intermittent
 slow first request at a new prompt size was traced the same day to the kernel's proactive memory compaction (fixed on

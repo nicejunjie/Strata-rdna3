@@ -31,11 +31,12 @@ Measured on **2026-12-01** on one or two **RX 7900 XTX** (24 GB each, PCIe 4.0 x
 of RAM, on the maintainer's production engines of that day, with every expert computed (no expert skipping).
 
 > **Which code the numbers ran on.** The engines are built on the maintainer's machine and are not published as GitHub
-> releases or tags; to run this fork, build it from `main`. Since 2026-12-01 the 2-GPU engine of these numbers is `main`
-> itself (tensor-parallel prompt scheduling, the smaller TP loan, the deal budget b\* at load and the MMQ tile rule are
-> merged; `main` builds the same device code and gives bit-identical outputs). The 1-GPU engine is still the cost-model
-> planner line (branch `planner-rg23-20261112`) plus crash and exit fixes that are not on `main`; on `main`, the 1-GPU
-> settings in [`docs/RDNA3_SETTINGS.md`](docs/RDNA3_SETTINGS.md) set the same paths and thresholds by hand.
+> releases or tags; to run this fork, build it from `main`. Since 2026-12-02 every production engine of these numbers
+> is on `main`: the 2-GPU engine (tensor-parallel prompt scheduling, the smaller TP loan, the deal budget b\* at load and
+> the MMQ tile rule), the 1-GPU cost-model planner line with its crash and exit fixes, and the multi-client
+> thinking-budget hold. A `main` build gives bit-identical outputs to the 2-GPU engine on all three quants and to the
+> 1-GPU engine on UD-Q4_K_XL; the 1-GPU IQ4_XS / IQ3_S numbers ran on the previous planner generation (same tables,
+> small MTP draft-count differences; `main` is bit-identical to the newer generation there).
 
 **Your numbers will differ with the CPU and RAM.** On one GPU the CPU computes the experts the card does not hold, so a
 CPU with fewer cores or slower RAM than the 16-core 9950X3D2 with DDR5-6000 reads prompts and decodes slower (an 8-core
@@ -157,9 +158,9 @@ environment always wins). The table applies to gfx1100 only.
   (b\* = 5,464 / 8,643 / 7,188 for UD-Q4_K_XL / IQ3_S / UD-IQ4_XS here).
 - Cost-model planner: the prompt-path thresholds (where tensor-parallel prefill starts and stops, chunk sizes, the CPU
   share limit on one GPU) are no longer per-length switches. On one GPU they come from a cost model fitted to a measured
-  profile of the host (`--planner`; branch `planner-rg23-20261112`, not on `main`). On two GPUs they sit in a
+  profile of the host (`--planner`). On two GPUs they sit in a
   9-11-row table per quant (`--planner`): chunk sizes and the deal budget are derived by the engine, the path limits come from fixed rules over measured cells, and the refill-head rows are a
-  stated decode-first policy. Of the 48 two-GPU keys of 2026-11-29, 21 are now derived, 20 policy, 3 deleted and 4 still
+  stated decode-first policy. Of the 48 two-GPU keys of 2026-11-29, 22 are now derived, 20 policy, 3 deleted and 3 still
   hand-set (each with its reason in the table).
 - MTP speculative decoding (the draft head itself is upstream): draft depth and floor chosen by measurement
   (`--spec 4 --spec-min-p 0.5`), fused draft-step kernels and adaptive expert-cache swaps every window.
