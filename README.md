@@ -31,12 +31,13 @@ Measured on **2026-12-01** on one or two **RX 7900 XTX** (24 GB each, PCIe 4.0 x
 of RAM, on the maintainer's production engines of that day, with every expert computed (no expert skipping).
 
 > **Which code the numbers ran on.** The engines are built on the maintainer's machine and are not published as GitHub
-> releases or tags; to run this fork, build it from `main`. Since 2026-12-02 every production engine of these numbers
-> is on `main`: the 2-GPU engine (tensor-parallel prompt scheduling, the smaller TP loan, the deal budget b\* at load and
-> the MMQ tile rule), the 1-GPU cost-model planner line with its crash and exit fixes, and the multi-client
-> thinking-budget hold. A `main` build gives bit-identical outputs to the 2-GPU engine on all three quants and to the
-> 1-GPU engine on UD-Q4_K_XL; the 1-GPU IQ4_XS / IQ3_S numbers ran on the previous planner generation (same tables,
-> small MTP draft-count differences; `main` is bit-identical to the newer generation there).
+> releases or tags; to run this fork, build it from `main`. Since 2026-12-02 the maintainer's production runs ONE build of
+> `main` (7684e9da3) for all six setups below: the 2-GPU engine (tensor-parallel prompt scheduling, the smaller TP loan, the
+> deal budget b\* at load and the MMQ tile rule) and the 1-GPU cost-model planner line with its crash and exit fixes. The
+> numbers were measured on 2026-12-01, before that switch: a `main` build gives bit-identical outputs to those engines on
+> both GPU counts for UD-Q4_K_XL and on 2 GPUs for all three quants; the 1-GPU IQ4_XS / IQ3_S numbers ran on the previous
+> planner generation (same tables, small MTP draft-count differences; `main` was gated against it: decode, prompt speed and
+> TTFT within 1 %). The multi-client server (`--batch`) still runs an older engine; moving it to `main` is a separate project.
 
 **Your numbers will differ with the CPU and RAM.** On one GPU the CPU computes the experts the card does not hold, so a
 CPU with fewer cores or slower RAM than the 16-core 9950X3D2 with DDR5-6000 reads prompts and decodes slower (an 8-core
