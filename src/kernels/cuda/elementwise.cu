@@ -270,6 +270,74 @@ __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst,
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
 }
 }  // namespace
+namespace {
+// STRATA_TEST_L3_PF: one block (8 warps of 32) per token: each warp takes the best `p` of its 64 logits with
+// shuffles only, warp 0 merges the 8 x p candidates; non-resident experts only (res[e] < 0), best first, ties to
+// the lower id.  (A 24-round __syncthreads top-k measured ~50 us/layer; this is ~1 us.)
+__device__ inline void rp_best(float& v, int& e) {
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, v, o);
+        const int oe = __shfl_down_sync(0xFFFFFFFFu, e, o);
+        if (ov > v || (ov == v && oe >= 0 && (e < 0 || oe < e))) { v = ov; e = oe; }
+    }
+    v = __shfl_sync(0xFFFFFFFFu, v, 0);
+    e = __shfl_sync(0xFFFFFFFFu, e, 0);
+}
+__global__ void route_probe_topk_kernel(const float* __restrict__ logits, int ne, const int32_t* __restrict__ res,
+                                        int32_t* out, int p, int32_t* ready) {
+    constexpr int W = 8, PM = 32;
+    __shared__ float cv[W * PM];
+    __shared__ int ce[W * PM];
+    const int t = blockIdx.x, lane = threadIdx.x % 32, w = threadIdx.x / 32;
+    const int per = (ne + W - 1) / W;   // <= 128 here: 4 per lane
+    float v[4];
+    int ev[4];
+    for (int k = 0; k < 4; ++k) {
+        const int e = w * per + lane + 32 * k;
+        const bool ok = lane + 32 * k < per && e < ne && res[e] < 0;
+        v[k] = ok ? logits[(int64_t) t * ne + e] : -INFINITY;
+        ev[k] = ok ? e : -1;
+    }
+    const int q = p < PM ? p : PM;
+    for (int r = 0; r < q; ++r) {   // this warp's r-th best
+        float bv = -INFINITY;
+        int be = -1;
+        for (int k = 0; k < 4; ++k)
+            if (v[k] > bv || (v[k] == bv && ev[k] >= 0 && (be < 0 || ev[k] < be))) { bv = v[k]; be = ev[k]; }
+        rp_best(bv, be);
+        if (lane == 0) { cv[w * PM + r] = bv; ce[w * PM + r] = be; }
+        for (int k = 0; k < 4; ++k) if (ev[k] == be && be >= 0) { v[k] = -INFINITY; ev[k] = -1; }
+    }
+    __syncthreads();
+    if (w == 0) {
+        float m[W];
+        int me[W];
+        for (int k = 0; k < W; ++k) {   // lane k < W*q/32 ... each lane holds W candidates: slot lane + 32 k
+            const int i = lane + 32 * k;
+            const bool ok = i < W * PM && (i % PM) < q;
+            m[k] = ok ? cv[i] : -INFINITY;
+            me[k] = ok ? ce[i] : -1;
+        }
+        for (int r = 0; r < q; ++r) {
+            float bv = -INFINITY;
+            int be = -1;
+            for (int k = 0; k < W; ++k)
+                if (m[k] > bv || (m[k] == bv && me[k] >= 0 && (be < 0 || me[k] < be))) { bv = m[k]; be = me[k]; }
+            rp_best(bv, be);
+            if (lane == 0) out[(int64_t) t * p + r] = bv == -INFINITY ? -1 : be;
+            for (int k = 0; k < W; ++k) if (me[k] == be && be >= 0) { m[k] = -INFINITY; me[k] = -1; }
+        }
+        for (int r = q + lane; r < p; r += 32) out[(int64_t) t * p + r] = -1;
+        __threadfence_system();
+        if (ready != nullptr && lane == 0) *(volatile int32_t*) (ready + t) = 1;
+    }
+}
+}  // namespace
+void route_probe_topk(const float* logits, int n_tok, int ne, const int32_t* res, int32_t* out, int p, void* stream,
+                      int32_t* ready) {
+    if (n_tok <= 0 || ne > 1024) return;
+    route_probe_topk_kernel<<<(unsigned) n_tok, 256, 0, (cudaStream_t) stream>>>(logits, ne, res, out, p, ready);
+}
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {

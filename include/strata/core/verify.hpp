@@ -705,6 +705,12 @@ private:
     float* peer_rows_ = nullptr;
     int32_t* h_peer_kind_ = nullptr; int32_t* m_peer_kind_ = nullptr;
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
+    // STRATA_TEST_L3_PF (opt-in): the next layer's predicted non-resident experts - its router logits, the predicted
+    // ids and their per-token ready flags (host-mapped).  Recorded inline right after each layer's doorbell; the CPU
+    // dispatch of that layer reads them after its own experts.  Unset: never allocated.
+    float* pf_log_ = nullptr;
+    int32_t* h_pf_ = nullptr; int32_t* m_pf_ = nullptr;     // [n_layers][max_t_][kRouteProbeP]
+    int32_t* h_pfr_ = nullptr; int32_t* m_pfr_ = nullptr;   // [n_layers][max_t_] ready flags
 
     // device
     void* arena_ = nullptr;

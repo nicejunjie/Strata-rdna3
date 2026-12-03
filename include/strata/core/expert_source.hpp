@@ -189,6 +189,10 @@ public:
     /// A blob pointer that stays valid (not recycled) for as long as the source is open: for a copy that runs
     /// asynchronously long after the call (the adaptive tier's swap-ins).  Defaults to `blob`.
     virtual const uint8_t* blob_stable(int64_t layer, int64_t expert) { return blob(layer, expert); }
+    /// STRATA_TEST_L3_PF: the blob's address when it is already in RAM (no read, no staging, no counters), else
+    /// nullptr.  The pool's prefetch phase reads exactly these bytes; a source that cannot answer without side
+    /// effects returns nullptr and the expert is simply not prefetched.
+    virtual const uint8_t* resident_blob_ptr(int64_t layer, int64_t expert) { (void) layer; (void) expert; return nullptr; }
     /// The pieces (up to 3) a blob consists of when the source can hand them out where they already are - the GGUF
     /// mapped in place keeps an expert's gate, up and down in three tensors - so the caller can copy each straight to
     /// its destination instead of `blob_stable` assembling a staging copy first.  0: not available for this
@@ -677,6 +681,22 @@ struct ExpertDispatch {
     int64_t fail_expert = -1;
 };
 
+/// STRATA_TEST_L3_PF=M (with STRATA_TEST_CACHE_PLACEMENT=1|2): the verifier predicts the NEXT layer's non-resident
+/// experts (its router on this layer's MoE input, recorded inline right after this layer's doorbell) and, once this
+/// layer's CPU experts are done, the pool reads the first M predicted blobs into the L3 of the domain that will
+/// compute each row while the GPU runs the next layer's attention.  Arithmetic is unchanged: only which bytes are
+/// cached when.  (The Oct-15 study's measurement-only `STRATA_ROUTE_PROBE` predictor-coverage diagnostic is not
+/// ported; its numbers are in docs/L3_EXPLORATION_20261015.txt.)
+constexpr int kRouteProbeP = 24;
+struct RoutePrefetch {
+    const volatile int32_t* ids = nullptr;   ///< [n_tok][kRouteProbeP] for layer `layer`, -1 = none
+    volatile int32_t* ready = nullptr;       ///< [n_tok]: 1 once the GPU wrote that token's ids (the host clears it)
+    int n_tok = 0;
+    int64_t layer = -1;
+};
+RoutePrefetch& route_prefetch();
+int l3_prefetch_experts();                    ///< STRATA_TEST_L3_PF (0 = off)
+
 /// `strata::core::PoolFn`, exactly.  Silent on failure BY SIGNATURE - see `ExpertDispatch::fail`.
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out);
@@ -913,6 +933,9 @@ public:
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     /// With io prefetch in the experts.bin tier, the mapping itself (blob() may hand out a recycled staging buffer).
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override;
+    /// Only the RAM complement (the pointer blob() hands out for a resident expert); a blob that would have to be
+    /// read or staged is not resident: nullptr.
+    const uint8_t* resident_blob_ptr(int64_t layer, int64_t expert) override;
     int blob_parts(int64_t layer, int64_t expert, BlobPart* out) override;
     void note_async_read(const uint8_t* blob, void* stream) override;
     bool recycles(const uint8_t* blob) override;
@@ -1283,6 +1306,7 @@ public:
     /// `blob` without the read counter: a pure pointer into the arena, safe from another thread (the async adaptive
     /// tier's job thread)
     const uint8_t* blob_at(int64_t layer, int64_t expert) const;
+    const uint8_t* resident_blob_ptr(int64_t layer, int64_t expert) override { return blob_at(layer, expert); }
     int64_t reads() const { return reads_.load(std::memory_order_relaxed); }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;

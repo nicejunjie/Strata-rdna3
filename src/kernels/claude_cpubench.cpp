@@ -137,9 +137,22 @@ int main(int argc,char**argv){
      auto t0=std::chrono::steady_clock::now();pool.run_split_multi_native(f,jobs.data(),groups);
      half+=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-t0).count();
     }
+    // the engine's prefetch: the first half (pfk) of the call's experts read by prefetch_native, a 250 us idle gap
+    // (the GPU phase), then the timed call.  Without STRATA_TEST_CACHE_PLACEMENT prefetch_native starts nothing and
+    // this column is the control (1.00x).
+    double pfh=0;const int pfk=std::max(1,groups/2);const int gap=getenv("BENCH_GAP_US")?atoi(getenv("BENCH_GAP_US")):250;
+    for(int i=0;i<calls;++i){
+     const uint8_t* pb[16];
+     for(int e=0;e<groups;++e){jobs[e].blob=blobs+size_t((i*groups+e+3*G/4)%G)*f.bytes;pb[e]=jobs[e].blob;}
+     pool.prefetch_native(f,pb,pfk);
+     auto tw=std::chrono::steady_clock::now();while(std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-tw).count()<gap){}
+     auto t0=std::chrono::steady_clock::now();pool.run_split_multi_native(f,jobs.data(),groups);
+     pfh+=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-t0).count();
+    }
     for(float v:out)if(!std::isfinite(v))return 3;
-    printf("warm groups %d nt %d round %d: cold %.1f us  warm %.1f us (%.2fx)  half-warm %.1f us (%.2fx)  cold %.1f GB/s\n",groups,nt,round,
-           cold/ncalls,warm/ncalls,cold/warm,half/ncalls,cold/half,(double)f.bytes*groups/(cold/ncalls)/1e3);
+    printf("warm groups %d nt %d round %d: cold %.1f us  warm %.1f us (%.2fx)  half-warm %.1f us (%.2fx)  prefetched-half %.1f us (%.2fx)  cold %.1f GB/s  out %016llx\n",groups,nt,round,
+           cold/ncalls,warm/ncalls,cold/warm,half/ncalls,cold/half,pfh/ncalls,cold/pfh,(double)f.bytes*groups/(cold/ncalls)/1e3,
+           (unsigned long long)hash(out.data(),out.size()*sizeof(float)));
    }
   }
   c::restore_thread_affinity(previous);

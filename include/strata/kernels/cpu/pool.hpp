@@ -253,6 +253,16 @@ public:
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
 
+    /// STRATA_TEST_L3_PF (with STRATA_TEST_CACHE_PLACEMENT=1|2): start reading `blobs` (native experts of format
+    /// `f`) into the L3 of the CPU domain that will compute each row (the placed row cut), on the workers, without
+    /// waiting.  The next batch stops it first.  False (nothing started) without placement or when the pool is busy.
+    bool prefetch_native(const NativeFmt& f, const uint8_t* const* blobs, int n);
+    bool prefetch_on() const;
+    static constexpr int kMaxPrefetch = 32;
+    int64_t pf_calls = 0;
+    double ms_pf_stop = 0;   ///< host time stopping in-flight prefetches
+    std::atomic<int64_t> pf_lines{0};
+
     /// Total `_mm_pause` iterations spent waiting, over all workers, is no longer counted - see the note on the
     /// atomics below.  It was a LOCKED read-modify-write in the park loop, so measuring the contention added to
     /// it.
@@ -367,6 +377,18 @@ private:
     };
     const NativeFmt* nfmt_ = nullptr;
     std::vector<SplitBufMulti> split_multi_;
+    // STRATA_TEST_L3_PF: the in-flight prefetch (worker mode 7).  `pf_blobs_`/`pf_n_`/`pf_fmt_` are written before
+    // `begin_batch` publishes the epoch and read after a worker acquires it; `pf_abort_` is the host's "the next real
+    // batch is here" flag, checked every 4 KB of reads.  The host never runs a prefetch slice; `stop_prefetch` waits
+    // for every worker back at the park before the next batch publishes.
+    void stop_prefetch();
+    void prefetch_slice(int id);
+    const uint8_t* pf_blobs_[kMaxPrefetch] = {};
+    int pf_n_ = 0;
+    NativeFmt pf_fmt_{};
+    alignas(64) std::atomic<bool> pf_abort_{false};
+    bool pf_inflight_ = false;
+    std::atomic<uint64_t> pf_sink_{0};
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own

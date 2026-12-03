@@ -106,6 +106,11 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream);
+/// STRATA_TEST_L3_PF (measurement-neutral, the predictor's top-k): per token, the `p` highest of `ne` router logits
+/// whose expert is not resident (`res[e] < 0`), best first, written as expert ids to out[t * p ...] (host-mapped);
+/// a block per token, ne <= 1024
+void route_probe_topk(const float* logits, int n_tok, int ne, const int32_t* res, int32_t* out, int p, void* stream,
+                      int32_t* ready = nullptr);   ///< ready[t] = 1 (host-mapped) once token t's ids are written
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream, const float* peer_src = nullptr, const int32_t* peer_kind = nullptr);
 /// copy_rows_from_mapped after spinning on *flag >= value (every block's thread 0 polls the mapped flag; the

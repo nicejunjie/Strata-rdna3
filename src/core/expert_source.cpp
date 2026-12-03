@@ -25,6 +25,9 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>   // STRATA_TEST_L3_PF: _mm_pause in the wait for the predictor's ready flags
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -351,6 +354,14 @@ bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current
 #endif
 
 }  // namespace
+
+RoutePrefetch& route_prefetch() { static RoutePrefetch p; return p; }
+int l3_prefetch_experts() {
+    // STRATA_TEST_L3_PF=M: prefetch at most M predicted experts per layer-window (0 / unset: off)
+    static const int m = [] { const char* v = std::getenv("STRATA_TEST_L3_PF");
+                              return v != nullptr ? std::max(0, std::min(32, std::atoi(v))) : 0; }();
+    return m;
+}
 
 namespace detail {
 
@@ -4546,6 +4557,12 @@ const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
     return blob(layer, expert);
 }
 
+const uint8_t* FileExpertSource::resident_blob_ptr(int64_t layer, int64_t expert) {
+    // the RAM complement only: no read, no staging buffer, no counters (the prefetch phase reads these addresses)
+    if (base_ == nullptr || !complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    return resident_blob((size_t) layer * (size_t) n_expert_ + (size_t) expert);
+}
+
 int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
     // the GGUF mapped in place only (three tensors per expert); the RAM copy, an exchange override, the unbuffered
     // reads, a closed mapping and the I/O prefetch (STRATA_IO_PREFETCH: it preads the ranges the page cache lacks, which a copy out
@@ -5270,6 +5287,59 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;
+    if (const int pm = l3_prefetch_experts(); pm > 0 && d.pool != nullptr && native) {
+        // STRATA_TEST_L3_PF: the next layer's predicted CPU experts into the L3 of the domain that computes them.
+        // `d.layers` is already the next layer; the verifier pointed route_prefetch() at its prediction.
+        RoutePrefetch& rp = route_prefetch();
+        static int64_t calls = 0, issued = 0, not_ready = 0, blobs_n = 0;
+        static double ms_hook = 0, ms_ready = 0;
+        const auto h0 = std::chrono::steady_clock::now();
+        if (rp.ids != nullptr && rp.layer == d.layers && rp.layer < (int64_t) lay.fmt.size()) {
+            // the GPU writes the prediction right after this layer's doorbell; when the CPU was quicker, wait up to
+            // STRATA_TEST_L3_PF_WAIT_US (default 30) for it
+            static const int wait_us = [] { const char* v = std::getenv("STRATA_TEST_L3_PF_WAIT_US"); return v ? std::atoi(v) : 30; }();
+            auto all_ready = [&] { for (int t = 0; t < rp.n_tok; ++t) if (rp.ready[t] != 1) return false; return true; };
+            bool ready = all_ready();
+            if (!ready && wait_us > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                while (!(ready = all_ready()) &&
+                       std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() < wait_us) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                }
+                ms_ready += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            ++calls;
+            if (ready) {
+                const uint8_t* pb[strata::kernels::cpu::ExpertPool::kMaxPrefetch];
+                int32_t picked[strata::kernels::cpu::ExpertPool::kMaxPrefetch];
+                int np = 0;
+                for (int r = 0; r < kRouteProbeP && np < pm; ++r)   // round robin over the tokens, best first
+                    for (int t = 0; t < rp.n_tok && np < pm; ++t) {
+                        const int32_t e = rp.ids[t * kRouteProbeP + r];
+                        if (e < 0 || e >= d.n_expert || std::find(picked, picked + np, e) != picked + np) continue;
+                        if (d.host_res != nullptr && d.host_res[(size_t) rp.layer * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                        const uint8_t* b = d.src->resident_blob_ptr(rp.layer, e);
+                        if (b == nullptr) continue;
+                        picked[np] = e;
+                        pb[np++] = b;
+                    }
+                for (int t = 0; t < rp.n_tok; ++t) rp.ready[t] = 0;
+                static const bool dry = std::getenv("STRATA_TEST_L3_PF_DRY") != nullptr;   // the prediction only (A/B)
+                if (np > 0 && !dry && d.pool->prefetch_native(lay.fmt[(size_t) rp.layer], pb, np)) { ++issued; blobs_n += np; }
+            } else {
+                ++not_ready;
+            }
+            if (calls % 20000 == 0)
+                std::fprintf(stderr, "strata l3 prefetch: %lld layer calls, %lld prefetches (%.1f blobs each), %lld predictions not ready; "
+                                     "per call: hook %.1f us (waiting for the prediction %.1f us), stopping a running prefetch %.1f us\n",
+                             (long long) calls, (long long) issued, issued ? (double) blobs_n / issued : 0.0, (long long) not_ready,
+                             1e3 * ms_hook / calls, 1e3 * ms_ready / calls, 1e3 * d.pool->ms_pf_stop / calls);
+        }
+        rp.ids = nullptr;
+        ms_hook += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+    }
 }
 
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k) {

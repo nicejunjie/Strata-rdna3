@@ -42,14 +42,15 @@ struct State {
     std::atomic<const void*> owner{nullptr};
     std::atomic<uint64_t> phase{0}; // epoch | policy; late wakeups cannot claim new work
     Queue queue[2];
-    int domains[9]{};
+    int domains[129]{};   // L3 domain per worker, the host's at [parts - 1] (2026-10-15: any worker count)
     int tasks0=15;
     int cores0=5;
+    int parts=9;          // participants: the workers and the host
     bool balanced=false;
 };
 static State state;
 static int configured=[] {
-    const char* e=std::getenv("STRATA_CACHE_PLACEMENT");
+    const char* e=std::getenv("STRATA_TEST_CACHE_PLACEMENT");
     const int v=e?std::atoi(e):0;
     if(v<0 || v>2)std::abort();
     return v;
@@ -61,35 +62,39 @@ static void setup(const void* pool,int n,bool pin,bool host,
     if(!state.owner.compare_exchange_strong(expected,pool))std::abort();
     const char* layout=std::getenv("STRATA_CACHE_LAYOUT");
     state.balanced=layout && std::string(layout)=="balanced";
-    if(n!=8 || !pin || !host || topo.host_core!=0)std::abort();
-    for(int cpu:{0,8}) {
-        std::ifstream f("/sys/devices/system/cpu/cpu"+std::to_string(cpu)+"/cache/index3/shared_cpu_list");
-        std::string line;std::getline(f,line);
-        if(line!=(cpu==0?"0-7,16-23":"8-15,24-31"))std::abort();
-    }
+    if(!pin || !host || n<1 || n>127)std::abort();
+    if(state.balanced && n!=8)std::abort();   // the balanced layout is the Oct-10 8-worker experiment
     if(state.balanced) {
         const int cores[]={1,2,3,4,8,9,10,11};
         for(int c:cores)if(std::find(topo.worker_cores.begin(),topo.worker_cores.end(),c)==topo.worker_cores.end())std::abort();
         topo.worker_cores.assign(cores,cores+8);
     }
+    // the L3 domain of a core: its index3 id (domain 0 = the host's); exactly two domains, else no placement
+    auto l3_id=[](int cpu){std::ifstream f("/sys/devices/system/cpu/cpu"+std::to_string(cpu)+"/cache/index3/id");int v=-1;f>>v;return v;};
+    const int host_l3=l3_id(topo.host_core);
+    int other=-1;
+    state.parts=n+1;
     state.cores0=1;
-    for(int i=0;i<8;++i) {
-        state.domains[i]=topo.worker_cores[i]<8?0:1;
+    for(int i=0;i<n;++i) {
+        const int id=l3_id(topo.worker_cores[(size_t)i]);
+        if(id<0 || host_l3<0)std::abort();
+        if(id!=host_l3 && other<0)other=id;
+        if(id!=host_l3 && id!=other)std::abort();   // a third L3 domain
+        state.domains[i]=id==host_l3?0:1;
         state.cores0+=state.domains[i]==0;
     }
-    state.domains[8]=0;
+    state.domains[n]=0;
     state.tasks0=3*state.cores0;
-    if(policy.load() && !state.balanced)std::abort();
     std::fprintf(stderr,"private cache placement: policy=%d layout=%s workers=",policy.load(),state.balanced?"balanced":"original");
-    for(int i=0;i<8;++i)std::fprintf(stderr,"%s%d",i?",":"",topo.worker_cores[i]);
-    std::fprintf(stderr," host=0 row-share=%d/9; per-domain epoch queues\n",state.cores0);
+    for(int i=0;i<n;++i)std::fprintf(stderr,"%s%d",i?",":"",topo.worker_cores[(size_t)i]);
+    std::fprintf(stderr," host=%d row-share=%d/%d; per-domain epoch queues\n",topo.host_core,state.cores0,state.parts);
 }
 static void publish(uint32_t epoch,int mode,int tasks) {
-    const int p=(mode==5 || mode==6)?policy.load(std::memory_order_relaxed):0;
+    // placed only when the phase has the default three tasks per participant (the row cut assumes it)
+    const int p=((mode==5 || mode==6) && tasks==3*state.parts)?policy.load(std::memory_order_relaxed):0;
     if(p) {
-        if(tasks!=27 || !state.balanced)std::abort();
         state.queue[0].head.store((uint64_t(epoch)<<32)|(uint64_t(state.tasks0)<<16),std::memory_order_release);
-        state.queue[1].head.store((uint64_t(epoch)<<32)|(uint64_t(27-state.tasks0)<<16),std::memory_order_release);
+        state.queue[1].head.store((uint64_t(epoch)<<32)|(uint64_t(tasks-state.tasks0)<<16),std::memory_order_release);
     }
     state.phase.store((uint64_t(epoch)<<32)|uint32_t(p),std::memory_order_release);
 }
@@ -108,11 +113,15 @@ template<class F> static int claim(uint32_t epoch,int id,F original) {
     if(uint32_t(phase>>32)!=epoch)return -1;
     const int p=int(uint32_t(phase));
     if(!p)return original();
-    const int d=state.domains[id<0?8:id];
+    const int d=state.domains[id<0?state.parts-1:id];
     int i=claim_domain(epoch,d);
     if(i<0 && p==2)i=claim_domain(epoch,1-d);
     return i;
 }
+/// whether the placement machinery is live for this process: the env at startup, immutable.  Off, the pool's hot
+/// paths take the plain claim and `phase` is never written (no extra cache line bouncing between the workers);
+/// the `strata_private_cache_policy` hook alone cannot switch the machinery on mid-run.
+static bool active() { return configured != 0; }
 }
 extern "C" void strata_private_cache_policy(int p) {
     // Replay only: caller guarantees the pool is idle; future publishes use p.
@@ -933,7 +942,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     plan_cores_ = wplan.cores;
     plan_logical_ = plan_in.logical;
     if (n_ < 1) n_ = 1;
-    if (std::getenv("STRATA_CACHE_PLACEMENT") != nullptr || std::getenv("STRATA_CACHE_LAYOUT") != nullptr)   // private experiment, opt-in only
+    if (std::getenv("STRATA_TEST_CACHE_PLACEMENT") != nullptr || std::getenv("STRATA_CACHE_LAYOUT") != nullptr)   // private experiment, opt-in only
         cache_placement::setup(this,n_,pin,host_works_,topo_);
     scratch_.resize((size_t) n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
@@ -1036,6 +1045,7 @@ std::string ExpertPool::placement_line() const {
 }
 
 ExpertPool::~ExpertPool() {
+    stop_prefetch();
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
     if (g_numa_owner == this) {
@@ -1123,7 +1133,8 @@ void ExpertPool::worker(int id) {
         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
         // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
         wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
-        drain(id, scratch_[(size_t) id], seen);
+        if (mode_ == 7) prefetch_slice(id);   // STRATA_TEST_L3_PF: this worker's share of the predicted rows
+        else drain(id, scratch_[(size_t) id], seen);
         wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
@@ -1211,6 +1222,8 @@ uint32_t ExpertPool::begin_batch(int n) {
     } else {
         done_.store(0, std::memory_order_relaxed);
         head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
+        // STRATA_TEST_CACHE_PLACEMENT: the per-domain queues for a placed native phase (policy 0 outside modes 5/6)
+        if (cache_placement::active()) cache_placement::publish(e, mode_, n);
     }
     publish();
     return e;
@@ -1266,12 +1279,14 @@ void ExpertPool::wait_done(int n) {
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
+    const bool place = cache_placement::active();   // STRATA_TEST_CACHE_PLACEMENT (off: the plain claim, as ever)
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
         int ci = numa_n_ > 0 ? claim_slice(epoch, s) : -1;
         const bool sliced = ci >= 0;
-        if (!sliced) ci = claim(epoch);
+        if (!sliced)
+            ci = place ? cache_placement::claim(epoch, id, [&] { return claim(epoch); }) : claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
@@ -1299,6 +1314,19 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             if (sliced) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
+            } else if (place && uint32_t(cache_placement::state.phase.load(std::memory_order_relaxed)) != 0) {
+                // STRATA_TEST_CACHE_PLACEMENT: domain 0's tasks own rows [0, cut) of every expert and domain 1's the
+                // rows [cut, per), so each domain's L3 holds exactly the bytes the threads that compute them read.
+                // Same arithmetic, the same rows in the same order - a different task -> row mapping only.  `cut`
+                // is the one prefetch_slice reads for a worker's domain.
+                const auto& st = cache_placement::state;
+                const int cut = (per * st.cores0 / st.parts / 32) * 32;
+                const int domain = i < (uint32_t) st.tasks0 ? 0 : 1;
+                h = domain ? per - cut : cut;
+                row0 = domain ? cut : 0;
+                j = domain ? (int64_t) i - st.tasks0 : (int64_t) i;
+                T = domain ? mtasks_ - st.tasks0 : st.tasks0;
+                R = (mrows_ / per) * (int64_t) h;
             }
             const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
             for (int64_t g = g0; g < g1;) {
@@ -1368,7 +1396,91 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     }
 }
 
+bool ExpertPool::prefetch_on() const {
+    // placement on, the pool's own, the original (non-balanced) layout, and no NUMA split (the placed row cut lives
+    // in the unsliced path, and a mode-7 batch is not a sliced one)
+    return numa_n_ == 0 && cache_placement::active() &&
+           cache_placement::state.owner.load(std::memory_order_relaxed) == this &&
+           cache_placement::policy.load(std::memory_order_relaxed) != 0 && !cache_placement::state.balanced;
+}
+
+bool ExpertPool::prefetch_native(const NativeFmt& f, const uint8_t* const* blobs, int n) {
+    if (n <= 0 || n_ <= 1 || !prefetch_on() || f.n_ff != FF || f.n_embd != H) return false;
+    stop_prefetch();
+    if (parked_count() != (uint32_t) n_) return false;   // only from the dispatch thread, between batches
+    pf_n_ = (std::min)(n, kMaxPrefetch);
+    for (int i = 0; i < pf_n_; ++i) pf_blobs_[i] = blobs[i];
+    pf_fmt_ = f;
+    pf_abort_.store(false, std::memory_order_relaxed);
+    mode_ = 7;
+    njobs_ = 0;
+    begin_batch(0);   // the workers wake, see mode 7 and read their slices; the host does not wait
+    pf_inflight_ = true;
+    ++pf_calls;
+    return true;
+}
+
+void ExpertPool::stop_prefetch() {
+    if (!pf_inflight_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    pf_abort_.store(true, std::memory_order_release);
+    wait_parked("after a prefetch");
+    ms_pf_stop += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    pf_abort_.store(false, std::memory_order_relaxed);
+    pf_inflight_ = false;
+    mode_ = 0;
+}
+
+void ExpertPool::prefetch_slice(int id) {
+    // The rows this worker's L3 domain computes in a placed phase (mode 5: gate and up rows [0, cut) for domain 0,
+    // [cut, FF) for 1; mode 6: down rows, the same cut of H), cut into equal byte spans over the domain's workers.
+    // Plain loads, one per line (they always land; a software prefetch can be dropped), the abort flag every 4 KB.
+    const auto& st = cache_placement::state;
+    const int d = st.domains[id];
+    int rank = 0, w = 0;
+    for (int i = 0; i < n_; ++i) {
+        if (st.domains[i] != d) continue;
+        if (i < id) ++rank;
+        ++w;
+    }
+    // STRATA_TEST_L3_PF_WORKERS=k (A/B): only the first k workers of each domain read (less DRAM pressure on the
+    // GPU's reads of the mapped rows in the same phase)
+    static const int cap = [] { const char* v = std::getenv("STRATA_TEST_L3_PF_WORKERS"); return v ? std::atoi(v) : 0; }();
+    if (cap > 0 && w > cap) {
+        if (rank >= cap) return;
+        w = cap;
+    }
+    const NativeFmt& f = pf_fmt_;
+    const int cf = (FF * st.cores0 / st.parts / 32) * 32, ch = (H * st.cores0 / st.parts / 32) * 32;
+    const int g0 = d ? cf : 0, g1 = d ? FF : cf, h0 = d ? ch : 0, h1 = d ? H : ch;
+    const uint64_t gu = (uint64_t) (g1 - g0) * f.gu_row, dn = (uint64_t) (h1 - h0) * f.d_row;
+    const uint64_t per = 2 * gu + dn, total = per * (uint64_t) pf_n_;
+    uint64_t a = total * (uint64_t) rank / (uint64_t) w;
+    const uint64_t b = total * (uint64_t) (rank + 1) / (uint64_t) w;
+    uint64_t sink = 0;
+    int64_t lines = 0;
+    while (a < b) {
+        const int e = (int) (a / per);
+        const uint64_t o = a % per;
+        const uint8_t* base;
+        uint64_t seg_end;
+        if (o < gu) { base = pf_blobs_[e] + (size_t) g0 * f.gu_row + o; seg_end = gu; }
+        else if (o < 2 * gu) { base = pf_blobs_[e] + f.up_off + (size_t) g0 * f.gu_row + (o - gu); seg_end = 2 * gu; }
+        else { base = pf_blobs_[e] + f.down_off + (size_t) h0 * f.d_row + (o - 2 * gu); seg_end = per; }
+        const uint64_t n = (std::min)(b - a, seg_end - o);
+        const uintptr_t p0 = (uintptr_t) base & ~(uintptr_t) 63, p1 = (uintptr_t) base + n;
+        for (uintptr_t p = p0; p < p1; p += 64) {
+            sink ^= *(const volatile uint64_t*) p;
+            if ((++lines & 63) == 0 && pf_abort_.load(std::memory_order_relaxed)) { pf_sink_ ^= sink; pf_lines += lines; return; }
+        }
+        a += n;
+    }
+    pf_sink_ ^= sink;
+    pf_lines += lines;
+}
+
 void ExpertPool::run_phase(int mode, int n_tasks) {
+    stop_prefetch();   // STRATA_TEST_L3_PF: a running prefetch yields to the real batch
     wait_parked("before a phase");
     mode_ = mode;
     njobs_ = n_tasks;
@@ -1490,6 +1602,7 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     // THE THREE PHASES ARE TIMED SEPARATELY.  They were one number, which cannot distinguish a pool that is
     // slow at the WORK from one that is slow at the SYNCHRONISATION - and those need opposite fixes.
     const auto t_a = std::chrono::steady_clock::now();
+    stop_prefetch();   // STRATA_TEST_L3_PF: a running prefetch yields to the real batch
     wait_parked("before a batch");
     const auto t_b = std::chrono::steady_clock::now();
     jobs_ = jobs;

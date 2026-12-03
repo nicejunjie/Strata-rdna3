@@ -720,9 +720,10 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (peer_rows_) cudaFree(peer_rows_);
     if (h_peer_kind_) cudaFreeHost(h_peer_kind_);
+    if (pf_log_) cudaFree(pf_log_);   // STRATA_TEST_L3_PF
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_pf_, h_pfr_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -856,6 +857,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!mapped(T*K*4,(void**)&h_peer_kind_,(void**)&m_peer_kind_) ||
             cudaMalloc((void**)&peer_rows_,T*K*N*4)!=cudaSuccess) { err="peer transport: verifier buffer allocation"; return false; }
         std::memset(h_peer_kind_,0,T*K*4);
+    }
+    if (l3_prefetch_experts() > 0) {
+        // STRATA_TEST_L3_PF: the next layer's router logits, its predicted non-resident experts and their ready flags
+        const size_t pb = (size_t) g.n_layers * T * kRouteProbeP * 4, rb = (size_t) g.n_layers * T * 4;
+        if (cudaMalloc((void**) &pf_log_, (size_t) T * g.n_expert * 4) != cudaSuccess ||
+            !mapped(pb, (void**) &h_pf_, (void**) &m_pf_) || !mapped(rb, (void**) &h_pfr_, (void**) &m_pfr_)) {
+            err = "verify: L3 prefetch allocation failed";
+            return false;
+        }
+        std::memset(h_pf_, 0xff, pb);
+        std::memset(h_pfr_, 0, rb);   // the GPU raises a token's flag to 1; the host clears it back to 0
     }
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
@@ -2216,6 +2228,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
+            if (pf_log_ != nullptr && G == 1 && l + 1 < le_ && hits_.d_res != nullptr && NE <= 1024) {
+                // STRATA_TEST_L3_PF: the NEXT layer's router on this layer's MoE input, and its best non-resident
+                // experts (Oct-15: 43-51 % of the CPU's experts within the first 6-8 predicted, STRATA_ROUTE_PROBE=2).
+                // Inline right after the doorbell, where the GPU has the VRAM hits and the shared expert to run while
+                // the CPU computes its experts (~0.6 ms/window); the same nodes on a side stream cost ~5 ms/window of
+                // cross-stream waits on RDNA3 graphs.  Reads only: `mixed_` is rewritten by the NEXT layer's record,
+                // which the stream order puts after this.
+                const LayerView vn(wt, l + 1);
+                const WeightRef* wrn = vn.get("ffn_gate_inp.weight");
+                if (wrn != nullptr) {
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wrn->data, pf_log_, NE, N, NE, n, cs);
+                    route_probe_topk(pf_log_, n, (int) NE, hits_.d_res + (l + 1) * g.n_expert,
+                                     m_pf_ + ((size_t) (l + 1) * MT + tb) * kRouteProbeP, kRouteProbeP, cs,
+                                     m_pfr_ + (size_t) (l + 1) * MT + tb);
+                }
+            }
             if (sh_fork_late) {
                 cudaEventRecord(ev_fork_, cs);
                 cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
@@ -3439,6 +3467,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
+        if (h_pf_ != nullptr && l + 1 < le_) {   // STRATA_TEST_L3_PF: the next layer's prediction, for after this layer
+            RoutePrefetch& rq = route_prefetch();
+            rq.ids = h_pf_ + ((size_t) (l + 1) * max_t_ + tb) * kRouteProbeP;
+            rq.ready = h_pfr_ + (size_t) (l + 1) * max_t_ + tb;
+            rq.n_tok = n;
+            rq.layer = l + 1;
+        }
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
@@ -5176,6 +5211,13 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
+        if (h_pf_ != nullptr && l + 1 < le_) {   // STRATA_TEST_L3_PF: the next layer's prediction, for after this layer
+            RoutePrefetch& rq = route_prefetch();
+            rq.ids = h_pf_ + ((size_t) (l + 1) * max_t_ + tb) * kRouteProbeP;
+            rq.ready = h_pfr_ + (size_t) (l + 1) * max_t_ + tb;
+            rq.n_tok = n;
+            rq.layer = l + 1;
+        }
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
