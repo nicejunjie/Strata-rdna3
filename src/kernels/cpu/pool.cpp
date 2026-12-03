@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/core/l3_prefetch.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -56,6 +57,45 @@ static int configured=[] {
     return v;
 }();
 static std::atomic<int> policy{configured};
+/// The auto path's entry (c2ship-20261203): the same topology scan as setup(), but a bad topology is a
+/// REFUSAL (reason out), never an abort - the engine must simply keep the L3 prefetch off.  On success
+/// the placement is live (policy 1, the original layout) and the L3 prefetch may issue; the constructor
+/// calls this only when the planner table's `l3_pf` row enabled the prefetch and no placement/layout
+/// experiment env is set.  Nothing is committed to `state` unless it returns true.
+static bool try_setup_auto(const void* pool,int n,bool pin,bool host,
+                           strata::kernels::cpu::CpuTopology& topo,const char** why){
+    auto fail=[&](const char* r){if(why)*why=r;return false;};
+    const void* expected=nullptr;
+    if(!state.owner.compare_exchange_strong(expected,pool))return fail("another pool already owns the placement");
+    if(!pin||!host||n<1||n>127)return fail("the pool is unpinned or the host does not take a part");
+    auto l3_id=[](int cpu){std::ifstream f("/sys/devices/system/cpu/cpu"+std::to_string(cpu)+"/cache/index3/id");int v=-1;f>>v;return v;};
+    const int host_l3=l3_id(topo.host_core);
+    if(host_l3<0)return fail("no L3 id for the host core");
+    int dom[129],other=-1,cores0=1;
+    for(int i=0;i<n;++i) {
+        const int id=l3_id(topo.worker_cores[(size_t)i]);
+        if(id<0)return fail("no L3 id for a worker core");
+        if(id!=host_l3&&other<0)other=id;
+        if(id!=host_l3&&id!=other)return fail("more than two L3 domains");
+        dom[i]=id==host_l3?0:1;
+        cores0+=dom[i]==0;
+    }
+    state.parts=n+1;
+    state.cores0=cores0;
+    state.tasks0=3*cores0;
+    state.balanced=false;
+    for(int i=0;i<n;++i)state.domains[i]=dom[i];
+    state.domains[n]=0;
+    policy.store(1,std::memory_order_relaxed);
+    std::fprintf(stderr,"private cache placement: policy=1 auto layout=original workers=");
+    for(int i=0;i<n;++i)std::fprintf(stderr,"%s%d",i?",":"",topo.worker_cores[(size_t)i]);
+    std::fprintf(stderr," host=%d row-share=%d/%d; per-domain epoch queues (l3_pf)\n",topo.host_core,state.cores0,state.parts);
+    return true;
+}
+/// Turn the machinery off for good (the L3 prefetch drift guard, c2ship-20261203).  publish() stamps
+/// the policy into each epoch and the drain's row mapping keys on that stamp, so the flip is safe
+/// between epochs; a caller that stops a running prefetch first makes it safe immediately.
+static void disable(){ policy.store(0,std::memory_order_relaxed); }
 static void setup(const void* pool,int n,bool pin,bool host,
                   strata::kernels::cpu::CpuTopology& topo) {
     const void* expected=nullptr;
@@ -118,10 +158,15 @@ template<class F> static int claim(uint32_t epoch,int id,F original) {
     if(i<0 && p==2)i=claim_domain(epoch,1-d);
     return i;
 }
-/// whether the placement machinery is live for this process: the env at startup, immutable.  Off, the pool's hot
-/// paths take the plain claim and `phase` is never written (no extra cache line bouncing between the workers);
-/// the `strata_private_cache_policy` hook alone cannot switch the machinery on mid-run.
-static bool active() { return configured != 0; }
+/// whether the placement machinery is live for this process: set up (a pool owns it) and the policy
+/// non-zero.  The env path fixes the policy at startup; the auto path (try_setup_auto, c2ship-20261203)
+/// turns it on with the L3 prefetch and the drift guard's disable() turns it off for good - publish()
+/// stamps the policy into each epoch and the drain's row mapping keys on that stamp, so a flip between
+/// epochs is safe (a stale-epoch domain claim just falls back to the plain queue).  Off, the pool's hot
+/// paths take the plain claim and `phase` is never written (no extra cache line bouncing between the
+/// workers); the `strata_private_cache_policy` hook alone cannot switch the machinery on unless a pool
+/// set it up.
+static bool active() { return state.owner.load(std::memory_order_relaxed)!=nullptr && policy.load(std::memory_order_relaxed)!=0; }
 }
 extern "C" void strata_private_cache_policy(int p) {
     // Replay only: caller guarantees the pool is idle; future publishes use p.
@@ -1019,6 +1064,21 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     }
     g_numa_plan = std::move(plan);
     g_numa_owner = this;
+    // [claude] c2ship-20261203: the L3 prefetch's AUTO path (planner table `l3_pf` row + the static
+    // gates, decided at argument time in generate.cpp) brings the placement up with the prefetch, so
+    // its topology check runs here, before any worker starts - and a refusal only declines (one line,
+    // prefetch off for the process), it never aborts.  After the NUMA plan: placed row cuts and NUMA
+    // slices do not mix (ExpertPool::prefetch_on).  The env knobs own their cases (setup above).
+    if (strata::core::l3pf().m.load(std::memory_order_relaxed) > 0 &&
+        std::getenv("STRATA_TEST_L3_PF") == nullptr && std::getenv("STRATA_TEST_CACHE_PLACEMENT") == nullptr &&
+        std::getenv("STRATA_CACHE_LAYOUT") == nullptr) {
+        const char* why = "unknown";
+        const bool ok = numa_n_ == 0 && cache_placement::try_setup_auto(this, n_, pin, host_works_, topo_, &why);
+        if (!ok) {
+            strata::core::l3pf().runtime_on.store(false, std::memory_order_relaxed);
+            std::fprintf(stderr, "strata l3 prefetch: off at pool start (L3 placement: %s)\n", why);
+        }
+    }
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
@@ -1418,6 +1478,11 @@ bool ExpertPool::prefetch_native(const NativeFmt& f, const uint8_t* const* blobs
     pf_inflight_ = true;
     ++pf_calls;
     return true;
+}
+
+void ExpertPool::cache_placement_off() {
+    stop_prefetch();   // yields the workers to the real batch first (it always won anyway)
+    cache_placement::disable();
 }
 
 void ExpertPool::stop_prefetch() {

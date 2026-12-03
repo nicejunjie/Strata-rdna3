@@ -541,6 +541,40 @@ inline std::string host_facts(const std::string& pci, const std::string& root = 
     }
     return "cpu=" + cpu + " gpu=" + gpu + " link=" + link;
 }
+// ---- the C2a L3 prefetch enable row (c2ship-20261203) ----
+/// `l3_pf <M>` (M in 1..32): the measured verdict "prefetching the predicted CPU experts into the L3
+/// domain that computes them gains decode on THIS pack and host at M blobs per layer-window" - data
+/// like `ref_start`, added to a table only after the ABBA gate measured it (results/c2port-20261203:
+/// Q4 1-GPU +5.53 % vs release / +2.75 % vs an equal build; IQ4 1-GPU -2.65 %, no row).  The engine
+/// reads it at argument time (generate.cpp) and the static gates (one device, no TP, native pack,
+/// valid L3 placement) must still pass; `STRATA_TEST_L3_PF` overrides it as a test knob.
+/// `load_pack` itself ignores the line (its unknown-line tolerance is what makes the row invisible to
+/// engines before this commit).  Absent: 0.  A malformed line, a duplicate with a different value, or
+/// an out-of-range M refuses the row (err set) - the caller then keeps the default (off).
+inline bool l3_pf_line(const std::string& text, int& m, std::string& err) {
+    m = 0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t nl = text.find('\n', pos);
+        std::string line = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = nl == std::string::npos ? text.size() + 1 : nl + 1;
+        size_t i = 0;
+        while (i < line.size() && isspace((unsigned char) line[i])) ++i;
+        if (line.compare(i, 5, "l3_pf") != 0 || (i + 5 < line.size() && !isspace((unsigned char) line[i + 5]))) continue;
+        size_t j = i + 5;
+        while (j < line.size() && isspace((unsigned char) line[j])) ++j;
+        const size_t e = line.find_first_of(" \t\r", j);
+        const std::string v = line.substr(j, e == std::string::npos ? std::string::npos : e - j);
+        if (v.empty() || v.size() > 2 || v.find_first_not_of("0123456789") != std::string::npos) { err = "bad l3_pf line (want: l3_pf M, M = 1..32)"; return false; }
+        const int mv = std::stoi(v);
+        if (mv < 1 || mv > 32) { err = "l3_pf M out of range (1..32)"; return false; }
+        if (m != 0 && m != mv) { err = "two l3_pf lines with different values"; return false; }
+        m = mv;
+    }
+    err.clear();
+    return true;
+}
+
 // ---- loading (the pack's line format, pack_export.py) ----
 inline bool load_pack(const std::string& path, const std::string& dir, Pack& p, std::string& err) {
     std::FILE* fh = std::fopen(path.c_str(), "r");

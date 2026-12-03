@@ -695,7 +695,13 @@ struct RoutePrefetch {
     int64_t layer = -1;
 };
 RoutePrefetch& route_prefetch();
-int l3_prefetch_experts();                    ///< STRATA_TEST_L3_PF (0 = off)
+/// STRATA_TEST_L3_PF when set (test override, 0 = off), else the auto decision (the planner table's
+/// `l3_pf` row + static gates; include/strata/core/l3_prefetch.hpp).  Gates allocation and capture.
+int l3_prefetch_experts();
+bool l3_prefetch_env_forced();                ///< the env knob is set: no auto drift guard on this run
+/// What the dispatch hook gates on: `l3_prefetch_experts()` while the auto drift guard has not latched
+/// off (0 = no prefetch issuing; the env-forced path never latches).
+int l3_prefetch_active_m();
 
 /// `strata::core::PoolFn`, exactly.  Silent on failure BY SIGNATURE - see `ExpertDispatch::fail`.
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,

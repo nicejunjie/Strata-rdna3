@@ -342,6 +342,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(planner_c_test src/program/planner_c_test.cpp)
   target_include_directories(planner_c_test PRIVATE include)
 
+  # [claude] c2ship-20261203: the C2a L3 prefetch auto-enable rule - the `l3_pf` table-row grammar and the
+  # drift guard replayed on the counter shapes c2port-20261203 measured (Q4 stays on, IQ4 latches off);
+  # header-only, no GPU.  results/c2ship-20261203/answer.md §1.
+  add_executable(l3pf_test src/core/l3pf_test.cpp)
+  target_include_directories(l3pf_test PRIVATE include)
+  add_test(NAME l3pf_test COMMAND l3pf_test)
+
   # [claude] q4r1: the start reads leave no decode state (probe_restore.hpp) against a simulation of the tier; header-only, no GPU
   add_executable(probe_restore_test src/program/probe_restore_test.cpp)
   target_include_directories(probe_restore_test PRIVATE include)

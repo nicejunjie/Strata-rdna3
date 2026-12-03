@@ -859,7 +859,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::memset(h_peer_kind_,0,T*K*4);
     }
     if (l3_prefetch_experts() > 0) {
-        // STRATA_TEST_L3_PF: the next layer's router logits, its predicted non-resident experts and their ready flags
+        // C2a: the next layer's router logits, its predicted non-resident experts and their ready flags.
+        // Capturing these buffers means the predictor's nodes join every window graph (record_window) -
+        // which is why the enable decision is taken at argument time (include/strata/core/l3_prefetch.hpp).
         const size_t pb = (size_t) g.n_layers * T * kRouteProbeP * 4, rb = (size_t) g.n_layers * T * 4;
         if (cudaMalloc((void**) &pf_log_, (size_t) T * g.n_expert * 4) != cudaSuccess ||
             !mapped(pb, (void**) &h_pf_, (void**) &m_pf_) || !mapped(rb, (void**) &h_pfr_, (void**) &m_pfr_)) {
@@ -868,6 +870,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         std::memset(h_pf_, 0xff, pb);
         std::memset(h_pfr_, 0, rb);   // the GPU raises a token's flag to 1; the host clears it back to 0
+        std::fprintf(stderr, "strata l3 prefetch: predictor buffers on (M=%d, %s); its nodes join the window graphs at capture\n",
+                     l3_prefetch_experts(), l3_prefetch_env_forced() ? "environment" : "auto");
     }
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");

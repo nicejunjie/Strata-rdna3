@@ -258,6 +258,10 @@ public:
     /// waiting.  The next batch stops it first.  False (nothing started) without placement or when the pool is busy.
     bool prefetch_native(const NativeFmt& f, const uint8_t* const* blobs, int n);
     bool prefetch_on() const;
+    /// The L3 prefetch's drift guard off-switch (c2ship-20261203): stop a running prefetch (a real
+    /// batch always wins), then drop the cache-placement policy for good - publish() stops stamping
+    /// epochs, drain() takes the plain claim, prefetch_native() refuses.  From the dispatch thread.
+    void cache_placement_off();
     static constexpr int kMaxPrefetch = 32;
     int64_t pf_calls = 0;
     double ms_pf_stop = 0;   ///< host time stopping in-flight prefetches

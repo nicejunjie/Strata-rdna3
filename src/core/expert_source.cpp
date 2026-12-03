@@ -1,6 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/l3_prefetch.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -357,10 +358,23 @@ bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current
 
 RoutePrefetch& route_prefetch() { static RoutePrefetch p; return p; }
 int l3_prefetch_experts() {
-    // STRATA_TEST_L3_PF=M: prefetch at most M predicted experts per layer-window (0 / unset: off)
-    static const int m = [] { const char* v = std::getenv("STRATA_TEST_L3_PF");
-                              return v != nullptr ? std::max(0, std::min(32, std::atoi(v))) : 0; }();
-    return m;
+    // STRATA_TEST_L3_PF=M (a TEST knob, the A/B override): prefetch at most M predicted experts per
+    // layer-window.  Unset: the AUTO decision (c2ship-20261203, include/strata/core/l3_prefetch.hpp) -
+    // the planner table's `l3_pf M` row plus the static gates, set at argument time by generate.cpp.
+    static const int env_m = [] { const char* v = std::getenv("STRATA_TEST_L3_PF");
+                                  return v != nullptr ? std::max(0, std::min(32, std::atoi(v))) : -1; }();
+    return env_m >= 0 ? env_m : core::l3pf().m.load(std::memory_order_relaxed);
+}
+bool l3_prefetch_env_forced() {
+    // the env knob is set: a test arm, deterministic - the auto drift guard never touches it
+    static const bool forced = std::getenv("STRATA_TEST_L3_PF") != nullptr;
+    return forced;
+}
+int l3_prefetch_active_m() {
+    const int m = l3_prefetch_experts();
+    if (m <= 0) return 0;
+    if (l3_prefetch_env_forced()) return m;
+    return core::l3pf().runtime_on.load(std::memory_order_relaxed) ? m : 0;   // the drift guard's latch
 }
 
 namespace detail {
@@ -5287,8 +5301,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;
-    if (const int pm = l3_prefetch_experts(); pm > 0 && d.pool != nullptr && native) {
-        // STRATA_TEST_L3_PF: the next layer's predicted CPU experts into the L3 of the domain that computes them.
+    if (const int pm = l3_prefetch_active_m(); pm > 0 && d.pool != nullptr && native) {
+        // C2a: the next layer's predicted CPU experts into the L3 of the domain that computes them
+        // (auto via the planner table's `l3_pf` row, or STRATA_TEST_L3_PF for A/B - see
+        // include/strata/core/l3_prefetch.hpp for who decides and when).
         // `d.layers` is already the next layer; the verifier pointed route_prefetch() at its prediction.
         RoutePrefetch& rp = route_prefetch();
         static int64_t calls = 0, issued = 0, not_ready = 0, blobs_n = 0;
@@ -5336,6 +5352,34 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                      "per call: hook %.1f us (waiting for the prediction %.1f us), stopping a running prefetch %.1f us\n",
                              (long long) calls, (long long) issued, issued ? (double) blobs_n / issued : 0.0, (long long) not_ready,
                              1e3 * ms_hook / calls, 1e3 * ms_ready / calls, 1e3 * d.pool->ms_pf_stop / calls);
+            if (!l3_prefetch_env_forced()) {
+                // The auto drift guard (c2ship-20261203): the engine's own readiness counters, windowed
+                // (include/strata/core/l3_prefetch.hpp).  A profile whose host phase stopped hiding the
+                // prediction (or whose blobs left RAM) stops being a prefetch profile: latch OFF - the
+                // pool drops the placement and the reads (a real batch always won them anyway), this
+                // process never re-arms, and the cost falls back to predictor-only.  The predictor's
+                // nodes live in the captured window graphs and cannot be dropped here - that residue
+                // is why the ENABLE decision is start-up-only (results/c2ship-20261203/answer.md §1.2).
+                static core::L3PfWatch watch;
+                static bool latched_off = false;
+                if (!latched_off) {
+                    double nr = 0, cov = 0;
+                    const int v = watch.feed((long long) calls, (long long) not_ready, (long long) issued, nr, cov);
+                    if (v == 1)
+                        std::fprintf(stderr, "strata l3 prefetch: strike %d of %d: in the last %lld layer calls %.1f %% found the "
+                                             "prediction not ready, %.0f %% issued a prefetch\n",
+                                     watch.strikes, core::L3PfWatch::kStrikes, (long long) core::L3PfWatch::kWindow, 100.0 * nr, 100.0 * cov);
+                    else if (v == 2) {
+                        latched_off = true;
+                        d.pool->cache_placement_off();
+                        core::l3pf().runtime_on.store(false, std::memory_order_relaxed);
+                        std::fprintf(stderr, "strata l3 prefetch: OFF after %lld layer calls (two windows past the limits: last window "
+                                             "%.1f %% not ready, %.0f %% issued) - prefetch and placement stopped for this process; "
+                                             "the start-up line said who enabled it\n",
+                                     (long long) calls, 100.0 * nr, 100.0 * cov);
+                    }
+                }
+            }
         }
         rp.ids = nullptr;
         ms_hook += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();

@@ -21,6 +21,7 @@
 
 #include "strata/platform/memory.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/l3_prefetch.hpp"   // [claude] c2ship-20261203: the L3 prefetch auto-enable decision
 #include "strata/core/nv_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
@@ -2678,6 +2679,15 @@ int main(int argc, char** argv) {
     // cannot be read or is refused applies nothing (one line); the environment alone decides, as before.
     // [claude] dealb-20261201: where STRATA_TP_DEAL_BUDGET came from, for the deal's start-up line ("env" unless a row set it)
     std::string tp_deal_budget_from = "env";
+    // [claude] c2ship-20261203: the C2a L3 prefetch's enable row (planner_c::l3_pf_line): `l3_pf M` is measured
+    // data like ref_start - the ABBA verdict "prefetching the predicted CPU experts gains decode on THIS pack and
+    // host at M blobs" (results/c2port-20261203: Q4 1-GPU yes, IQ4 1-GPU no).  Read here, at argument time, because
+    // the enable must precede the window-graph captures (the predictor's nodes are recorded inside them, so a later
+    // "off" could not remove its cost - results/c2ship-20261203/answer.md §1.2); the static gates and the precedence
+    // over STRATA_TEST_L3_PF are applied where the arch defaults are.  A refused row is reported and ignored:
+    // prefetch stays off.  load_pack keeps ignoring the line, which is what makes it invisible to older engines.
+    int planner_l3_pf = 0;
+    std::string planner_l3_pf_file;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) != "--planner") continue;
         namespace PR = strata::program::planner_rows;
@@ -2687,6 +2697,14 @@ int main(int argc, char** argv) {
         char pbuf[65536]; size_t pn;
         while ((pn = std::fread(pbuf, 1, sizeof pbuf, pf)) > 0) text.append(pbuf, pn);
         std::fclose(pf);
+        {
+            int pf_m = 0;
+            std::string lerr;
+            if (!strata::program::planner_c::l3_pf_line(text, pf_m, lerr))
+                std::fprintf(stderr, "strata l3 prefetch: %s refused (%s): the row is ignored, prefetch stays off\n",
+                             argv[i + 1], lerr.c_str());
+            else if (pf_m > 0) { planner_l3_pf = pf_m; planner_l3_pf_file = argv[i + 1]; }
+        }
         std::vector<PR::Row> rows;
         if (!PR::parse(text, rows, err)) {
             std::fprintf(stderr, "strata planner rows: %s refused (%s): no rows applied, the environment alone decides\n", argv[i + 1], err.c_str());
@@ -3198,6 +3216,37 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 #endif
+    // [claude] c2ship-20261203: the C2a L3 prefetch's auto-enable decision (include/strata/core/l3_prefetch.hpp,
+    // results/c2ship-20261203/answer.md §1): explicit env > planner-table `l3_pf` row + static gates > off, said
+    // once, before the pool and the verifier exist.  It sits after BOTH arch-defaults blocks (not inside the HIP
+    // one) so every build reaches the same decision; the static gates are the ones the arch-defaults site already
+    // keys on (device count, tensor parallel) plus the pack's native marker and, at pool start, the L3 topology.
+    // Off is the state the c2port gate measured as indistinguishable from main: no predictor nodes captured, no
+    // placement, no hook.  One line either way - it is the gate evidence for "the rule kept this profile off".
+    {
+        auto& L = strata::core::l3pf();
+        const char* pf_env = std::getenv("STRATA_TEST_L3_PF");
+        if (pf_env != nullptr)
+            std::fprintf(stderr, "strata l3 prefetch: %s from the environment (test override: the auto rule and its drift guard are off)\n", pf_env);
+        else if (const char* a0 = std::getenv("STRATA_TEST_L3_PF_AUTO"); a0 != nullptr && std::string(a0) == "0")
+            std::fprintf(stderr, "strata l3 prefetch: off (STRATA_TEST_L3_PF_AUTO=0)\n");
+        else if (planner_l3_pf <= 0)
+            std::fprintf(stderr, "strata l3 prefetch: off (no l3_pf row in the planner table)\n");
+        else {
+            int ndev = 0;
+            if (cudaGetDeviceCount(&ndev) != cudaSuccess) { ndev = 0; (void) cudaGetLastError(); }
+            if (o.tensor_parallel != 0 || ndev != 1)
+                std::fprintf(stderr, "strata l3 prefetch: off (%d compute device%s%s)\n", ndev, ndev == 1 ? "" : "s",
+                             o.tensor_parallel != 0 ? ", tensor parallel" : "");
+            else if (o.pack.empty() || !std::filesystem::exists(std::filesystem::path(o.pack) / "native_experts.txt"))
+                std::fprintf(stderr, "strata l3 prefetch: off (%s has no native_experts.txt)\n", o.pack.empty() ? "no --pack" : o.pack.c_str());
+            else {
+                L.m.store(planner_l3_pf, std::memory_order_relaxed);
+                std::fprintf(stderr, "strata l3 prefetch: M=%d from %s (one card, native pack; the L3 placement topology decides at pool start)\n",
+                             planner_l3_pf, planner_l3_pf_file.c_str());
+            }
+        }
+    }
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // gfx1200 / gfx1201 (RDNA4, Linux): a bare `--prefill auto` may reach 16384 instead of 8192 (R9700, IQ3_S / Q2_0, 16K / 32K /
