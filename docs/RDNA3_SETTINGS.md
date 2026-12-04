@@ -48,6 +48,18 @@ is ROCr's utility queue, and after 2 s without any submission the engine deactiv
 8 queues and idles); the next submission reactivates it within 2 ms. Idle 98 + 91 W -> 5 + 13 W, prefill and ms/window
 equal at 1K-128K (IQ3_S, UD-IQ4_XS, Q4_K_M). It only acts on a card holding more than 8 queues;
 `STRATA_KFDQ=0` turns it off, `STRATA_KFDQ_LOG=1` logs it. 1 GPU: 6 (7 queues) is idle-clean anyway.
+
+Verify-window launches and the AQL ring (#12, 2026-12-04): a decode window is one HIP graph (1,000-2,800 nodes) that waits
+on host doorbells served by the engine's own thread, and `hipGraphLaunch` blocks once the graph's packets exceed the AQL
+ring (`ROC_AQL_QUEUE_SIZE`, 16384 packets on Linux; far fewer on Windows). The engine therefore launches a window on a
+persistent launcher thread when it does not fit (always on Windows; on Linux when nodes x 2 + 256 > the ring) and inline
+otherwise, so the Linux default path is unchanged. `STRATA_VERIFY_ASYNC_LAUNCH=1` forces the launcher thread, `0` the
+inline launch. When the ring can fill (`ROC_AQL_QUEUE_SIZE` below 16384, or the forced thread) 9 queues on 8 slots let the
+firmware unmap a queue that holds runnable work while the other card spins in the tensor-parallel exchange for it, and
+both cards wait for good (2 GPUs, ring 1024: 3 of 3 windows stalled at 8 queues, 0 of 3 at 7). In that case only, the
+engine lowers `GPU_MAX_HW_QUEUES` to the card's slots minus one before HIP starts and prints one line saying so; at the
+default ring the 8 queues stay (7 costs the prompt as above). Measured on 2 x XTX, Q4: ring 1024 stalled 1 GPU 4 of 4
+before, 0 of 7 after; default-ring decode, prefill and output text equal to the previous release (6 runs an arm).
 The 8 slots are per card, not per process: when another process (a GPU vision server, a second engine) also holds
 queues on the card and the total read from KFD's sysfs is over 8, the idle engine parks all of its queues there.
 Cost: the first request after an idle period starts 4-10 ms later (waking the card; an idle card without parking

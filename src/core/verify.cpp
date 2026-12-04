@@ -5,9 +5,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/pin_budget.hpp"
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "strata/core/host_graph_launch.hpp"
-#endif
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -349,6 +347,53 @@ int early_ple_flag_mode() {
     return mode;
 }
 
+// #12: where a window graph is launched.  A graph that waits on host doorbells (the PLE flag, the per-layer rings,
+// the batch rows) is served by the thread that launched it, so the launch must return before its first host wait
+// can be met.  hipGraphLaunch does not promise that: once the packets queued behind a host wait outnumber the hardware
+// queue the call blocks until the GPU drains, and the GPU drains only once the host serves.  Linux: the AQL ring,
+// ROC_AQL_QUEUE_SIZE packets (16384 by default; measured on gfx1100 / ROCm 7: launches block from 16384 nodes up, at
+// ROC_AQL_QUEUE_SIZE=1024 from ~1,100), where verify windows of 1,000-2,800 nodes fit.  Windows 11 / RX 7900 XTX: the
+// queue is far smaller - windows of ~2,000 nodes stalled 1 run in 4 at the end of 32K-128K prompts, the dumps showing
+// the serving thread inside hipGraphLaunch with the pool never called.  So a launch that may not fit runs on the
+// verifier's launcher thread (GraphLauncher) and the caller serves while it is pending; one that fits stays inline,
+// exactly as before (a thread hand-off per window costs decode: -6% on 2 x 7900 XTX with a new thread per window).
+// STRATA_VERIFY_ASYNC_LAUNCH=1: always on the launcher thread; 0: always inline.  Default: inline off HIP (CUDA
+// unchanged, where =1 is the instrumented-launch diagnostic it always was); on HIP the launcher thread on Windows and,
+// on Linux, when the graph (plus a chained commit graph) times 2, plus 256, exceeds the ring.
+int async_launch_mode() {   // 0 inline, 1 threaded, -1 by the graph's size
+    static const int mode = [] {
+        if (const char* v = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH")) return v[0] == '1' || v[0] == '2' ? 1 : 0;
+#if defined(STRATA_USE_HIP)
+        return -1;
+#else
+        return 0;
+#endif
+    }();
+    return mode;
+}
+
+size_t hw_queue_packets() {   // the AQL ring's packets (HIP on Linux)
+    static const size_t n = [] {
+        if (const char* v = std::getenv("ROC_AQL_QUEUE_SIZE")) {
+            const long long q = std::atoll(v);
+            if (q > 0) return (size_t) q;
+        }
+        return (size_t) 16384;
+    }();
+    return n;
+}
+
+bool launch_threaded(size_t nodes) {   // nodes 0: unknown
+    const int mode = async_launch_mode();
+    if (mode >= 0) return mode == 1;
+#if defined(_WIN32)
+    (void) nodes;
+    return true;
+#else
+    return nodes == 0 || nodes * 2 + 256 > hw_queue_packets();
+#endif
+}
+
 // A one-token window always keeps its token, so its graph advances the sequence state itself (the GDN conv history
 // and recurrence state) and Verifier::commit launches no commit graph after it (eddoursul's fork, F7).  CUDA only:
 // HIP keeps the commit graph after every window (STRATA_ONE_TOKEN_COMMIT=0 does too).
@@ -663,7 +708,47 @@ void Verifier::diag(std::FILE* f) const {
 }
 
 
+cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then) {
+    const cudaError_t prev = window_launched();   // (an earlier window's launch is always finished by now)
+    if (prev != cudaSuccess) return prev;
+    if (launcher_ == nullptr) launcher_ = std::make_unique<GraphLauncher>([this] { (void) release_gpu_waits(5000); });
+    auto nodes = [this](cudaGraphExec_t x) -> size_t {
+        const auto it = graph_nodes_.find(x);
+        return it == graph_nodes_.end() ? 0 : it->second;
+    };
+    size_t n = nodes(graph);
+    if (n != 0 && then != nullptr) n = nodes(then) != 0 ? n + nodes(then) : 0;
+    return launcher_->launch(graph, then, cs_, device_, launch_threaded(n));
+}
+
+cudaError_t Verifier::window_query() {
+    if (launcher_ != nullptr) {
+        const cudaError_t q = launcher_->query();   // cudaErrorNotReady while the launch is pending: cs_ untouched
+        if (q != cudaSuccess) return q;
+    }
+    return cudaStreamQuery(cs_);
+}
+
+cudaError_t Verifier::window_sync() {
+    const cudaError_t e = window_launched();
+    return e != cudaSuccess ? e : cudaStreamSynchronize(cs_);
+}
+
+cudaError_t Verifier::stream_op(std::function<cudaError_t()> fn) {   // behind a pending launch, on its thread
+    return launcher_ != nullptr ? launcher_->then(std::move(fn)) : fn();
+}
+
+cudaError_t Verifier::commit_launch(cudaGraphExec_t graph) {
+    cudaStream_t s = cs_;
+    return stream_op([graph, s] { return cudaGraphLaunch(graph, s); });
+}
+
+cudaError_t Verifier::window_launched() {
+    return launcher_ != nullptr ? launcher_->finish() : cudaSuccess;
+}
+
 Verifier::~Verifier() {
+    launcher_.reset();   // #12: releases the GPU's waits if a launch is still pending, stops the launcher thread
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -674,7 +759,7 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
-    if (cs_) cudaStreamSynchronize(cs_);
+    if (cs_) window_sync();
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     for (auto& e : exec_)
         if (e) cudaGraphExecDestroy(e);
@@ -2989,7 +3074,7 @@ bool Verifier::capture(int T, std::string& err) {
     cudaGraphDestroy(graph);
     if (!made) return false;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
-    const cudaError_t us = cudaStreamSynchronize(cs_);
+    const cudaError_t us = window_sync();
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s)\n", T,
                  cudaGetErrorString(ue), cudaGetErrorString(us));
     return true;
@@ -3120,6 +3205,9 @@ bool Verifier::capture_commit(std::string& err) {
         err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    size_t nodes = 0;   // #12: launch_threaded
+    if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
+    graph_nodes_[commit_exec_] = nodes;
     cudaGraphDestroy(graph);
     return true;
 }
@@ -3266,10 +3354,10 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
+    const cudaError_t le = launch_window(exec_t);   // #12: returns while the launch may still be pending
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-    (void) cudaStreamQuery(cs_);
+    (void) window_query();
     prelaunched_ = T;
     return true;
 }
@@ -3323,9 +3411,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
-#endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
     bool& graph_launched = lau(T);
@@ -3351,26 +3436,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
-        static const bool threaded_launch = [] {
-            const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
-            return value != nullptr && value[0] == '1';
-        }();
-        launch_o.emplace(ex(T), cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
-        const cudaError_t le = launch_o->status();
-#else
-        const cudaError_t le = cudaGraphLaunch(ex(T), cs_);
-#endif
+        // A launch that blocks cannot also serve the graph's CPU doorbells (#12, and the CUDA instrumented launch).
+        const cudaError_t le = launch_window(ex(T));
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        (void) launch_o->query();
-#else
-        (void) cudaStreamQuery(cs_);
-#endif
+        (void) window_query();
         VDBG("launched\n");
     }
     // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
@@ -3430,11 +3501,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
-#else
-                const cudaError_t q = cudaStreamQuery(cs_);
-#endif
+                const cudaError_t q = window_query();
                 if (q != cudaErrorNotReady && *seq < want) {
                     trace_ev("NEVER-RANG", k, l, (int64_t) q);
                     trace_dump(stderr);
@@ -3445,13 +3512,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             if (now - a > std::chrono::seconds(20)) {
                 // #267: the caller ends the engine; no spin kernel may outlive it
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
-#else
-                trace_ev("TIMEOUT", k, l, (int64_t) cudaStreamQuery(cs_));
-#endif
+                trace_ev("TIMEOUT", k, l, (int64_t) window_query());
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
+                    if (tp_peer_ != nullptr) {   // a TP pair: the other card's words and breadcrumbs too (#12)
+                        std::fprintf(stderr, "strata verify trace: the TP peer (card %d):\n", tp_peer_->device_);
+                        tp_peer_->diag(stderr);
+                    }
                     const bool drained = release_gpu_waits(5000);
                     trace_dump(stderr);   // ... and after it: did the GPU move once its waits were raised?
                     err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
@@ -3531,7 +3598,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ++windows;
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        const cudaError_t se = window_sync();
         if (copy_used_) {
             cudaStreamSynchronize(copy_);
             copy_used_ = false;
@@ -3554,15 +3621,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
     // beside the expert workers).
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
+    const cudaError_t launch_result = window_launched();
     if (launch_result != cudaSuccess) {
         err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
         return false;
     }
-#endif
     trace_ev("SYNC", -1, -1, 0);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = window_sync();
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
@@ -3615,7 +3680,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         spec_nq_ = 0;
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
+        if (window_sync() != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
         }
@@ -3712,7 +3777,7 @@ bool Verifier::serve_rings(int T, PoolMultiFn pool, void* user, bool do_ple, con
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
+                const cudaError_t q = window_query();
                 if (q != cudaErrorNotReady && *seq < want) {
                     trace_ev("NEVER-RANG", k, l, (int64_t) q);
                     trace_dump(stderr);
@@ -3723,9 +3788,13 @@ bool Verifier::serve_rings(int T, PoolMultiFn pool, void* user, bool do_ple, con
             }
             if (now - a > std::chrono::seconds(20)) {
                 // #267: the caller ends the engine; no spin kernel may outlive it
-                trace_ev("TIMEOUT", k, l, (int64_t) cudaStreamQuery(cs_));
+                trace_ev("TIMEOUT", k, l, (int64_t) window_query());
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
+                    if (tp_peer_ != nullptr) {   // a TP pair: the other card's words and breadcrumbs too (#12)
+                        std::fprintf(stderr, "strata verify trace: the TP peer (card %d):\n", tp_peer_->device_);
+                        tp_peer_->diag(stderr);
+                    }
                     const bool drained = release_gpu_waits(5000);
                     trace_dump(stderr);   // ... and after it: did the GPU move once its waits were raised?
                     err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
@@ -3844,7 +3913,7 @@ bool Verifier::finish_head(int T, const int32_t* tokens, int64_t pos0, int32_t* 
         spec_nq_ = 0;
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
+        if (window_sync() != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
         }
@@ -3971,7 +4040,7 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
         const Clock::time_point tl = Clock::now();
         for (Verifier* x : v) {
             const OnDevice on(x->device_);
-            const cudaError_t le = cudaGraphLaunch(x->ex(T), x->cs_);
+            const cudaError_t le = x->launch_window(x->ex(T));
             x->trace_ev("LAUNCHED", -1, -1, (int64_t) le);
             if (le != cudaSuccess) {
                 err = std::string("verify: launch: ") + cudaGetErrorString(le);
@@ -3979,7 +4048,7 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
                 for (Verifier* y : v) if (y != x) (void) y->release_gpu_waits(5000);
                 return false;
             }
-            (void) cudaStreamQuery(x->cs_);
+            (void) x->window_query();
         }
         ms_launch += ms_since(tl);
     }
@@ -3996,7 +4065,7 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
         x->trace_ev("SYNC", -1, -1, 0);
-        const cudaError_t se = cudaStreamSynchronize(x->cs_);
+        const cudaError_t se = x->window_sync();
         x->trace_ev("SYNCED", -1, -1, (int64_t) se);
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (x->ar_on() && x->h_plan_err_ != nullptr && *(volatile uint32_t*) x->h_plan_err_ != 0) {
@@ -4213,7 +4282,7 @@ void Verifier::megakernel_off() {
         v->mk_in_graph_ = false;
         for (auto* arr : {v->exec_, v->exec_nr_, v->exec_l_, v->exec_nr_l_})
             for (int t = 0; t < 9; ++t)
-                if (arr[t] != nullptr) { (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
+                if (arr[t] != nullptr) { graph_nodes_.erase(arr[t]); (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
     }
 }
 
@@ -4258,7 +4327,7 @@ bool Verifier::commit_one(int n_keep, std::string& err) {
         if (ct.on) cudaEventRecord(ct.b, cs_);
         static const bool cpart = std::getenv("STRATA_COMMIT_TIMING") != nullptr;   // host time of the launch / event / query
         const Clock::time_point tl0 = Clock::now();
-        const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+        const cudaError_t le = commit_launch(commit_exec_);
         const Clock::time_point tl1 = Clock::now();
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
@@ -4270,13 +4339,13 @@ bool Verifier::commit_one(int n_keep, std::string& err) {
         // is off on every multi-GPU run (the layer split's stages hand rows over) and that waited ~0.6 ms a card a window
         const bool async = tp_ ? g_commit_async_tp : (g_commit_async && next_ == nullptr);
         if (!async) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
+            const cudaError_t se = window_sync();
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
             if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
             const Clock::time_point tl2 = Clock::now();
-            (void) cudaStreamQuery(cs_);
+            (void) window_query();
             commit_pending_ = true;
             if (cpart) {
                 ct_launch_ += ms_since(tl0) - ms_since(tl1); ct_event_ += ms_since(tl1) - ms_since(tl2); ct_query_ += ms_since(tl2); ++ct_n_;
@@ -4375,7 +4444,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     cudaGraphDestroy(graph);
     if (!made) return false;
     cudaGraphUpload(ex, cs_);
-    cudaStreamSynchronize(cs_);
+    window_sync();
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
     std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
@@ -4508,17 +4577,17 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         if (t < oldest) { oldest = t; old = it; }
     }
     if (old == exec_bm_.end()) return true;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+    if (window_sync() != cudaSuccess) {
         err = "verify: synchronizing before batch graph eviction failed";
         return false;
     }
     const auto old_key = old->first;
-    if (old->second) cudaGraphExecDestroy(old->second);
+    if (old->second) { graph_nodes_.erase(old->second); cudaGraphExecDestroy(old->second); }
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
-        if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
+        if (commit_old->second) { graph_nodes_.erase(commit_old->second); cudaGraphExecDestroy(commit_old->second); }
         commit_bm_.erase(commit_old);
     }
     evicted = true;
@@ -4547,6 +4616,9 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         err = std::string(what) + cudaGetErrorString(ie);
         return false;
     }
+    size_t nodes = 0;   // #12: launch_threaded compares it with the hardware queue
+    if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
+    graph_nodes_[ex] = nodes;
     return true;
 }
 
@@ -4641,9 +4713,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+    const cudaError_t le = launch_window(exec_bm_[bkey(rows, S, 0)]);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
-    (void) cudaStreamQuery(cs_);
+    (void) window_query();
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = le_ - lb_;
@@ -4661,7 +4733,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             _mm_sfence();
             *flag = 1;
         }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        const cudaError_t se = window_sync();
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
@@ -4687,7 +4759,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
+                const cudaError_t q = window_query();
                 if (q != cudaErrorNotReady && *seq < want) {
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
@@ -4725,7 +4797,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = window_sync();
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();
@@ -4768,9 +4840,9 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+        const cudaError_t le = commit_launch(commit_bm_[bkey(last_rows_, S, row_base_)]);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        const cudaError_t se = window_sync();
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }
     if (ple_stage())
@@ -4798,7 +4870,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        m_out_ + t, cs_);
         any = true;
     }
-    if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    if (any && window_sync() != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }
 
@@ -4809,11 +4881,11 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
-    if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+    // (#12: both on the launcher; the commit right behind the window: every row is kept - unless the window kept them itself)
+    cudaError_t le = launch_window(exec_bm_[bkey(rows, S, base)],
+                                   batch_self_commits(rows, S) ? nullptr : commit_bm_[bkey(rows, S, base)]);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
-    (void) cudaStreamQuery(cs_);
+    (void) window_query();
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
             SessionState& sx = *slots_[(size_t) rows[t]];
@@ -4888,7 +4960,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 return 0;
             ext_checked_ = now;   // (at most one query a millisecond: pump calls this in a loop)
             const OnDevice on_device(device_);
-            const cudaError_t q = cudaStreamQuery(cs_);
+            const cudaError_t q = window_query();
             if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (k + 1)) {
                 err = "verify batch: layer " + std::to_string(lb_ + k) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
@@ -4911,7 +4983,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!batch_serve(pool, user)) {
         const auto now = Clock::now();
         if (now - last_ring() > std::chrono::milliseconds(2)) {
-            const cudaError_t q = cudaStreamQuery(cs_);
+            const cudaError_t q = window_query();
             if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (b_k_ + 1)) {
                 err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
@@ -4927,7 +4999,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         }
         return 0;
     }
-    const cudaError_t q = cudaStreamQuery(cs_);
+    const cudaError_t q = window_query();
     if (q == cudaErrorNotReady) return 0;
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
@@ -5138,12 +5210,22 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    const cudaError_t le = cudaGraphLaunch(long_ ? exec_l_[T] : exec_[T], cs_);
+    const cudaError_t le = launch_window(long_ ? exec_l_[T] : exec_[T]);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-    if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
-    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
-    (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    {   // (#12: behind the launch, on its thread while it is pending)
+        cudaStream_t cs = cs_;
+        cudaEvent_t ev = ev_done_;
+        void* pin = prof_pin_;
+        const void* src = prof_;
+        const size_t nb = prof_h_.size() * 8;
+        const bool prof = fl_prof_;
+        if (stream_op([=] {
+                if (prof) (void) cudaMemcpyAsync(pin, src, nb, cudaMemcpyDeviceToHost, cs);
+                return cudaEventRecord(ev, cs);
+            }) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    }
+    (void) window_query();   // WDDM: submit now
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
     return true;
@@ -5192,14 +5274,14 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             const double now = now_ms();
             if (now - fl_flush_ms_ > 2.0) {   // flush WDDM and notice a dead graph, as run() does
                 fl_flush_ms_ = now;
-                const cudaError_t q = cudaEventQuery(ev_done_);
+                const cudaError_t q = (launch_pending() ? cudaErrorNotReady : cudaEventQuery(ev_done_));
                 if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < want) {
                     trace_ev("NEVER-RANG", fl_k_, l, (int64_t) q);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return -1;
                 }
-                (void) cudaStreamQuery(cs_);
+                (void) window_query();
             }
             if (now - fl_since_ms_ > 20000.0) {   // #267: no spin kernel may outlive the engine
                 trace_ev("TIMEOUT", fl_k_, l, 0);
@@ -5252,10 +5334,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
 bool Verifier::done(std::string& err) {
     if (!fl_active_ || fl_k_ < fl_total_) return false;
     const OnDevice on_device(device_);
-    const cudaError_t q = cudaEventQuery(ev_done_);
+    const cudaError_t q = (launch_pending() ? cudaErrorNotReady : cudaEventQuery(ev_done_));
     if (q == cudaErrorNotReady) {
         const double now = now_ms();
-        if (now - fl_flush_ms_ > 2.0) { fl_flush_ms_ = now; (void) cudaStreamQuery(cs_); }
+        if (now - fl_flush_ms_ > 2.0) { fl_flush_ms_ = now; (void) window_query(); }
         if (now - fl_since_ms_ > 20000.0) {   // every layer served, and the graph still runs: #267 as above
             err = "verify: the window never finished" + released_note(release_gpu_waits(5000));
         }
@@ -5284,7 +5366,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        if (window_sync() != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
         }
@@ -5315,10 +5397,14 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+    const cudaError_t le = commit_launch(commit_exec_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-    if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
-    (void) cudaStreamQuery(cs_);
+    {
+        cudaEvent_t ev = ev_commit_;
+        cudaStream_t cs = cs_;
+        if (stream_op([ev, cs] { return cudaEventRecord(ev, cs); }) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    }
+    (void) window_query();
     commit_live_ = true;
     if (ple_stage())
         for (int t = 0; t < n_keep; ++t) {

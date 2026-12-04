@@ -2589,6 +2589,41 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    {   // #12 (2 cards): when a verify window's graph does not fit the AQL ring (ROC_AQL_QUEUE_SIZE below its 16384 default,
+        // or STRATA_VERIFY_ASYNC_LAUNCH=1), its launch blocks on a launcher thread with the ring full.  With GPU_MAX_HW_QUEUES
+        // at the card's KFD slots (8 on gfx1100) ROCr's utility queue makes 9 queues for 8 slots; the firmware then unmaps a
+        // full queue holding runnable work while the peer card spins in the TP exchange for it, and both cards wait for
+        // good (2 x XTX, trace on, ROC_AQL_QUEUE_SIZE=1024: 3/3 windows stalled at 8 queues, 0/3 at 7 -
+        // results/issue12-20261204).  Only in that case the HIP queues are capped at the slots minus one, before HIP starts.
+        // The default ring is untouched: there the launch never blocks, and 7 queues cost the TP prompt 27-31 %.
+        const char* aql = std::getenv("ROC_AQL_QUEUE_SIZE");
+        const char* al = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
+        const long long ring = aql != nullptr && *aql ? std::atoll(aql) : 0;
+        const bool blocks = (ring > 0 && ring < 16384) || (al != nullptr && (al[0] == '1' || al[0] == '2'));
+        int slots = 0;   // the smallest num_cp_queues of the GPU nodes (0: unknown)
+        for (int node = 0; blocks && node < 64; ++node) {
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", node);
+            FILE* f = std::fopen(path, "r");
+            if (f == nullptr) break;
+            char key[64];
+            long long v = 0;
+            while (std::fscanf(f, "%63s %lld", key, &v) == 2)
+                if (std::strcmp(key, "num_cp_queues") == 0 && v > 0 && (slots == 0 || v < slots)) slots = (int) v;
+            std::fclose(f);
+        }
+        const char* hq = std::getenv("GPU_MAX_HW_QUEUES");
+        const long long queues = hq != nullptr && *hq ? std::atoll(hq) : 4;   // (HIP's default: 4)
+        if (blocks && slots > 1 && queues > slots - 1) {
+            const std::string cap = std::to_string(slots - 1);
+            setenv("GPU_MAX_HW_QUEUES", cap.c_str(), 1);
+            std::fprintf(stderr, "strata: GPU_MAX_HW_QUEUES %lld -> %s: verify windows launch with a full AQL ring here "
+                                 "(ROC_AQL_QUEUE_SIZE %s), and %lld queues plus the runtime's own oversubscribe the card's %d "
+                                 "slots (#12)\n", queues, cap.c_str(), aql != nullptr ? aql : "default", queues, slots);
+        }
+    }
+#endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
