@@ -250,6 +250,316 @@ class _Amd:
         return out
 
 
+# ------------------------------------------------------------------------------------------------ AMD (Windows counters)
+# Windows has no amdgpu sysfs.  The load and the memory in use are the performance counters Task Manager reads
+# (Win32_PerfFormattedData_GPUPerformanceCounters_*), matched to the card by its LUID; the size comes from the
+# DirectX registry's 64-bit DedicatedVideoMemory (Win32_VideoController's AdapterRAM is 32 bits and reads 0 or
+# 4 GB on a 24 GB card); the temperature is the display driver's own D3DKMT adapter performance data (gdi32, no
+# vendor library and no administrator).  One long-lived PowerShell does all of it, so a 1 s sample costs nothing.
+_WIN_GPU_TEMP_CSHARP = (
+    'using System;using System.Runtime.InteropServices;public static class StrataGpuTemp{'
+    '[StructLayout(LayoutKind.Sequential)]struct Q{public uint L;public int H;public uint A;}'
+    '[StructLayout(LayoutKind.Sequential)]struct Info{public uint A;public int T;public IntPtr P;public uint S;}'
+    '[DllImport("gdi32.dll")]static extern int D3DKMTOpenAdapterFromLuid(ref Q q);'
+    '[DllImport("gdi32.dll")]static extern int D3DKMTCloseAdapter(ref uint a);'
+    '[DllImport("gdi32.dll")]static extern int D3DKMTQueryAdapterInfo(ref Info i);'
+    'public static int Read(int high,uint low){Q q=new Q();q.L=low;q.H=high;'
+    'if(D3DKMTOpenAdapterFromLuid(ref q)!=0)return -1;IntPtr buf=Marshal.AllocHGlobal(64);try{'
+    'for(int k=0;k<64;k++)Marshal.WriteByte(buf,k,0);Info i=new Info();i.A=q.A;i.T=62;i.P=buf;i.S=64;'
+    'if(D3DKMTQueryAdapterInfo(ref i)!=0)return -1;return Marshal.ReadInt32(buf,56);'
+    '}finally{Marshal.FreeHGlobal(buf);uint a=q.A;D3DKMTCloseAdapter(ref a);}}}'
+)
+
+_WIN_GPU_SCRIPT = r"""
+$t=$false
+try { Add-Type -TypeDefinition '""" + _WIN_GPU_TEMP_CSHARP + r"""'; $t=$true } catch {}
+function Write-Link {
+  foreach ($x in @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)) {
+    $g=$null; $mg=$null; $w=$null; $mw=$null
+    try { $g  = (Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName 'DEVPKEY_PciDevice_CurrentLinkSpeed' -ErrorAction Stop).Data } catch {}
+    try { $mg = (Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName 'DEVPKEY_PciDevice_MaxLinkSpeed'     -ErrorAction Stop).Data } catch {}
+    try { $w  = (Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName 'DEVPKEY_PciDevice_CurrentLinkWidth' -ErrorAction Stop).Data } catch {}
+    try { $mw = (Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName 'DEVPKEY_PciDevice_MaxLinkWidth'     -ErrorAction Stop).Data } catch {}
+    if ($null -ne $g) { [Console]::Out.WriteLine('L|' + $x.FriendlyName + '|' + $g + '|' + $mg + '|' + $w + '|' + $mw) }
+  }
+}
+Write-Link
+$n=0
+while ($true) {
+  try {
+    $e = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue)
+    $m = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction SilentlyContinue)
+    $u = @{}
+    foreach ($r in $e) {
+      if ($r.Name -match '(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)_phys_\d+_eng_\d+_engtype_(\w+)') {
+        $k = $matches[1].ToLower() + '|' + $matches[2]
+        if ($u.ContainsKey($k)) { $u[$k] = [double]$u[$k] + [double]$r.UtilizationPercentage }
+        else { $u[$k] = [double]$r.UtilizationPercentage }
+      }
+    }
+    $b = @{}
+    foreach ($k in $u.Keys) {
+      $l = $k.Split('|')[0]
+      if (-not $b.ContainsKey($l) -or $u[$k] -gt $b[$l]) { $b[$l] = $u[$k] }
+    }
+    $mem = @{}
+    foreach ($r in $m) {
+      if ($r.Name -match '(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)') {
+        $l = $matches[1].ToLower()
+        if ($mem.ContainsKey($l)) { $mem[$l] = [double]$mem[$l] + [double]$r.DedicatedUsage }
+        else { $mem[$l] = [double]$r.DedicatedUsage }
+      }
+    }
+    foreach ($l in $mem.Keys) {
+      $d = -1
+      if ($t) { try { $p = $l.Split('_'); $d = [StrataGpuTemp]::Read([Convert]::ToInt32($p[1].Substring(2), 16), [Convert]::ToUInt32($p[2].Substring(2), 16)) } catch {} }
+      [Console]::Out.WriteLine('G ' + $l + ' ' + [math]::Round([double]$b[$l], 0) + ' ' + $mem[$l] + ' ' + $d)
+    }
+    [Console]::Out.Flush()
+  } catch {}
+  Start-Sleep -Seconds 3
+}
+"""
+
+_G_LINE = re.compile(r"^G\s+(luid_0x[0-9a-f]+_0x[0-9a-f]+)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(-?\d+)\s*$", re.I)
+_L_LINE = re.compile(r"^L\|([^|]*)\|(\d+)\|(\d*)\|(\d*)\|(\d*)\s*$")
+
+
+def _luid_name(value):
+    """The GPU counters' spelling of a registry LUID: luid_0x<high>_0x<low>."""
+    try:
+        n = int(value) & ((1 << 64) - 1)
+    except (TypeError, ValueError):
+        try:
+            n = int.from_bytes(bytes(value)[:8], "little")
+        except (TypeError, ValueError):
+            return None
+    return f"luid_0x{(n >> 32) & 0xffffffff:08x}_0x{n & 0xffffffff:08x}"
+
+
+def _int_value(v):
+    if isinstance(v, int):
+        return v
+    if isinstance(v, (bytes, bytearray)) and v:
+        return int.from_bytes(bytes(v)[:8], "little")
+    try:
+        return int(str(v), 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def windows_directx_adapters() -> list:
+    """[{"name","vendor","luid","vram_bytes"}] from HKLM\\SOFTWARE\\Microsoft\\DirectX.  That key keeps the 64-bit
+    DedicatedVideoMemory and the adapter LUID the performance counters name; [] off Windows or when unreadable."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\DirectX")
+    except (ImportError, OSError):
+        return []
+    out = []
+    i = 0
+    while True:
+        try:
+            sub = winreg.EnumKey(root, i)
+        except OSError:
+            break
+        i += 1
+        try:
+            k = winreg.OpenKey(root, sub)
+        except OSError:
+            continue
+
+        def val(name, k=k):
+            try:
+                return winreg.QueryValueEx(k, name)[0]
+            except OSError:
+                return None
+        name = val("Description")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        luid = _luid_name(val("AdapterLuid")) if val("AdapterLuid") is not None else None
+        mem = _int_value(val("DedicatedVideoMemory"))
+        vendor = _int_value(val("VendorId"))
+        software = str(val("SoftwareAdapter") or "").lower() in ("1", "true")
+        out.append({"name": name.strip(), "vendor": vendor, "luid": luid,
+                    "vram_bytes": mem if mem and mem > 0 else None, "software": software})
+    return out
+
+
+def _active_luid():
+    """The LUID the GPU counters attribute memory to: the DirectX registry lists one card several times (a stale
+    adapter, a display-only entry), and only one of them carries the real DedicatedUsage.  One short probe."""
+    if os.name != "nt":
+        return None
+    script = ("Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory "
+              "-ErrorAction SilentlyContinue | Sort-Object DedicatedUsage -Descending | "
+              "Select-Object -First 1 -ExpandProperty Name")
+    try:
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                             capture_output=True, text=True, errors="replace", timeout=10,
+                             creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"(luid_0x[0-9a-f]+_0x[0-9a-f]+)", out.stdout or "", re.I)
+    return m.group(1).lower() if m else None
+
+
+class _WindowsAmd:
+    """#1587: an AMD card on Windows.  Read in one long-lived PowerShell (GPU performance counters + D3DKMT
+    temperature); the sampler only copies the latest line, so /metrics costs no subprocess."""
+
+    def __init__(self, index=0):
+        self.index = index
+        self._lock = threading.Lock()
+        self._reading = {}
+        self._link = {}
+        self._stop = threading.Event()
+        self._proc = None
+        self._thread = None
+        self.adapter = self._pick(index)
+        self.luid = (self.adapter or {}).get("luid")
+        self.vram_bytes = (self.adapter or {}).get("vram_bytes")
+        self.note = None if self.adapter else (
+            "the Windows GPU performance counters are not readable on this machine (Task Manager's GPU tab uses them too)")
+        if self.adapter and self.luid:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    @staticmethod
+    def _pick(index):
+        dx = [a for a in windows_directx_adapters()
+              if a["luid"] and not a["software"] and (a["vendor"] == 0x1002 or re.search(r"amd|radeon", a["name"], re.I))]
+        if not dx:
+            return None
+        cards = windows_amd_cards()
+        if cards:
+            card = cards[index] if 0 <= index < len(cards) else cards[0]
+            key = re.sub(r"[^a-z0-9]", "", card["name"].lower())
+            matches = [a for a in dx if re.sub(r"[^a-z0-9]", "", a["name"].lower()) == key]
+            if matches:
+                live = _active_luid() if index == 0 else None
+                for a in matches:
+                    if a["luid"] == live:
+                        a = dict(a)
+                        a["vram_bytes"] = a["vram_bytes"] or card.get("vram_bytes")
+                        return a
+                a = dict(matches[0])
+                a["vram_bytes"] = a["vram_bytes"] or card.get("vram_bytes")
+                return a
+        return dx[min(index, len(dx) - 1)]
+
+    def ok(self):
+        return bool(self.adapter and self.luid)
+
+    def name(self):
+        return (self.adapter or {}).get("name")
+
+    def read(self):
+        with self._lock:
+            out = dict(self._reading)
+            link = dict(self._link)
+        if out and self.vram_bytes:
+            out["mem_total"] = self.vram_bytes
+        out.update(link)
+        return out
+
+    def close(self):
+        self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    def _adopt(self, luid):
+        """Switch to the LUID the counters actually use (the registry lists stale entries for the same card)."""
+        for a in windows_directx_adapters():
+            if a["luid"] == luid:
+                self.adapter = dict(a)
+                self.vram_bytes = a.get("vram_bytes") or self.vram_bytes
+                self.luid = luid
+                return
+        self.luid = luid
+
+    def _run(self):
+        flags = 0x08000000 if os.name == "nt" else 0          # CREATE_NO_WINDOW
+        starts = 0
+        best = -1
+        while not self._stop.is_set() and starts < 3:
+            starts += 1
+            try:
+                proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-Command", _WIN_GPU_SCRIPT],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=flags)
+            except (OSError, ValueError):
+                break
+            self._proc = proc
+            got = False
+            try:
+                for line in proc.stdout:
+                    if self._stop.is_set():
+                        break
+                    line = line.strip()
+                    lm = _L_LINE.match(line)
+                    if lm:
+                        if re.sub(r"[^a-z0-9]", "", lm.group(1).lower()) == re.sub(
+                                r"[^a-z0-9]", "", (self.name() or "").lower()):
+                            link = {"pcie_gen": int(lm.group(2))}
+                            if lm.group(3):
+                                link["pcie_gen_max"] = int(lm.group(3))
+                            if lm.group(4):
+                                link["pcie_width"] = int(lm.group(4))
+                            if lm.group(5):
+                                link["pcie_width_max"] = int(lm.group(5))
+                            with self._lock:
+                                self._link = link
+                        continue
+                    m = _G_LINE.match(line)
+                    if not m or m.group(1).lower() != self.luid:
+                        continue
+                    got = True
+                    deci = int(m.group(4))
+                    used = int(float(m.group(3)))
+                    luid = m.group(1).lower()
+                    if self.index == 0 and used > best:
+                        # the probe can run before the engine has loaded; the card that holds the memory wins
+                        if luid != self.luid:
+                            self._adopt(luid)
+                        best = used
+                    if luid != self.luid:
+                        continue
+                    reading = {"util": min(100.0, max(0.0, float(m.group(2)))), "mem_used": used}
+                    if 0 < deci <= 1500:
+                        reading["temp"] = round(deci / 10.0)
+                    with self._lock:
+                        self._reading = reading
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                self._proc = None
+            if self._stop.is_set():
+                break
+            if not got and starts >= 3:
+                self.note = "the Windows GPU performance counters returned nothing (a driver or policy blocks them)"
+                break
+            self._stop.wait(2.0)
+
+
+def windows_amd_reader(index=0):
+    return _WindowsAmd(index)
+
+
 def metal_working_set():
     """The Apple GPU's memory budget in bytes: MTLCreateSystemDefaultDevice's recommendedMaxWorkingSetSize, through
     the Metal framework and objc_msgSend (no PyObjC) - the same property metal/src/mtl_rt.mm reads for the engine
@@ -540,7 +850,13 @@ class Telemetry:
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, gpu_reader(i, amd)) for i in idx]
+
+        def reader(i):
+            # #1587: a Windows AMD card has no amdgpu sysfs; its counters come from one long-lived PowerShell, so
+            # only the sampler pays for it (free_vram_mib and the setup queries keep the cheap gpu_reader).
+            return windows_amd_reader(i) if amd and os.name == "nt" else gpu_reader(i, amd)
+
+        self.gpus = [(i, reader(i)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
         try:
@@ -562,6 +878,9 @@ class Telemetry:
         if win_amd is None and isinstance(self.gpu, _Metal) and self.gpu.ok():
             ws = metal_working_set()
             vram_total = ws >> 20 if ws else None
+        if amd and os.name == "nt" and isinstance(self.gpu, _WindowsAmd) and self.gpu.ok():
+            sizes = [g.vram_bytes for _, g in self.gpus if isinstance(g, _WindowsAmd) and g.ok()]
+            vram_total = (sum(sizes) >> 20) if sizes and all(sizes) else None
         self.static = {
             "gpu_name": gpu_name,
             "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
@@ -569,9 +888,10 @@ class Telemetry:
             "gpu_count": len(self.gpus),
             # #1380: the AMD readings are the amdgpu driver's Linux sysfs files; a Windows AMD card has none yet, and the
             # dashboard said "not readable (NVML)" or showed empty tiles with no word why
-            "gpu_note": ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
-                         "driver); the engine's own VRAM figures are in its log" if amd and not self.gpu.ok()
-                         else getattr(self.gpu, "note", None)),
+            "gpu_note": (getattr(self.gpu, "note", None) if amd and os.name == "nt"
+                         else ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
+                               "driver); the engine's own VRAM figures are in its log" if amd and not self.gpu.ok()
+                               else getattr(self.gpu, "note", None))),
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
@@ -639,6 +959,13 @@ class Telemetry:
     def close(self):
         """Ends the sampler thread (a server that stops, a test's service): it used to run for the life of the process."""
         self._stop.set()
+        for _, g in getattr(self, "gpus", ()):
+            closer = getattr(g, "close", None)
+            if closer is not None:
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - a reader must not take the server down on the way out
+                    pass
 
     def _loop(self):
         while not self._stop.is_set():
