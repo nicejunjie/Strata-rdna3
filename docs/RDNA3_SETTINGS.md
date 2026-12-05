@@ -52,8 +52,10 @@ equal at 1K-128K (IQ3_S, UD-IQ4_XS, Q4_K_M). It only acts on a card holding more
 Verify-window launches and the AQL ring (#12, 2026-12-04): a decode window is one HIP graph (1,000-2,800 nodes) that waits
 on host doorbells served by the engine's own thread, and `hipGraphLaunch` blocks once the graph's packets exceed the AQL
 ring (`ROC_AQL_QUEUE_SIZE`, 16384 packets on Linux; far fewer on Windows). The engine therefore launches a window on a
-persistent launcher thread when it does not fit (always on Windows; on Linux when nodes x 2 + 256 > the ring) and inline
-otherwise, so the Linux default path is unchanged. `STRATA_VERIFY_ASYNC_LAUNCH=1` forces the launcher thread, `0` the
+persistent launcher thread when it does not fit (on Windows always for one card, never for a tensor-parallel pair - #25:
+both cards on launcher threads deadlocked there, inline did not; on Linux when nodes x 2 + 256 > the ring) and inline
+otherwise, so the Linux default path is unchanged. A stall report names each card's launch as inline, submitted or still
+pending on the launcher thread. `STRATA_VERIFY_ASYNC_LAUNCH=1` forces the launcher thread, `0` the
 inline launch. When the ring can fill (`ROC_AQL_QUEUE_SIZE` below 16384, or the forced thread) 9 queues on 8 slots let the
 firmware unmap a queue that holds runnable work while the other card spins in the tensor-parallel exchange for it, and
 both cards wait for good (2 GPUs, ring 1024: 3 of 3 windows stalled at 8 queues, 0 of 3 at 7). In that case only, the

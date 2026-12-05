@@ -383,13 +383,18 @@ size_t hw_queue_packets() {   // the AQL ring's packets (HIP on Linux)
     return n;
 }
 
-bool launch_threaded(size_t nodes) {   // nodes 0: unknown
+// #25: Windows, a tensor-parallel pair: both cards' windows on their launcher threads deadlocked 4 of 4 times on the
+// tail window of a 22.5K prompt (2 x RX 7900 XTX, card B never rang), while the inline launch (the pre-#12 path,
+// STRATA_VERIFY_ASYNC_LAUNCH=0) completed every time.  Until that is understood, a TP pair launches inline on Windows by
+// default; one card keeps the launcher thread (#12).  STRATA_VERIFY_ASYNC_LAUNCH=1 still forces the thread.
+bool launch_threaded(size_t nodes, bool tp) {   // nodes 0: unknown
     const int mode = async_launch_mode();
     if (mode >= 0) return mode == 1;
 #if defined(_WIN32)
     (void) nodes;
-    return true;
+    return !tp;
 #else
+    (void) tp;
     return nodes == 0 || nodes * 2 + 256 > hw_queue_packets();
 #endif
 }
@@ -704,6 +709,9 @@ void Verifier::diag(std::FILE* f) const {
     std::fprintf(f, "  verify window%s: %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
                     "served %u, plan (A) %u, copies (B) %u\n", current ? "" : " (last window, not the current stage)",
                  last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
+    // #25: is the window's graph launch still inside the runtime (the launcher thread), or submitted and waiting?
+    std::fprintf(f, "  verify window launch (card %d): %s\n", device_,
+                 launcher_ == nullptr ? "inline (no launcher)" : launcher_->pending() ? "STILL PENDING on the launcher thread" : "submitted");
     trace_dump(f);   // #649: STRATA_VERIFY_TRACE=1 only
 }
 
@@ -718,7 +726,7 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then)
     };
     size_t n = nodes(graph);
     if (n != 0 && then != nullptr) n = nodes(then) != 0 ? n + nodes(then) : 0;
-    return launcher_->launch(graph, then, cs_, device_, launch_threaded(n));
+    return launcher_->launch(graph, then, cs_, device_, launch_threaded(n, tp_));
 }
 
 cudaError_t Verifier::window_query() {
