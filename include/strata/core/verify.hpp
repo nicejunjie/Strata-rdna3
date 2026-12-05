@@ -399,8 +399,13 @@ public:
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
-    /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
-    void set_pcie_off(bool off) { pcie_off_ = off; }
+    /// the pool plans no PCIe share (--pcie-frac 0): the window graphs leave that path out (no flag-B wait, no staging copy).
+    /// The choice is captured INTO the window graphs, so a change destroys the ones already captured (drop_window_graphs)
+    /// and each shape captures again at its next window.  A request can set its own share (the `pcie_frac` tuning key,
+    /// #23), so serve calls this again per request; the value only changes when that share crosses 0.  False (with the
+    /// message in `err`, when given) while a window is in flight: the old graphs stay and so does the old choice.
+    bool set_pcie_off(bool off, std::string* err = nullptr);
+    bool pcie_off() const { return pcie_off_; }
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
     /// each step's GPU work (the plan's arrival, the PCIe part's start, the wait for the CPU's rows; GPU clock), the host
@@ -501,6 +506,10 @@ private:
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits.
+    /// #23: destroy every captured window graph (the per-T windows, all variants, and the batch layouts' window and commit
+    /// pairs, which eviction keeps together; `commit_exec_` stays - it does not read pcie_off_).  Each is captured again at
+    /// its next use.  Refuses while a window is prelaunched or in flight.  `dropped`: how many graphs were destroyed.
+    bool drop_window_graphs(int& dropped, std::string& err);
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
                               std::string& err);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_

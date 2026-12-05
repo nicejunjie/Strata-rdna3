@@ -10415,18 +10415,38 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-        {   // --pcie-frac 0 on one card: the pool never plans a PCIe share, so the window graph leaves that path out
+        // --pcie-frac 0: the pool never plans a PCIe share, so the window graphs leave that path out.  #23: a request can set
+        // a share of its own (the `pcie_frac` tuning key), and then the pool DOES plan one - the windows must carry the path
+        // again or that share's rows are never computed and the reply is silently wrong.  So the choice is made again per
+        // request (below); Verifier::set_pcie_off drops the graphs captured with the other shape, which costs a capture of
+        // each window shape only when the share crosses 0.  Without the key the value never changes and nothing is dropped.
+        // Returns whether the windows leave the path out (true also when a switch back could not be made: the caller then
+        // plans no share).
+        const bool pcie_off_blocked = [] {
             const char* po = std::getenv("STRATA_PCIE_OFF");
-            const bool off = o.pcie_frac == 0.0 && !o.pcie_frac_auto && o.peer_device < 0 &&
-                             !(po != nullptr && po[0] == '0');
-            ver.set_pcie_off(off);
-            // a layer split: every stage's verifiers (and the pipelined odd windows'), as the pool plans no PCIe share there
+            return po != nullptr && po[0] == '0';
+        }();
+        auto apply_pcie_off = [&](double frac) {
+            // off when the share rounds to no rows (as pcie_num does): a share under 1/512 plans none either
+            const bool want = (int) (frac * 256.0 + 0.5) <= 0 && !o.pcie_frac_auto && o.peer_device < 0 && !pcie_off_blocked;
+            bool off_any = false;
+            auto one = [&](strata::core::Verifier& v) {
+                std::string e;
+                if (!v.set_pcie_off(want, &e))
+                    std::fprintf(stderr, "strata serve: the PCIe share path could not be switched %s: %s\n", want ? "off" : "on",
+                                 e.c_str());
+                off_any = off_any || v.pcie_off();
+            };
+            one(ver);
+            // a layer split: every stage's verifiers (and the pipelined odd windows'), as the pool plans one share for all
             for (int st = 0; st < n_stages && n_stages > 1; ++st) {
-                stage_ver(st).set_pcie_off(off);
-                if (pipe) stage_ver_p(st, 1).set_pcie_off(off);
+                one(stage_ver(st));
+                if (pipe) one(stage_ver_p(st, 1));
             }
-            if (off) std::fprintf(stderr, "strata generate: --pcie-frac 0: the verify windows skip the PCIe share path\n");
-        }
+            return off_any;
+        };
+        if (apply_pcie_off(o.pcie_frac))
+            std::fprintf(stderr, "strata generate: --pcie-frac 0: the verify windows skip the PCIe share path\n");
         // --pipeline-windows 2: stage 0's GDN state before a speculative commit, restored when the guess was wrong.
         // Window W reads the state its snapshot must hold and no window writes it (only commits do), so it is copied
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
@@ -16452,6 +16472,13 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
+            // #23: the request's share decides the path the windows carry, as the start-up share did (apply_pcie_off).  The
+            // tensor-parallel verifiers are not in this: their drive is a start-up copy, so their share never moves.
+            if (!tp_on && apply_pcie_off(req_pcie_frac) && (int) (req_pcie_frac * 256.0 + 0.5) > 0) {
+                std::fprintf(stderr, "strata serve: this request's pcie_frac %.2f runs with no PCIe share (the windows could "
+                                     "not take the path back)\n", req_pcie_frac);
+                req_pcie_frac = 0.0;
+            }
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)

@@ -4594,6 +4594,55 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     return true;
 }
 
+bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+    dropped = 0;
+    const OnDevice on_device(device_);   // (serve calls it on the main thread for every stage's verifier)
+    if (prelaunched_ != 0 || fl_active_ || b_running_.load(std::memory_order_acquire)) {
+        err = "verify: a window is prelaunched or in flight; its graph cannot be dropped";
+        return false;
+    }
+    // a graph exec may not be destroyed while it runs: the stream first (window_sync: behind a pending launch, too)
+    if (cs_ != nullptr && window_sync() != cudaSuccess) {
+        err = "verify: synchronizing before dropping the window graphs failed";
+        return false;
+    }
+    auto drop = [&](cudaGraphExec_t& e) {
+        if (e == nullptr) return;
+        graph_nodes_.erase(e);
+        (void) cudaGraphExecDestroy(e);
+        e = nullptr;
+        ++dropped;
+    };
+    for (int t = 0; t < 9; ++t) {
+        for (cudaGraphExec_t* e : {&exec_[t], &exec_nr_[t], &exec_l_[t], &exec_nr_l_[t]}) drop(*e);
+        launched_[t] = launched_nr_[t] = launched_l_[t] = launched_nr_l_[t] = false;   // a cold first launch again
+    }
+    // the batch layouts go in pairs: evict_batch_graph destroys a key's window and commit graph together and looks for the
+    // key in exec_bm_ only, so a commit graph left without its window graph could never be evicted
+    for (auto& kv : exec_bm_) drop(kv.second);
+    for (auto& kv : commit_bm_) drop(kv.second);
+    exec_bm_.clear();
+    commit_bm_.clear();
+    bm_used_.clear();
+    (void) cudaGetLastError();
+    return true;
+}
+
+bool Verifier::set_pcie_off(bool off, std::string* err) {
+    if (off == pcie_off_) return true;
+    int dropped = 0;
+    std::string e;
+    if (!drop_window_graphs(dropped, e)) {
+        if (err != nullptr) *err = e;
+        return false;
+    }
+    pcie_off_ = off;
+    if (dropped > 0)
+        std::fprintf(stderr, "strata verify: CUDA%d: the PCIe share path is now %s: %d window graphs dropped, each is captured "
+                             "again at its next window (#23)\n", device_, off ? "left out" : "back in", dropped);
+    return true;
+}
+
 bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key,
                                    const char* what, std::string& err) {
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
@@ -5180,17 +5229,22 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    if (exec_[T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    if (commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
-    {   // [claude] STRATA_TOPK_SPLIT_MIN: the pipelined windows run exec_ (never the doorbell variant); its long twin on first use
+    {   // [claude] STRATA_TOPK_SPLIT_MIN: the pipelined windows run exec_ (never the doorbell variant); its long twin on first use.
+        // #23: capture() is a no-op when the graph is there, so this also captures again a graph drop_window_graphs destroyed.
         const bool ar_was = ar_off_;
         ar_off_ = false;
         refresh_long(pos0);
-        const bool ok_l = !long_ || capture(T, err);
+        const bool ok_l = capture(T, err);
         ar_off_ = ar_was;
         if (!ok_l) return false;
+    }
+    if ((long_ ? exec_l_[T] : exec_[T]) == nullptr) {
+        err = "verify: pipelined window not prepared (capture)";
+        return false;
     }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
