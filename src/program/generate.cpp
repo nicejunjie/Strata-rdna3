@@ -9628,7 +9628,13 @@ int main(int argc, char** argv) {
                     if (g_shadow.on) {
                         // the key (review 11 M2/M3/S1/S2): host, this binary's content, the pack's content, the card and its copy mode,
                         // slots and bytes, context and chunk
-                        char hn[256] = ""; gethostname(hn, sizeof hn - 1);
+                        char hn[256] = "";
+#if defined(_WIN32)
+                        // #27: gethostname is winsock on Windows (ws2_32 + include order); COMPUTERNAME is the same host identity
+                        std::snprintf(hn, sizeof hn, "%s", std::getenv("COMPUTERNAME") ? std::getenv("COMPUTERNAME") : "");
+#else
+                        gethostname(hn, sizeof hn - 1);
+#endif
                         int dev = 0; cudaGetDevice(&dev);
                         char pci[64] = "";
 #if defined(STRATA_USE_HIP)
