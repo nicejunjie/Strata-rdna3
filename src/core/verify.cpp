@@ -5,6 +5,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -972,7 +973,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if ((tap_path != nullptr || !tap_req_.empty()) && lb_ == 0 && le_ == g.n_layers) {
         tap_layers_.clear();
         if (tap_path == nullptr) {
-            for (int l : tap_req_) if (l >= 0 && l < g.n_layers - 1) tap_layers_.push_back(l);
+            // core/tap_plan.hpp: the requested ids (output style: the same layers as before) or the layer after each (block-input style)
+            tap_layers_ = strata::core::tap_plan::stage_layers(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput
+                                                                                   : strata::core::tap_plan::Style::Output,
+                                                               0, (int) g.n_layers, (int) g.n_layers);
         } else {
             const char* tl = std::getenv("STRATA_TAP_LAYERS");
             std::string list = tl != nullptr && tl[0] != '\0' ? tl : "5,15,25,35,45";
@@ -1602,6 +1606,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+        // --draft-tap block-input (upstream bd90b8c52): the tensor this layer's attention reads, after the hyper-connection mix and per-stream
+        // norm (gr_read above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's
+        // completed output after its FFN half instead (df2_tap_gr); each style writes the layer's own tap slot only.
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_on_ && tap_block_ && !batch_rec_ && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+            const int64_t nt = (int64_t) tap_layers_.size();
+            strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
+                                          nt * N, N, 1, n, cs);
+        }
+#endif
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -2595,7 +2609,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, tp_mode_ == 2 ? 0 : 1);   // TP: the block output to / with the other card
         }   // tp_own
         stamp(l, 24, grp);
-        if (tap_on_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        if (tap_on_ && !tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();

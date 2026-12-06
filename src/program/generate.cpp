@@ -79,6 +79,7 @@
 #include "strata/core/mtp.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
@@ -1052,6 +1053,10 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which stays loaded as the fallback.  Needs --mtp, --spec and a native pack; a missing pack falls back to the MTP.
     std::string draft, draft_model;
+    /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP; upstream bd90b8c52): which tensor of each target layer the pack reads
+    /// (core/tap_plan.hpp).  output (the default) is the layer's completed output, the mean of the hc streams - every Flash-Next pack.  block-input is
+    /// the NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
+    bool draft_tap_block = false;
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
@@ -1216,6 +1221,9 @@ void usage() {
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
+                 "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default output: the layer's completed output, the\n"
+                 "                       mean of the hc streams, the Flash-Next packs; block-input: the next layer's input after its hyper-connection mix\n"
+                 "                       and per-stream norm, before attention - the RadixArk/Qwen4-DFlash2 tap) (CUDA / HIP)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 5 on Strix Halo / iGPU, --spec as given elsewhere)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
@@ -3098,6 +3106,14 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            strata::core::tap_plan::Style st = strata::core::tap_plan::Style::Output;
+            if (!strata::core::tap_plan::parse_style(next("--draft-tap"), &st)) {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                std::exit(2);
+            }
+            o.draft_tap_block = st == strata::core::tap_plan::Style::BlockInput;
+        }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
@@ -6304,33 +6320,42 @@ int main(int argc, char** argv) {
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
                 if (df2.load(o.draft_model, 0, err)) {
-                    use_df2 = true;
-                    // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
-                    // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
-                    // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
-                    cudaDeviceProp dp{};
-                    if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
+                    // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row for
+                    // each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack that names one of the model's last two layers cannot be
+                    // served this way: said once, and the MTP drafts instead (as for a pack that does not load) rather than the drafter reading a short tap row.
+                    if (o.draft_tap_block && strata::core::tap_plan::total(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+                        std::fprintf(stderr, "strata generate: --draft-tap block-input: %s names a target layer of the model's last two (%zu taps, %d layers); "
+                                             "the layer after it is not there. The MTP drafts instead.\n",
+                                     o.draft_model.c_str(), df2.tap_layers().size(), (int) g.n_layers);
+                    } else {
+                        use_df2 = true;
+                        // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
+                        // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
+                        // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
+                        cudaDeviceProp dp{};
+                        if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
 #if defined(STRATA_USE_HIP)
-                        const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
+                            const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
 #else
-                        const bool uma = false;
+                            const bool uma = false;
 #endif
 #if defined(STRATA_USE_HIP)
-                        const int cc_major = 0;
+                            const int cc_major = 0;
 #else
-                        const int cc_major = dp.major;
+                            const int cc_major = dp.major;
 #endif
-                        const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
-                        if (cap > 0 && o.spec > cap) {
-                            std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
-                                         o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
-                            o.spec = cap;
-                        }
+                            const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
+                            if (cap > 0 && o.spec > cap) {
+                                std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
+                                             o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
+                                o.spec = cap;
+                            }
 #if !defined(STRATA_USE_HIP)
-                        if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
-                            std::fprintf(stderr, "strata generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
-                                                 "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
+                            if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
+                                std::fprintf(stderr, "strata generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
+                                                     "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
 #endif
+                        }
                     }
                 } else {
                     std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
@@ -18733,7 +18758,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
 #endif
@@ -19064,7 +19089,7 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());

@@ -14,6 +14,10 @@
 // The ring holds only COMMITTED rows (an accepted window row's taps arrive after the verify window), and the block's keys stay outside
 // it, so a rejected draft leaves nothing to roll back.  One CUDA graph per context-row count n = 1..8 holds the context update and the
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
+//
+// [claude] df2q4: the same drafter also runs RadixArk/Qwen4-35B-A3B-Dflash2 (hidden 2048, 16 heads over 2 K/V heads, inter 6144, the same 5
+// layers / conv / selector; taps of layers 19, 23, 27, 31, 35 read as block inputs, --draft-tap block-input).  load() accepts exactly these
+// two shapes, and the pack's hidden must be the compiled target's n_embd (kCompiledGeometry), so the Qwen4 pack loads in the q4_lite build only.
 #pragma once
 
 #include "strata/core/session.hpp"
@@ -96,6 +100,7 @@ private:
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int dyn_stride_ = 640;          ///< a block row's dynamic conv kernels: [prepare, finish] x 2 taps x (N_ / group_) groups (640 Flash-Next, 512 Qwen4)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;

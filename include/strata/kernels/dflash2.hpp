@@ -44,6 +44,18 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream);
 
+/// [claude] df2q4: df2_attention for a drafter of `kv_heads` K/V heads with `gqa` query heads each: q [8][kv_heads * gqa][128], kblk / vblk
+/// [8][kv_heads][128], the rings head-major [kv_heads][ring_slots][128]; the output rows are kv_heads * gqa * 128 wide.  A block of the kernel
+/// still takes 32 queries of one K/V head (one key tile shared by them); a K/V head with more than 32 queries (gqa * 8 rows) is split over
+/// gqa * 8 / 32 blocks.  part: kDf2MaxChunks x (kv_heads * gqa * 8) x 130 floats.
+///   (8, 4)  Qwen3.8-Flash-Next's drafter: exactly df2_attention (the same kernels, the same launch).
+///   (2, 8)  Qwen4-35B-A3B's drafter (RadixArk/Qwen4-35B-A3B-Dflash2: 16 heads, 2 K/V heads, 64 queries per K/V head = 2 blocks): compiled
+///           only into a build whose geometry is not Flash-Next's (-DSTRATA_GEOMETRY=q4_lite), so the default build's code objects are unchanged.
+/// df2_attention_supported says whether this build has the pair; df2_attention_gqa throws for one it does not have.
+bool df2_attention_supported(int kv_heads, int gqa);
+void df2_attention_gqa(int kv_heads, int gqa, const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
+                       const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd, void* stream);
+
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
 /// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)

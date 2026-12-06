@@ -1,6 +1,7 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
 
+#include "strata/core/geometry.hpp"   // [claude] df2q4: kFlashNextShape (the Qwen4 attention is compiled into the other shapes only)
 #include "strata/kernels/dp4a.hpp"
 
 #include <cuda_fp16.h>
@@ -265,6 +266,212 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __rest
     const int row = qi >> 2, g = qi & 3;
     // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
     quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
+}
+
+// ---- [claude] df2q4: the same attention for K/V heads x GQA query heads (df2_attention_gqa).  attn_part_kernel / attn_merge_kernel above are the
+// (8, 4) case and stay as they are (the Flash-Next build's code objects do not change); this template is the general form and is instantiated only
+// for a shape the default build does not have (Qwen4's (2, 8), see attention_qwen4 below).  A block takes 32 queries of one K/V head - query qq of
+// that head is block row qq / GQA, head kvh * GQA + qq % GQA - so a K/V head with GQA * 8 > 32 queries spans QG = GQA * 8 / 32 blocks, which
+// each read the same key tiles.  blockIdx.x = kvh * QG + query group; the partials are [chunk][kvh * QG + group][32][130].
+template <int GQA> struct Df2Log2 { static constexpr int v = 1 + Df2Log2<GQA / 2>::v; };
+template <> struct Df2Log2<1> { static constexpr int v = 0; };
+
+template <int KV, int GQA>
+__global__ void __launch_bounds__(128) attn_part_gqa_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+                                                           const float* __restrict__ kblk, const float* __restrict__ vblk,
+                                                           const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
+                                                           int variant) {
+    static_assert((GQA & (GQA - 1)) == 0 && (GQA * kDf2Rows) % 32 == 0, "32 queries a block: GQA a power of two, GQA * 8 a multiple of 32");
+    constexpr int QG = GQA * kDf2Rows / 32, GS = Df2Log2<GQA>::v, NHQ = KV * GQA;
+    __shared__ __align__(16) float Qs[32 * AS];
+    __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
+    __shared__ __align__(16) float Ps[32 * PS];
+    __shared__ float Sc[32 * 33];
+    __shared__ float m_s[32], l_s[32], corr_s[32];
+    const int kvh = blockIdx.x / QG, qgp = blockIdx.x % QG, chunk = blockIdx.y, tid = threadIdx.x;
+    const int s = *anchor_pos;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nctx = s - lo;
+    const int nkeys = nctx + kDf2Rows;
+    const int k_begin = chunk * kDf2Chunk;
+    float* const pbase = part + (((size_t) chunk * (KV * QG) + blockIdx.x) * 32) * 130;
+    if (k_begin >= nkeys) {
+        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
+        return;
+    }
+    const float scale = rsqrtf((float) HD);
+    for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
+        const int a = i / (HD / 4), d4 = i % (HD / 4);
+        const int qq = qgp * 32 + a, row = qq >> GS, g = qq & (GQA - 1);
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * NHQ + kvh * GQA + g) * HD + d4 * 4);
+        v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
+        *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
+    }
+    if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
+    float O[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) O[i][j] = 0.0f;
+    const int qg_pv = tid >> 4, dg_pv = tid & 15;   // PV: queries qg*4 .. +3, dims dg*8 .. +7
+    const int k_end = min(k_begin + kDf2Chunk, nkeys);
+    auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * KV + kvh) * HD + d4 * 4);
+            reg[u] = v;
+        }
+    };
+    auto put = [&](const float4 (&reg)[8]) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            *reinterpret_cast<float4*>(&Ks[t * AS + d4 * 4]) = reg[u];
+        }
+    };
+    float4 kreg[8], vreg[8];
+    fetch(k_begin, kreg, kring, kblk);
+    for (int k0 = k_begin; k0 < k_end; k0 += 32) {
+        __syncthreads();
+        put(kreg);
+        fetch(k0, vreg, vring, vblk);
+        __syncthreads();
+        if (tid < 64) {   // S tile: 4 queries x 4 keys per thread
+            const int qg = tid >> 3, kg = tid & 7;
+            float acc[4][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+#pragma unroll 4
+            for (int d = 0; d < ((variant & 1) ? 0 : HD); d += 4) {
+                float4 qv[4], kv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) qv[i] = *reinterpret_cast<const float4*>(&Qs[(qg * 4 + i) * AS + d]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) kv[j] = *reinterpret_cast<const float4*>(&Ks[(kg * 4 + j) * AS + d]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        acc[i][j] += qv[i].x * kv[j].x + qv[i].y * kv[j].y + qv[i].z * kv[j].z + qv[i].w * kv[j].w;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = (qgp * 32 + qi) >> GS;
+                    bool ok = k < nkeys;
+                    if (ok && k < nctx) ok = (lo + k) > (s + row - window);   // s + row - j < window
+                    Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
+                }
+        }
+        __syncthreads();
+        {   // online softmax: query = tid / 4, 8 keys each, 4 lanes per query
+            const int qi = tid >> 2, sub = tid & 3;
+            float v[8], tmax = -INFINITY;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            const float m_old = m_s[qi];
+            const float mn = fmaxf(m_old, tmax);
+            const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
+            float psum = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float p = v[u] == -INFINITY ? 0.0f : __expf(v[u] - mn);
+                Ps[(sub * 8 + u) * PS + qi] = p;
+                psum += p;
+            }
+            psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+            psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+            if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
+        }
+        __syncthreads();
+        put(vreg);
+        if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring, kblk);
+        __syncthreads();
+        {
+            const float4 c4 = *reinterpret_cast<const float4*>(&corr_s[qg_pv * 4]);
+            const float cr[4] = {c4.x, c4.y, c4.z, c4.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) O[i][j] *= cr[i];
+#pragma unroll 4
+            for (int t = 0; t < ((variant & 2) ? 0 : 32); ++t) {
+                const float4 p4 = *reinterpret_cast<const float4*>(&Ps[t * PS + qg_pv * 4]);
+                const float4 va = *reinterpret_cast<const float4*>(&Ks[t * AS + dg_pv * 8]);
+                const float4 vb = *reinterpret_cast<const float4*>(&Ks[t * AS + dg_pv * 8 + 4]);
+                const float pv[4] = {p4.x, p4.y, p4.z, p4.w};
+                const float vv[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) O[i][j] = fmaf(pv[i], vv[j], O[i][j]);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float* o = pbase + (size_t) (qg_pv * 4 + i) * 130 + 2 + dg_pv * 8;
+        *reinterpret_cast<float2*>(o) = make_float2(O[i][0], O[i][1]);
+        *reinterpret_cast<float2*>(o + 2) = make_float2(O[i][2], O[i][3]);
+        *reinterpret_cast<float2*>(o + 4) = make_float2(O[i][4], O[i][5]);
+        *reinterpret_cast<float2*>(o + 6) = make_float2(O[i][6], O[i][7]);
+    }
+}
+
+// the merge of attn_part_gqa_kernel's chunks: one block (HD threads) per (K/V head, query group, query); grid KV * QG * 32
+template <int KV, int GQA>
+__global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
+    constexpr int QG = GQA * kDf2Rows / 32, GS = Df2Log2<GQA>::v, NHQ = KV * GQA;
+    const int a = blockIdx.x;                      // (kvh * QG + query group) * 32 + qi
+    const int b = a >> 5, qi = a & 31, d = threadIdx.x;
+    float M = -INFINITY;
+    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * (KV * QG) + b) * 32 + qi) * 130]);
+    float L = 0.0f, o = 0.0f;
+    for (int c = 0; c < kDf2MaxChunks; ++c) {
+        const float* p = part + (((size_t) c * (KV * QG) + b) * 32 + qi) * 130;
+        const float mc = p[0];
+        const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
+        L += p[1] * w;
+        o = fmaf(p[2 + d], w, o);
+    }
+    const int kvh = b / QG, qq = (b % QG) * 32 + qi, row = qq >> GS, g = qq & (GQA - 1);
+    // the output row `row`, head kvh * GQA + g, dims d: quant block (kvh * GQA + g) * 4 + d / 32 of the NHQ * 128-wide row
+    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * GQA + g) * (HD / 32) + (d >> 5), row, NHQ * HD, xq, xd);
+}
+
+template <int KV, int GQA>
+void attention_gqa_launch(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                          int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
+    constexpr int QG = GQA * kDf2Rows / 32;
+    attn_part_gqa_kernel<KV, GQA><<<dim3(KV * QG, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                                                                 part, g_attn_variant);
+    check("attn_part_gqa");
+    attn_merge_gqa_kernel<KV, GQA><<<KV * QG * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+    check("attn_merge_gqa");
+}
+
+// Qwen4-35B-A3B's drafter (2 K/V heads x 8): `On` is !kFlashNextShape, so the Flash-Next build never instantiates the kernels (a discarded
+// `if constexpr` branch of a template) and its code objects stay what they were
+template <bool On>
+void attention_qwen4(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                     int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
+    if constexpr (On) {
+        attention_gqa_launch<2, 8>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream);
+    } else {
+        (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos; (void) ring_slots; (void) window; (void) part; (void) xq;
+        (void) xd; (void) stream;
+        throw std::invalid_argument("df2_attention_gqa: the 2 x 8 head attention (Qwen4's drafter) is not compiled into a Flash-Next build");
+    }
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
@@ -691,6 +898,24 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     check("attn_part");
     attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
     check("attn_merge");
+}
+
+bool df2_attention_supported(int kv_heads, int gqa) {
+    return (kv_heads == kDf2Kv && gqa == kDf2Gqa) || (!strata::core::kFlashNextShape && kv_heads == 2 && gqa == 8);
+}
+
+void df2_attention_gqa(int kv_heads, int gqa, const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
+                       const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
+    if (kv_heads == kDf2Kv && gqa == kDf2Gqa) {   // Flash-Next: the original kernels
+        df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream);
+        return;
+    }
+    if (kv_heads == 2 && gqa == 8) {
+        attention_qwen4<!strata::core::kFlashNextShape>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream);
+        return;
+    }
+    throw std::invalid_argument("df2_attention_gqa: no attention kernel for " + std::to_string(kv_heads) + " K/V heads x " + std::to_string(gqa) +
+                                " query heads");
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
