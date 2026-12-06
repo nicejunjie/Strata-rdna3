@@ -428,9 +428,131 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     }
 }
 
+// [#20, superbaenawa b26c295d5] T2-T5 only: the sums of squares by row group k (token k), the staging loop's token
+// index wave-uniform, the gate weight once per block.  Same bits as down_a8_body.  T1 and T6+ keep down_a8_body: at T6+
+// the up pass's VGPRs rise (116 -> 130, 12 -> 10 waves/SIMD), which cuts the grid barrier's co-residency margin.
+template <int T, int RW, bool INJ = true>
+__device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, const int by) {
+    // !INJ (STRATA_GR_INJ_UP): the 4 BF16 inject rows are rdna_gr_up's extra blocks - no float copy of the rows here
+    __shared__ __align__(16) float xs[INJ ? T : 1][INJ ? H : 4];   // float rows, for the BF16 inject rows
+    __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
+    __shared__ float xd[T][H / 32];
+    __shared__ float sq[WV][T];
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
+    if constexpr (!INJ) {
+        if (rg == LR / (RW * WV)) { if (m.a[0].w_inject != nullptr) inject_slice<T>(m, slice); return; }
+    }
+    const int8_t* qd = m.a[0].r8_down;
+    const uint16_t* sd = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qd) + r8_soff((size_t) LR * D));
+    uint2 wq[RW][HQ];
+    float wd[RW][HQ];
+    uint4 wb[RW][HQ];
+    bool act[RW], inj[RW];
+    bool any_inj = false;
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const int row = (rg * WV + wv) * RW + r;
+        inj[r] = INJ && row >= LR;
+        act[r] = row < LR || (INJ && row < PR && m.a[0].w_inject != nullptr);
+        any_inj |= inj[r] && act[r];
+        if (!act[r]) continue;
+        if (!inj[r]) {
+            const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
+            const uint16_t* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) { wq[r][q] = ntload2(w2 + lane + 32 * q); wd[r][q] = h2f(s2[(lane + 32 * q) >> 2]); }
+        } else {
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) (row - LR) * D + c * N + h * H);
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) wb[r][q] = ntload(w4 + lane + 32 * q);
+        }
+    }
+    const int e0 = c * N + h * H;   // this slice's first element in D
+    __shared__ float gws[T];   // 2 * sigm(inj_prev[c] / HC) per token, once per block
+    if (t < T && m.a[t].apply) gws[t] = 2.0f * sigm(m.a[t].inj_prev[c] / (float) HC);
+    __syncthreads();
+    // stage R'[c,h] * w_norm for every token: one flattened (token, float4) loop, loads of several tokens in flight
+#pragma unroll 4
+    for (int it = t; it < T * (H / 4); it += TH) {
+        // H / 4 = 320 items per token, a multiple of the wave: k is wave-uniform, so m.a[k] is a scalar load
+        const int k = __builtin_amdgcn_readfirstlane(it / (H / 4)), i = (it - k * (H / 4)) * 4;
+        const FusedGrArgs& a = m.a[k];
+        float4 r = *reinterpret_cast<const float4*>(a.R + e0 + i);
+        if (a.apply) {
+            const float gw = gws[k];
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + h * H + i);
+            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y); r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + e0 + i);
+            const float4 v = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+            if constexpr (INJ) *reinterpret_cast<float4*>(&xs[k][i]) = v;
+            quant4(v, &xq[k][i >> 2], &xd[k][i >> 5], (i & 31) == 0);
+    }
+    if (rg < T) {   // the slice's sums of squares: row group k publishes token k's (same order as one block doing all)
+        {
+            const int k = rg;
+            const FusedGrArgs& a = m.a[k];
+            const float gw = a.apply ? 2.0f * sigm(a.inj_prev[c] / (float) HC) : 0.0f;
+            float s = 0.0f;
+            for (int i = t * 4; i < H; i += TH * 4) {
+                float4 r = *reinterpret_cast<const float4*>(a.R + e0 + i);
+                if (a.apply) {
+                    const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + h * H + i);
+                    r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y); r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+                }
+                s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, s))));   // explicit: the same in every instance
+            }
+            const float v = wsum(s);
+            if (lane == 0) sq[wv][0] = v;
+        }
+    }
+    __syncthreads();
+    if (rg < T && t == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < WV; ++w) s += sq[w][0];
+        m.ss[rg * 2 * HC + slice] = s;
+    }
+#pragma unroll 1
+    for (int k = 0; k < T; ++k) {
+        float acc[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+#pragma unroll
+        for (int q = 0; q < HQ; ++q) {
+            const int ch = lane + 32 * q;                  // chunk of 8 values
+            const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
+            const float ad = xd[k][ch >> 2];
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+                else if (INJ && any_inj) {
+                    if constexpr (INJ) {
+                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
+                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                    acc[r] = dot8(wb[r][q], x0, x1, acc[r]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = (rg * WV + wv) * RW + r;
+            const float v = wsum(acc[r]);
+            if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
+        }
+    }
+}
+
+template <int T, int RW, bool INJ = true>
+__device__ __forceinline__ void down_a8_any(const RdnaGr& m, const int bx, const int by) {
+    if constexpr (T >= 2 && T <= 5) down_a8_body_lds<T, RW, INJ>(m, bx, by);
+    else down_a8_body<T, RW, INJ>(m, bx, by);
+}
+
 template <int T, int RW, bool INJ = true>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_down_a8(RdnaGr m) {
-    down_a8_body<T, RW, INJ>(m, blockIdx.x, blockIdx.y);
+    down_a8_any<T, RW, INJ>(m, blockIdx.x, blockIdx.y);
 }
 
 // STRATA_QFUSE: the consumer's q8_1 image of `mixed`, as fused_gr.cu's gr_q8_tail - the two blocks of a 32-column
@@ -465,6 +587,13 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     if (lane == 0) y->ds = q8_1_ds(d, sum);
 }
 
+// a workgroup barrier that orders LDS only: __syncthreads' workgroup fence waits for every outstanding global load in
+// WGP mode (vmcnt(0)), so the up pass's DRAM weight rows would be waited for at its first barrier instead of its dot
+__device__ __forceinline__ void lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
 template <int T, bool Q8 = false, bool A8 = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 
@@ -563,9 +692,153 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);   // STRATA_QFUSE
 }
 
+// [#20, superbaenawa b26c295d5] T2-T5 only: ss, partials and R issued before the DRAM weight rows, LDS-only barriers,
+// block 0 publishes lo / inject_out after the fold.  Same bits as up_body.  Measured per call: T2 -1.0, T3 -0.5, T4 -1.9,
+// T5 -1.7 us; T1 +0.6 us on one card (so it keeps up_body), T6+ see down_a8_body_lds.
+template <int T, bool Q8 = false, bool A8 = false>
+__device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
+
+    __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
+    __shared__ float lod[A8 ? T : 1][LR / 32];
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC];
+    __shared__ float injv[T][HC];
+    __shared__ float g[T][HC][UC];
+    const int t = threadIdx.x;
+    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+36 (10 of the row's 40) - issued before the fold, so
+    // the DRAM latency overlaps it
+    const int rr = t >> 2, q = t & 3;          // 64 rows: stream c = rr / UC, column dd = rr % UC
+    const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
+    // ss and the partials first, the DRAM weights after: vector loads complete in order, so the waits for rs and the
+    // fold below would otherwise wait for the weight rows too
+    constexpr int NI = (T * PR + TH - 1) / TH;
+    float ss0 = 0.0f, ss1 = 0.0f, ep = 0.0f;
+    float* rso = nullptr;
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        ss0 = m.ss[k * 2 * HC + 2 * cs];
+        ss1 = m.ss[k * 2 * HC + 2 * cs + 1];
+        ep = m.a[k].eps;
+        rso = m.a[k].rs;
+    }
+    float pv[NI][2 * HC];
+#pragma unroll
+    for (int u = 0; u < NI; ++u) {
+        const int i = t + u * TH;
+        if (i < T * PR) {
+            const int k = i / PR, j = i - k * PR;
+            const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+#pragma unroll
+            for (int cc = 0; cc < 2 * HC; ++cc) pv[u][cc] = p[cc * PR];
+        }
+    }
+    float rv[T], wn = m.a[0].w_norm[i];
+#pragma unroll
+    for (int k = 0; k < T; ++k) rv[k] = m.a[k].R[i];
+    uint4 w[10];
+    uint2 w8[10];
+    float d8[10];
+    uint16_t s8[10];
+    if constexpr (Q8) {
+        const int8_t* qu = m.a[0].r8_up;
+        const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
+        const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+#pragma unroll
+        for (int u = 0; u < 10; ++u) { w8[u] = ntload2(w2 + q + 4 * u); s8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]; }
+    } else {
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+#pragma unroll
+        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
+    }
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        const float s = ss0 + ss1;
+        rs[k][cs] = rsqrtf(s / (float) N + ep);
+        if (bx == 0) rso[cs] = rs[k][cs];
+    }
+    lds_barrier();
+#pragma unroll
+    for (int u = 0; u < NI; ++u) {
+        const int i = t + u * TH;
+        if (i >= T * PR) continue;
+        const int k = i / PR, j = i - k * PR;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], pv[u][2 * cc] + pv[u][2 * cc + 1], s);
+        if (j < LR) {
+            const float x = s / (float) HC;
+            lo[k][j] = x / (1.0f + __expf(-x));
+        } else {
+            injv[k][j - LR] = s;
+        }
+    }
+    lds_barrier();
+    if (bx == 0) {   // block 0 publishes lo and inject_out, token by token (uniform pointers: scalar loads)
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            for (int j = t; j < LR; j += TH) m.a[k].lo[j] = lo[k][j];
+            if (t < HC && m.a[0].w_inject != nullptr) m.a[k].inject_out[t] = injv[k][t];
+        }
+    }
+    if constexpr (A8) {   // lo -> int8 per 32 (aligned 8-lane groups of float4)
+        for (int i = t; i < T * (LR / 4); i += TH) {
+            const int k = i / (LR / 4), f = i - k * (LR / 4);
+            const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
+            quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
+        }
+        lds_barrier();
+    }
+    if constexpr (Q8) {
+#pragma unroll
+        for (int u = 0; u < 10; ++u) d8[u] = h2f(s8[u]);
+    }
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float a = 0.0f;
+#pragma unroll
+        for (int u = 0; u < 10; ++u) {
+            const int j = (q + 4 * u) * 8;
+            if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+            else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+            else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+        }
+        a += __shfl_xor(a, 1);
+        a += __shfl_xor(a, 2);
+        acc[k] = a;
+    }
+    if (q == 0) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            float r = rv[k];
+            if (a.apply) {
+                r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
+                a.R_out[i] = r;
+            }
+            g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
+        }
+    }
+    __syncthreads();
+    if (t < T * UC) {
+        const int k = t / UC, col = t - k * UC;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
+        m.a[k].mixed[bx * UC + col] = s / (float) HC;
+    }
+    if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);   // STRATA_QFUSE
+}
+
+template <int T, bool Q8 = false, bool A8 = false>
+__device__ __forceinline__ void up_any(const RdnaGr& m, const int bx) {
+    if constexpr (T >= 2 && T <= 5) up_body_lds<T, Q8, A8>(m, bx);
+    else up_body<T, Q8, A8>(m, bx);
+}
+
 template <int T, bool Q8 = false, bool A8 = false>
 __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
-    up_body<T, Q8, A8>(m, blockIdx.x);
+    up_any<T, Q8, A8>(m, blockIdx.x);
 }
 
 // STRATA_GR_FUSED=1: the down and up passes of the A8 read (inject rows in their own blocks) in ONE launch - every
@@ -592,9 +865,9 @@ template <int T>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused(RdnaGr m) {
     constexpr int NBX = LR / (2 * WV) + 1;   // the down grid's x extent (row groups + the inject group)
     const int b = (int) blockIdx.x;
-    down_a8_body<T, 2, false>(m, b % NBX, b / NBX);
+    down_a8_any<T, 2, false>(m, b % NBX, b / NBX);
     grid_barrier(m.bar, gridDim.x);
-    if (b < UB) up_body<T, true, true>(m, b);
+    if (b < UB) up_any<T, true, true>(m, b);
 }
 
 __global__ void inj_check(const float* a, const float* b, const float* sa, const float* sb, int T, int apply, int inj, volatile float* rec) {
