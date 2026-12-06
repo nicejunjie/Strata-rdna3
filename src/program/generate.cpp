@@ -3003,6 +3003,11 @@ int main(int argc, char** argv) {
         else if (a == "--tensor-parallel") {
             o.tensor_parallel = 2;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "1" || std::string(argv[i + 1]) == "2")) o.tensor_parallel = std::atoi(next("--tensor-parallel"));
+            if constexpr (!strata::core::kFlashNextShape) {   // [claude] q4port: the TP layout is Flash-Next's (head halves, interleave)
+                std::fprintf(stderr, "strata generate: --tensor-parallel is written for Flash-Next's shape; this %s build runs the layer split without it\n",
+                             strata::core::kGeometryName);
+                o.tensor_parallel = 0;
+            }
         }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
@@ -3905,7 +3910,7 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
+        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -4102,6 +4107,7 @@ int main(int argc, char** argv) {
     // scanning gigabytes of shards first.  Precedence: an EXPLICIT flag over the model file's rope keys over
     // the struct defaults.  The empty --rope-scaling and the 0 --rope-scale mean the flag is absent, so the
     // model file decides; an explicit value - `none` and `1` included, the opt-outs - wins over the model file.
+    strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();   // the model file's PLE hash constants when it has them   // [claude] q4port: function scope (the PLE setup below reads it)
     {
         // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
@@ -4129,6 +4135,26 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
+                // own values stay the default for a file that does not.
+                {
+                    auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                        const strata::MetaValue* v = model_gguf.get(p + k);
+                        if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                        for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                        return true;
+                    };
+                    std::vector<uint64_t> pm, pv, po;
+                    const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv), a3 = arr("ple.head_offsets", po);
+                    if (a1 || a2 || a3) {
+                        std::string perr;
+                        if (!(a1 && a2 && a3) || !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
+                            std::fprintf(stderr, "strata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
+                                         o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
+                            return 1;
+                        }
+                    }
+                }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
@@ -4251,7 +4277,7 @@ int main(int argc, char** argv) {
         {
             const char* a = std::getenv("STRATA_GR_RDNA");
             const char* b = std::getenv("STRATA_GR_RDNA_Q8");
-            if (a && a[0] == '1' && b && b[0] == '1' && !o.native_dense_gguf.empty()) {
+            if (strata::core::kFlashNextShape && a && a[0] == '1' && b && b[0] == '1' && !o.native_dense_gguf.empty()) {   // [claude] q4port: rdna_gr is Flash-Next only
                 // only the tensors the loader can turn into int8 copies (GGUF Q8_0 or BF16, 2-D, ne0 % 32 == 0)
                 try {
                     for (const auto& path : o.native_dense_gguf) {
@@ -4644,7 +4670,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.consts = ple_consts_run;
+        for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
+            if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
+                std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the model file's hash constants do not fit its PLE table)\n",
+                             h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]), (unsigned long long) ple_table.rows());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;

@@ -60,6 +60,10 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
+    // An in-file MTP block is not a Qwen3.6-only thing: Qwen4-35B-A3B (`qwen4exp`, released 2026-12-03) carries
+    // its single MTP layer as blk.<block_count-1>, announced by the same key.  Flash-Next files do not carry the
+    // key, so n_mtp_layers stays 0 there.
+    num("nextn_predict_layers", g.n_mtp_layers);
     if (family == strata::ModelFamily::Qwen35Moe) {
         num("nextn_predict_layers", g.n_mtp_layers);
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
@@ -124,7 +128,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {
@@ -133,6 +136,16 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
                           (long long) f.got, (long long) f.want);
             return buf;
         }
+    // [claude] q4port (upstream c3fefe0ca): n_mtp_layers is file layout, not a kernel shape, where the compiled shape has an
+    // in-file MTP block (q4_lite): a trunk view and the published file are the same 40-layer model.  Other shapes compare it.
+    if constexpr (kCompiledGeometry.n_mtp_layers == 0) {
+        if (g.n_mtp_layers != c.n_mtp_layers) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %lld", "the in-file MTP layers",
+                          (long long) g.n_mtp_layers, (long long) c.n_mtp_layers);
+            return buf;
+        }
+    }
     return {};
 }
 

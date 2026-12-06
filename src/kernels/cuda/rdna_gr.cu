@@ -4,6 +4,7 @@
 //         group 0, writes the slice's sum of squares;  w_down . xn = sum_c rs[c] * partial[c]  (rs is per stream).
 //   up:   every block folds the 8 partials into lo (and block 0 into inject_out / rs) in its prologue, then four lanes
 //         per w_up row, two xor steps per token.  No counters, no inter-block order: safe on any stream.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -999,6 +1000,7 @@ const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols
 }
 
 bool rdna_gr_enabled() {
+    if constexpr (!strata::core::kFlashNextShape) return false;   // [claude] q4port: the RDNA read is written for Flash-Next's widths
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_RDNA"); return v != nullptr && v[0] == '1'; }();
     return on;
 }

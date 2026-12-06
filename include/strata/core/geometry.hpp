@@ -83,6 +83,17 @@ struct ModelGeometry {
 
 namespace strata::core {
 
+/// [claude] q4port: true when the build is compiled for Flash-Next's shape (the default).  Strata-rdna3's own decode / prompt
+/// paths that were written for that shape only (the two-card tensor-parallel layout, the GDN column interleave) check it and
+/// stay off for any other shape.
+inline constexpr bool kFlashNextShape = [] {
+    constexpr ModelGeometry f{};
+    constexpr const ModelGeometry& g = kCompiledGeometry;
+    return g.n_embd == f.n_embd && g.n_layers == f.n_layers && g.n_head == f.n_head && g.n_head_kv == f.n_head_kv &&
+           g.ssm_v_heads == f.ssm_v_heads && g.ssm_k_heads == f.ssm_k_heads && g.hc_lr == f.hc_lr && g.n_expert == f.n_expert &&
+           g.n_expert_used == f.n_expert_used && g.n_ff == f.n_ff && g.n_mtp_layers == f.n_mtp_layers;
+}();
+
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
