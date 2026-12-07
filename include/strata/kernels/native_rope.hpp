@@ -28,4 +28,15 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
 /// CUDA build it is on unless STRATA_NO_NORM_ROPE=1; on the HIP build it is off until the AMD parity check passes there
 /// (rope_parity check 6) and only STRATA_NORM_ROPE=1 turns it on.
 bool native_norm_rope_usable(int head_dim, int n_rot);
+
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4fuse: one group of q4_norm_rope3 - `rows` rows of `cols` (128 or 256) floats, `in_stride` apart in x, written
+/// `cols` apart to out (x may equal out when in_stride == cols), gamma[cols], positions[rows]
+struct Q4NormRopeGroup { const float* x; int in_stride; const float* gamma; float* out; int rows; int cols; const int* pos; };
+/// [claude] q4fuse: up to three groups' native_qsa_rms_norm_weighted + native_rope_apply in ONE launch, bitwise those
+/// calls (with x != out: the copy of x to out first).  False: not applicable (the fused AMD kernel or the rope table is
+/// on, STRATA_Q4_NR=0, bad arguments), nothing launched; groups == nullptr asks only whether it applies.  Not compiled into the Flash-Next shape.
+bool q4_norm_rope3(const Q4NormRopeGroup* groups, int n_groups, int n_rot, float epsilon, const RopeScaling& scaling,
+                   void* stream);
+#endif
 }

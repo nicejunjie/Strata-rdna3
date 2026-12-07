@@ -21,6 +21,10 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/mrope.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <atomic>
@@ -372,4 +376,106 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): a QSA layer's window appends in ONE launch - the
+// int8 K/V cells (kv_append_q8_steps: kv_append_q8_kernel<true>), the indexer tail's snapshot (copy_from_mapped) and the
+// indexer keys (native_qsa_indexer_append_steps: append<TAB>).  They touch disjoint memory except the tail, which the
+// snapshot reads before the append writes it: block 0 copies the tail, __syncthreads, then runs append's body exactly;
+// blocks 1.. are the K/V kernel's blocks (64 of the 256 threads, the rest idle through its barrier), its code verbatim.
+namespace {
+__device__ __forceinline__ void q4f_kv_q8_body(int bx, int by, int bz, int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
+                                               uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+                                               const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                               const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+                                               int head_dim, int page_size, const KvHostPools& host, int step_stride,
+                                               int cur_stride) {
+    __shared__ float warp_max[2];
+    const int t = threadIdx.x;
+    const bool act = t < KV_Q8_GROUP;
+    const int j = bz >> 1;
+    step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int h = bx, g = by;
+    const bool is_v = (bz & 1) == 1;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float x = act ? (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t] : 0.0f;
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    if (act && (t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    if (!act) return;
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
+    }
+    if (host.k_q != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    }
+}
+template <bool TAB>
+__global__ void __launch_bounds__(THREADS) q4f_qsa_append_kernel(Q4QsaAppendArgs a, float theta_scale, float freq_scale,
+                                                                float corr_low, float corr_high, float ext_factor, float mscale,
+                                                                const int32_t* __restrict__ mtab, RopeTab rt) {
+    if (blockIdx.x == 0) {
+        if (a.snap != nullptr) {
+            const volatile float4* src = (const volatile float4*) a.ib.tail;
+            for (int i = (int) threadIdx.x; i < a.snap_n / 4; i += THREADS) {
+                const float4 v = const_cast<const float4*>(src)[i];
+                reinterpret_cast<float4*>(a.snap)[i] = v;
+            }
+            __syncthreads();
+        }
+        append_body<TAB>(a.raw, a.pos_dev, a.pos_stride, a.n_steps, 0, a.gamma, a.eps, a.ib.tail, a.ib.dead, a.ib.pooled,
+                         a.ib.block_pos, a.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+        return;
+    }
+    const int b = (int) blockIdx.x - 1, hk = a.kv_heads, gr = a.head_dim / KV_Q8_GROUP;
+    q4f_kv_q8_body(b % hk, (b / hk) % gr, b / (hk * gr), a.k_q, a.v_q, a.k_scale, a.v_scale, a.page_table, a.kv_step,
+                   a.kcur, a.vcur, hk, a.head_dim, a.page_size, a.host, a.kv_step_stride, a.cur_stride);
+}
+}  // namespace
+
+bool q4_qsa_append(const Q4QsaAppendArgs& a, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_APPEND"); return v == nullptr || v[0] != '0'; }();
+    if (!on) return false;
+    if (a.raw == nullptr) return true;   // the query form
+    if (!stream || a.n_steps < 1 || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || a.max_cells < 1 ||
+        !std::isfinite(a.eps) || a.eps <= 0.0f || rope_scaling_invalid(scaling) != nullptr || s.head_dim % KV_Q8_GROUP != 0 ||
+        s.n_head_kv <= 0 || s.page_size <= 0 || a.kv_heads != (int) s.n_head_kv || a.head_dim != (int) s.head_dim ||
+        a.page_size != (int) s.page_size || !a.k_q || !a.v_q || !a.k_scale || !a.v_scale || !a.page_table || !a.kv_step || (a.snap != nullptr && (a.snap_n % 4 != 0 || ((uintptr_t) a.snap & 15) || ((uintptr_t) a.ib.tail & 15))))
+        return false;
+    const std::size_t pos_span = (a.n_steps == 1 || a.pos_stride <= 0) ? 4 : (std::size_t(a.n_steps - 1) * a.pos_stride + 1) * 4;
+    const Span spans[] = {{a.raw,std::size_t(a.n_steps)*D*4},{a.pos_dev,pos_span},{a.gamma,D*4},{a.ib.tail,(R-1)*D*4},
+        {a.ib.dead,D*4},{a.ib.pooled,std::size_t(a.max_cells/R+1)*D*4},{a.ib.block_pos,4}};
+    for (const auto& span : spans) validate(span);
+    for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
+        if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    const unsigned blocks = 1u + (unsigned) (a.kv_heads * (a.head_dim / KV_Q8_GROUP) * 2 * a.n_steps);
+    if (rt.cos != nullptr)
+        q4f_qsa_append_kernel<true><<<blocks, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(a, theta_scale, k.freq_scale,
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    else
+        q4f_qsa_append_kernel<false><<<blocks, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(a, theta_scale, k.freq_scale,
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return true;
+}
+#endif
 } // namespace strata::kernels
