@@ -127,10 +127,11 @@ class WindowEngine:
 
 
 class HoldCase(unittest.TestCase):
-    def start(self, **kw):
+    def start(self, thinking_hold=True, **kw):
         self.tok = ThinkTokenizer()
         self.engine = WindowEngine(self.tok, **kw)
         svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.thinking_hold = thinking_hold   # the config's opt-in ("thinking_hold": true); a Service starts with it off
         self.httpd = serve(svc, port=0)
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
@@ -250,6 +251,39 @@ class ThinkingHold(HoldCase):
         self.engine.multi = 2
         self.assertEqual(self.chat(reasoning_budget_tokens=20), self.expected(20))
         self.assertTrue(all(p["hold"] is None for p in self.engine.passes))
+
+
+class HoldOptIn(HoldCase):
+    """The hold is opt-in per config ("thinking_hold": true, set by aibox's --batch -multi entries only): without it a server
+    whose engine says hold / holdb sends no hold key and cuts the budget the old way (the single-user entries, unchanged)."""
+
+    def test_a_service_starts_with_the_hold_off(self):
+        self.assertIs(Service(WindowEngine(ThinkTokenizer()), ThinkTokenizer(),
+                              ChatTemplate(ROOT / "serve/chat_template.jinja")).thinking_hold, False)
+
+    def test_off_no_hold_for_an_engine_that_says_hold(self):
+        for kw, batch in (({}, 0), ({"can_hold_batch": True}, 4)):
+            with self.subTest(batch=batch):
+                self.start(thinking_hold=False, **kw)
+                self.engine.batch = batch
+                self.assertEqual(self.chat(reasoning_budget_tokens=20), self.expected(20))
+                self.assertEqual(len(self.engine.passes), 2)
+                self.assertTrue(all(p["hold"] is None for p in self.engine.passes))
+
+    def test_off_gives_the_same_passes_as_an_engine_without_hold(self):
+        for budget in (1, 20, 183):
+            with self.subTest(budget=budget):
+                got_off, off = self.reply(budget, thinking_hold=False)
+                got_old, old = self.reply(budget, can_hold=False)
+                self.assertEqual(got_off, got_old)
+                self.assertEqual(off, old)
+
+    def test_on_a_batch_engine_that_says_holdb_caps_the_pass(self):
+        self.start(thinking_hold=True, can_hold_batch=True)
+        self.engine.batch = 4
+        self.assertEqual(self.chat(reasoning_budget_tokens=20), self.expected(20))
+        p0 = self.engine.passes[0]
+        self.assertEqual((p0["hold"][0], p0["sent"], p0["finish"]), (20, 20, "hold"))
 
 
 class HoldKey(unittest.TestCase):

@@ -3906,6 +3906,7 @@ class Service:
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+        self.thinking_hold = False                    # opt-in ("thinking_hold": true): the budget's GEN / BGEN hold=N:ID (HOLD_KEY)
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.model_arch = None                        # the config's family ("qwen4exp", "qwen35moe"): None = no model-card defaults
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
@@ -5351,8 +5352,9 @@ class Service:
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
                     # only when its slots say they hold too (READY holdb); a multi engine takes no hold
+                    # Opt-in per config ("thinking_hold": true, aibox's --batch -multi entries): off, no pass carries a hold
                     hold_end = None
-                    if (budget and getattr(self.engine, "can_hold", False) is True
+                    if (budget and self.thinking_hold is True and getattr(self.engine, "can_hold", False) is True
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and not getattr(self.engine, "multi", 0)):
                         te = self.tok.encode(THINK_END, parse_special=True)
@@ -7263,6 +7265,8 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            # ignore_eos: true bans the model's end-of-turn ids (svc.stop_ids, read from the tokenizer) via logit_bias
+            req = bias_api.with_ignore_eos(req, svc.stop_ids, len(getattr(svc.tok, "tokens", ())) or None)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             self._no_local_images(messages)
@@ -8621,6 +8625,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                   "Chat settings shared with other apps, can set its own)", flush=True)
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
+    if cfg.get("thinking_hold") is not None and not isinstance(cfg["thinking_hold"], bool):
+        raise SystemExit(f"[strata] config \"thinking_hold\" must be true or false, not {cfg['thinking_hold']!r}")
+    svc.thinking_hold = cfg.get("thinking_hold") is True   # opt-in, off by default: the thinking budget's engine-side hold
+    if svc.thinking_hold:
+        print("[strata] thinking budget hold on (thinking_hold in the config): a budgeted pass ends in the engine at the "
+              "budget (GEN / BGEN hold=N:ID) when the engine says hold / holdb in READY", flush=True)
     try:
         svc.set_aliases(cfg.get("aliases"))             # #297: other names the model answers to
     except ValueError as e:

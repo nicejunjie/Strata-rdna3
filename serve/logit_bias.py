@@ -102,8 +102,35 @@ def engine_key(value):
     return entry[1]
 
 
+def with_ignore_eos(req, eos_ids, vocab_size=None):
+    """`ignore_eos: true` (the vLLM-style OpenAI field): the request with a hard ban (-100, the engine's -inf exclusion)
+    on every end-of-turn id in `eos_ids` merged into its logit_bias, so the reply runs to max_tokens.  An entry the
+    request already gives for one of those ids is replaced: the ban wins.  Absent or false: `req` itself, unchanged.
+    The merged bias then goes through validate_request like any other, so --batch and engines without token biases
+    fail closed (validate_request names ignore_eos in that error)."""
+    flag = req.get("ignore_eos")
+    if flag is None or flag is False:
+        return req
+    if flag is not True:
+        raise ValueError("ignore_eos: expected true or false")
+    ids = sorted({int(t) for t in eos_ids or ()})
+    if not ids:
+        raise ValueError("ignore_eos: this model's end-of-turn token ids are unknown")
+    merged = normalize(req.get("logit_bias"), vocab_size)
+    for t in ids:
+        merged[t] = -100.0
+    out = dict(req)
+    out["logit_bias"] = {str(t): b for t, b in sorted(merged.items())}
+    return out
+
+
 def validate_request(req, engine, vocab_size):
     """Fail closed for old engines, unsupported backends and continuous batching."""
+    if req.get("ignore_eos") is True:
+        if getattr(engine, "batch", 0):
+            raise ValueError("ignore_eos: continuous batching is not supported; run without --batch")
+        if getattr(engine, "info", {}).get("logit_bias") != 1:
+            raise ValueError("ignore_eos: this engine does not support token biases; use a supporting CUDA/HIP build")
     normalized = normalize(req.get("logit_bias"), vocab_size)
     if normalized:
         if getattr(engine, "info", {}).get("logit_bias") != 1:
