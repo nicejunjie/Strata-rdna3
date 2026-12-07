@@ -5811,8 +5811,10 @@ int main(int argc, char** argv) {
     } tpd;
     // TENSOR PARALLEL by id (--tensor-parallel 2): both caches hold every layer - the ranking dealt out alternately, so
     // each card holds half of every layer's hot experts (decided here, before the caches are sized: tp_on follows)
+    // [claude] df2q4 TP: DFlash2 alone (--draft-fallback none) takes TP as --mtp does (tp_on below), so it gets the deal too
     const bool tp2_want = o.tensor_parallel == 2 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
-                          o.peer_device < 0 && !o.mtp.empty() && o.spec >= 2;
+                          o.peer_device < 0 &&
+                          (!o.mtp.empty() || (o.draft == "dflash2" && o.draft_fallback == "none" && o.serve)) && o.spec >= 2;
     if (multi_gpu) {
         profile_all = profile;
         std::vector<std::pair<int32_t, int32_t>> mine;
@@ -18303,7 +18305,8 @@ int main(int argc, char** argv) {
                 const Clock::time_point tc1 = Clock::now();
                 dt_c_nf += msx(tc0, tc1);
                 bool commit_split = false;   // TP: card 0's commit in or beside the draft, card 1's after it
-                std::function<void()> commit0 = [&] { commit_ok = tpv[0].commit_one(a + 1, commit_err); };
+                bool commit0_ran = false;   // [claude] df2q4: a DFlash2 round never calls mtp.draft's `between`: card 0's commit runs below
+                std::function<void()> commit0 = [&] { commit0_ran = true; commit_ok = tpv[0].commit_one(a + 1, commit_err); };
                 if (tp_on && use_mtp && !nf_now && (tp_commit_thread || tp_draft_all)) {
                     commit_split = true;
                     if (tp_commit_thread) commit_thr = std::thread(commit0);
@@ -18394,7 +18397,7 @@ int main(int argc, char** argv) {
                           mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p, nullptr,
                                     commit_split && !tp_commit_thread ? &commit0 : nullptr);
                 if (commit_split) {
-                    if (!draft_now && !tp_commit_thread) commit0();   // no draft ran: card 0's commit now
+                    if (!tp_commit_thread && !commit0_ran) commit0();   // no MTP draft ran (none, or DFlash2's): card 0's commit now
                     if (!tpv[1].commit_one(a + 1, err)) {   // card 1's commit, after the draft
                         if (commit_thr.joinable()) commit_thr.join();
                         if (adapt_thr.joinable()) adapt_thr.join();
