@@ -21,6 +21,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#if !defined(_WIN32) && defined(__linux__) && __has_include("strata/core/geometry_selected.hpp") && __has_include(<linux/io_uring.h>)
+#define STRATA_DF_URING 1   // [claude] q4pf5: the io_uring reader (selected geometries only: the flash_next build is unchanged)
+#include <csignal>
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <cerrno>
+#include <ctime>
+#endif
 
 namespace strata::platform {
 
@@ -273,6 +282,185 @@ struct DirectFile::Impl {
     std::deque<Completion> done;
     bool stop = false;
     std::vector<std::thread> pool;
+#if STRATA_DF_URING
+    // [claude] q4pf5: one io_uring instead of the pool (`use_uring`).  `submit` writes an SQE (under `umu`) and enters
+    // the kernel only every 32 of them; `wait` enters with every SQE not yet entered and blocks for a completion; `wake`
+    // posts a NOP whose completion carries WAKE_TAG.  Only the thread in `wait` reads the completion queue.
+    bool want_uring = false;
+    int ring = -1;
+    uint8_t* sq_map = nullptr;
+    size_t sq_map_sz = 0;
+    uint8_t* cq_map = nullptr;
+    size_t cq_map_sz = 0;
+    io_uring_sqe* sqes = nullptr;
+    size_t sqes_sz = 0;
+    unsigned *sq_head = nullptr, *sq_tail = nullptr, *sq_mask = nullptr, *sq_array = nullptr, sq_entries = 0;
+    unsigned *cq_head = nullptr, *cq_tail = nullptr, *cq_mask = nullptr;
+    io_uring_cqe* cqes = nullptr;
+    unsigned* sq_flags = nullptr;
+    bool sqpoll = false;   // a kernel thread takes the SQEs (STRATA_IO_URING_SQPOLL=<idle ms>, 0 = off)
+    std::mutex umu;
+    unsigned unsent = 0;   // SQEs written but not yet entered (umu)
+
+    static int enter(int fd, unsigned to_submit, unsigned min_complete, unsigned flags, const void* arg, size_t argsz) {
+        return (int) syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, arg, argsz);
+    }
+    bool ring_open() {
+        io_uring_params p;
+        std::memset(&p, 0, sizeof p);
+        p.flags = IORING_SETUP_CQSIZE;
+        p.cq_entries = 4096;
+        // the submissions are the reader's bound: ~0.65 us of block-layer work per O_DIRECT read inside io_uring_enter on
+        // the one worker thread (~0.9 M reads/s).  With SQPOLL a kernel thread does it; it sleeps after `idle` ms without
+        // a submission (a decode window's few reads re-wake it, a prompt's burst keeps it running).  Off by default: on the
+        // engine the plain ring is as fast for fresh prompts (TP 17.6K-36.8K within 0.5 %) and decode is no slower without
+        // the spinning thread (46-prompt TP 8.46 / 8.54 vs 8.51 / 8.70 ms/window); STRATA_IO_URING_SQPOLL=<idle ms> turns it on
+        const char* sp = std::getenv("STRATA_IO_URING_SQPOLL");
+        const unsigned idle = sp ? (unsigned) std::atoi(sp) : 0u;
+        if (idle > 0) { p.flags |= IORING_SETUP_SQPOLL; p.sq_thread_idle = idle; }
+        int fd = (int) syscall(__NR_io_uring_setup, 1024u, &p);
+        if (fd < 0 && idle > 0) {   // no SQPOLL here: the plain ring
+            std::memset(&p, 0, sizeof p);
+            p.flags = IORING_SETUP_CQSIZE;
+            p.cq_entries = 4096;
+            fd = (int) syscall(__NR_io_uring_setup, 1024u, &p);
+        }
+        if (fd < 0) return false;
+        sqpoll = (p.flags & IORING_SETUP_SQPOLL) != 0;
+        ring = fd;
+        sq_entries = p.sq_entries;
+        sq_map_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+        cq_map_sz = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+        const bool single = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        if (single) sq_map_sz = cq_map_sz = std::max(sq_map_sz, cq_map_sz);
+        void* sm = mmap(nullptr, sq_map_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        if (sm == MAP_FAILED) { ring_close(); return false; }
+        sq_map = (uint8_t*) sm;
+        if (single) cq_map = sq_map;
+        else {
+            void* cm = mmap(nullptr, cq_map_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+            if (cm == MAP_FAILED) { ring_close(); return false; }
+            cq_map = (uint8_t*) cm;
+        }
+        sqes_sz = p.sq_entries * sizeof(io_uring_sqe);
+        void* se = mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        if (se == MAP_FAILED) { ring_close(); return false; }
+        sqes = (io_uring_sqe*) se;
+        sq_head = (unsigned*) (sq_map + p.sq_off.head);
+        sq_tail = (unsigned*) (sq_map + p.sq_off.tail);
+        sq_mask = (unsigned*) (sq_map + p.sq_off.ring_mask);
+        sq_array = (unsigned*) (sq_map + p.sq_off.array);
+        sq_flags = (unsigned*) (sq_map + p.sq_off.flags);
+        cq_head = (unsigned*) (cq_map + p.cq_off.head);
+        cq_tail = (unsigned*) (cq_map + p.cq_off.tail);
+        cq_mask = (unsigned*) (cq_map + p.cq_off.ring_mask);
+        cqes = (io_uring_cqe*) (cq_map + p.cq_off.cqes);
+        unsent = 0;
+        return true;
+    }
+    void ring_close() {
+        if (sqes != nullptr) munmap(sqes, sqes_sz);
+        if (cq_map != nullptr && cq_map != sq_map) munmap(cq_map, cq_map_sz);
+        if (sq_map != nullptr) munmap(sq_map, sq_map_sz);
+        if (ring >= 0) ::close(ring);
+        sqes = nullptr; cq_map = sq_map = nullptr; ring = -1; unsent = 0;
+    }
+    /// enters the kernel with every unsent SQE (umu held); false on a hard error
+    bool flush_locked() {
+        if (sqpoll) {   // the kernel thread takes them; wake it when it sleeps
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (unsent > 0 && (__atomic_load_n(sq_flags, __ATOMIC_RELAXED) & IORING_SQ_NEED_WAKEUP) != 0)
+                (void) enter(ring, 0, 0, IORING_ENTER_SQ_WAKEUP, nullptr, 0);
+            unsent = 0;
+            return true;
+        }
+        while (unsent > 0) {
+            const int r = enter(ring, unsent, 0, 0, nullptr, 0);
+            if (r < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EBUSY) { std::this_thread::yield(); continue; }
+                return false;
+            }
+            unsent -= std::min<unsigned>(unsent, (unsigned) r);
+        }
+        return true;
+    }
+    /// one SQE (umu held): a read, or a NOP for `wake`; makes room by entering when the queue is full
+    bool push_locked(uint8_t op, uint64_t offset, void* buffer, uint32_t length, uint64_t tag) {
+        for (;;) {
+            const unsigned head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE), tail = *sq_tail;
+            if (tail - head < sq_entries) break;
+            if (!flush_locked()) return false;
+            if (__atomic_load_n(sq_head, __ATOMIC_ACQUIRE) == head) std::this_thread::yield();
+        }
+        const unsigned tail = *sq_tail, idx = tail & *sq_mask;
+        io_uring_sqe& e = sqes[idx];
+        std::memset(&e, 0, sizeof e);
+        e.opcode = op;
+        e.fd = op == IORING_OP_NOP ? -1 : fd;
+        e.addr = (uint64_t) (uintptr_t) buffer;
+        e.len = length;
+        e.off = offset;
+        e.user_data = tag;
+        sq_array[idx] = idx;
+        __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+        ++unsent;
+        return true;
+    }
+    int reap(Completion* out, int max) {
+        int n = 0;
+        unsigned head = *cq_head;
+        const unsigned tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+        while (n < max && head != tail) {
+            const io_uring_cqe& c = cqes[head & *cq_mask];
+            out[n++] = Completion{c.user_data, c.res < 0 ? 0u : (uint32_t) c.res, c.res >= 0};
+            ++head;
+        }
+        __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+        return n;
+    }
+    int ring_wait(Completion* out, int max, int timeout_ms) {
+        unsigned n_sub;
+        {
+            std::lock_guard<std::mutex> lk(umu);
+            if (sqpoll) flush_locked();   // (wakes the kernel thread if it sleeps on unsent SQEs)
+            n_sub = unsent;
+            unsent = 0;
+        }
+        int n = reap(out, max);
+        if (n > 0 || timeout_ms == 0) {
+            if (n_sub > 0) {
+                std::lock_guard<std::mutex> lk(umu);
+                unsent += n_sub;
+                flush_locked();
+            }
+            return n > 0 ? n : reap(out, max);
+        }
+        for (;;) {
+            int r;
+            if (timeout_ms < 0) {
+                r = enter(ring, n_sub, 1, IORING_ENTER_GETEVENTS, nullptr, 0);
+            } else {
+                __kernel_timespec ts{(int64_t) (timeout_ms / 1000), (long long) (timeout_ms % 1000) * 1000000ll};
+                io_uring_getevents_arg ga;
+                std::memset(&ga, 0, sizeof ga);
+                ga.sigmask_sz = _NSIG / 8;
+                ga.ts = (uint64_t) (uintptr_t) &ts;
+                r = enter(ring, n_sub, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &ga, sizeof ga);
+            }
+            if (r >= 0) { n_sub -= std::min<unsigned>(n_sub, (unsigned) r); }
+            n = reap(out, max);
+            if (n > 0 || (r < 0 && errno == ETIME)) break;
+            if (r < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) break;
+            if (timeout_ms > 0 && r >= 0 && n_sub == 0) break;   // a timed wait that returned without a completion
+        }
+        if (n_sub > 0) {
+            std::lock_guard<std::mutex> lk(umu);
+            unsent += n_sub;
+            flush_locked();
+        }
+        return n;
+    }
+#endif
 
     void worker() {
         std::unique_lock<std::mutex> lk(mu);
@@ -316,13 +504,27 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
+#if STRATA_DF_URING
+    if (impl_->want_uring) {
+        const char* v = std::getenv("STRATA_IO_URING");
+        if ((v == nullptr || v[0] != '0') && impl_->ring_open()) return true;
+    }
+#endif
     const int n = io_threads(16);
     for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
     return true;
 }
 
+#if STRATA_DF_URING
+void DirectFile::use_uring(bool on) { impl_->want_uring = on; }
+bool DirectFile::uring() const { return impl_->ring >= 0; }
+#endif
+
 void DirectFile::close() {
     impl_->stop_pool();
+#if STRATA_DF_URING
+    impl_->ring_close();
+#endif
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->size = 0;
@@ -338,6 +540,17 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
         err = "DirectFile: unaligned request";
         return false;
     }
+#if STRATA_DF_URING
+    if (impl_->ring >= 0) {
+        std::lock_guard<std::mutex> lk(impl_->umu);
+        if (!impl_->push_locked(IORING_OP_READ, offset, buffer, length, tag) ||
+            ((impl_->sqpoll || impl_->unsent >= 32) && !impl_->flush_locked())) {
+            err = "DirectFile: io_uring submit failed";
+            return false;
+        }
+        return true;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->queue.push_back(Pending{offset, buffer, length, tag});
@@ -347,12 +560,22 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 }
 
 void DirectFile::wake() {
+#if STRATA_DF_URING
+    if (impl_->ring >= 0) {
+        std::lock_guard<std::mutex> lk(impl_->umu);
+        if (impl_->push_locked(IORING_OP_NOP, 0, nullptr, 0, WAKE_TAG)) impl_->flush_locked();
+        return;
+    }
+#endif
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->done.push_back(Completion{WAKE_TAG, 0, true});
     impl_->cv_done.notify_all();
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+#if STRATA_DF_URING
+    if (impl_->ring >= 0) return impl_->ring_wait(out, max, timeout_ms);
+#endif
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (impl_->done.empty() && timeout_ms != 0) {
         auto ready = [&] { return !impl_->done.empty(); };

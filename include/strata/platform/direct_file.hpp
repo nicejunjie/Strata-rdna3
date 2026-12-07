@@ -28,6 +28,13 @@ public:
     DirectFile& operator=(const DirectFile&) = delete;
 
     bool open(const std::string& path, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4pf5: the next `open` reads through one io_uring (Linux; batched submits in `wait`, queue depth = the
+    /// caller's reads in flight) instead of the pread thread pool, whose 16 threads were the queue depth (~0.36 M reads/s
+    /// on a 9100 PRO that serves ~1.8 M).  STRATA_IO_URING=0: the pool.  A ring that cannot be set up falls back to it.
+    void use_uring(bool on);
+    bool uring() const;
+#endif
     void close();
     bool is_open() const;
     uint64_t size() const;
