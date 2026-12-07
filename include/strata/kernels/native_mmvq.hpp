@@ -180,4 +180,14 @@ int native_mmvq_il_rows_for(int cc, int ggml_type, int ncols, int n_out);
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the table).
 void native_mmvq_il_tune(int rows);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4lat: the shared expert with Q8_0 gate / up / down at n_ff 512 in two launches, bitwise what
+/// shared_expert_multi's five launches compute (q8_1 input xq of ncols columns; h: ncols x n_ff floats of scratch;
+/// scale: g = the scalar gate's dots of xf (f32 rows) with the BF16 row wgi, as bf16_gemv_fp32_mmvf(_multi), and
+/// out *= sigmoid(g) per column, as sigmoid_scale_rows).  False: not applicable, nothing launched
+/// (STRATA_Q4_SHEXP=0 turns it off).  out == nullptr: only whether it applies.  Not compiled into the Flash-Next shape.
+bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g,
+                   float* out, int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, void* stream);
+#endif
+
 } // namespace strata::kernels
