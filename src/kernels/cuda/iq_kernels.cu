@@ -3930,6 +3930,115 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
     else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4lat-20261206 (STRATA_Q4E, not compiled into the Flash-Next shape): Qwen4-35B-A3B's grouped decode experts
+// (n_embd 2048, n_ff 512; Q4_K / Q5_K / IQ4_XS gate/up, Q5_K / Q6_K down).  The default kernels there are
+// native_gu_kernel / native_down_kernel: one row per warp, one entry at a time - a Q5_K down row of 512 is one dot call
+// per lane, so a wave does one 11-byte load per lane and a warp_sum, and a 31-group window launches 256 x 56 such blocks.
+// Here: stream B's s27 kernels (several rows per warp, the weight words loaded once per chunk of entries; each row's
+// lane-strided k order, terms and warp_sum are Fmt<TY>::dot's, so every output is bitwise the default one's) for the
+// Q4_K / Q5_K gate/up and the Q5_K / Q6_K down (S27<14> below), and IQ4_XS gate/up keeps launch_gu.
+template<> struct S27<14> {   // Q6_K: vec_dot_q6_K_q8_1 split (the same impl, the same values)
+    struct W { int vl; int vh; int8_t sc[QR6_K * 4]; float d; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q6_K* b = (const block_q6_K*) vbq + kbx;
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+        W r;
+        r.vl = get_int_b2(b->ql, iqs);
+        r.vh = get_int_b2(b->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) r.sc[4 * i] = b->scales[scale_offset + 4 * i];
+        r.d = __half2float(b->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        int u[QR6_K];
+        float d8[QR6_K];
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            u[i] = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            d8[i] = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+        }
+        return vec_dot_q6_K_q8_1_impl_mmvq(r.vl, r.vh, u, r.sc, r.d, d8);
+    }
+};
+static_assert(2048 / 32 <= S26_XMAX && 512 / 32 <= S26_HMAX, "q4e: the LDS rows hold n_embd 2048 / n_ff 512");
+
+int q4e_env(const char* name, int dflt) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' ? std::atoi(v) : dflt;
+}
+template<int TD, bool LX, bool TS>
+void q4e_down_rd(int rd, dim3 gd0, const NativeExpertLayout& L, cudaStream_t s, const unsigned long long* grp_ptr,
+                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, float* out) {
+    dim3 gd = gd0;
+    gd.x = (unsigned) (L.n_embd / (8 * rd));
+    switch (rd) {
+        case 1: s27_down_kernel<TD, LX, 1, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 2: s27_down_kernel<TD, LX, 2, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 4: s27_down_kernel<TD, LX, 4, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        default: s27_down_kernel<TD, LX, 8, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+    }
+}
+template<int TG, bool LX, bool TS>
+void q4e_gu_rg(int rg, const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, float* gate,
+               float* up) {
+    const dim3 g((unsigned) (2 * L.n_ff / (GU_ROWS * rg)), (unsigned) cap_groups);
+    switch (rg) {
+        case 1: s27_gu_kernel<TG, LX, 1, TS><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 2: s27_gu_kernel<TG, LX, 2, TS><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        default: s27_gu_kernel<TG, LX, 4, TS><<<g, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+    }
+}
+template<int TG> void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                                float* gate, float* up);
+template<int TD> void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+                                  float* out);
+// STRATA_Q4E=0: the default kernels.  STRATA_Q4E_RG / _RD (rows per warp of the gate/up / down; RD 0 = launch_down),
+// _LX (activations in LDS), _TS (STRATA_TSUM's butterfly): measurement knobs.
+bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                 const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
+    static const int on = q4e_env("STRATA_Q4E", 1), rg = q4e_env("STRATA_Q4E_RG", 4), rd_env = q4e_env("STRATA_Q4E_RD", -1),
+                     lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
+    if (!on || cap_groups < min_cap || L.n_embd != 2048 || L.n_ff != 512 || L.had_block > 0 || L.tail_off != 0) return false;
+    const int rd = rd_env >= 0 ? rd_env : (L.d_type == 13 ? 8 : 4);   // bench (31 groups, 2 entries each): Q5_K 8, Q6_K 4
+    if (!(L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23) || !(L.d_type == 13 || L.d_type == 14)) return false;
+    if (L.gu_type == 23) {
+        const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) cap_groups);
+        launch_gu<23>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else {
+#define Q4E_GU(TG) \
+        if (lx && ts) q4e_gu_rg<TG, true, true>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); \
+        else if (lx) q4e_gu_rg<TG, true, false>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); \
+        else if (ts) q4e_gu_rg<TG, false, true>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up); \
+        else q4e_gu_rg<TG, false, false>(rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
+        if (L.gu_type == 12) { Q4E_GU(12) } else { Q4E_GU(13) }
+#undef Q4E_GU
+    }
+    s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
+    const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
+    if (rd <= 0) {
+        if (L.d_type == 13) launch_down<13>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else launch_down<14>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        return true;
+    }
+#define Q4E_D(TD) \
+    if (lx && ts) q4e_down_rd<TD, true, true>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out); \
+    else if (lx) q4e_down_rd<TD, true, false>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out); \
+    else if (ts) q4e_down_rd<TD, false, true>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out); \
+    else q4e_down_rd<TD, false, false>(rd, gd, L, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+    if (L.d_type == 13) { Q4E_D(13) } else { Q4E_D(14) }
+#undef Q4E_D
+    return true;
+}
+#endif
+
 // ---- EXPDEC launch: knobs, shapes, rows per block
 int env_int_or(const char* name, int dflt) {
     const char* v = std::getenv(name);
@@ -5094,6 +5203,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped (v2)");
         return;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (q4e_grouped(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out,
+                    (long long) cap_entries * L.n_ff)) {
+        check("native_expert_grouped (q4e)");
+        return;
+    }
+#endif
     // stream B: UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down (see S27 above)
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved
     // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5); STRATA_EXPERT_V2K=0 turns it off, =1 turns it on
