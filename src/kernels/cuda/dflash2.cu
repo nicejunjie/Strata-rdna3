@@ -449,6 +449,151 @@ __global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __
     quant_block(L > 0.0f ? o / L : 0.0f, (kvh * GQA + g) * (HD / 32) + (d >> 5), row, NHQ * HD, xq, xd);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4dfuse: the attention's first pass for Qwen4's drafter, the default there.  A block takes (K/V head, QB queries, chunk) and runs
+// the chunk in three phases - Q K^T of all its keys (one key a thread), the tiles' online softmax in order, then P V over all its keys with
+// each tile's correction first - with K and V read straight from memory (no tile staging, 3 barriers instead of 4 a tile).  Per query the
+// arithmetic is attn_part_gqa_kernel's exactly (the same dot order, the same 4-lane sums, the same fma chain, zeros past the last key), so
+// the partials and attn_merge_gqa_kernel's output are bitwise the same.  1 XTX, with the merge: 36 -> 18 us (s = 130), 43 -> 27 us (s = 3000).
+template <int KV, int GQA, int QB, int QPT, int NT>
+__global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+                                                         const float* __restrict__ kblk, const float* __restrict__ vblk,
+                                                         const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part) {
+    constexpr int HD = 128, NQB = GQA * 8 / QB, GS = Df2Log2<GQA>::v, NHQ = KV * GQA, QG = GQA * 8 / 32, CH = kDf2Chunk;
+    constexpr int QS = 132, PSS = QB + 1;
+    constexpr int DPT = QB * HD / NT / QPT;   // PV: dims a thread
+    constexpr int SPL = NT / 128, QBS = QB / SPL;   // S: query splits, queries a thread
+    static_assert(CH == 128 && DPT % 4 == 0 && QB % QPT == 0, "shape");
+    __shared__ __align__(16) float Qs[QB * QS];
+    __shared__ float Ps[CH * PSS];             // S, then P, [key][query]
+    __shared__ float corr_s[4 * QB];
+    __shared__ float m_s[QB], l_s[QB];
+    const int kvh = blockIdx.x / NQB, qb = blockIdx.x % NQB, chunk = blockIdx.y, tid = threadIdx.x;
+    const int qq0 = qb * QB;
+    const int b = kvh * QG + qq0 / 32, qi0 = qq0 % 32;
+    const int s = *anchor_pos;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nctx = s - lo;
+    const int nkeys = nctx + kDf2Rows;
+    const int k_begin = chunk * CH;
+    float* const pbase = part + (((size_t) chunk * (KV * QG) + b) * 32 + qi0) * 130;
+    if (k_begin >= nkeys) {
+        for (int i = tid; i < QB * 130; i += NT) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
+        return;
+    }
+    const float scale = rsqrtf((float) HD);
+    for (int i = tid; i < QB * HD / 4; i += NT) {
+        const int a = i / (HD / 4), d4 = i % (HD / 4);
+        const int qq = qq0 + a, row = qq >> GS, g = qq & (GQA - 1);
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * NHQ + kvh * GQA + g) * HD + d4 * 4);
+        v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
+        *reinterpret_cast<float4*>(&Qs[a * QS + d4 * 4]) = v;
+    }
+    const int k_end = min(k_begin + CH, nkeys);
+    const int ntiles = (k_end - k_begin + 31) / 32;
+    auto key_row = [&](const float* ring, const float* blk, int k) -> const float* {
+        return k < nctx ? ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD : blk + ((size_t) (k - nctx) * KV + kvh) * HD;
+    };
+    __syncthreads();
+    {   // S: this thread's key (tid) against the QB queries
+        const int kt = tid % 128, qs0 = (tid / 128) * QBS;
+        const int k = k_begin + kt;
+        if (kt < ntiles * 32) {
+            float acc[QBS];
+#pragma unroll
+            for (int i = 0; i < QBS; ++i) acc[i] = 0.0f;
+            const bool live = k < nkeys;
+            const float* kr = key_row(kring, kblk, live ? k : 0);
+#pragma unroll 4
+            for (int d = 0; d < HD; d += 4) {
+                const float4 kv = live ? *reinterpret_cast<const float4*>(kr + d) : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                for (int i = 0; i < QBS; ++i) {
+                    const float4 qv = *reinterpret_cast<const float4*>(&Qs[(qs0 + i) * QS + d]);
+                    acc[i] += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < QBS; ++i) {
+                const int row = (qq0 + qs0 + i) >> GS;
+                bool ok = live;
+                if (ok && k < nctx) ok = (lo + k) > (s + row - window);
+                Ps[kt * PSS + qs0 + i] = ok ? acc[i] : -INFINITY;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < QB * 4) {   // the tiles' online softmax in order: query = tid / 4, 8 keys of each tile, 4 lanes per query
+        const int qi = tid >> 2, sub = tid & 3;
+        float m_old = -INFINITY, l = 0.0f;
+        for (int j = 0; j < ntiles; ++j) {
+            float v[8], tmax = -INFINITY;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) { v[u] = Ps[(j * 32 + sub * 8 + u) * PSS + qi]; tmax = fmaxf(tmax, v[u]); }
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            const float mn = fmaxf(m_old, tmax);
+            const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
+            float psum = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float p = v[u] == -INFINITY ? 0.0f : __expf(v[u] - mn);
+                Ps[(j * 32 + sub * 8 + u) * PSS + qi] = p;
+                psum += p;
+            }
+            psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+            psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+            l = l * corr + psum;
+            m_old = mn;
+            if (sub == 0) corr_s[j * QB + qi] = corr;
+        }
+        if (sub == 0) { m_s[qi] = m_old; l_s[qi] = l; }
+    }
+    __syncthreads();
+    {   // P V: queries pq .. pq + QPT - 1, dims pd .. pd + DPT - 1
+        const int pq = (tid / (HD / DPT)) * QPT, pd = (tid % (HD / DPT)) * DPT;
+        float O[QPT][DPT];
+#pragma unroll
+        for (int i = 0; i < QPT; ++i)
+#pragma unroll
+            for (int j = 0; j < DPT; ++j) O[i][j] = 0.0f;
+        for (int j = 0; j < ntiles; ++j) {
+#pragma unroll
+            for (int i = 0; i < QPT; ++i) {
+                const float c = corr_s[j * QB + pq + i];
+#pragma unroll
+                for (int e = 0; e < DPT; ++e) O[i][e] *= c;
+            }
+#pragma unroll 8
+            for (int t = 0; t < 32; ++t) {
+                const int k = k_begin + j * 32 + t;
+                const bool live = k < nkeys;
+                const float* vr = key_row(vring, vblk, live ? k : 0) + pd;
+                float pv[QPT];
+#pragma unroll
+                for (int i = 0; i < QPT; ++i) pv[i] = Ps[(j * 32 + t) * PSS + pq + i];
+#pragma unroll
+                for (int j4 = 0; j4 < DPT; j4 += 4) {
+                    const float4 va = live ? *reinterpret_cast<const float4*>(vr + j4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                    const float vv[4] = {va.x, va.y, va.z, va.w};
+#pragma unroll
+                    for (int i = 0; i < QPT; ++i)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) O[i][j4 + e] = fmaf(pv[i], vv[e], O[i][j4 + e]);
+                }
+            }
+        }
+        if (tid < QB) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
+#pragma unroll
+        for (int i = 0; i < QPT; ++i) {
+            float* o = pbase + (size_t) (pq + i) * 130 + 2 + pd;
+#pragma unroll
+            for (int e = 0; e < DPT; e += 2) *reinterpret_cast<float2*>(o + e) = make_float2(O[i][e], O[i][e + 1]);
+        }
+    }
+}
+#endif
+
 template <int KV, int GQA>
 void attention_gqa_launch(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                           int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
@@ -466,6 +611,16 @@ template <bool On>
 void attention_qwen4(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                      int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
     if constexpr (On) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (g_attn_variant == 0) {   // [claude] q4dfuse: 16 queries a block, 128 threads
+            attn_part_q4_kernel<2, 8, 16, 4, 128><<<dim3(2 * 64 / 16, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos,
+                                                                                                                 ring_slots, window, part);
+            check("attn_part_q4");
+            attn_merge_gqa_kernel<2, 8><<<2 * 2 * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+            check("attn_merge_gqa");
+            return;
+        }
+#endif
         attention_gqa_launch<2, 8>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream);
     } else {
         (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos; (void) ring_slots; (void) window; (void) part; (void) xq;
