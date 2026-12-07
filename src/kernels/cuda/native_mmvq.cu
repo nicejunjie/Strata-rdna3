@@ -36,6 +36,10 @@
 #include "strata/kernels/pdl.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/bf16_bits.hpp"   // [claude] q4lat: the shared gate in q4s_gu_kernel
+#if __has_include("strata/core/geometry_selected.hpp") && defined(__HIPCC__)
+#include "q4_route_bodies.cuh"   // [claude] q4topk: the routing bodies in q4_route_shared_kernel
+#include <mutex>
+#endif
 #endif
 
 #include <cuda_fp16.h>
@@ -3426,11 +3430,11 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
     }
 }
 template<int NC>
-__global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
-                                                     const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
-                                                     const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
-                                                     float* __restrict__ g) {
-    if (int(blockIdx.x) == n_ff / 4) {
+__device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
+                                            const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
+                                            const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
+                                            float* __restrict__ g) {
+    if (bid == n_ff / 4) {
         // the scalar gate's dot (raw; the down kernel takes its sigmoid): bf16_f32_mmvf_multi_kernel<256, NC> / the
         // single-row bf16_f32_mmvf_kernel<256> (the block size mmvf_block_size picks at n_embd 1024..): pairs, two ordered
         // FMAs, the warp sum, the 8 warps' partials (the rest zero) summed by one warp
@@ -3476,7 +3480,7 @@ __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict_
     const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
     const int bpr = n_embd / 32;
     const bool is_up = w >= 4;
-    const int r = int(blockIdx.x) * 4 + (w & 3);
+    const int r = bid * 4 + (w & 3);
     float v[NC];
     q4s_row<NC>((is_up ? wu : wg) + std::size_t(r) * bpr, x, n_embd / Q8K, bpr, lane, v);
     if (lane == 0) {
@@ -3488,13 +3492,20 @@ __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict_
     if (t < 4 * NC) {
         const int ri = t & 3, j = t >> 2;
         const float gi = s_v[0][ri][j], ui = s_v[1][ri][j];
-        h[std::size_t(j) * n_ff + blockIdx.x * 4 + ri] = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), ui);
+        h[std::size_t(j) * n_ff + bid * 4 + ri] = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), ui);
     }
 }
 template<int NC>
-__global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restrict__ wd, const float* __restrict__ h,
-                                                       const float* __restrict__ g, float* __restrict__ out, int n_embd,
-                                                       int n_ff, int scale) {
+__global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
+                                                     const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
+                                                     const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
+                                                     float* __restrict__ g) {
+    q4s_gu_body<NC>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g);
+}
+template<int NC>
+__device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
+                                              const float* __restrict__ g, float* __restrict__ out, int n_embd,
+                                              int n_ff, int scale) {
     __shared__ Q81Block s_x[NC * 16];   // n_ff 512: 16 q8_1 blocks a column
     const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
     const int hb = n_ff / Q8K;
@@ -3517,7 +3528,7 @@ __global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restric
         if (lane == 0) s_x[b].ds = q8_1_ds(d, sum);
     }
     __syncthreads();
-    const int row = int(blockIdx.x) * 8 + w;
+    const int row = bid * 8 + w;
     float v[NC];
     q4s_row<NC>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v);
 #pragma unroll
@@ -3532,6 +3543,12 @@ __global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restric
         }
 }
 template<int NC>
+__global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restrict__ wd, const float* __restrict__ h,
+                                                       const float* __restrict__ g, float* __restrict__ out, int n_embd,
+                                                       int n_ff, int scale) {
+    q4s_down_body<NC>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
+}
+template<int NC>
 void q4s_launch(const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g, float* out,
                 int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, cudaStream_t s) {
     q4s_gu_kernel<NC><<<unsigned(n_ff / 4 + (xf != nullptr ? 1 : 0)), 256, 0, s>>>(
@@ -3539,6 +3556,71 @@ void q4s_launch(const void* xq, const void* wg, const void* wu, const void* wd, 
         xf, wgi, g);
     q4s_down_kernel<NC><<<unsigned(n_embd / 8), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
 }
+
+// [claude] q4topk: the window's routing (top-k rows, the device plan) and the shared expert (q4s_gu / q4s_down tiles) as the
+// blocks of ONE grid.  A block's role is its ticket (one atomic at its start): [0, NC) a top-k row (q4_topk_rank_kernel's
+// body; the row block with the last of the NC row tickets then builds the plan with resident_plan_kernel's body), then the
+// sgu gate/up tiles (q4s_gu_kernel's blocks, the scalar gate's block included), then the sdn down tiles (q4s_down_kernel's
+// blocks), which wait until every gate/up tile has counted itself in.  A down tile only waits on smaller tickets, all held
+// by blocks already running that never wait, so nothing depends on co-residency.  Every output is the separate launches'
+// body on the same inputs: bitwise.  The block that counts itself out last resets the counters for the next launch.
+struct Q4sJob {
+    int nc = 0;
+    const void *xq = nullptr, *wg = nullptr, *wu = nullptr, *wd = nullptr;
+    float *h = nullptr, *g = nullptr, *out = nullptr;
+    int n_embd = 0, n_ff = 0;
+    bool scale = false;
+    const float* xf = nullptr;
+    const uint16_t* wgi = nullptr;
+};
+struct Q4rsCtr { unsigned ticket, rows, gu, done; };
+constexpr int kQ4rsSlots = 64;
+__device__ Q4rsCtr g_q4rs_ctr[kQ4rsSlots];
+template<int NC>
+__global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __restrict__ logits, int* __restrict__ ids,
+                                                              float* __restrict__ weights, RouterPlanArgs pa, Q4sJob j,
+                                                              Q4rsCtr* __restrict__ c, int sgu) {
+    __shared__ unsigned s_tk, s_last;
+    const int tid = int(threadIdx.x);
+    if (tid == 0) s_tk = atomicAdd(&c->ticket, 1u);
+    __syncthreads();
+    const int t = int(s_tk);
+    if (t < NC) {
+        q4_topk_rank_body<256, 8>(logits, NC, ids, weights, t);
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) s_last = atomicAdd(&c->rows, 1u) == unsigned(NC - 1) ? 1u : 0u;
+        __syncthreads();
+        if (s_last) {
+            __threadfence();   // every wave: the other rows' ids
+            q4_plan_body(pa);
+        }
+    } else if (t < NC + sgu) {
+        q4s_gu_body<NC>(t - NC, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
+                        static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff, j.xf, j.wgi, j.g);
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) atomicAdd(&c->gu, 1u);
+    } else {
+        if (tid == 0)
+            while (__hip_atomic_load(&c->gu, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < unsigned(sgu))
+                __builtin_amdgcn_s_sleep(1);
+        __syncthreads();
+        __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
+        q4s_down_body<NC>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0);
+    }
+    if (tid == 0) {
+        __threadfence();
+        if (atomicAdd(&c->done, 1u) == gridDim.x - 1) {   // every block has its ticket and is past its counters
+            atomicExch(&c->ticket, 0u);
+            atomicExch(&c->rows, 0u);
+            atomicExch(&c->gu, 0u);
+            atomicExch(&c->done, 0u);
+        }
+    }
+}
+thread_local bool t_q4s_capture = false, t_q4s_have = false;
+thread_local Q4sJob t_q4s_job;
 }  // namespace
 
 bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g,
@@ -3548,6 +3630,12 @@ bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, co
     if (out == nullptr) return true;   // the query form: applicable, nothing launched
     if (!xq || !wg || !wu || !wd || !h || (scale && (!g || !xf || !wgi)) || !stream) return false;
     if (!scale) xf = nullptr, wgi = nullptr;
+    if (t_q4s_capture) {   // [claude] q4topk: recorded for q4_route_shared_launch / q4_shared_flush
+        t_q4s_job = Q4sJob{ncols, xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi};
+        t_q4s_have = true;
+        t_q4s_capture = false;
+        return true;
+    }
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
         case 1: q4s_launch<1>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
@@ -3561,6 +3649,58 @@ bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, co
     }
     launch_check();
     return true;
+}
+
+bool q4_shared_capture(bool on) {
+    static const bool en = [] { const char* v = std::getenv("STRATA_Q4_RSHARED"); return v == nullptr || v[0] != '0'; }();
+    t_q4s_capture = on && en;
+    t_q4s_have = false;
+    return t_q4s_capture;
+}
+bool q4_route_shared_launch(const float* logits, int n_tokens, int* ids, float* weights, const RouterPlanArgs* plan, void* stream) {
+    if (!t_q4s_have || plan == nullptr || t_q4s_job.nc != n_tokens || n_tokens < 1 || n_tokens > 8) return false;
+    static std::mutex mu;
+    static std::unordered_map<const int32_t*, int> slot[64];
+    static int next[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    Q4rsCtr* base = nullptr;
+    if (hipGetSymbolAddress((void**) &base, HIP_SYMBOL(g_q4rs_ctr)) != hipSuccess) { (void) cudaGetLastError(); return false; }
+    int sl;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = slot[dev].find(plan->pl);   // one counter a plan buffer: launches sharing it would race on the plan anyway
+        if (it == slot[dev].end()) {
+            if (next[dev] >= kQ4rsSlots) return false;
+            it = slot[dev].emplace(plan->pl, next[dev]++).first;
+        }
+        sl = it->second;
+    }
+    const Q4sJob& j = t_q4s_job;
+    const int sgu = j.n_ff / 4 + (j.xf != nullptr ? 1 : 0), sdn = j.n_embd / 8;
+    const unsigned nb = unsigned(n_tokens + sgu + sdn);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (n_tokens) {
+#define Q4RS(NC) case NC: q4_route_shared_kernel<NC><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); break;
+        Q4RS(1) Q4RS(2) Q4RS(3) Q4RS(4) Q4RS(5) Q4RS(6) Q4RS(7) Q4RS(8)
+#undef Q4RS
+    }
+    t_q4s_have = false;
+    launch_check();
+    return true;
+}
+void q4_shared_flush(void* stream) {
+    t_q4s_capture = false;
+    if (!t_q4s_have) return;
+    t_q4s_have = false;
+    const Q4sJob j = t_q4s_job;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (j.nc) {
+#define Q4SF(NC) case NC: q4s_launch<NC>(j.xq, j.wg, j.wu, j.wd, j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale, j.xf, j.wgi, s); break;
+        Q4SF(1) Q4SF(2) Q4SF(3) Q4SF(4) Q4SF(5) Q4SF(6) Q4SF(7) Q4SF(8)
+#undef Q4SF
+    }
+    launch_check();
 }
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)

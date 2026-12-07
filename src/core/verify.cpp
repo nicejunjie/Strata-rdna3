@@ -2526,6 +2526,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    nullptr, 0, q4p_tp ? nullptr : m_plan_err_, q4p_tp};
             strata::kernels::router_top10_attach_plan(&q4pa);
         }
+        // [claude] q4topk: on 1 GPU the shared expert's tiles join that launch too (recorded here, before the routing: it
+        // reads only xm and its q8_1 image, both ready; any record the routing does not take is launched right after it)
+        const bool q4s_cap = q4p_want && !q4p_tp && my_shexp_q && !sh_fork && strata::kernels::q4_shared_capture(true);
+        if (q4s_cap) {
+            if (!shexp_run()) return false;
+            sh_done = true;
+        }
         bool q4p_done = false;
         if (rs_recv) {
             if (!shexp_run()) return false;
@@ -2574,6 +2581,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
 #if __has_include("strata/core/geometry_selected.hpp")
         if (q4p_want) q4p_done = strata::kernels::router_top10_plan_taken();
+        if (q4s_cap) strata::kernels::q4_shared_flush(cs);
         if (rs_send) tp_xchg(rs_buf, rs_n, 1);   // [claude] q4tp2: the routing to the shared expert's card
 #endif
         // STRATA_ROUTE_PRIOR=lambda (opt-in, changes the output): the top-10 picked again with a logit bonus for the
