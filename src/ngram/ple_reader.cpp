@@ -338,6 +338,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(__linux__)
+    impl_->file.use_uring(true);   // [claude] q4pf5: the table's random reads at the reader's full depth (DirectFile::use_uring)
+#endif
     if (!impl_->file.open(path, err)) return false;
     impl_->row_bytes = row_bytes;
     if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
@@ -421,6 +424,80 @@ uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4pf5: a prompt's batch (a TP path's half of a 16K chunk is ~130K rows) is handed to the worker in slices of
+    // kSlice rows, the lock taken per slice: building all its jobs under the lock first (a page map, a sort, a vector per
+    // job) held the worker - and the other TP path's issue - off for 22-94 ms before the first read went out.  The same
+    // dedup inside the ticket (one page map for all slices) and the same row cache; the reads go out in row order (the
+    // rows are hashes: offset order bought nothing).  Small batches (decode windows) take the path below unchanged.
+    constexpr size_t kSlice = 2048;
+    if (m.threaded && n > kSlice) {
+        uint32_t id;
+        TicketState* ts;
+        bool rearm;
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            id = m.next_ticket++;
+            if (m.next_ticket == 0) m.next_ticket = 1;
+            const double now = now_us();
+            rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
+            m.last_issue_us = now;
+            ts = &m.tickets[id];
+            ts->pending = 1;   // held until the last slice is queued (a slice's reads may all finish before the next)
+        }
+        const uint32_t rb = m.row_bytes;
+        std::unordered_map<uint64_t, std::pair<size_t, size_t>> by_page;   // page -> (slice serial, index in that slice's jobs)
+        by_page.reserve(n);
+        std::vector<Job> jobs;
+        size_t serial = 0;
+        for (size_t s0 = 0; s0 < n; s0 += kSlice, ++serial) {
+            const size_t s1 = std::min(n, s0 + kSlice);
+            jobs.clear();
+            std::lock_guard<std::mutex> lk(m.mu);
+            for (size_t i = s0; i < s1; ++i) {
+                uint8_t* dst = out_raw + i * rb;
+                ++m.stats.requests;
+                if (rows[i] >= m.n_rows) { std::memset(dst, 0, rb); continue; }
+                if (const uint8_t* hit = m.cache.find(rows[i])) {
+                    std::memcpy(dst, hit, rb);
+                    ++m.stats.cache_hits;
+                    continue;
+                }
+                const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+                const uint64_t first = at / PAGE * PAGE;
+                const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
+                auto f = by_page.find(first);
+                if (f != by_page.end() && f->second.first == serial) {   // a page of this slice: one read
+                    Job& j = jobs[f->second.second];
+                    j.length = std::max(j.length, length);
+                    j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
+                    ++m.stats.dedup_rows;
+                    continue;
+                }
+                if (f != by_page.end()) {
+                    // a page an earlier slice reads: when it already landed its rows are in the cache (the hit above);
+                    // still in flight: read it again (rare - the same n-gram twice in a prompt, slices apart)
+                    f->second = {serial, jobs.size()};
+                } else {
+                    by_page.emplace(first, std::make_pair(serial, jobs.size()));
+                }
+                Job j;
+                j.offset = first;
+                j.length = length;
+                j.ticket = id;
+                j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
+                jobs.push_back(std::move(j));
+            }
+            ts->pending += (uint32_t) jobs.size();
+            if (s1 == n) --ts->pending;   // the hold
+            for (Job& j : jobs) m.queue.push_back(std::move(j));
+            m.cv_work.notify_one();
+            m.file.wake();
+        }
+        if (rearm) m.cv_work.notify_one();
+        return Ticket{id};
+    }
+#endif
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();
     const uint32_t id = m.next_ticket++;
