@@ -50,7 +50,6 @@ bool hc_q8_env() {
     // STRATA_HC_Q8: 1 = on (the GGUF's own Q8_0 projections, or - a bf16 pack - a Q8_0 copy quantized at load); 0 = off;
     // unset / auto = on for gfx12 (RDNA4: the R9700 decode +2.5 to +4%, KL 0.0003-0.0010 over its noise floor) unless
     // STRATA_GFX12_DEFAULTS=0; also on for gfx1151 (Strix Halo, STRATA_HC_Q8=0 turns it off), off elsewhere
-    if constexpr (!strata::core::kFlashNextShape) return false;   // [claude] q4port: the Q8 read chunks 640 columns (Flash-Next only)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HC_Q8");
         if (v != nullptr && v[0] == '1') return true;
@@ -458,7 +457,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     hc_q8_bytes += bytes;
                 }
             {   // STRATA_GR_RDNA_Q8=1: int8 + fp16-scale copies of the hyper-connection down/up projections (rdna_gr.cu)
-                static const bool r8 = strata::core::kFlashNextShape && [] { const char* v = std::getenv("STRATA_GR_RDNA_Q8"); return v && v[0] == '1'; }();   // [claude] q4port
+                static const bool r8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_Q8"); return v && v[0] == '1'; }();   // [claude] q4gr: shape-derived rdna_gr, no shape gate
                 if (r8)
                     for (const auto& tensor : gguf.tensors()) {
                         // Q8_0 and BF16 as stored; any other format ggml can dequantize (the Huihui packs' IQ3_S / IQ4_NL

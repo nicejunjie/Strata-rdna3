@@ -21,12 +21,28 @@
 #endif
 namespace strata::kernels {
 namespace {
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;   // partial rows: 320 down + 4 inject
-constexpr int H = N / 2;                  // half-stream slice, 1280
+// [claude] q4gr-20261206: the widths come from the compiled geometry (Flash-Next: N 2560, HC 4, LR 320; q4_lite: N 2048,
+// HC 4, LR 256); every tiling assumption below is a static_assert, so a shape the kernels cannot serve fails the build
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC;
+constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr, PR = LR + HC;   // partial rows: LR down + HC inject (320 + 4)
+constexpr int H = N / 2;                  // half-stream slice (1280; q4_lite 1024)
 constexpr int TH = 256, WV = TH / 32;     // threads, waves (wave32)
-constexpr int HQ = H / 8 / 32;            // uint4 per lane per row slice: 5
+constexpr int HQ = H / 8 / 32;            // uint4 per lane per row slice (5; q4_lite 4)
 constexpr int UC = 16;                    // up: columns per block (x 4 streams = 64 rows = 256 quarter-rows)
-constexpr int UB = N / UC;                // 160 blocks
+constexpr int UB = N / UC;                // up blocks (160; q4_lite 128)
+constexpr int UQ = LR / 32;               // up: uint4 (8 values) per lane of a w_up row, four lanes a row (10; q4_lite 8)
+constexpr int NBX = LR / (2 * WV) + 1;    // the RW 2 down grid's x extent with the inject group (21; q4_lite 17)
+static_assert(N % 2 == 0 && H % (8 * 32) == 0, "rdna_gr down: a half-stream slice is whole uint4 chunks for every lane");
+static_assert((H / 4) % 32 == 0, "rdna_gr down: the staging loop's token index must be wave-uniform (H / 4 a multiple of 32)");
+static_assert(H % 32 == 0 && D % 32 == 0 && LR % 32 == 0, "rdna_gr: int8 scales are per 32 values");
+static_assert(HC * UC * 4 == TH, "rdna_gr up: four lanes per row, HC * UC rows per block");
+static_assert(N % UC == 0 && 32 % UC == 0 && 32 / UC == 2, "rdna_gr up: two blocks per q8_1 group (q8_tail)");
+static_assert(LR % (2 * WV) == 0, "rdna_gr down: whole row groups, the inject rows in group LR / (RW * WV)");
+static_assert(LR % 4 == 0 && (LR / 4) % 8 == 0, "rdna_gr up: A8 quantizes lo in aligned 8-lane groups of float4");
+static_assert(UB <= NBX * 2 * HC, "rdna_gr_fused: the up pass's blocks are a subset of the down grid");
+static_assert(HC <= 2 * WV && (PR - LR) == HC, "rdna_gr: the inject rows");
+static_assert(kFusedGrMaxT * HC <= TH && kFusedGrMaxT * UC <= TH, "rdna_gr up: per-token lanes");
+static_assert((size_t) kFusedGrMaxT * 2 * HC * PR + (size_t) kFusedGrMaxT * 2 * HC <= 22000, "rdna_gr: STRATA_GR_INJ_CHECK's second buffer");
 
 unsigned* g_gr_bar[64] = {};   // STRATA_GR_FUSED: per device {arrived, generation}, zeroed at load (rdna_r8_scratch_init)
 struct RdnaGr { FusedGrArgs a[kFusedGrMaxT]; float* part; float* ss; unsigned* bar = nullptr; };   // bar: STRATA_GR_FUSED grid barrier   // part [T][2*HC][PR], ss [T][2*HC]
@@ -476,7 +492,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
     // stage R'[c,h] * w_norm for every token: one flattened (token, float4) loop, loads of several tokens in flight
 #pragma unroll 4
     for (int it = t; it < T * (H / 4); it += TH) {
-        // H / 4 = 320 items per token, a multiple of the wave: k is wave-uniform, so m.a[k] is a scalar load
+        // H / 4 items per token (320; q4_lite 256), a multiple of the wave (static_assert): k is wave-uniform, so m.a[k] is a scalar load
         const int k = __builtin_amdgcn_readfirstlane(it / (H / 4)), i = (it - k * (H / 4)) * 4;
         const FusedGrArgs& a = m.a[k];
         float4 r = *reinterpret_cast<const float4*>(a.R + e0 + i);
@@ -604,23 +620,23 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ float rs[T][HC];
     __shared__ float g[T][HC][UC];
     const int t = threadIdx.x;
-    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+36 (10 of the row's 40) - issued first, so the DRAM
+    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued first, so the DRAM
     // latency overlaps the partial folding below
     const int rr = t >> 2, q = t & 3;          // 64 rows: stream c = rr / UC, column dd = rr % UC
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
-    uint4 w[10];
-    uint2 w8[10];
-    float d8[10];
+    uint4 w[UQ];
+    uint2 w8[UQ];
+    float d8[UQ];
     if constexpr (Q8) {
         const int8_t* qu = m.a[0].r8_up;
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) { w8[u] = ntload2(w2 + q + 4 * u); d8[u] = h2f(su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]); }
+        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); d8[u] = h2f(su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]); }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
+        for (int u = 0; u < UQ; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     float rv[T], wn = m.a[0].w_norm[i];
 #pragma unroll
@@ -660,7 +676,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UQ; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
@@ -706,7 +722,7 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
     __shared__ float injv[T][HC];
     __shared__ float g[T][HC][UC];
     const int t = threadIdx.x;
-    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+36 (10 of the row's 40) - issued before the fold, so
+    // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued before the fold, so
     // the DRAM latency overlaps it
     const int rr = t >> 2, q = t & 3;          // 64 rows: stream c = rr / UC, column dd = rr % UC
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
@@ -736,20 +752,20 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
     float rv[T], wn = m.a[0].w_norm[i];
 #pragma unroll
     for (int k = 0; k < T; ++k) rv[k] = m.a[k].R[i];
-    uint4 w[10];
-    uint2 w8[10];
-    float d8[10];
-    uint16_t s8[10];
+    uint4 w[UQ];
+    uint2 w8[UQ];
+    float d8[UQ];
+    uint16_t s8[UQ];
     if constexpr (Q8) {
         const int8_t* qu = m.a[0].r8_up;
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) { w8[u] = ntload2(w2 + q + 4 * u); s8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]; }
+        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); s8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]; }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
+        for (int u = 0; u < UQ; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     if (t < T * HC) {
         const int k = t / HC, cs = t - k * HC;
@@ -791,14 +807,14 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
     }
     if constexpr (Q8) {
 #pragma unroll
-        for (int u = 0; u < 10; ++u) d8[u] = h2f(s8[u]);
+        for (int u = 0; u < UQ; ++u) d8[u] = h2f(s8[u]);
     }
     float acc[T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UQ; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
@@ -864,7 +880,6 @@ __device__ __forceinline__ void grid_barrier(unsigned* bar, unsigned nblocks) {
 }
 template <int T>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused(RdnaGr m) {
-    constexpr int NBX = LR / (2 * WV) + 1;   // the down grid's x extent (row groups + the inject group)
     const int b = (int) blockIdx.x;
     down_a8_any<T, 2, false>(m, b % NBX, b / NBX);
     grid_barrier(m.bar, gridDim.x);
@@ -921,7 +936,7 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
             static const bool inj_up = [] { const char* v = std::getenv("STRATA_GR_INJ_UP"); return v && v[0] == '1'; }();
             static const bool fused = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
             if (inj_up && fused && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
-                rdna_gr_fused<T><<<(LR / (2 * WV) + 1) * 2 * HC, TH, 0, st>>>(m);
+                rdna_gr_fused<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
                 return;
             }
             if (inj_up) {   // the inject rows in their own blocks: no float copy of the rows in the int8 blocks
@@ -929,10 +944,10 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
                 if (chk) {   // debug: the INJ kernel into a second part buffer, compared after the new one
                     RdnaGr m2 = m; m2.part = m.part + 22000; m2.ss = m2.part + (size_t) T * 2 * HC * PR;
                     rdna_gr_down_a8<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m2);
-                    rdna_gr_down_a8<T, 2, false><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
+                    rdna_gr_down_a8<T, 2, false><<<dim3(NBX, 2 * HC), TH, 0, st>>>(m);
                     inj_check<<<1, 256, 0, st>>>(m.part, m2.part, m.ss, m2.ss, T, m.a[0].apply ? 1 : 0, m.a[0].w_inject != nullptr, inj_rec());
                 } else
-                if (only != 2) rdna_gr_down_a8<T, 2, false><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
+                if (only != 2) rdna_gr_down_a8<T, 2, false><<<dim3(NBX, 2 * HC), TH, 0, st>>>(m);
                 if (sb) gpu_stamp(sb, si + 1, st);
                 if (only != 1) rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
                 return;
@@ -1000,7 +1015,6 @@ const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols
 }
 
 bool rdna_gr_enabled() {
-    if constexpr (!strata::core::kFlashNextShape) return false;   // [claude] q4port: the RDNA read is written for Flash-Next's widths
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_RDNA"); return v != nullptr && v[0] == '1'; }();
     return on;
 }

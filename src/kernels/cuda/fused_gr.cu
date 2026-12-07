@@ -1613,9 +1613,11 @@ __global__ void gr_down_finish_kernel(GrMulti m) {
 constexpr int Q8B = 34;                             // Q8_0 block: fp16 d + 32 int8
 constexpr int Q8_RPW = 4;                           // down rows per warp
 constexpr int Q8_RG = LR / (WARPS * Q8_RPW);        // 10 row groups (+1: the inject rows)
-constexpr int Q8_KC = 640, Q8_NKC = D / Q8_KC;      // 16 chunks, 4 per stream
+constexpr int Q8_KC = N / 4, Q8_NKC = D / Q8_KC;    // 16 chunks, 4 per stream (640 columns; q4_lite 512)   [claude] q4gr: N / 4, was 640
 constexpr int Q8_CPS = N / Q8_KC;                   // chunks per stream
-constexpr int Q8_SPB = Q8_KC / 128;                 // 5 steps of 4 Q8_0 blocks (8 lanes x 4 values each)
+constexpr int Q8_SPB = Q8_KC / 128;                 // 5 steps of 4 Q8_0 blocks (8 lanes x 4 values each; q4_lite 4)
+static_assert(N % 4 == 0 && Q8_KC % 128 == 0 && Q8_NKC * Q8_KC == D && Q8_CPS * Q8_KC == N, "Q8 read: whole chunks of 4 Q8_0 blocks per stream");
+static_assert(LR % (WARPS * Q8_RPW) == 0 && LR % (WARPS * 4) == 0 && LR % 32 == 0 && LR <= 3 * 128, "Q8 read: whole row groups; up covers LR in 3 steps of 128");
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const uint16_t*) p; }
 __device__ __forceinline__ float q8_half(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
 __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
