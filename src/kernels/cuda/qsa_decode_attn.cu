@@ -961,7 +961,16 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #if defined(STRATA_ATTN_PRE75_BUILT)
+#if __has_include("strata/core/geometry_selected.hpp") && defined(__HIPCC__)
+    // [claude] q4tail-20261207: PR #540's kernel by default in a geometry-selected (q4) build here, the verify window's
+    // chunk pass - bitwise attn_chunk_kernel (same operands, same order); gfx1100, 1 XTX: 27 -> 17 us a call, window GPU
+    // time T1/T3/T7 -0.24/-0.08/-0.10 ms.  STRATA_ATTN_PRE75=0 keeps attn_chunk_kernel (pre75_attn() is unchanged, so
+    // the multi-slot paths keep their one-launch kernel)
+    static const bool q4_pre = [] { const char* e = std::getenv("STRATA_ATTN_PRE75"); return e == nullptr || e[0] != '0'; }();
+    const bool pre = kernel < 0 ? (q4_pre || pre75_attn()) : kernel == 1;
+#else
     const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
+#endif
 #endif
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
     const bool lane_cell = kernel < 0 && lane_cell_attn();
