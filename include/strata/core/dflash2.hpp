@@ -159,6 +159,20 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4lat: the prefix draft head (bind): the round reads the head's first n_dvocab_ rows unless a token at or past them
+    // is in the last kHighWindow positions of the session, when it reads all n_full_ rows (exec_full_, the same round's graphs)
+    static constexpr int64_t kHighWindow = 512;
+    static constexpr int32_t kSpecialFrom = 248044;   ///< Qwen4's control / added tokens (token_type != 1): the chat template's, not text
+    bool high(int64_t tok) const { return tok >= n_dvocab_ && tok < kSpecialFrom; }
+    int64_t n_full_ = 0;            ///< the whole head's rows when the prefix is in use (0: no prefix)
+    int64_t last_high_ = -1;        ///< the last session position whose token is >= n_dvocab_
+    bool use_full_ = false;         ///< recording / running the whole-head round
+    cudaGraphExec_t exec_full_[kRows + 1] = {};
+public:
+    int64_t full_rounds = 0;        ///< rounds that read the whole head
+private:
+#endif
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
