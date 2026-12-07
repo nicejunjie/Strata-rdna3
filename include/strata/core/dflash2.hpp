@@ -30,6 +30,10 @@
 #include <string>
 #include <vector>
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/dflash2.hpp"   // [claude] q4dfuse: Df2Mat
+#endif
+
 namespace strata::core {
 
 class NativeHead;
@@ -214,6 +218,13 @@ private:
     size_t hs_xq_bytes_ = 0;
     void hs_record_peer(cudaStream_t cs, int f);
     void hs_free();
+    // [claude] q4dfuse: the fused GEMM + elementwise launches (kernels/dflash2.hpp df2_gemm_*; STRATA_DF2_FUSE=0 turns them off)
+    bool fused_ = false;
+    int fmask_ = 0;
+    kernels::Df2Mat mat(const std::string& name, float* out) const;
+    uint8_t* xqp2_ = nullptr;               ///< the second planar activation buffer (a fused launch reads one and writes the other)
+    float* xdp2_ = nullptr;
+    uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
 #endif
 };
 

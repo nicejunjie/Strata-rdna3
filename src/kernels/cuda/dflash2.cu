@@ -703,16 +703,11 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
 // [claude] q4dfuse: gemm8_kernel with R (1, 2, 4 or 8) of a tile group's 8 rows per warp: 8 / R times the warps, so the drafter's narrow
 // matrices (512 .. 2560 rows, one launch each) keep more loads in flight.  A row's arithmetic is gemm8_kernel's exactly (the same lane
 // layout, the same per-lane step order, the same lane reduction): the results are bitwise the same.  Compiled into selected-geometry builds only.
-template <int WARPS, int R>
-__global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
-    constexpr int PER = 8 / R;   // warps per 8-row group
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int wg = blockIdx.x * WARPS + warp;
-    const int row_g = (wg / PER) * 8, sub = (wg % PER) * R;
-    int si = 0;
-    while (si + 1 < segs.n && row_g >= segs.s[si + 1].row0) ++si;
-    const Df2Seg sg = segs.s[si];
-    const int row0 = row_g - sg.row0;
+// rows sub .. sub + R - 1 of the 8-row tile group at row0 of segment sg, all 8 columns; the sums go to sg.y (columns < ncols) and, when
+// vout != null, to vout[r * 8 + c] (every lane holds them after the butterfly)
+template <int R>
+__device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub, int lane, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in,
+                                            int ncols, float* vout) {
     const int nb = n_in / 32, steps = nb / 16;
     const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
@@ -758,7 +753,20 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const 
             v += __shfl_xor_sync(0xffffffffu, v, 2);
             v += __shfl_xor_sync(0xffffffffu, v, 1);
             if (lane == 0 && c < ncols) sg.y[(size_t) c * sg.n_out + row0 + sub + r] = v;
+            if (vout != nullptr && lane == 0) vout[r * 8 + c] = v;
         }
+}
+
+template <int WARPS, int R>
+__global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+    constexpr int PER = 8 / R;   // warps per 8-row group
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wg = blockIdx.x * WARPS + warp;
+    const int row_g = (wg / PER) * 8, sub = (wg % PER) * R;
+    int si = 0;
+    while (si + 1 < segs.n && row_g >= segs.s[si + 1].row0) ++si;
+    const Df2Seg sg = segs.s[si];
+    gemm_r_rows<R>(sg, row_g - sg.row0, sub, lane, xq, xd, n_in, ncols, nullptr);
 }
 #endif
 
@@ -1346,6 +1354,227 @@ void df2_topk_merge2(const uint32_t* scratch_a, const uint32_t* scratch_b, int s
                                                                 reinterpret_cast<const float*>(scratch_b), reinterpret_cast<const int32_t*>(scratch_b + half),
                                                                 split, idx_map, val, tok);
     check("topk_merge2");
+}
+#endif
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4dfuse: the drafter's Q8 GEMMs with the elementwise step that follows them (selected-geometry builds only).  Every GEMM row is
+// gemm_r_rows<1> (gemm8_kernel's arithmetic); every epilogue is its standalone kernel's arithmetic on the same values, so the results are
+// bitwise those of the separate launches.  The epilogue's inputs come from other blocks of the launch: each block counts itself on a unit
+// counter after its stores, and the block that completes a unit runs that unit's epilogue (no block waits for another), then zeroes the
+// counter for the next launch.  The GEMM's input xq_in and the epilogue's output xq_out must not overlap (other blocks still read xq_in).
+namespace {
+
+// the block's arrival on cnt: true in every thread of the block that completed the unit (count reached `need`); that block also resets it
+__device__ __forceinline__ bool df2_last_block(uint32_t* cnt, uint32_t need) {
+    __shared__ uint32_t s_last;
+    __threadfence();   // this block's stores (every thread's) before the count
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t done = atomicAdd(cnt, 1u) + 1u;
+        s_last = done == need ? 1u : 0u;
+        if (done == need) *cnt = 0u;   // the next launch (stream-ordered after this one) starts from 0
+    }
+    __syncthreads();
+    const bool last = s_last != 0u;
+    if (last) __threadfence();   // every thread's acquire: the other blocks' stores
+    return last;
+}
+
+// norm_rope_qk_kernel / kv_ring_kernel's (row, head) computation with one warp (4 dims a lane, d = lane + 32 k): the same sums (each
+// 32-dim part's butterfly as lane 0 has it, then red[0] + red[1] + red[2] + red[3]) and the same rotation, so bitwise the same
+__device__ __forceinline__ void df2_norm_rope_warp(const float* __restrict__ in, const float* __restrict__ gamma, const float* __restrict__ table, int r, float eps,
+                                                   float (&res)[4]) {
+    constexpr int HD = kDf2Hd;
+    const int lane = threadIdx.x & 31;
+    float x[4], red[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {   // the reference's code: fma(x, x, x^2 of lane ^ 16), then the 8 / 4 / 2 / 1 butterfly adds
+        x[k] = in[lane + 32 * k];
+        float ss = fmaf(x[k], x[k], __shfl_xor_sync(0xffffffffu, x[k] * x[k], 16));
+        for (int o = 8; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        red[k] = __shfl_sync(0xffffffffu, ss, 0);
+    }
+    const float rs = rsqrtf(fmaf(((red[0] + red[1]) + red[2]) + red[3], 1.0f / (float) HD, eps));   // the reference's v_fmamk
+    float v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) v[k] = x[k] * rs * gamma[lane + 32 * k];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {   // the reference's c * v, then one fma with the partner
+        const int i = lane + 32 * (k & 1);
+        const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
+        const float vc = v[k] * c;
+        res[k] = k < 2 ? fmaf(-v[k + 2], sn, vc) : fmaf(v[k - 2], sn, vc);
+    }
+}
+
+// akp / mkp (rows: [2 taps][groups] prepare, then [2][groups] finish) + conv_quant_kernel.  Blocks [0, H / 32): the 4 prepare rows of quant
+// block j (groups 2j, 2j + 1 of both taps; group 16), then the convolution of its 32 channels for the 8 rows; the rest: 4 finish rows each.
+__global__ void __launch_bounds__(128) gemm_conv_quant_kernel(Df2Seg sg, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in,
+                                                              const float* __restrict__ x, const float* __restrict__ base, int H, int group,
+                                                              int8_t* __restrict__ xq, float* __restrict__ xd) {
+    __shared__ float sdyn[4 * 8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int groups = H / group, nq = H / 32;
+    const int j = blockIdx.x;
+    const int row = j < nq ? (warp >> 1) * groups + 2 * j + (warp & 1) : 2 * groups + (j - nq) * 4 + warp;
+    gemm_r_rows<1>(sg, row & ~7, row & 7, lane, xq_in, xd_in, n_in, 8, j < nq ? sdyn + warp * 8 : nullptr);
+    if (j >= nq) return;
+    __syncthreads();
+    const int c = j * 32 + lane;
+#pragma unroll
+    for (int bb = 0; bb < 2; ++bb) {
+        const int b = warp + bb * 4;
+        float acc = 0.0f;
+#pragma unroll
+        for (int o = 0; o < 2; ++o) {
+            if (b - o < 0) continue;
+            const float k = base[o * H + c] + sdyn[(o * 2 + (lane >> 4)) * 8 + b];
+            acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
+        }
+        quant_block(acc, j, b, H, xq, xd);
+    }
+}
+
+// gate / up + swiglu_quant_kernel: unit = 32-channel quant block (16 blocks: 8 of gate rows, 8 of up rows)
+__global__ void __launch_bounds__(128) gemm_swiglu_quant_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in, int I,
+                                                                uint32_t* __restrict__ cnt, int8_t* __restrict__ xq, float* __restrict__ xd) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;   // over gate then up
+    const int si = row >= I ? 1 : 0;
+    const Df2Seg sg = segs.s[si];
+    const int r = row - si * I;
+    gemm_r_rows<1>(sg, r & ~7, r & 7, lane, xq_in, xd_in, n_in, 8, nullptr);
+    const int unit = (blockIdx.x * 4 - si * I) / 32;
+    if (!df2_last_block(cnt + unit, 16u)) return;
+    const float* gate = segs.s[0].y;
+    const float* up = segs.s[1].y;
+#pragma unroll
+    for (int bb = 0; bb < 2; ++bb) {
+        const int b = warp + bb * 4;
+        const size_t i = (size_t) b * I + unit * 32 + lane;
+        const float g = gate[i];
+        quant_block(g / (1.0f + __expf(-g)) * up[i], unit, b, I, xq, xd);
+    }
+}
+
+// q / k / v + norm_rope_qk_kernel: unit = a q or k head (32 blocks of 4 rows); v rows have no epilogue
+__global__ void __launch_bounds__(128) gemm_qkv_norm_rope_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in,
+                                                                 const float* __restrict__ gq, const float* __restrict__ gk, const float* __restrict__ table,
+                                                                 float* __restrict__ qo, float* __restrict__ ko, int q_heads, int k_heads, float eps,
+                                                                 uint32_t* __restrict__ cnt) {
+    constexpr int HD = kDf2Hd;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_b = blockIdx.x * 4;
+    int si = 0;
+    while (si + 1 < segs.n && row_b >= segs.s[si + 1].row0) ++si;
+    const Df2Seg sg = segs.s[si];
+    const int r0 = row_b - sg.row0 + warp;
+    gemm_r_rows<1>(sg, r0 & ~7, r0 & 7, lane, xq_in, xd_in, n_in, 8, nullptr);
+    if (si == 2) return;
+    const int h = (row_b - sg.row0) / HD, hh = si == 0 ? h : q_heads + h;
+    if (!df2_last_block(cnt + hh, (uint32_t) (HD / 4))) return;
+    // norm_rope_qk_kernel's (r, hh) for the 8 rows: a warp a row
+    const bool isq = si == 0;
+    const int heads = isq ? q_heads : k_heads;
+    float* out = isq ? qo : ko;
+#pragma unroll
+    for (int bb = 0; bb < 2; ++bb) {
+        const int r = warp + 4 * bb;
+        float res[4];
+        df2_norm_rope_warp(sg.y + ((size_t) r * heads + h) * HD, isq ? gq : gk, table, r, eps, res);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) out[((size_t) r * heads + h) * HD + lane + 32 * k] = res[k];
+    }
+}
+
+// the context's k / v + kv_ring_kernel: unit = a K/V head (its 32 k blocks and 32 v blocks); rows r < ncols
+__global__ void __launch_bounds__(128) gemm_kv_ring_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in, int ncols,
+                                                           const float* __restrict__ gk, const int32_t* __restrict__ pos, const float* __restrict__ table,
+                                                           float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps,
+                                                           uint32_t* __restrict__ cnt) {
+    constexpr int HD = kDf2Hd;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_b = blockIdx.x * 4;
+    const int si = row_b >= segs.s[1].row0 ? 1 : 0;
+    const Df2Seg sg = segs.s[si];
+    const int r0 = row_b - sg.row0 + warp;
+    gemm_r_rows<1>(sg, r0 & ~7, r0 & 7, lane, xq_in, xd_in, n_in, ncols, nullptr);
+    const int h = (row_b - sg.row0) / HD;
+    if (!df2_last_block(cnt + h, (uint32_t) (2 * HD / 4))) return;
+    const float* kin = segs.s[0].y;
+    const float* vin = segs.s[1].y;
+    for (int r = warp; r < ncols; r += 4) {
+        float res[4];
+        df2_norm_rope_warp(kin + ((size_t) r * heads + h) * HD, gk, table, r, eps, res);
+        const int slot = (int) (pos[r] % slots);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const size_t at = ((size_t) h * slots + slot) * HD + lane + 32 * k;
+            kring[at] = res[k];
+            vring[at] = vin[((size_t) r * heads + h) * HD + lane + 32 * k];
+        }
+    }
+}
+
+Df2Seg df2_seg(const Df2Mat& m, int n_in, int row0) {
+    const int8_t* q = static_cast<const int8_t*>(m.w);
+    return Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) m.n_out * n_in), m.y, m.n_out, row0};
+}
+}  // namespace
+
+bool df2_fused_supported(int n_in, int H, int group, int I) {
+    return n_in % 512 == 0 && group == 16 && H % 32 == 0 && I % 32 == 0;
+}
+
+void df2_gemm_conv_quant(const Df2Mat& m, const void* xq_in, const float* xd_in, int n_in, const float* x, const float* base, int H, int group, void* xq,
+                         float* xd, void* stream) {
+    if (group != 16 || m.n_out != 4 * (H / group) || H % 32 != 0 || n_in % 512 != 0) throw std::invalid_argument("df2_gemm_conv_quant: shape");
+    const int nq = H / 32, nfin = 2 * (H / group) / 4;
+    gemm_conv_quant_kernel<<<nq + nfin, 128, 0, (cudaStream_t) stream>>>(df2_seg(m, n_in, 0), static_cast<const int8_t*>(xq_in), xd_in, n_in, x, base, H, group,
+                                                                         static_cast<int8_t*>(xq), xd);
+    check("gemm_conv_quant");
+}
+
+void df2_gemm_swiglu_quant(const Df2Mat& gate, const Df2Mat& up, const void* xq_in, const float* xd_in, int n_in, uint32_t* cnt, void* xq, float* xd,
+                           void* stream) {
+    const int I = gate.n_out;
+    if (up.n_out != I || I % 32 != 0 || n_in % 512 != 0) throw std::invalid_argument("df2_gemm_swiglu_quant: shape");
+    Df2Segs segs;
+    segs.n = 2;
+    segs.s[0] = df2_seg(gate, n_in, 0);
+    segs.s[1] = df2_seg(up, n_in, I);
+    gemm_swiglu_quant_kernel<<<2 * I / 4, 128, 0, (cudaStream_t) stream>>>(segs, static_cast<const int8_t*>(xq_in), xd_in, n_in, I, cnt, static_cast<int8_t*>(xq),
+                                                                           xd);
+    check("gemm_swiglu_quant");
+}
+
+void df2_gemm_qkv_norm_rope(const Df2Mat& q, const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, const float* gq, const float* gk,
+                            const float* table, float* qo, float* ko, float eps, uint32_t* cnt, void* stream) {
+    const int q_heads = q.n_out / kDf2Hd, k_heads = k.n_out / kDf2Hd;
+    if (q.n_out % kDf2Hd != 0 || k.n_out % kDf2Hd != 0 || v.n_out != k.n_out || n_in % 512 != 0) throw std::invalid_argument("df2_gemm_qkv_norm_rope: shape");
+    Df2Segs segs;
+    segs.n = 3;
+    segs.s[0] = df2_seg(q, n_in, 0);
+    segs.s[1] = df2_seg(k, n_in, q.n_out);
+    segs.s[2] = df2_seg(v, n_in, q.n_out + k.n_out);
+    const int rows = q.n_out + k.n_out + v.n_out;
+    gemm_qkv_norm_rope_kernel<<<rows / 4, 128, 0, (cudaStream_t) stream>>>(segs, static_cast<const int8_t*>(xq_in), xd_in, n_in, gq, gk, table, qo, ko, q_heads,
+                                                                           k_heads, eps, cnt);
+    check("gemm_qkv_norm_rope");
+}
+
+void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, int ncols, const float* gk, const int32_t* pos,
+                      const float* table, float* kring, float* vring, int slots, float eps, uint32_t* cnt, void* stream) {
+    const int heads = k.n_out / kDf2Hd;
+    if (k.n_out % kDf2Hd != 0 || v.n_out != k.n_out || n_in % 512 != 0 || ncols < 1 || ncols > 8) throw std::invalid_argument("df2_gemm_kv_ring: shape");
+    Df2Segs segs;
+    segs.n = 2;
+    segs.s[0] = df2_seg(k, n_in, 0);
+    segs.s[1] = df2_seg(v, n_in, k.n_out);
+    gemm_kv_ring_kernel<<<2 * k.n_out / 4, 128, 0, (cudaStream_t) stream>>>(segs, static_cast<const int8_t*>(xq_in), xd_in, n_in, ncols, gk, pos, table, kring, vring,
+                                                                            slots, heads, eps, cnt);
+    check("gemm_kv_ring");
 }
 #endif
 

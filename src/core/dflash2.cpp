@@ -68,6 +68,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     fr(dvocab_); fr(dhead_);
+#if __has_include("strata/core/geometry_selected.hpp")
+    fr(xqp2_); fr(xdp2_); fr(fcnt_);
+#endif
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
@@ -287,6 +290,20 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&part_, (size_t) kernels::kDf2MaxChunks * (size_t) std::max(NH_ * kRows, 8 * 32) * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4dfuse: the fused launches (default on; STRATA_DF2_FUSE=0 off) need a second planar buffer and their counters
+    {
+        const char* fe = std::getenv("STRATA_DF2_FUSE");
+        // bits: 1 akp/mkp + conv, 2 q/k/v + norm/rope, 4 gate/up + swiglu, 8 context k/v + ring.  Default 11: 1 XTX harness (300 rounds) 0.954 ->
+        // 0.924 ms a round; 4 alone costs +0.009 (the 3072 blocks' count + fence outweigh the swiglu launch), so it is off
+        fmask_ = fe && fe[0] ? std::atoi(fe) : 11;
+        fused_ = fmask_ != 0 && kernels::df2_fused_supported(N_, N_, group_, I_) && (NH_ * HD_) % 512 == 0 && I_ % 512 == 0;
+        if (ok && fused_) {
+            ok = dev(&xqp2_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp2_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&fcnt_, 512);
+            if (ok) { cudaMemset(xqp2_, 0, (size_t) 5 * N_ * 8 + 4096); cudaMemset(xdp2_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4); cudaMemset(fcnt_, 0, 512 * 4); }
+        }
+    }
+#endif
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
@@ -427,6 +444,13 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     kernels::df2_gemm(mats, n, xq, xd, n_in, ncols, cs);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+kernels::Df2Mat Dflash2Drafter::mat(const std::string& name, float* out) const {
+    const Tensor& t = find(name);
+    return kernels::Df2Mat{blob_ + t.off, out, (int) t.rows};
+}
+#endif
+
 bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, std::string& err) {
     using namespace kernels;
     if (skip_part("ctx")) return true;
@@ -443,6 +467,15 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (fused_ && (fmask_ & 8)) {   // [claude] q4dfuse: k / v and the ring write in one launch
+                df2_gemm_kv_ring(mat(kp, kc_), mat(vp, vc_), xqc_, xdc_, N_, n, f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l],
+                                 kRing, eps_, fcnt_ + 256, cs);
+                stamp("gemm_kv_ring");
+                if (fork_) cudaEventRecord(ev_ctx_[l], cs);
+                continue;
+            }
+#endif
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xqc_, xdc_);
             stamp("gemm:kp");
             df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs);
@@ -466,7 +499,51 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         stamp("embed_");
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
         stamp("df2_rms_quant");
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4dfuse: 9 launches a layer instead of 14 (GEMM + its elementwise step fused, bitwise the same); the planar activations
+        // alternate between xqp_ (A) and xqp2_ (B) so a fused launch never writes what its GEMM still reads
+        for (int l = 0; fused_ && l < L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const float* base_a = f32(p + "attention_conv.base_kernel");
+            const float* base_m = f32(p + "mlp_conv.base_kernel");
+            const std::string akp = p + "attention_conv.kernel_projection.weight", mkp = p + "mlp_conv.kernel_projection.weight";
+            const std::string qp = p + "self_attn.q_proj.weight", kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
+            if (fmask_ & 1) df2_gemm_conv_quant(mat(akp, dyn_), xqp_, xdp_, N_, xn_, base_a, N_, group_, xqp2_, xdp2_, cs);   // A -> B
+            else { gemm({akp.c_str()}, {dyn_}, B, cs, xqp_, xdp_); df2_conv_quant(xn_, dyn_, dyn_stride_, base_a, B, N_, group_, xqp2_, xdp2_, cs); }
+            stamp("gemm_conv_quant");
+            if (fmask_ & 2) df2_gemm_qkv_norm_rope(mat(qp, q_), mat(kp, k_), mat(vp, v_), xqp2_, xdp2_, N_, f32(p + "self_attn.q_norm.weight"),
+                                                   f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, eps_, fcnt_, cs);
+            else {
+                gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs, xqp2_, xdp2_);
+                df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
+            }
+            stamp("gemm_qkv_norm_rope");
+            if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);
+            df2_attention_gqa(NKV_, NH_ / NKV_, qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, round_window_, part_, xqp_, xdp_, cs);   // -> A
+            stamp("df2_attention");
+            gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
+            stamp("gemm:o_proj");
+            df2_conv_rms_quant(o_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_,
+                               xdp_, cs);   // -> A
+            stamp("df2_conv_rms_quant");
+            if (fmask_ & 1) df2_gemm_conv_quant(mat(mkp, dyn_), xqp_, xdp_, N_, xn_, base_m, N_, group_, xqp2_, xdp2_, cs);   // A -> B
+            else { gemm({mkp.c_str()}, {dyn_}, B, cs, xqp_, xdp_); df2_conv_quant(xn_, dyn_, dyn_stride_, base_m, B, N_, group_, xqp2_, xdp2_, cs); }
+            stamp("gemm_conv_quant");
+            const std::string gp = p + "mlp.gate_proj.weight", up = p + "mlp.up_proj.weight";
+            if (fmask_ & 4) df2_gemm_swiglu_quant(mat(gp, gate_), mat(up, up_), xqp2_, xdp2_, N_, fcnt_, xqp_, xdp_, cs);   // B -> A
+            else { gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp2_, xdp2_); df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs); }
+            stamp("gemm_swiglu_quant");
+            gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs, xqp_, xdp_);
+            stamp("gemm:mlp.down_proj");
+            const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
+            df2_conv_rms_quant(mlp_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_,
+                               cs);   // -> A
+            stamp("df2_conv_rms_quant");
+        }
+        for (int l = 0; !fused_ && l < L_; ++l) {
+#else
         for (int l = 0; l < L_; ++l) {
+#endif
             const std::string p = "layers." + std::to_string(l) + ".";
             const float* base_a = f32(p + "attention_conv.base_kernel");
             const float* base_m = f32(p + "mlp_conv.base_kernel");
