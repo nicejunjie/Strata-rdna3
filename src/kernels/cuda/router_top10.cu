@@ -58,6 +58,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <map>
+#include <mutex>
+#include <utility>
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -393,7 +398,7 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
 // (rtk/mb.cpp: 65,536 rows with ties, equal rows, -inf and NaN, 0 mismatches).  A row with a NaN probability takes the fast
 // kernel's selection and tail verbatim.  One block of NE threads a token.
 template <int NE, int KK>
-__global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restrict__ logits, int n_tokens,
+__device__ __forceinline__ void q4_topk_rank_body(const float* __restrict__ logits, int n_tokens,
                                                   int* __restrict__ ids, float* __restrict__ weights) {
     __shared__ float s_red[NE / 32];
     __shared__ double s_dred[NE / 32];
@@ -534,6 +539,171 @@ __global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restric
         }
     }
 }
+template <int NE, int KK>
+__global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restrict__ logits, int n_tokens,
+                                                  int* __restrict__ ids, float* __restrict__ weights) {
+    q4_topk_rank_body<NE, KK>(logits, n_tokens, ids, weights);
+}
+
+// [claude] q4topk: the top-k and verify's resident_plan in one launch.  Each block is q4_topk_rank_kernel's (its body, so
+// ids and weights are bitwise its); the block that takes the last ticket of the launch's counter (every thread's release
+// fence before, its acquire fence after: no block waits on another, so nothing depends on co-residency) builds the plan
+// with resident_plan_kernel's body (verify_kernels.cu, copied line for line; threads 128.. of the block only take its
+// barriers) and puts the counter back to 0.  Saves the plan's launch (~2.4 us in a graph) on the MoE's serial chain.
+constexpr int kQ4PlanMax = 128;   // verify_kernels.cu's kResidentPlanMax
+template <int NE, int KK>
+__global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restrict__ logits, int n_tokens,
+                                                          int* __restrict__ ids_out, float* __restrict__ weights,
+                                                          RouterPlanArgs pa, unsigned* __restrict__ ctr) {
+    static_assert(NE >= kQ4PlanMax && NE % 32 == 0, "q4_topk_plan_kernel: the plan needs 128 threads of the block");
+    q4_topk_rank_body<NE, KK>(logits, n_tokens, ids_out, weights);
+    __shared__ unsigned s_tk;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) s_tk = atomicAdd(ctr, 1u);
+    __syncthreads();
+    if (s_tk != gridDim.x - 1) return;
+    __threadfence();   // every wave: the other blocks' ids
+    if (threadIdx.x == 0) *ctr = 0u;
+    // ---- resident_plan_kernel (verify_kernels.cu), threads >= kQ4PlanMax idle but at every barrier
+    const int32_t* __restrict__ ids = pa.ids;
+    const int n = pa.n, k = pa.k;
+    const int32_t* __restrict__ res = pa.res;
+    const int n_expert = pa.n_expert;
+    const uint8_t* cache_base = pa.cache_base;
+    const unsigned long long* slot_off = pa.slot_off;
+    const long long blob = pa.blob;
+    int32_t* __restrict__ pl = pa.pl;
+    const long long capx = pa.capx;
+    uint32_t* skip = pa.skip;
+    const uint32_t ring = pa.ring;
+    volatile uint32_t* plan_err = pa.plan_err;
+    const bool partial = pa.partial;
+    __shared__ int32_t s_ids[kQ4PlanMax];
+    __shared__ int32_t s_excl[kQ4PlanMax];
+    __shared__ int32_t s_wsum[4];
+    __shared__ int s_bad;
+    const int tid = threadIdx.x;
+    const bool act = tid < kQ4PlanMax;
+    if (tid == 0) s_bad = 0;
+    __syncthreads();
+
+    int32_t eid = -1;
+    int32_t slot = -1;
+    if (tid < n) {
+        eid = ids[tid];
+        s_ids[tid] = eid;
+        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        if (slot < 0 && !(partial && eid >= 0 && eid < n_expert)) atomicOr(&s_bad, 1);
+    }
+    __syncthreads();
+    if (s_bad) {
+        if (tid == 0 && skip != nullptr) *skip = 0;
+        if (tid == 0 && skip == nullptr) {   // #871: the all-resident graph has no host plan to fall back on
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;   // an empty plan: no expert runs on a stale pointer
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    if (tid < n) {
+        for (int j = 0; j < n; ++j) {
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first = (tid < n && first_j == tid && slot >= 0);
+    const int my_cnt = is_first ? count_same : 0;
+    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    int pref = my_pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, pref, d);
+        if (lane >= d) pref += up;
+    }
+    if (act) s_excl[tid] = pref - my_pack;
+    if (act && lane == 31) {
+        s_wsum[warp] = pref;
+    }
+    __syncthreads();
+    if (!act) return;
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (is_first) {
+        int tot = s_excl[tid];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < warp) tot += s_wsum[w];
+        }
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = tot >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    if (tid < n && slot >= 0) {   // (partial: an entry of an expert another card holds gets no row)
+        const int fj_warp = first_j >> 5;
+        int fj_tot = s_excl[first_j];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < fj_warp) fj_tot += s_wsum[w];
+        }
+        const int out_idx = (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / k;
+    }
+    if (tid == 0) {
+        const int sum = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
+        const int groups = sum & 0xffff, entries = partial ? (sum >> 16) : n;
+        start[groups] = entries;
+        start2[0] = entries;
+        counts[0] = groups;
+        counts[1] = entries;
+        counts[2] = 0;
+        if (skip != nullptr) {
+            __threadfence();
+            *skip = ring;
+        }
+    }
+}
+
+// the launch counters of q4_topk_plan_kernel: per device (module globals), one per plan buffer for the process's life
+// (q4_plan_ctr): two launches only share a counter when they write the same plan, which would race anyway
+constexpr int kQ4PlanSlots = 64;
+__device__ unsigned g_q4plan_ctr[kQ4PlanSlots];
+unsigned* q4_plan_ctr(const int32_t* pl) {
+    static std::mutex mu;
+    static std::map<std::pair<int, const int32_t*>, int> slot;
+    static int next[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return nullptr; }
+    unsigned* base = nullptr;
+    if (hipGetSymbolAddress((void**) &base, HIP_SYMBOL(g_q4plan_ctr)) != hipSuccess) { (void) cudaGetLastError(); return nullptr; }
+    std::lock_guard<std::mutex> g(mu);
+    auto it = slot.find({dev, pl});
+    if (it == slot.end()) {
+        if (next[dev] >= kQ4PlanSlots) return nullptr;
+        it = slot.emplace(std::make_pair(dev, pl), next[dev]++).first;
+    }
+    return base + it->second;
+}
+thread_local const RouterPlanArgs* t_plan = nullptr;   // router_top10_attach_plan's request, for this thread's next call
+thread_local bool t_plan_taken = false;
+
 #endif
 
 void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
@@ -588,7 +758,17 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude] q4lat: Qwen4's 256 x 8 routing on the rank kernel above (bitwise the fast kernel's; STRATA_Q4_TOPK=0: it)
             static const bool q4_rank = [] { const char* v = std::getenv("STRATA_Q4_TOPK"); return v == nullptr || v[0] != '0'; }();
-            if (q4_rank && n_expert == 256 && k == 8)
+            // [claude] q4topk: a plan attached (router_top10_attach_plan) rides in the top-k's launch (STRATA_Q4_TOPK_PLAN=0: apart)
+            static const bool q4_plan = [] { const char* v = std::getenv("STRATA_Q4_TOPK_PLAN"); return v == nullptr || v[0] != '0'; }();
+            const RouterPlanArgs* pa = t_plan;
+            t_plan = nullptr;
+            unsigned* pctr = nullptr;
+            if (q4_rank && q4_plan && pa != nullptr && n_expert == 256 && k == 8 && pa->n == n_tokens * k &&
+                pa->ids == ids && pa->n <= kQ4PlanMax && (pctr = q4_plan_ctr(pa->pl)) != nullptr) {
+                q4_topk_plan_kernel<256, 8><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, ids, weights,
+                                                                                                    *pa, pctr);
+                t_plan_taken = true;
+            } else if (q4_rank && n_expert == 256 && k == 8)
                 q4_topk_rank_kernel<256, 8><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, ids, weights);
             else
 #endif
@@ -654,5 +834,26 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         }
     }
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+void router_top10_attach_plan(const RouterPlanArgs* plan) {
+#if defined(__HIPCC__)
+    t_plan = plan;
+    t_plan_taken = false;
+#else
+    (void) plan;
+#endif
+}
+bool router_top10_plan_taken() {
+#if defined(__HIPCC__)
+    const bool r = t_plan_taken;
+    t_plan_taken = false;
+    t_plan = nullptr;
+    return r;
+#else
+    return false;
+#endif
+}
+#endif
 
 }  // namespace strata::kernels

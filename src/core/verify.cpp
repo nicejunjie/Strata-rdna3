@@ -28,6 +28,9 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/router_top10.hpp"   // [claude] q4topk: router_top10_attach_plan
+#endif
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -2505,6 +2508,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (sh_fork) cudaEventRecord(ev_join_, sh_cs_);
             return true;
         };
+        // [claude] q4topk: the device plan below built in the top-k's launch (one node fewer on the MoE's serial chain; ids,
+        // weights and the plan bitwise the two launches').  Only where nothing between the routing and the plan reads or
+        // writes the plan: Qwen4's routing (NE 256, K 8) in one window call, no STRATA_ROUTE_STATS
+#if defined(STRATA_Q4TPX_UNION)
+        const bool q4p_tp = tp_gpu_only_ || tp_r0_union(tp_dev_plan_, ar_off_);
+#else
+        const bool q4p_tp = tp_gpu_only_;
+#endif
+        strata::kernels::RouterPlanArgs q4pa{};
+        const bool q4p_want = !kFlashNextShape && NE == 256 && K == 8 && dec_batch && n <= 8 && !rs_recv && !rs_on_ &&
+                              (q4p_tp || ar_on());
+        if (q4p_want) {
+            q4pa = strata::kernels::RouterPlanArgs{ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                                   nullptr, 0, q4p_tp ? nullptr : m_plan_err_, q4p_tp};
+            strata::kernels::router_top10_attach_plan(&q4pa);
+        }
+        bool q4p_done = false;
         if (rs_recv) {
             if (!shexp_run()) return false;
             sh_done = true;
@@ -2551,6 +2573,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
 #if __has_include("strata/core/geometry_selected.hpp")
+        if (q4p_want) q4p_done = strata::kernels::router_top10_plan_taken();
         if (rs_send) tp_xchg(rs_buf, rs_n, 1);   // [claude] q4tp2: the routing to the shared expert's card
 #endif
         // STRATA_ROUTE_PRIOR=lambda (opt-in, changes the output): the top-10 picked again with a logit bonus for the
@@ -2573,6 +2596,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         if (tp_gpu_only_) {   // TP by id: this card's resident experts planned on the device (the rest are the other card's)
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (!q4p_done)
+#endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, nullptr, true);
@@ -2581,6 +2607,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
             }
         } else if (ar_on()) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (!q4p_done)
+#endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
