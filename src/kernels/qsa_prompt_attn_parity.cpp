@@ -13,6 +13,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -53,7 +54,11 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         }
     }
 #endif
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4pf2: the compiled geometry's heads (q4_lite: 16 / 2), not the shapes' Flash-Next defaults
+    s.n_head = strata::core::kCompiledGeometry.n_head; s.n_head_kv = strata::core::kCompiledGeometry.n_head_kv;
+#endif
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);

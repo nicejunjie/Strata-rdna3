@@ -9,6 +9,14 @@
 #include "strata/core/tap_plan.hpp"
 #endif
 #include "strata/prefill/warm_policy.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_PF_POOL 1   // [claude] q4pf2: the prompt pool (Prefill::set_prompt_pool), selected geometries only
+#endif
+#if STRATA_PF_POOL
+#define PF_SLOT(m, s) (m).slot_ptr(s)
+#else
+#define PF_SLOT(m, s) (m).cache->device_slot(s)
+#endif
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -1376,6 +1384,24 @@ struct Prefill::Impl {
     float *tp_in_ab = nullptr, *tp_in_qkv = nullptr;
     uint16_t *tp_in_y = nullptr, *tp_in_sum = nullptr, *tp_out = nullptr;
     uint8_t* tp_in_min = nullptr;
+#if STRATA_PF_POOL
+    // [claude] q4pf2 prompt pool: pool slots are numbered from pool_first (= the cache's full slot count) on; host_res
+    // points at res_merged (the live decode table res_live plus pool_map) while a pool is set
+    int32_t pool_first = -1;
+    std::vector<const uint8_t*> pool_ptr;
+    std::vector<int32_t> pool_map, res_merged;
+    const int32_t* res_live = nullptr;
+    const uint8_t* slot_ptr(int32_t s) const {
+        return pool_first >= 0 && s >= pool_first ? pool_ptr[(size_t) (s - pool_first)] : cache->device_slot(s);
+    }
+    void pool_refresh() {
+        if (pool_first < 0 || res_live == nullptr) return;
+        for (size_t i = 0; i < res_merged.size(); ++i) {
+            const int32_t r = res_live[i];
+            res_merged[i] = r >= 0 ? r : pool_map[i] >= 0 ? pool_first + pool_map[i] : r;
+        }
+    }
+#endif
 };
 
 // [claude] defined before run_impl, which reads the DP share mailbox
@@ -1822,6 +1848,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     return strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
+#if STRATA_PF_POOL
+    if (m.pool_first >= 0) { m.res_live = host_res; m.host_res = m.res_merged.data(); m.pool_refresh(); }
+#endif
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
@@ -5502,7 +5531,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 } else {
                                     const int32_t sl = m.host_res != nullptr ? m.host_res[(size_t) l * NE + e] : -1;
                                     if (sl < 0 || m.cache == nullptr) { err = "prefill TP: an expert of this GPU is neither resident nor streamed"; return false; }
-                                    bt.blob[e - bt.e0] = m.cache->device_slot(sl);
+                                    bt.blob[e - bt.e0] = PF_SLOT(m, sl);
                                     ++stats_.experts_resident;
                                 }
                             }
@@ -5851,7 +5880,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            (!r_skip.empty() && r_skip[(size_t) e])) {
                                     b.blob[e - b.e0] = nullptr;   // [claude] the helper's / the other path's: no rows here
                                 } else {                  // not streamed: resident (the walk streams all others)
-                                    b.blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    b.blob[e - b.e0] = PF_SLOT(m, m.host_res[(size_t) l * m.g->n_expert + e]);
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;
@@ -6942,7 +6971,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int32_t e = order[j];
                                 if (stage_of[j] < 0) {
                                     ++stats_.experts_resident;
-                                    if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
+                                    if (!compute(j, PF_SLOT(m, m.host_res[(size_t) l * m.g->n_expert + e]), -1,
                                                  m.host_res[(size_t) l * m.g->n_expert + e])) return false;
                                 } else {
                                     if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
@@ -6983,7 +7012,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
                                 } else {
                                     const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
-                                    const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e])
+                                    const uint8_t* bp = r0 ? PF_SLOT(m, m.host_res[(size_t) l * m.g->n_expert + e])
                                                            : (m.pp && m.pp->peer ? m.pp->peer->slot_ptr(l, e) : nullptr);   // over the cap: P2P
                                     if (bp == nullptr) { err = "prefill: an expert is neither resident, streamed nor on the peer"; return false; }
                                     ++stats_.experts_resident;
@@ -7557,6 +7586,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         return ok;
     }
 #endif
+#if STRATA_PF_POOL
+    for (Prefill* p = this; p != nullptr; p = p->next_) p->impl_->pool_refresh();   // [claude] q4pf2: the decode table may have moved
+#endif
     const bool body_ok = run_impl(tokens, n, pos0, err);
 
     std::string drain_err;
@@ -7719,6 +7751,9 @@ bool Prefill::dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::strin
 
 bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                      int64_t min_last, std::string& err) {
+#if STRATA_PF_POOL
+    a.impl_->pool_refresh(); b.impl_->pool_refresh();   // [claude] q4pf2
+#endif
     if (!a.dp_link_ || a.dp_link_ != b.dp_link_ || a.dp_peer_ != &b || b.dp_peer_ != &a) {
         err = "prefill DP: the two paths are not linked";
         return false;
@@ -7912,6 +7947,21 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
 // ---- [claude] TP prefill (docs/STRATA_TP_PREFILL_DESIGN_20261101.txt)
 bool Prefill::tp_prefill_env() { return tp_prefill_on(); }
 bool Prefill::tp_ownrows_env() { return tp_prefill_on() && tp_ownrows_on(); }
+#if STRATA_PF_POOL
+void Prefill::set_prompt_pool(std::vector<int32_t> map, std::vector<const uint8_t*> ptrs) {
+    Impl& m = *impl_;
+    if (m.cache == nullptr || m.g == nullptr || map.size() != (size_t) (m.g->n_layers * m.g->n_expert)) return;
+    const int32_t* live = m.pool_first >= 0 ? m.res_live : m.host_res;
+    m.pool_map = std::move(map);
+    m.pool_ptr = std::move(ptrs);
+    m.pool_first = (int32_t) m.cache->full_slots();
+    m.res_live = live;
+    m.res_merged.assign(m.pool_map.size(), core::kNotResident);
+    m.host_res = live != nullptr ? m.res_merged.data() : nullptr;
+    m.pool_refresh();
+}
+int64_t Prefill::prompt_pool_size() const { return (int64_t) impl_->pool_ptr.size(); }
+#endif
 void Prefill::set_tp_layout(bool on) { g_tp_layout_next.store(on); }
 bool Prefill::tp_layout_now() const { return impl_->tp_ids != nullptr; }
 
@@ -8013,6 +8063,9 @@ bool Prefill::tp_gdn_back(std::string& err) {
 
 bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                      int64_t min_last, std::string& err) {
+#if STRATA_PF_POOL
+    a.impl_->pool_refresh(); b.impl_->pool_refresh();   // [claude] q4pf2
+#endif
     // ---- applicability (nothing has run when one of these fails: the caller reads the prompt another way)
     if (!tp_prefill_on()) { err = "prefill TP: off"; return false; }
     if (!a.dp_link_ || a.dp_link_ != b.dp_link_ || a.dp_peer_ != &b || b.dp_peer_ != &a || a.dp_link_->tev[0].empty() ||
@@ -8099,8 +8152,21 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             for (int64_t e = 0; e < E; ++e) {
                 const size_t i = (size_t) (l * E + e);
                 int who;
+#if STRATA_PF_POOL
+                // [claude] q4pf2: an expert both cards hold (one of them in its prompt pool) is computed where it is
+                // NOT a pool slot - the TP decode deal's half, so the cards share each layer's rows as decode does
+                // (card 0 took every one it held: 3:1 rows, 115200 vs 38400 at 32K); both outside a pool: alternate
+                const bool ia = a.dp_res_[i] >= 0, ib = b.dp_res_[i] >= 0;
+                if (ia && ib) {
+                    const int pa = a.impl_->pool_first, pb = b.impl_->pool_first;
+                    const bool qa = pa >= 0 && a.dp_res_[i] >= pa, qb = pb >= 0 && b.dp_res_[i] >= pb;
+                    who = qa != qb ? (qa ? 1 : 0) : (int) (e & 1);
+                } else if (ia) who = 0;
+                else if (ib) who = 1;
+#else
                 if (a.dp_res_[i] >= 0) who = 0;
                 else if (b.dp_res_[i] >= 0) who = 1;
+#endif
                 else {
                     acc += frac;
                     if (acc >= 1.0) { acc -= 1.0; who = light; } else who = 1 - light;
