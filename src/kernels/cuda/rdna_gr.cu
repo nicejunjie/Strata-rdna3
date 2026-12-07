@@ -900,7 +900,13 @@ static_assert(PR % 4 == 0 && LR % 4 == 0, "rdna_gr_fused2: the fold reads float4
 static_assert(PR - LR == 4 && WV == 8, "rdna_gr_fused2: the inject group runs its 4 rows x 2 tokens on the 8 waves");
 constexpr int PR4 = PR / 4;
 constexpr int UC2 = 2 * UC, UB2 = N / UC2;   // the up pass: 32 columns (one q8_1 group) a block, 64 blocks
-static_assert(UC2 == 32 && UB2 <= (NBX - 1) * 2 * HC && kFusedGrMaxT * UC2 <= TH, "rdna_gr_fused2: whole q8_1 groups in the up blocks");
+// rows a wave in the down pass: 4 (rdna_gr_fused's 2 x 136 blocks -> 72 blocks: each slice's R' is staged by 8 row
+// groups instead of 16, half the L2 traffic and staging work; harness: T1-T6 -0.2..0.4 us a read, T7-T8 even); the
+// per-row arithmetic is the same either way
+template <int T> constexpr int gr2_rw() { return 4; }
+template <int T> constexpr int gr2_nbx() { return LR / (gr2_rw<T>() * WV) + 1; }   // + the inject group
+static_assert(LR % (4 * WV) == 0, "rdna_gr_fused2: whole row groups at 4 rows a wave");
+static_assert(UC2 == 32 && UB2 <= (LR / (4 * WV)) * 2 * HC && kFusedGrMaxT * UC2 <= TH, "rdna_gr_fused2: whole q8_1 groups in the up blocks");
 __device__ __forceinline__ void grid_barrier_ticket(unsigned long long* cnt, unsigned nb) {
     __syncthreads();
     if (threadIdx.x < 32) {   // wave 0, wave-uniform spin (lane 0 only issues the atomic; no lane-divergent loop)
@@ -925,6 +931,7 @@ __device__ __forceinline__ void grid_barrier_ticket(unsigned long long* cnt, uns
 }
 template <int T>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2(RdnaGr m) {
+    constexpr int RW2 = gr2_rw<T>(), NB2 = gr2_nbx<T>();
     // the int8 rows (row groups 0..15) or, in the inject group, two tokens' float rows: one LDS region
     constexpr int XQW = T * (H / 4) > 2 * H ? T * (H / 4) : 2 * H;
     __shared__ __align__(16) uint32_t xqw[XQW];
@@ -939,18 +946,18 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     __shared__ float injv[T][HC];
     __shared__ float g[T][HC][UC2];
     const int b = (int) blockIdx.x, t = threadIdx.x, lane = t & 31, wv = t >> 5;
-    const int rg = b % NBX, slice = b / NBX, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
-    const bool inj_blk = rg == LR / (2 * WV);
+    const int rg = b % NB2, slice = b / NB2, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
+    const bool inj_blk = rg == LR / (RW2 * WV);
     // the up pass: block ub of UB2 (the int8 row groups of slices 0..3) takes 32 columns, so it owns whole q8_1 groups;
     // four lanes a row as up_body, each quad two rows: stream uc, columns ud and ud + 16
-    const int ub = slice * (NBX - 1) + rg;
+    const int ub = slice * (NB2 - 1) + rg;
     const bool up = !inj_blk && ub < UB2;
     const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
     uint2 w8[2][UQ];
     uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
     static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
-    uint2 wq[2][HQ];
-    float wd[2][HQ];
+    uint2 wq[RW2][HQ];
+    float wd[RW2][HQ];
     if (!inj_blk) {
         // the staging inputs first (L2), then the DRAM rows: vector loads return in order, so the staging below
         // waits for its own loads only
@@ -969,8 +976,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         const int8_t* qd = m.a[0].r8_down;
         const uint16_t* sd = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qd) + r8_soff((size_t) LR * D));
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const int row = (rg * WV + wv) * 2 + r;
+        for (int r = 0; r < RW2; ++r) {
+            const int row = (rg * WV + wv) * RW2 + r;
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + e0);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + e0 / 32;
 #pragma unroll
@@ -1058,18 +1065,20 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         }
 #pragma unroll
         for (int k = 0; k < T; ++k) {
-            float acc[2] = {0.0f, 0.0f};
+            float acc[RW2];
+#pragma unroll
+            for (int r = 0; r < RW2; ++r) acc[r] = 0.0f;
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) {
                 const int ch = lane + 32 * qq;
                 const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
                 const float ad = xd[k][ch >> 2];
 #pragma unroll
-                for (int r = 0; r < 2; ++r) acc[r] = fmaf(wd[r][qq] * ad, (float) dot8i(wq[r][qq], av), acc[r]);
+                for (int r = 0; r < RW2; ++r) acc[r] = fmaf(wd[r][qq] * ad, (float) dot8i(wq[r][qq], av), acc[r]);
             }
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const int row = (rg * WV + wv) * 2 + r;
+            for (int r = 0; r < RW2; ++r) {
+                const int row = (rg * WV + wv) * RW2 + r;
                 const float v = wsum(acc[r]);
                 if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
             }
@@ -1283,7 +1292,7 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
             if (inj_up && fused && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
 #if __has_include("strata/core/geometry_selected.hpp")
                 static const bool gr2 = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
-                if (gr2) { rdna_gr_fused2<T><<<NBX * 2 * HC, TH, 0, st>>>(m); return; }
+                if (gr2) { rdna_gr_fused2<T><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m); return; }
 #endif
                 rdna_gr_fused<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
                 return;
