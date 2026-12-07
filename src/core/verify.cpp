@@ -2818,6 +2818,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 err = std::string("verify head (TP split): ") + e.what();
                 return false;
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4fuse: the slice's pick over many blocks a row (bitwise head_argmax_part)
+            if (!strata::kernels::q4_head_argmax_part_nf(head_logits_, T, rows, (int) tp_head_row0_, (int) n_vocab_, hv_own_,
+                                                         nullptr, arg_scratch_, cs))
+#endif
             head_argmax_part(head_logits_, T, rows, (int) tp_head_row0_, (int) n_vocab_, hv_own_, cs);
             tp_xchg(hv_own_, (int64_t) T * 4, 1);
         }
@@ -2919,8 +2924,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 err = std::string("verify head: ") + e.what();
                 return false;
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4fuse: the finite flags and the slice's pick in one multi-block launch (bitwise the two)
+            if (!strata::kernels::q4_head_argmax_part_nf(head_logits_, T, head_rows, 0, (int) n_vocab_, hv_own_,
+                                                         nan_guard_on() ? m_nf_ : nullptr, arg_scratch_, cs))
+#endif
+            {
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, head_rows, m_nf_, cs);
             head_argmax_part(head_logits_, T, head_rows, 0, (int) n_vocab_, hv_own_, cs);
+            }
             tp_xchg(hv_peer_, (int64_t) T * 4, 2);
             head_argmax_combine(hv_own_, hv_peer_, T, (int32_t*) m_out_, nan_guard_on() ? m_nf_ : nullptr, cs);
             static const bool hchk = std::getenv("STRATA_TP_HEAD_CHECK") != nullptr;
@@ -2960,6 +2972,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4fuse: the pick and the finite flags in one multi-block launch (bitwise sampler_greedy_kernel's token and
+        // logits_nonfinite_rows' words); the flags' launch below is then skipped
+        const bool q4am = !argmax_rows_wanted() &&
+                          strata::kernels::q4_argmax_nf(head_logits_, T, (int) n_vocab_, arg_scratch_, (int32_t*) m_out_,
+                                                        nan_guard_on() ? m_nf_ : nullptr, cs);
+        if (q4am) {
+        } else
+#endif
         if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
             argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
         } else {
@@ -2969,6 +2990,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
         }
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!q4am)
+#endif
         if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
     }
     stamp(g.n_layers, 1, 0);

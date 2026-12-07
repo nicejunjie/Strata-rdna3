@@ -191,6 +191,17 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
 inline constexpr int kNonfiniteBlocks = 16;
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4fuse (HIP, not in the Flash-Next shape): sample_tokens' greedy pick (no penalties / bias) into `out` and, when
+/// `flags` is given, logits_nonfinite_rows' words, in ONE multi-block launch - bitwise both.  `scratch`:
+/// argmax_rows_scratch_bytes(n_rows), zero before the first launch (each launch leaves it zero).  False: not run
+/// (STRATA_Q4_ARGMAX=0, CUDA, shapes).
+bool q4_argmax_nf(const float* logits, int n_rows, int n, void* scratch, int32_t* out, uint32_t* flags, void* stream);
+/// [claude] q4fuse: head_argmax_part(logits, n_rows, n, base, sentinel, vi) and, when `flags` is given, the
+/// logits_nonfinite_rows(logits, n_rows, n, flags) before it, in ONE multi-block launch - bitwise both.
+bool q4_head_argmax_part_nf(const float* logits, int n_rows, int n, int base, int sentinel, float* vi, uint32_t* flags,
+                            void* scratch, void* stream);
+#endif
 /// TENSOR PARALLEL head split (STRATA_TP_HEAD_SPLIT): row t's greedy pick over a slice of the vocabulary - logits
 /// (n_rows, n), vocabulary ids [base, base + n) - as sampler_greedy_kernel orders it (the larger value, on equality the
 /// lower id; a NaN never wins), into vi[t * 4 .. + 4) = {value, id as int bits (`sentinel` when no candidate), 1 when
