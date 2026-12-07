@@ -54,7 +54,20 @@ public:
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// A new request: the ring is empty again.
-    void reset() { have_ctx_ = 0; }
+    void reset() { have_ctx_ = 0; floor_ = 0; ring_pos_.assign((size_t) kRing, -1); seq_.clear(); }
+
+    /// [claude] df2q4 serve: the token sequence the ring was built from and the position each ring slot holds (host-side), so a later
+    /// request that reuses a prefix of the session (the live conversation, a checkpoint, a parked conversation) can tell which ring rows
+    /// still belong to it.  Call after every context row the ring took: n tokens at positions pos0 ... (those whose taps were written).
+    void note_rows(const int32_t* tok, int64_t n, int64_t pos0);
+    void note_rows(const int64_t* tok, int64_t n, int64_t pos0);
+    /// A serve request whose session already holds positions [0, resume) of `ids` (those rows are not read again): keeps the ring rows
+    /// of the longest prefix the ring's own sequence shares with `ids` (a row's taps depend on every token before it), drops the rest,
+    /// and returns the first position of the unbroken run of kept rows that ends at resume - 1 (0: the whole window is there).  Ring rows below that position are never attended to: until the window has moved past it, a round
+    /// runs without its graph with a window that starts there (draft()).  resume == 0: a fresh start.
+    int64_t begin_request(const int64_t* ids, int64_t n_ids, int64_t resume);
+    int64_t floor() const { return floor_; }
+    int64_t eager_rounds = 0;   ///< rounds run without their graph because the ring's valid rows started above the window's start
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
@@ -100,6 +113,10 @@ private:
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int round_window_ = 2048;       ///< the attention window of the round being recorded (window_; less only in a round below floor_)
+    int64_t floor_ = 0;             ///< begin_request: ring rows below this position do not belong to the session (0: none)
+    std::vector<int64_t> ring_pos_; ///< per ring slot: the position whose row it holds (-1: none known)
+    std::vector<int64_t> seq_;      ///< the tokens of the session the ring rows belong to (position = index)
     int dyn_stride_ = 640;          ///< a block row's dynamic conv kernels: [prepare, finish] x 2 taps x (N_ / group_) groups (640 Flash-Next, 512 Qwen4)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;

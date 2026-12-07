@@ -195,6 +195,8 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             return false;
         }
     }
+    round_window_ = window_;
+    ring_pos_.assign((size_t) kRing, -1);
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -336,6 +338,12 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
+    // [claude] df2q4: a vocabulary file that lists every head row in order is the whole head: read it in place (no gathered copy)
+    if (!vocab.empty() && (int64_t) vocab.size() == head_rows) {
+        bool identity = true;
+        for (size_t i = 0; identity && i < vocab.size(); ++i) identity = vocab[i] == (int32_t) i;
+        if (identity) vocab.clear();
+    }
     if (!vocab.empty()) {
         int32_t* dv = nullptr;
         if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
@@ -425,7 +433,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
             stamp("df2_norm_rope_qk");
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
-            if (!skip_part("attn")) df2_attention_gqa(NKV_, NH_ / NKV_, qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs);
+            if (!skip_part("attn")) df2_attention_gqa(NKV_, NH_ / NKV_, qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, round_window_, part_, xqp_, xdp_, cs);
             stamp("df2_attention");
             if (!skip_part("qkvo")) gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
             stamp("gemm:o_proj");
@@ -549,6 +557,17 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (timing_) cudaEventRecord(ev_a_, cs_);
+    // [claude] df2q4 serve: the ring's rows of this session start at floor_ (begin_request), above where the window would start: the
+    // round runs without its graph with a window that starts at floor_ (a graph holds window_), so no row of another session is read
+    const bool eager = floor_ > 0 && floor_ > s - (int64_t) window_ + 1 && !prof_;
+    if (eager) {
+        ++eager_rounds;
+        round_window_ = (int) std::max<int64_t>(1, s - floor_ + 1);
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        const bool ok = record_context(taps, n_new, cs_, err) && record_block(cs_, err);
+        round_window_ = window_;
+        if (!ok) return false;
+    } else
     if (prof_) {   // the same round without its graph, an event after every stage
         cudaStreamSynchronize(cs_);
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
@@ -575,6 +594,44 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+}
+
+void Dflash2Drafter::note_rows(const int32_t* tok, int64_t n, int64_t pos0) {
+    if (ring_pos_.size() != (size_t) kRing) ring_pos_.assign((size_t) kRing, -1);
+    if (n <= 0 || pos0 < 0) return;
+    if ((int64_t) seq_.size() < pos0 + n) seq_.resize((size_t) (pos0 + n), -1);   // (a gap below pos0 keeps its tokens or -1)
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t p = pos0 + i;
+        seq_[(size_t) p] = tok[i];
+        ring_pos_[(size_t) (p % kRing)] = p;
+    }
+}
+
+void Dflash2Drafter::note_rows(const int64_t* tok, int64_t n, int64_t pos0) {
+    std::vector<int32_t> t((size_t) std::max<int64_t>(n, 0));
+    for (int64_t i = 0; i < n; ++i) t[(size_t) i] = (int32_t) tok[i];
+    note_rows(t.data(), n, pos0);
+}
+
+int64_t Dflash2Drafter::begin_request(const int64_t* ids, int64_t n_ids, int64_t resume) {
+    if (ring_pos_.size() != (size_t) kRing) ring_pos_.assign((size_t) kRing, -1);
+    resume = std::max<int64_t>(0, std::min(resume, n_ids));
+    // the prefix the ring's sequence shares with this request (at most resume: from there on the request rewrites)
+    int64_t m = 0;
+    const int64_t cmp = std::min<int64_t>(resume, (int64_t) seq_.size());
+    while (m < cmp && seq_[(size_t) m] == ids[m]) ++m;
+    for (int64_t& rp : ring_pos_)
+        if (rp >= m) rp = -1;   // built on other tokens (or about to be rewritten)
+    seq_.assign(ids, ids + n_ids);   // the target's session holds these tokens from here on (rows not written yet stay invalid in ring_pos_)
+    have_ctx_ = resume;
+    if (resume == 0) { floor_ = 0; return 0; }
+    // the first round's window reaches back window_ - 1 rows from its anchor (resume or later); the rows below resume must be there
+    const int64_t lo = std::max<int64_t>(0, resume - (int64_t) window_ + 1);
+    int64_t f = lo;
+    for (int64_t p = resume - 1; p >= lo; --p)
+        if (ring_pos_[(size_t) (p % kRing)] != p) { f = p + 1; break; }
+    floor_ = f <= lo ? 0 : f;   // every row of the window there: no floor
+    return floor_;
 }
 
 bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {

@@ -211,6 +211,9 @@ public:
         tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
     }
     void clear_taps();
+    /// [claude] df2q4 serve: allocate the tap staging (cap_rows x n_taps x n_embd floats) now, before the expert cache takes the VRAM,
+    /// instead of at the first chunk that taps.  A later set_taps with cap_rows at most this keeps it.
+    bool reserve_taps(int64_t n_taps, int64_t cap_rows, int64_t n_embd, std::string& err);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state

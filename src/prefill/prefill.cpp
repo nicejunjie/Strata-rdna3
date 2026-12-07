@@ -1429,6 +1429,17 @@ Prefill::~Prefill() {
     release();
 }
 
+bool Prefill::reserve_taps(int64_t n_taps, int64_t cap_rows, int64_t n_embd, std::string& err) {
+    if (tap_dev_ != nullptr) return true;
+    if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * (size_t) n_taps * (size_t) n_embd * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
+        tap_dev_ = nullptr;
+        err = "prefill: the DFlash2 prompt tap staging does not fit in VRAM";
+        return false;
+    }
+    return true;
+}
+
 void Prefill::clear_taps() {
     if (tap_dev_ != nullptr) {
         cudaFree(tap_dev_);
@@ -3643,7 +3654,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
-        const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
+        const int64_t tap_t0 = tap_dev_ != nullptr && !tap_slot.empty() ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
         if (tap_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the chunk's tapped rows"; return false; }
 #else
