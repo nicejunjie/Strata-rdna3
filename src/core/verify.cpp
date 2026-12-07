@@ -3635,7 +3635,39 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
         // A launch that blocks cannot also serve the graph's CPU doorbells (#12, and the CUDA instrumented launch).
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4fuse STRATA_Q4_WTIME=1 (measurement only): the window graph's GPU time per T from an event pair
+        // around its launch (read at the next window of the same T, long completed); printed every 100 windows
+        static struct Q4WTime {
+            bool on = false;
+            cudaEvent_t b[kVerifyMaxT + 1] = {}, e[kVerifyMaxT + 1] = {};
+            bool pend[kVerifyMaxT + 1] = {};
+            double ms[kVerifyMaxT + 1] = {};
+            int64_t n[kVerifyMaxT + 1] = {}, all = 0;
+            Q4WTime() { const char* v = std::getenv("STRATA_Q4_WTIME"); on = v != nullptr && v[0] == '1'; }
+        } q4wt;
+        if (q4wt.on && T >= 1 && T <= kVerifyMaxT) {
+            if (q4wt.b[T] == nullptr) { (void) cudaEventCreate(&q4wt.b[T]); (void) cudaEventCreate(&q4wt.e[T]); }
+            if (q4wt.pend[T]) {
+                float m = 0;
+                if (cudaEventSynchronize(q4wt.e[T]) == cudaSuccess && cudaEventElapsedTime(&m, q4wt.b[T], q4wt.e[T]) == cudaSuccess) {
+                    q4wt.ms[T] += m; ++q4wt.n[T];
+                }
+                q4wt.pend[T] = false;
+                if (++q4wt.all % 100 == 0) {
+                    std::fprintf(stderr, "strata verify: card %d window graph GPU ms:", device_);
+                    for (int t = 1; t <= kVerifyMaxT; ++t)
+                        if (q4wt.n[t] > 0) std::fprintf(stderr, " T%d:%.3f(n=%lld)", t, q4wt.ms[t] / (double) q4wt.n[t], (long long) q4wt.n[t]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            (void) cudaEventRecord(q4wt.b[T], cs_);
+        }
+#endif
         const cudaError_t le = launch_window(ex(T));
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (q4wt.on && T >= 1 && T <= kVerifyMaxT) { (void) cudaEventRecord(q4wt.e[T], cs_); q4wt.pend[T] = true; }
+#endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
