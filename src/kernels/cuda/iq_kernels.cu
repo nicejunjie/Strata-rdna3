@@ -4201,6 +4201,12 @@ __device__ __forceinline__ void q4f_swiglu_group(const float* __restrict__ gate,
 // IQ4_XS gate/up: native_gu_multi_kernel<TG, false, true>'s full-warp rows (n_embd 2048 is not its 80-dot sub-16 shape;
 // no tail scale, so its s * 1.0f is s), GU_ROWS * Q4F_SLABS rows per tile, one slab after the other
 constexpr int Q4F_SLABS = 4;
+// [claude] q4exp round 3: the expert blobs as global (addrspace 1) pointers.  A pointer read from grp_ptr[] is generic,
+// so its loads were flat_load: those count in lgkmcnt as well as vmcnt, and every s_waitcnt lgkmcnt for an LDS read of the
+// activations also waited for all the weight loads in flight.  global_load counts only in vmcnt.  Same values, same bits.
+__device__ __forceinline__ const uint8_t* q4x_gptr(const unsigned long long a) {
+    return (const uint8_t*) (const __attribute__((address_space(1))) uint8_t*) a;
+}
 template<int TG>
 __device__ __forceinline__ void q4f_gu_rows(const int g, const int bx, const unsigned long long* __restrict__ grp_ptr,
                                             const int32_t* __restrict__ grp_start, const int32_t* __restrict__ ent_tok,
@@ -4216,7 +4222,7 @@ __device__ __forceinline__ void q4f_gu_rows(const int g, const int bx, const uns
         const bool is_up = row >= L.n_ff;
         const int r = is_up ? row - (int) L.n_ff : row;
         float* dst = is_up ? up : gate;
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+        const uint8_t* wr = (const uint8_t*) q4x_gptr(grp_ptr[g]) + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
         for (int e = e0; e < e1; e += GRP_NC) {
             const int n = min(GRP_NC, e1 - e);
             if (n == 1) {
@@ -4244,7 +4250,7 @@ __device__ __forceinline__ void q4f_gu_rows(const int g, const int bx, const uns
     }
 }
 
-// [claude] q4exp-20261207: the q4x tile bodies (STRATA_Q4F_PF, default 2).  The kernel only runs at n_embd 2048 /
+// [claude] q4exp-20261207: the q4x tile bodies (STRATA_Q4F_PF 1 / 2, default 2).  The kernel only runs at n_embd 2048 /
 // n_ff 512, so a row's calls per lane (KI) are compile-time, and:
 //  - a tile's first lane round of weight words is loaded before the activations are staged (gate/up) or before the
 //    group's mark is awaited (down: q4lat loaded them only after the wait);
@@ -4258,6 +4264,13 @@ __device__ __forceinline__ void q4f_gu_rows(const int g, const int bx, const uns
 // layer types and shapes; serve replies 46/46).  The weight side is Q4xS<TY> / Q4xOp<TY>: a new block type (Q8_0)
 // is a Q4xS / Q4xOp specialisation, a Fmt<TY> and a q4e_grouped dispatch entry.
 constexpr int Q4F_H = 2048, Q4F_FF = 512;
+#ifdef STRATA_Q4F_TRACE   // [claude] q4exp: per-ticket timestamps (a separate measurement build only)
+__device__ unsigned long long q4f_trace[16384][4];
+__device__ unsigned long long q4f_tblk[2048];
+#define Q4F_T(i, v) if (threadIdx.x == 0) q4f_trace[t][i] = (v)
+#else
+#define Q4F_T(i, v)
+#endif
 template<int TY> struct Q4xS {   // the weight side: S27<TY> (Q4_K / Q5_K / Q6_K) or Split<23> (IQ4_XS)
     using W = typename S27<TY>::W;
     __device__ static W load(const void* __restrict__ v, int kbx, int iqs) { return S27<TY>::load(v, kbx, iqs); }
@@ -4395,6 +4408,23 @@ __device__ __forceinline__ void q4x_dots(typename Q4xS<TY>::W (&w)[KP][RPW], con
         }
     }
 }
+// double-buffered: lane round i + 1's weights are loaded before round i's dots (w[0] holds round 0 on entry)
+template<int TY, int RPW, int KI>
+__device__ __forceinline__ void q4x_dots_db(typename Q4xS<TY>::W (&w)[2][RPW], const uint8_t* const (&wr)[RPW], const block_q8_1* __restrict__ xs,
+                                            const int (&off)[GRP_NC], const int n, const int lane, float (&s)[RPW][GRP_NC]) {
+    using WR = typename Q4xS<TY>::W (&)[1][RPW];
+#pragma unroll
+    for (int i = 0; i < KI; ++i) {
+        if (i + 1 < KI) q4x_load<TY, RPW, 1>(reinterpret_cast<WR>(w[(i + 1) & 1]), wr, i + 1, lane);
+        WR wi = reinterpret_cast<WR>(w[i & 1]);
+        switch (n) {
+            case 1: q4x_acc<TY, RPW, 1, 1>(wi, i, xs, off, lane, s); break;
+            case 2: q4x_acc<TY, RPW, 1, 2>(wi, i, xs, off, lane, s); break;
+            case 3: q4x_acc<TY, RPW, 1, 3>(wi, i, xs, off, lane, s); break;
+            default: q4x_acc<TY, RPW, 1, 4>(wi, i, xs, off, lane, s); break;
+        }
+    }
+}
 template<int RPW>
 __device__ __forceinline__ float q4x_tsum(const float (&s)[RPW][GRP_NC], const int lane, int& j) {
     constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
@@ -4407,7 +4437,7 @@ __device__ __forceinline__ float q4x_tsum(const float (&s)[RPW][GRP_NC], const i
     return sum;
 }
 // gate/up tile: RPW passes of GU_ROWS rows (one a warp) = q4f_gu_kernel's / q4f_gu_rows' row set
-template<int TG, int RPW, int KP>
+template<int TG, int RPW, int KP, bool DB = false>
 __device__ __forceinline__ void q4x_gu_tile(const int g, const int bx, block_q8_1* __restrict__ s_x,
                                             const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                                             const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
@@ -4417,7 +4447,7 @@ __device__ __forceinline__ void q4x_gu_tile(const int g, const int bx, block_q8_
     static_assert(NK % 32 == 0, "q4x: whole lane rounds");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = bx * GU_ROWS * RPW + warp;
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* blob = q4x_gptr(grp_ptr[g]);
     const uint8_t* wr[RPW];
     int rr[RPW];
     bool upq[RPW];
@@ -4428,11 +4458,13 @@ __device__ __forceinline__ void q4x_gu_tile(const int g, const int bx, block_q8_
         rr[q] = upq[q] ? row - Q4F_FF : row;
         wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
     }
-    typename Q4xS<TG>::W w[KP][RPW];
+    typename Q4xS<TG>::W w[DB ? 2 : KP][RPW];
+    using W1 = typename Q4xS<TG>::W (&)[1][RPW];
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int e = e0; e < e1; e += GRP_NC) {
         const int n = min(GRP_NC, e1 - e);
-        q4x_load<TG, RPW, KP>(w, wr, 0, lane);   // before the staging (the first chunk: before the activations arrive)
+        if constexpr (DB) q4x_load<TG, RPW, 1>(reinterpret_cast<W1>(w[0]), wr, 0, lane);
+        else q4x_load<TG, RPW, KP>(w, wr, 0, lane);   // before the staging (the first chunk: before the activations arrive)
         __syncthreads();   // the previous chunk / tile is done with s_x
         for (int i = threadIdx.x; i < n * xb; i += 256) {
             const int c = i / xb, j = i - c * xb;
@@ -4447,7 +4479,8 @@ __device__ __forceinline__ void q4x_gu_tile(const int g, const int bx, block_q8_
         for (int q = 0; q < RPW; ++q)
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
-        q4x_dots<TG, RPW, KI, KP>(w, wr, s_x, off, n, lane, s);
+        if constexpr (DB) q4x_dots_db<TG, RPW, KI>(w, wr, s_x, off, n, lane, s);
+        else q4x_dots<TG, RPW, KI, KP>(w, wr, s_x, off, n, lane, s);
         if constexpr (TG == 23) {   // q4f_gu_rows / row_dot_multi: warp_sum per (row, entry), lane c stores entry c
 #pragma unroll
             for (int q = 0; q < RPW; ++q)
@@ -4476,13 +4509,13 @@ __device__ __forceinline__ void q4x_down_tile(const int g, const int bx, block_q
                                               const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                                               const int32_t* __restrict__ ent_dst, const block_q8_1* __restrict__ hq,
                                               const NativeExpertLayout& L, float* __restrict__ out,
-                                              const unsigned* __restrict__ ready, unsigned need) {
+                                              const unsigned* __restrict__ ready, unsigned need, const int t) {
     using F = Fmt<TD>;
     constexpr int NK = (Q4F_FF / F::qk) * F::ipb, KI = NK / 32, hb = Q4F_FF / 32;
     static_assert(NK % 32 == 0, "q4x: whole lane rounds");
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = bx * 8 * RPW + warp;
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* blob = q4x_gptr(grp_ptr[g]);
     const uint8_t* wr[RPW];
 #pragma unroll
     for (int q = 0; q < RPW; ++q) wr[q] = blob + L.down_off + (size_t) (r0 + 8 * q) * L.d_row;
@@ -4492,6 +4525,8 @@ __device__ __forceinline__ void q4x_down_tile(const int g, const int bx, block_q
         while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) < need)
             __builtin_amdgcn_s_sleep(1);
     __syncthreads();
+    Q4F_T(2, wall_clock64());
+    (void) t;
     __threadfence();   // every wave: hq as the SwiGLU block wrote it
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int e = e0; e < e1; e += GRP_NC) {
@@ -4521,21 +4556,17 @@ __device__ __forceinline__ void q4x_down_tile(const int g, const int bx, block_q
     }
 }
 
-#ifdef STRATA_Q4F_TRACE   // [claude] q4exp: per-ticket timestamps (a separate measurement build only)
-__device__ unsigned long long q4f_trace[16384][4];
-__device__ unsigned long long q4f_tblk[2048];
-#define Q4F_T(i, v) if (threadIdx.x == 0) q4f_trace[t][i] = (v)
-#else
-#define Q4F_T(i, v)
-#endif
+constexpr unsigned Q4F_WV = 32;
 // The scheduler's atomics come from the whole wave 0 (never under if (threadIdx.x == 0) in this persistent loop:
 // gfx1100 / clang 22 may thread the other lanes past lane 0's atomic).  Every lane adds 1 (a uniform value: the
 // atomic optimizer issues one add of popcount(exec) with no per-lane scan, which cost ~0.3 us an atomic), so the
 // counters count in units of Q4F_WV and lane 0's old value / Q4F_WV is the ticket.  The next ticket's value is read
 // (readfirstlane) only at the next tile.
-// V: 0 = the q4lat tile bodies, 1 = q4x (IQ4_XS gate/up keeps q4f_gu_rows: no gain there), 2 = q4x everywhere.
+// V: 0 = the q4lat tile bodies; 1 = q4x round 1 (gate/up 4 rows a warp); 2 = q4x round 3 (default): the K-quant gate/up
+// at 2 rows a warp with the lane rounds double-buffered.  IQ4_XS gate/up keeps q4f_gu_rows in both: q4x_gu_tile there
+// was faster (-5% on layer 0) but not bitwise on every layer (layer 6: one element of 57344 one ulp off, which flips an
+// hq rounding; replies 36/46).
 // WPE > 0: amdgpu_waves_per_eu(WPE).
-constexpr unsigned Q4F_WV = 32;
 template<int TG, int TD, int RG, int RD, int V, int WPE>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) q4f_kernel(
         const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
@@ -4544,9 +4575,9 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 
         float* __restrict__ out, Q4fCtr* __restrict__ c) {
     __shared__ block_q8_1 s_b[GRP_NC * S26_XMAX];
     __shared__ int s_t, s_last;
-    constexpr bool QG = V == 2 || (V == 1 && TG != 23), QD = V > 0;   // the q4x gate/up and down bodies
+    constexpr bool QG = V > 0 && TG != 23, QD = V > 0;   // the q4x gate/up and down bodies
     const int G = *n_groups;
-    const int ngu = (int) (2 * L.n_ff / (GU_ROWS * (TG == 23 ? Q4F_SLABS : RG))), nd = (int) (L.n_embd / (8 * RD));
+    const int ngu = (int) (2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG))), nd = (int) (L.n_embd / (8 * RD));
     const int tot_gu = G * ngu, tot = tot_gu + G * nd;
     constexpr unsigned U = Q4F_WV;
     const bool w0 = threadIdx.x < 32;
@@ -4572,7 +4603,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 
         Q4F_T(1, wall_clock64());
         if (t < tot_gu) {
             const int g = t / ngu;
-            if constexpr (QG) q4x_gu_tile<TG, RG, 1>(g, t - g * ngu, s_b, grp_ptr, grp_start, ent_tok, X, L, gate, up);
+            if constexpr (QG) q4x_gu_tile<TG, RG, 1, V == 2>(g, t - g * ngu, s_b, grp_ptr, grp_start, ent_tok, X, L, gate, up);
             else if constexpr (TG == 23) q4f_gu_rows<TG>(g, t - g * ngu, grp_ptr, grp_start, ent_tok, X, L, gate, up);
             else q4f_gu_kernel<TG, true, RG, true>(g, t - g * ngu, s_b, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             Q4F_T(2, wall_clock64());
@@ -4592,7 +4623,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 
             const int u = t - tot_gu, g = u / nd;
             if constexpr (QD) {
                 constexpr int KPD = (Q4F_FF / Fmt<TD>::qk) * Fmt<TD>::ipb / 32;   // every lane round (1 or 2)
-                q4x_down_tile<TD, RD, KPD>(g, u - g * nd, s_b, grp_ptr, grp_start, ent_dst, hq, L, out, &c->grp[g], (unsigned) (ngu + 1) * U);
+                q4x_down_tile<TD, RD, KPD>(g, u - g * nd, s_b, grp_ptr, grp_start, ent_dst, hq, L, out, &c->grp[g], (unsigned) (ngu + 1) * U, t);
             } else {
                 if (w0)
                     while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(&c->grp[g], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) <
@@ -4647,24 +4678,28 @@ template<int TG, int TD, int V, int WPE>
 bool q4f_launch_v(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
-    constexpr int RG = 4, RD = TD == 13 && V == 0 ? 8 : 4;   // q4x: the Q5_K down at 8 rows a warp spills
+    // V 2: gate/up 2 rows a warp (16 a tile) double-buffered; q4x: the Q5_K down at 8 rows a warp spills
+    constexpr bool QG = V > 0 && TG != 23;   // as in q4f_kernel
+    constexpr int RG = V == 2 && QG ? 2 : 4, RD = TD == 13 && V == 0 ? 8 : 4;
     if (cap_groups > Q4F_GMAX) return false;
     Q4fCtr* c = q4f_slot(s);
     if (c == nullptr) return false;
-    const int64_t tiles = cap_groups * (2 * L.n_ff / (GU_ROWS * (TG == 23 ? Q4F_SLABS : RG)) + L.n_embd / (8 * RD));
+    const int64_t tiles = cap_groups * (2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG)) + L.n_embd / (8 * RD));
     const unsigned nb = (unsigned) std::min<int64_t>(blocks, tiles);
     q4f_kernel<TG, TD, RG, RD, V, WPE><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c);
 #ifdef STRATA_Q4F_TRACE
     hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
     (void) hipStreamIsCapturing(s, &cs);
-    if (cs == hipStreamCaptureStatusNone && std::getenv("Q4F_TRACE_OUT")) {
+    static long long n_launch = 0;   // Q4F_TRACE_EVERY=n: dump only every n-th launch (the others run back to back: warm clocks)
+    static const long long every = std::getenv("Q4F_TRACE_EVERY") ? std::atoll(std::getenv("Q4F_TRACE_EVERY")) : 1;
+    if (cs == hipStreamCaptureStatusNone && std::getenv("Q4F_TRACE_OUT") && ++n_launch % every == 0) {
         static std::vector<unsigned long long> tb(16384 * 4), bb(2048);
         (void) cudaStreamSynchronize(s);
         int G = 0;
         (void) cudaMemcpy(&G, n_groups, 4, cudaMemcpyDeviceToHost);
         (void) hipMemcpyFromSymbol(tb.data(), HIP_SYMBOL(q4f_trace), tb.size() * 8);
         (void) hipMemcpyFromSymbol(bb.data(), HIP_SYMBOL(q4f_tblk), bb.size() * 8);
-        const long long ngu = 2 * L.n_ff / (GU_ROWS * (TG == 23 ? Q4F_SLABS : RG)), nd = L.n_embd / (8 * RD), tot = G * (ngu + nd);
+        const long long ngu = 2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG)), nd = L.n_embd / (8 * RD), tot = G * (ngu + nd);
         if (FILE* f = std::fopen(std::getenv("Q4F_TRACE_OUT"), "ab")) {
             long long hdr[6] = {TG, TD, G, ngu, nd, (long long) nb};
             std::fwrite(hdr, 8, 6, f);
@@ -4676,17 +4711,17 @@ bool q4f_launch_v(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t 
 #endif
     return true;
 }
-// [claude] q4exp: STRATA_Q4F_PF = the tile bodies (V above; default 1), STRATA_Q4F_WPE = waves_per_eu (default 8 for
+// [claude] q4exp: STRATA_Q4F_PF = the tile bodies (V above; default 2), STRATA_Q4F_WPE = waves_per_eu (default 8 for
 // the Q5_K / Q6_K layer - bench: it helps only there - else 0)
 template<int TG, int TD>
 bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                 const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
-    static const int v = q4e_env("STRATA_Q4F_PF", 1), wpe = q4e_env("STRATA_Q4F_WPE", TG == 13 && TD == 14 ? 8 : 0);
+    static const int v = q4e_env("STRATA_Q4F_PF", 2), wpe = q4e_env("STRATA_Q4F_WPE", TG == 13 && TD == 14 ? 8 : 0);
 #define Q4F_V(V, W) q4f_launch_v<TG, TD, V, W>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
     if (v == 0) return Q4F_V(0, 0);
-    if (v == 2) return Q4F_V(2, 0);
-    return wpe == 8 ? Q4F_V(1, 8) : Q4F_V(1, 0);
+    if (v == 1) return wpe == 8 ? Q4F_V(1, 8) : Q4F_V(1, 0);
+    return wpe == 8 ? Q4F_V(2, 8) : Q4F_V(2, 0);
 #undef Q4F_V
 }
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
