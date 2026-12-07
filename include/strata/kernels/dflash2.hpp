@@ -92,6 +92,17 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4tp2 (selected-geometry builds only): the draft head split over a tensor-parallel pair.  df2_topk's first pass over the
+/// blocks [blk0, blk0 + nblk) of a row of n logits (kDf2TopBlocks blocks of ceil(n / kDf2TopBlocks)); the logits of row r start at
+/// logits + r * ld and hold columns from blk0's first on.  The partials go to `scratch` in df2_topk's layout (values, then global indices).
+void df2_topk_part_range(const float* logits, int64_t ld, int n, int blk0, int nblk, int rows, uint32_t* scratch, void* stream);
+/// df2_topk's merge over the partials of blocks [0, split) in scratch_a and [split, kDf2TopBlocks) in scratch_b (may be mapped host
+/// memory): the same picks as df2_topk over the whole row.
+void df2_topk_merge2(const uint32_t* scratch_a, const uint32_t* scratch_b, int split, const int32_t* idx_map, int rows, float* val, int32_t* tok,
+                     void* stream);
+#endif
+
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.

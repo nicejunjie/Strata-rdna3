@@ -10619,6 +10619,27 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, tap %s, graphs captured in %.0f ms) on CUDA%d, the head card of "
                                          "the tensor-parallel pair, %s\n", o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output",
                                  df2.ms_capture, tp_dev[1], df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude] q4tp2: the draft head's vocabulary rows [V/2, V) on the other card (its copy of those rows, shared with
+                    // STRATA_TP_HEAD_SPLIT's), the rest here, the top-16 partials merged here - the same drafts, ~0.35 ms less a round
+                    // (Dflash2Drafter::set_head_peer).  STRATA_DF2_HEAD_SPLIT=0: the head on this card alone, as before.
+                    static const bool df2_hs_env = [] { const char* v = std::getenv("STRATA_DF2_HEAD_SPLIT"); return v == nullptr || v[0] != '0'; }();
+                    if (df2_hs_env && gs.head.loaded()) {
+                        const int64_t V = gs.head.rows();
+                        const int64_t row0 = tp_head_row0 > 0 ? tp_head_row0 : V / 2 / 256 * 256;
+                        std::string hs_err;
+                        if (!tp_head_half.loaded()) {
+                            const strata::core::OnDevice on0(tp_dev[0]);
+                            if (!tp_head_half.load_rows(o.native_head_shards, g.n_embd, V, row0, V, hs_err) && hs_err.empty()) hs_err = "the head rows did not load";
+                        }
+                        if (hs_err.empty() && df2.set_head_peer(tp_dev[0], tp_head_half.weights(), tp_head_half.type(), row0, hs_err))
+                            std::fprintf(stderr, "strata serve: DFlash2 draft head split: CUDA%d vocabulary rows [%lld, %lld) (%.0f MiB), CUDA%d [0, %lld), the "
+                                                 "top-16 merged on CUDA%d (STRATA_DF2_HEAD_SPLIT=0: off)\n", tp_dev[0], (long long) row0, (long long) V,
+                                         (double) tp_head_half.weight_bytes() / 1048576.0, tp_dev[1], (long long) row0, tp_dev[1]);
+                        else
+                            std::fprintf(stderr, "strata serve: DFlash2 draft head split: off (%s)\n", hs_err.c_str());
+                    }
+#endif
                 }
             }
 #endif

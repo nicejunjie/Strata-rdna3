@@ -82,6 +82,16 @@ public:
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4tp2 (selected-geometry builds, tensor parallel): the draft head's vocabulary rows [row0, V) run on the other card
+    /// `dev`, which holds them at `half_w` (a NativeHead's load_rows of [row0, V), type `half_type`), while this card runs [0, row0):
+    /// this card sends the head's q8_1 rows over mapped host memory, each card takes the top-16 partials of its blocks, and this card
+    /// merges them (df2_topk_part_range / df2_topk_merge2: the picks df2_topk gives over the whole row).  Needs the whole head read in
+    /// place (no draft vocabulary file) and row0 on a top-k block edge; false (and `err`) otherwise, the drafter then runs as before.
+    /// Call after prepare(); the round graphs are captured again.
+    bool set_head_peer(int dev, const void* half_w, int half_type, int64_t row0, std::string& err);
+    bool head_peer_on() const { return hs_on_; }
+#endif
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
@@ -163,6 +173,26 @@ private:
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2: the draft head split (set_head_peer)
+    bool hs_on_ = false;
+    int hs_dev_ = -1, hs_split_ = 0;
+    int64_t hs_row0_ = 0;
+    const void* hs_w_ = nullptr;
+    int hs_type_ = -1;
+    cudaStream_t hs_cs_ = nullptr;          ///< the other card's stream
+    cudaGraphExec_t hs_exec_ = nullptr;     ///< the other card's part of a round: wait, copy the q8_1 rows, its half of the head, its partials, publish
+    uint8_t* hs_xq0_ = nullptr;             ///< (other card) the head's q8_1 rows
+    float* hs_logits0_ = nullptr;           ///< (other card) [kDrafts][V - row0]
+    uint32_t* hs_scr0_ = nullptr;           ///< (other card) its partials, df2_topk's scratch layout
+    uint32_t* hs_cnt0_ = nullptr;           ///< (other card) handoff_publish's block counter
+    uint32_t* hs_cnt1_ = nullptr;           ///< (this card) the same
+    uint8_t *hs_hd1_ = nullptr, *hs_hd0_ = nullptr;   ///< hs_host_'s device addresses on this card and on the other
+    uint8_t* hs_host_ = nullptr;            ///< mapped, portable: [0] q8_1 flag, [1] partials flag, [2] this card's wait error, [3] the other's; +64 the q8_1 rows; then the partials
+    size_t hs_xq_bytes_ = 0;
+    void hs_record_peer(cudaStream_t cs);
+    void hs_free();
+#endif
 };
 
 }  // namespace strata::core

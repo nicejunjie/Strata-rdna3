@@ -1016,4 +1016,109 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
     check("tap_rows");
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4tp2: the draft head split over a tensor-parallel pair (core/dflash2.cpp set_head_peer).  Compiled into a selected-geometry
+// build only, so the Flash-Next build's code objects are unchanged.  Both kernels are topk_part_kernel / topk_merge_kernel with the
+// blocks' logits read from a slice and the partials of the two cards read from two buffers: the same candidates, the same order, the
+// same tie-break, so the picks equal df2_topk's over the whole row.
+namespace {
+__global__ void topk_part_range_kernel(const float* __restrict__ logits, int64_t ld, int n, int blk0, float* __restrict__ cval,
+                                       int32_t* __restrict__ cidx) {
+    __shared__ float vals[TK_CHUNK_MAX];
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+    const int row = blockIdx.x, blk = blk0 + (int) blockIdx.y, tid = threadIdx.x;
+    const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
+    const int c0 = blk * cs, c1 = min(c0 + cs, n);
+    const float* src = logits + (size_t) row * (size_t) ld + (size_t) (c0 - blk0 * cs);
+    for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? src[i] : -INFINITY;
+    __syncthreads();
+    for (int k = 0; k < kDf2TopK; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        for (int i = tid; i < cs; i += 256)
+            if (better(vals[i], i, bv, bi)) { bv = vals[i]; bi = i; }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float v = wv[0];
+            int ix = wi[0];
+            for (int w = 1; w < 8; ++w)
+                if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; }
+            const size_t o = ((size_t) row * kDf2TopBlocks + blk) * kDf2TopK + k;
+            cval[o] = v;
+            cidx[o] = v == -INFINITY ? -1 : c0 + ix;
+            if (v != -INFINITY) vals[ix] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void topk_merge2_kernel(const float* __restrict__ cval_a, const int32_t* __restrict__ cidx_a, const float* cval_b,
+                                   const int32_t* cidx_b, int split, const int32_t* __restrict__ idx_map, float* __restrict__ val,
+                                   int32_t* __restrict__ tok) {
+    constexpr int NC = kDf2TopBlocks * kDf2TopK;
+    __shared__ float sv[NC];
+    __shared__ int si[NC];
+    __shared__ float wv[8];
+    __shared__ int wi[8], wp[8];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    for (int i = tid; i < NC; i += 256) {
+        const bool b = i / kDf2TopK >= split;   // block i / kDf2TopK's partials: the other card's from `split` on
+        const size_t o = (size_t) row * NC + i;
+        sv[i] = b ? ((const volatile float*) cval_b)[o] : cval_a[o];
+        si[i] = b ? ((const volatile int32_t*) cidx_b)[o] : cidx_a[o];
+    }
+    __syncthreads();
+    for (int k = 0; k < kDf2TopK; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff, bp = -1;
+        for (int i = tid; i < NC; i += 256)
+            if (si[i] >= 0 && better(sv[i], si[i], bv, bi)) { bv = sv[i]; bi = si[i]; bp = i; }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const int op = __shfl_xor_sync(0xffffffffu, bp, o);
+            if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; bp = op; }
+        }
+        if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; wp[tid >> 5] = bp; }
+        __syncthreads();
+        if (tid == 0) {
+            float v = wv[0];
+            int ix = wi[0], p = wp[0];
+            for (int w = 1; w < 8; ++w)
+                if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; p = wp[w]; }
+            if (p >= 0) { si[p] = -1; }
+            val[row * kDf2TopK + k] = v;
+            tok[row * kDf2TopK + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
+        }
+        __syncthreads();
+    }
+}
+}  // namespace
+
+void df2_topk_part_range(const float* logits, int64_t ld, int n, int blk0, int nblk, int rows, uint32_t* scratch, void* stream) {
+    if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk_part_range: too many logits per row");
+    if (blk0 < 0 || nblk < 1 || blk0 + nblk > kDf2TopBlocks) throw std::invalid_argument("df2_topk_part_range: block range");
+    float* cval = reinterpret_cast<float*>(scratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
+    topk_part_range_kernel<<<dim3(rows, nblk), 256, 0, (cudaStream_t) stream>>>(logits, ld, n, blk0, cval, cidx);
+    check("topk_part_range");
+}
+
+void df2_topk_merge2(const uint32_t* scratch_a, const uint32_t* scratch_b, int split, const int32_t* idx_map, int rows, float* val, int32_t* tok,
+                     void* stream) {
+    const size_t half = (size_t) rows * kDf2TopBlocks * kDf2TopK;
+    topk_merge2_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float*>(scratch_a), reinterpret_cast<const int32_t*>(scratch_a + half),
+                                                                reinterpret_cast<const float*>(scratch_b), reinterpret_cast<const int32_t*>(scratch_b + half),
+                                                                split, idx_map, val, tok);
+    check("topk_merge2");
+}
+#endif
+
 }  // namespace strata::kernels
