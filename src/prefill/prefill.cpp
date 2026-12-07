@@ -8152,8 +8152,21 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             for (int64_t e = 0; e < E; ++e) {
                 const size_t i = (size_t) (l * E + e);
                 int who;
+#if STRATA_PF_POOL
+                // [claude] q4pf2: an expert both cards hold (one of them in its prompt pool) is computed where it is
+                // NOT a pool slot - the TP decode deal's half, so the cards share each layer's rows as decode does
+                // (card 0 took every one it held: 3:1 rows, 115200 vs 38400 at 32K); both outside a pool: alternate
+                const bool ia = a.dp_res_[i] >= 0, ib = b.dp_res_[i] >= 0;
+                if (ia && ib) {
+                    const int pa = a.impl_->pool_first, pb = b.impl_->pool_first;
+                    const bool qa = pa >= 0 && a.dp_res_[i] >= pa, qb = pb >= 0 && b.dp_res_[i] >= pb;
+                    who = qa != qb ? (qa ? 1 : 0) : (int) (e & 1);
+                } else if (ia) who = 0;
+                else if (ib) who = 1;
+#else
                 if (a.dp_res_[i] >= 0) who = 0;
                 else if (b.dp_res_[i] >= 0) who = 1;
+#endif
                 else {
                     acc += frac;
                     if (acc >= 1.0) { acc -= 1.0; who = light; } else who = 1 - light;

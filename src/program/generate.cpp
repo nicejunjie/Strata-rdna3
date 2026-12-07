@@ -6221,6 +6221,9 @@ int main(int argc, char** argv) {
             }
         }
         dp_on = ok;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (dp_on && tp_on) setenv("STRATA_TP_PREFILL_OWNROWS", "0", 1);   // [claude] q4pf2: full rows (see init_prompt_paths)
+#endif
         if (dp_on)
             std::fprintf(stderr, "strata generate: DP prompt path on: CUDA0 also holds layers [%lld, %lld), CUDA%d layers "
                                  "[0, %lld) (prompts of STRATA_DP_MIN tokens and more read both GPUs on alternating chunks)\n",
@@ -10029,6 +10032,13 @@ int main(int argc, char** argv) {
         // `--prefill auto` split could stop at start with "device buffers for a chunk of 2048 tokens do not fit".  A
         // chunk that does not fit is tried again one size smaller, down to 512 tokens (a smaller chunk only reads slower).
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4pf2: TP prefill (STRATA_TP_PREFILL, a TP-pair default) on the TP config, whose stages keep their
+            // own prompt buffers: with the DP link on (streamed K/V: --kv-resident, STRATA_KV_HOST_DMA=1) those layouts
+            // carve the exchange buffers too (the loan path sets this per request).  Full rows (STRATA_TP_PREFILL_OWNROWS=0):
+            // the same buffers read the short prompts by the pipeline, and the compact region faulted at chunks > 4096.
+            if (tp_on && dp_on && strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(true);
+#endif
             for (size_t i = 0; i < stages.size(); ++i) {
                 GpuStage& st = *stages[i];
                 st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
