@@ -165,7 +165,11 @@ inline bool tp_prefill_on() {
     // [claude] tpq4-20261206: run_tp needs every layer on the fused native expert kernels (moe_fused_iq native_supported), which
     // are written for Flash-Next's 2560 x 640 experts; on any other shape it would decline every prompt, so the TP prompt path
     // (and its TP layout: own rows, loans, the GDN interleave) is off there, as STRATA_TP_PREFILL=0 - TP decode is not affected
+    // [claude] q4pf-20261206: the fused native expert kernels now take q4_lite's experts (moe_fused_iq.cu kq_shape_supported), so a
+    // selected geometry header (cmake/strata_geometry.cmake; Flash-Next's default build selects none) runs the TP prompt path too
+#if !__has_include("strata/core/geometry_selected.hpp")
     if constexpr (!strata::core::kFlashNextShape) return false;
+#endif
     static const bool v = [] { const char* e = std::getenv("STRATA_TP_PREFILL"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }

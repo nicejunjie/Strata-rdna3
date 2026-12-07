@@ -3907,8 +3907,8 @@ __global__ void help_sum16_kernel(const float* __restrict__ Dm, const int32_t* _
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 10; ++k)
-        if (ids_r[t * 10 + k] != ne) s = fmaf(w[t * 10 + k], Dm[(int64_t) slot[t * 10 + k] * N + d], s);
+    for (int k = 0; k < KU; ++k)   // [claude] q4pf: the compiled top-k (was 10, Flash-Next's: q4_lite's 8 read past the rows)
+        if (ids_r[t * KU + k] != ne) s = fmaf(w[t * KU + k], Dm[(int64_t) slot[t * KU + k] * N + d], s);
     out[i] = hf_sat(s);
 }
 __global__ void moe_combine_help16_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
@@ -3920,8 +3920,8 @@ __global__ void moe_combine_help16_kernel(const float* __restrict__ Dm, const in
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 10; ++k)
-        if (ids_r[t * 10 + k] != ne) s = fmaf(w[t * 10 + k], Dm[(int64_t) slot[t * 10 + k] * N + d], s);
+    for (int k = 0; k < KU; ++k)   // [claude] q4pf: the compiled top-k (was 10, Flash-Next's: q4_lite's 8 read past the rows)
+        if (ids_r[t * KU + k] != ne) s = fmaf(w[t * KU + k], Dm[(int64_t) slot[t * KU + k] * N + d], s);
     bo[i] = (s + __half2float(__ushort_as_half(peer16[i]))) + shared[i] * sigm(sg[t]);
 }
 }  // namespace
