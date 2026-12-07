@@ -243,6 +243,20 @@ strata::program::segment_plan::Thresholds& thresholds_now() {
     return t;
 }
 const strata::program::segment_plan::Thresholds& legacy_thresholds() { return thresholds_now(); }
+#if __has_include("strata/core/geometry_selected.hpp")
+}  // namespace
+#include "strata/kernels/kv_stream.hpp"   // [claude] q4pf3: kv_ring_table (the TP sessions' identity page tables)
+namespace {
+// [claude] q4pf3: the DP link on resident K/V (generate: dp_on) - TP prefill only: the DP read is never planned, and TP
+// takes segments up to the context (a longer one has no DP read to fall to)
+bool g_dp_resident = false;
+int64_t g_dp_resident_ctx = 0;
+void dp_resident_thresholds(strata::program::segment_plan::Thresholds& t) {
+    if (!g_dp_resident) return;
+    t.dp_min = std::numeric_limits<int64_t>::max();
+    t.tp_hi = std::max<int64_t>(t.tp_hi, g_dp_resident_ctx);
+}
+#endif
 // at every GEN/GENI after reqsw::apply_request: the request's forced plan values (none: today's), and the staged threshold
 // and walk limit the prompt kernels take for this request's parts (Prefill::set_part_stream_min / set_part_walk_max)
 bool g_plan_forced = false;   // the request running now forced a plan (for the plan log line)
@@ -358,6 +372,9 @@ bool apply_plan_switches(bool allowed, int64_t cap, bool batch, bool split) {
     if (tp_max >= 0) t.tp_hi = tp_max;
     if (dp_min >= 0) t.dp_min = std::max<int64_t>(2 * strata::program::segment_plan::kDpMinLast, dp_min);
     if (tail >= 0) t.equal_tail_max = tail;
+#if __has_include("strata/core/geometry_selected.hpp")
+    dp_resident_thresholds(t);
+#endif
     thresholds_now() = t;
     strata::prefill::Prefill::set_part_stream_min(staged > 0 ? staged : 0);
     strata::prefill::Prefill::set_part_walk_max(walk > 0 ? walk : 0);
@@ -6144,6 +6161,20 @@ int main(int argc, char** argv) {
         bool ok = asked && multi_gpu && stages.size() == 1 && o.batch == 0 && o.peer_device < 0 && !stage_trim &&
                   kd != nullptr && kd[0] == '1' && g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1 &&
                   stages[0]->ss.qsa_states[stages[0]->ss.qsa_primary()].kv_mode == 1;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4pf3: TP prefill with resident K/V (no --kv-resident): each card's foreign session keeps its own
+        // VRAM K/V of the other stage's layers (the TP arena already has room for it), every TP chunk writes both
+        // halves' rows into it, and run_tp copies the owner's cells before pos0 in.  The DP read (alternating chunks)
+        // needs the shared host copy, so it is never planned here (g_dp_resident: thresholds_now)
+        if (!ok && asked && tp_on && strata::prefill::Prefill::tp_prefill_env() && multi_gpu && stages.size() == 1 &&
+            o.batch == 0 && o.peer_device < 0 && !stage_trim && g.n_qsa_layers() > 0 &&
+            ss.qsa_states[ss.qsa_primary()].kv_mode == 0 && stages[0]->ss.qsa_states[stages[0]->ss.qsa_primary()].kv_mode == 0 &&
+            ss.qsa_states[ss.qsa_primary()].kv_elastic < 0 &&
+            !(std::getenv("STRATA_TP_KV_RESIDENT") != nullptr && std::getenv("STRATA_TP_KV_RESIDENT")[0] == '0')) {
+            ok = true;            // (STRATA_TP_KV_RESIDENT=0: the old rule, streamed K/V only)
+            g_dp_resident = true;
+        }
+#endif
         if (asked && !ok)
             std::fprintf(stderr, "strata generate: STRATA_DP_PREFILL is off (two GPUs in a layer split, no --batch / "
                                  "--peer-device / stage trim, streamed K/V and STRATA_KV_HOST_DMA=1)\n");
@@ -6223,6 +6254,13 @@ int main(int argc, char** argv) {
         dp_on = ok;
 #if __has_include("strata/core/geometry_selected.hpp")
         if (dp_on && tp_on) setenv("STRATA_TP_PREFILL_OWNROWS", "0", 1);   // [claude] q4pf2: full rows (see init_prompt_paths)
+        if (!dp_on) g_dp_resident = false;
+        if (g_dp_resident) {
+            g_dp_resident_ctx = o.max_context;
+            dp_resident_thresholds(thresholds_now());
+            std::fprintf(stderr, "strata generate: DP prompt path with resident K/V: TP prefill only (no DP read), "
+                                 "segments up to %lld tokens\n", (long long) thresholds_now().tp_hi);
+        }
 #endif
         if (dp_on)
             std::fprintf(stderr, "strata generate: DP prompt path on: CUDA0 also holds layers [%lld, %lld), CUDA%d layers "
@@ -10753,6 +10791,21 @@ int main(int argc, char** argv) {
             tp_clean_cells = -1;
             const int64_t skip = want_tp ? std::max(pre, clean) : (tp_back_skip_env && tp_moved_cells > 0 && PSc > 0 ? tp_moved_cells / PSc : 0);
             if (!strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip)) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4pf3: resident K/V in a shared arena - the foreign session (run_tp) wrote over the TP session's
+            // page tables, which tp_state_move does not copy for a resident layer: the identity again
+            if (want_tp && g_dp_resident && (dp_shared[0] || dp_shared[1])) {
+                for (int r = 0; r < 2; ++r) {
+                    const strata::core::OnDevice on(tp_dev[r]);
+                    strata::core::SessionState& T = tp_ss[r];
+                    for (int64_t q = T.qsa_ord0; q < T.qsa_ord0 + T.qsa_alloc; ++q)
+                        if (T.qsa_states[q].kv_mode == 0)
+                            strata::kernels::kv_ring_table(T.qsa_states[q].page_table, T.qsa_states[q].n_pages,
+                                                           T.qsa_states[q].n_slots, nullptr);
+                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: the TP page tables"; return false; }
+                }
+            }
+#endif
             tp_moved_cells = want_tp ? cells : -1;
             tp_state_tp = want_tp;
             static const bool tp_say = std::getenv("STRATA_TP_TIMING") != nullptr;

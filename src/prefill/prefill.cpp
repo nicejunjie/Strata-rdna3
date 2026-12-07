@@ -13,6 +13,7 @@
 #define STRATA_PF_POOL 1   // [claude] q4pf2: the prompt pool (Prefill::set_prompt_pool), selected geometries only
 #endif
 #if STRATA_PF_POOL
+#include "strata/kernels/kv_q8.hpp"   // [claude] q4pf3: KV_Q8_GROUP (run_tp's resident foreign K/V)
 #define PF_SLOT(m, s) (m).slot_ptr(s)
 #else
 #define PF_SLOT(m, s) (m).cache->device_slot(s)
@@ -8260,6 +8261,32 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             cp(f.idx_tail, o.idx_tail, (size_t) ((blk - 1) * Di) * 4);
             cp(f.idx_dead, o.idx_dead, (size_t) Di * 4);
             cp(f.idx_block_pos, o.idx_block_pos, 4);
+#if STRATA_PF_POOL
+            // [claude] q4pf3: resident K/V (no --kv-resident): the foreign layer keeps its own VRAM K/V, which every TP
+            // chunk writes in full (both halves' rows: this card's and the exchanged ones).  The cells before pos0 are the
+            // owner's: copied in [page][kv_head][PS][...] order (both page tables are the identity; a shared arena's
+            // table was overwritten by the TP session, so it is written again first)
+            if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages && f.kv_elastic < 0 && o.kv_elastic < 0) {
+                if (X.dp_foreign_shared_) strata::kernels::kv_ring_table(f.page_table, f.n_pages, f.n_slots, X.impl_->cs);
+                const uint64_t PS = (uint64_t) qs.page_size, HD = (uint64_t) g.head_dim;
+                const uint64_t np = std::min<uint64_t>((uint64_t) f.n_pages, ((uint64_t) pos0 + PS - 1) / PS);
+                const uint64_t rows = np * (uint64_t) g.n_head_kv * PS;
+                const uint64_t srow = HD / (uint64_t) strata::kernels::KV_Q8_GROUP * 2;
+                const uint64_t q4row = strata::kernels::kv_q4_bytes_per_head((int) HD);
+                if (rows > 0) {
+                    if (f.k_pool && o.k_pool) cp(f.k_pool, o.k_pool, rows * HD * 2);
+                    if (f.v_pool && o.v_pool) cp(f.v_pool, o.v_pool, rows * HD * 2);
+                    if (f.k_q && o.k_q) cp(f.k_q, o.k_q, rows * HD);
+                    if (f.v_q && o.v_q) cp(f.v_q, o.v_q, rows * HD);
+                    if (f.k_scale && o.k_scale) cp(f.k_scale, o.k_scale, rows * srow);
+                    if (f.v_scale && o.v_scale) cp(f.v_scale, o.v_scale, rows * srow);
+                    if (f.k_q4 && o.k_q4) cp(f.k_q4, o.k_q4, rows * q4row);
+                    if (f.v_q4 && o.v_q4) cp(f.v_q4, o.v_q4, rows * q4row);
+                }
+            } else if (f.kv_mode != 1 || o.kv_mode != 1) {
+                ok = false;
+            }
+#endif
         }
         if (F->ple.ready() && O.ple.ready() && F->ple.hist != nullptr && O.ple.hist != nullptr)
             cp(F->ple.hist, O.ple.hist, (size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * 4);
