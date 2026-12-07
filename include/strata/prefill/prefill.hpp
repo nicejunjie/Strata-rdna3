@@ -215,6 +215,11 @@ public:
     /// instead of at the first chunk that taps.  A later set_taps with cap_rows at most this keeps it.
     bool reserve_taps(int64_t n_taps, int64_t cap_rows, int64_t n_embd, std::string& err);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
+    /// [claude] df2q4 TP: a layer split's stage taps its own layers too (off: only a path that reads every layer taps).  Each stage then
+    /// calls on_taps with the slots of the layers it read (tap_mask(): bit i = tap i), the earlier stage before it hands the chunk on;
+    /// the caller puts the stages' slots together.
+    void set_tap_partial(bool on) { tap_partial_ = on; }
+    uint32_t tap_mask() const { return tap_mask_; }
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
@@ -398,6 +403,8 @@ private:
     bool dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::string& err);
     std::vector<int> tap_layers_;
     bool tap_block_ = false;            ///< set_taps(..., block_input)
+    bool tap_partial_ = false;          ///< set_tap_partial
+    uint32_t tap_mask_ = 0;             ///< the taps this read writes (the layers of its stage range)
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
     Prefill* next_ = nullptr;

@@ -549,6 +549,14 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         graph_taps_ = taps;
     }
     const int64_t s = pos0 + n_new;
+    if (check_ring_) {   // [claude] df2q4: a request's first round: a row of its window that no prompt path wrote raises the floor above it
+        check_ring_ = false;
+        if (ring_pos_.size() == (size_t) kRing) {
+            const int64_t lo = std::max<int64_t>(floor_, std::max<int64_t>(0, s - (int64_t) window_ + 1));
+            for (int64_t p = pos0 - 1; p >= lo; --p)
+                if (ring_pos_[(size_t) (p % kRing)] != p) { floor_ = p + 1; ++missing_floors; break; }
+        }
+    }
     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
     h_meta_[16] = anchor;
     h_meta_[17] = (int32_t) s;
@@ -624,6 +632,7 @@ int64_t Dflash2Drafter::begin_request(const int64_t* ids, int64_t n_ids, int64_t
         if (rp >= m) rp = -1;   // built on other tokens (or about to be rewritten)
     seq_.assign(ids, ids + n_ids);   // the target's session holds these tokens from here on (rows not written yet stay invalid in ring_pos_)
     have_ctx_ = resume;
+    check_ring_ = true;
     if (resume == 0) { floor_ = 0; return 0; }
     // the first round's window reaches back window_ - 1 rows from its anchor (resume or later); the rows below resume must be there
     const int64_t lo = std::max<int64_t>(0, resume - (int64_t) window_ + 1);

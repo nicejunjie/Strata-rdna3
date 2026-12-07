@@ -3599,7 +3599,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
     std::vector<int> tap_slot;
-    if (!tap_layers_.empty() && stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)) {
+    tap_mask_ = 0;
+    if (!tap_layers_.empty() && (tap_partial_ || (stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)))) {
         if (tap_dev_ == nullptr &&
             cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -3617,6 +3618,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     tap_slot[(size_t) strata::core::tap_plan::layer_of(r, strata::core::tap_plan::Style::BlockInput)] = (int) i;
             }
         }
+        const int64_t run_le = stage_le_ < 0 ? g.n_layers : stage_le_;   // [claude] df2q4 TP: the slots of this read's layers
+        for (int64_t l = std::max<int64_t>(0, stage_lb_); l < run_le && l < (int64_t) tap_slot.size(); ++l)
+            if (tap_slot[(size_t) l] >= 0 && tap_slot[(size_t) l] < 32) tap_mask_ |= 1u << tap_slot[(size_t) l];
     }
 #endif
     // [claude] STRATA_TP_PREFILL_OWNROWS: the own-row buffers point at their allocations again when the read ends
@@ -7265,6 +7269,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (tap_rows > 0 && on_taps) {   // [claude] df2q4 TP: an earlier stage's own taps (set_tap_partial), before the buffer is reused
+                if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+                if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
+            }
+#endif
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;

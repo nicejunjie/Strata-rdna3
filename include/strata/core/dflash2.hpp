@@ -67,6 +67,10 @@ public:
     /// runs without its graph with a window that starts there (draft()).  resume == 0: a fresh start.
     int64_t begin_request(const int64_t* ids, int64_t n_ids, int64_t resume);
     int64_t floor() const { return floor_; }
+    int device() const { return device_; }
+    /// [claude] df2q4 TP: requests whose first round found prompt rows of its window without taps (a prompt path that did not tap
+    /// them): the floor went above them, as for a restored prefix
+    int64_t missing_floors = 0;
     int64_t eager_rounds = 0;   ///< rounds run without their graph because the ring's valid rows started above the window's start
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
@@ -114,6 +118,7 @@ private:
     uint64_t vram_ = 0;
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     int round_window_ = 2048;       ///< the attention window of the round being recorded (window_; less only in a round below floor_)
+    bool check_ring_ = false;       ///< begin_request: the first round checks that every row of its window was written
     int64_t floor_ = 0;             ///< begin_request: ring rows below this position do not belong to the session (0: none)
     std::vector<int64_t> ring_pos_; ///< per ring slot: the position whose row it holds (-1: none known)
     std::vector<int64_t> seq_;      ///< the tokens of the session the ring rows belong to (position = index)

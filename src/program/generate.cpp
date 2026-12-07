@@ -592,6 +592,98 @@ bool refill_blocking() {
 
 using Clock = std::chrono::steady_clock;
 
+#if defined(STRATA_HAVE_DFLASH2)
+// [claude] df2q4 TP: the prompt's DFlash2 taps when two prompt paths each tap part of a row (a layer split's stages: each its own
+// layers' taps, Prefill::set_tap_partial) or whole rows on either card (the DP read's chunks).  The rows are put together in pinned
+// host memory by position (from `first`: the last 2048 prompt rows at most), and every row whose taps have all come is handed to the
+// drafter on its own card, kPiece rows at a time.  Calls come from the stages' threads: one at a time.
+struct Df2TapCollector {
+    static constexpr int64_t kCap = 2048, kPiece = 64;
+    std::mutex mu;
+    float* host = nullptr;   // [kCap][nt][N]
+    float* dev = nullptr;    // the drafter's card: [kPiece][nt][N]
+    int nt = 0, dev_id = -1;
+    int64_t N = 0, first = 0;
+    std::vector<uint32_t> have;
+    std::vector<uint8_t> fed;
+    std::vector<float> scratch;
+    using Feed = std::function<bool(const float* taps_dev, int64_t rows, int64_t pos0, std::string& err)>;
+    bool init(int n_taps, int64_t n_embd, int device, std::string& err) {
+        if (host != nullptr) return true;
+        if (n_taps < 1 || n_taps > 31) { err = "dflash2 TP taps: tap count"; return false; }
+        nt = n_taps; N = n_embd; dev_id = device;
+        const size_t row = (size_t) nt * (size_t) N * 4;
+        if (cudaHostAlloc((void**) &host, (size_t) kCap * row, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError(); host = nullptr; err = "dflash2 TP taps: pinned host staging"; return false;
+        }
+        const strata::core::OnDevice on(dev_id);
+        if (cudaMalloc((void**) &dev, (size_t) kPiece * row) != cudaSuccess) {
+            (void) cudaGetLastError(); dev = nullptr; err = "dflash2 TP taps: the drafter card's staging does not fit"; return false;
+        }
+        have.assign((size_t) kCap, 0u);
+        fed.assign((size_t) kCap, 0);
+        return true;
+    }
+    void begin(int64_t first_pos) {
+        std::lock_guard<std::mutex> lk(mu);
+        first = first_pos;
+        std::fill(have.begin(), have.end(), 0u);
+        std::fill(fed.begin(), fed.end(), (uint8_t) 0);
+    }
+    // `taps` [rows][nt][N] on the caller's card (its stream synchronized), the taps of `mask` valid, for positions pos0 ...
+    bool add(const float* taps, uint32_t mask, int64_t rows, int64_t pos0, const Feed& feed, std::string& err) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (host == nullptr) { err = "dflash2 TP taps: not set up"; return false; }
+        const uint32_t full = (1u << nt) - 1u;
+        mask &= full;
+        if (mask == 0 || rows <= 0) return true;
+        int64_t r0 = pos0 - first;
+        if (r0 < 0) { taps += (size_t) (-r0) * (size_t) nt * (size_t) N; rows += r0; r0 = 0; }   // rows outside the window are not kept
+        rows = std::min<int64_t>(rows, kCap - r0);
+        if (rows <= 0) return true;
+        const size_t pitch = (size_t) nt * (size_t) N * 4;
+        if (mask == full) {   // whole rows (a read of every layer): straight into place
+            if (cudaMemcpy(host + (size_t) r0 * (size_t) nt * (size_t) N, taps, (size_t) rows * pitch, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = std::string("dflash2 TP taps: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else {   // a stage's own taps: the rows once, then its slots
+            scratch.resize((size_t) rows * (size_t) nt * (size_t) N);
+            if (cudaMemcpy(scratch.data(), taps, (size_t) rows * pitch, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = std::string("dflash2 TP taps: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            for (int64_t i = 0; i < rows; ++i)
+                for (int s = 0; s < nt; ++s)
+                    if ((mask >> s) & 1u)
+                        std::memcpy(host + ((size_t) (r0 + i) * nt + (size_t) s) * (size_t) N,
+                                    scratch.data() + ((size_t) i * nt + (size_t) s) * (size_t) N, (size_t) N * 4);
+        }
+        for (int64_t i = r0; i < r0 + rows; ++i) have[(size_t) i] |= mask;
+        for (int64_t i = r0; i < r0 + rows;) {
+            if (have[(size_t) i] != full || fed[(size_t) i]) { ++i; continue; }
+            int64_t j = i;
+            while (j < r0 + rows && j - i < kPiece && have[(size_t) j] == full && !fed[(size_t) j]) ++j;
+            {
+                const strata::core::OnDevice on(dev_id);
+                if (cudaMemcpy(dev, host + (size_t) i * (size_t) nt * (size_t) N, (size_t) (j - i) * pitch, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = std::string("dflash2 TP taps: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            if (!feed(dev, j - i, first + i, err)) return false;
+            for (int64_t k = i; k < j; ++k) fed[(size_t) k] = 1;
+            i = j;
+        }
+        return true;
+    }
+    ~Df2TapCollector() {
+        if (host != nullptr) cudaFreeHost(host);
+        if (dev != nullptr) cudaFree(dev);
+    }
+};
+#endif
+
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
 // LOOKUP_PON, PRESTAGE, AGREE, SNAP_OVERLAP, SPEC_DEPTH) is read only with STRATA_PIPELINE_DEBUG=1; without it the
 // defaults apply.
@@ -5888,8 +5980,10 @@ int main(int argc, char** argv) {
 
     // ---- TENSOR PARALLEL (core/tp.hpp, --tensor-parallel): each card's session for every layer at half the heads.  The
     // stages' sessions stay (the prompt is read layer-split into them, then handed over: tp_state_move).
+    // [claude] df2q4 TP: --draft dflash2 --draft-fallback none drafts without the MTP layer: TP takes it as it takes --mtp
+    const bool tp_df2_solo = o.draft == "dflash2" && o.draft_fallback == "none" && o.serve;
     const bool tp_on = o.tensor_parallel != 0 && multi_gpu && stages.size() == 1 && !split_same && o.batch == 0 &&
-                       o.peer_device < 0 && !o.mtp.empty() && o.spec >= 2;
+                       o.peer_device < 0 && (!o.mtp.empty() || tp_df2_solo) && o.spec >= 2;
     const bool tp2 = tp_on && o.tensor_parallel == 2;   // experts by id: two residency tables (host_res, host_res1)
     if (o.tensor_parallel && !tp_on)
         std::fprintf(stderr, "strata generate: --tensor-parallel is off (needs a layer split on two GPUs, --mtp with "
@@ -6353,10 +6447,13 @@ int main(int argc, char** argv) {
             const char* why = df2_solo && o.spec < 2 ? "it needs --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)"
                               : o.mtp.empty() && !df2_solo ? "it needs --mtp (the fallback) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
-                              : multi_gpu || o.batch > 0 || o.tensor_parallel || o.pipeline_windows >= 2 ? "it is for one card and one window at a time in this build (not --batch, tensor parallel, a layer split or --pipeline-windows)"
+                              : o.batch > 0 || o.pipeline_windows >= 2 ? "it drafts one request a window at a time (not --batch or --pipeline-windows)"
+                              : multi_gpu && !(tp_on && o.serve) ? "on two cards it needs --serve with --tensor-parallel (not a layer split alone, not a CLI run)"
+                              : o.tensor_parallel && !tp_on ? "tensor parallel is off here (see above)"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, 0, err)) {
+                // [claude] df2q4 TP: on the head card (the last stage's: the head, the sampling and the MTP are there)
+                if (df2.load(o.draft_model, tp_on && last_st != nullptr ? last_st->dev : 0, err)) {
                     // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row for
                     // each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack that names one of the model's last two layers cannot be
                     // served this way: said once, and the MTP drafts instead (as for a pack that does not load) rather than the drafter reading a short tap row.
@@ -7467,7 +7564,16 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        const int64_t room = stage_room(st.dev, true, false);
+        int64_t room = stage_room(st.dev, true, false);
+#if defined(STRATA_HAVE_DFLASH2)
+        // [claude] df2q4 TP: the drafter's card (its pack and ring are allocated already): what it binds later - its draft head and logits,
+        // the verifier's taps and the stage's prompt tap staging (2048 rows), and the TP tap collector's staging
+        if (use_df2 && tp_on && &st == last_st && st.head.loaded()) {
+            const int64_t df2_later = df2_head_bytes(st.head.row_bytes(), n_vocab) +
+                                      (int64_t) 2048 * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4 + (int64_t) (16 << 20);
+            room = std::max<int64_t>(0, room - df2_later);
+        }
+#endif
         const strata::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
@@ -9326,6 +9432,9 @@ int main(int argc, char** argv) {
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
         strata::prefill::Prefill sp;
+#if defined(STRATA_HAVE_DFLASH2)
+        Df2TapCollector df2_col;   // [claude] df2q4 TP: the two stages' prompt taps put together (one card: unused)
+#endif
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
             bool on = false;
@@ -10326,7 +10435,7 @@ int main(int argc, char** argv) {
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);   // [claude] df2q4: the serve windows tap for the drafter
+        if (use_df2 && !tp_on) ver.set_taps(df2.tap_layers(), o.draft_tap_block);   // [claude] df2q4: the serve windows tap for the drafter (TP: tpv[1] below)
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
@@ -10340,8 +10449,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         // [claude] df2q4: DFlash2 in the serve loop (one card, one request at a time; the load gate refused every other layout).  The
         // drafter binds to the target's head and embedding, captures its round graphs on the verifier's tap buffer, and the prompt path
-        // stages its taps; anything that fails here leaves the MTP drafting, as in the CLI run.
-        if (use_df2) {
+        // stages its taps; anything that fails here leaves the MTP drafting, as in the CLI run.  (TP: after the pair's verifiers, below.)
+        if (use_df2 && !tp_on) {
             std::string why_not;
             if (!ver.tapping()) why_not = "the verifier cannot tap this layout";
             else if (!df2.bind(wt, &native_head, df2_vocab_path(), why_not) ||
@@ -10445,6 +10554,11 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (tp_head_row0 > 0) tpv[r].set_tp_head_split(r == 0 ? &tp_head_half : nullptr, tp_head_row0);
+#if defined(STRATA_HAVE_DFLASH2)
+                // [claude] df2q4 TP: the head card's verifier taps for the drafter.  Both cards hold every hyper-connection stream in full (the
+                // block outputs are exchanged every layer), so its `mixed` rows are the whole attention input, as on one card.
+                if (use_df2 && r == 1) tpv[r].set_taps(df2.tap_layers(), o.draft_tap_block);
+#endif
                 strata::core::VerifyHits hits_r = vh;
                 if (r == 1) {
                     hits_r.d_res = gs.d_res;
@@ -10475,9 +10589,42 @@ int main(int argc, char** argv) {
             tp_drive.plan[1] = tpv[1].plan_sink();
             if (tp2) tp_drive.n = 1;   // every layer's rings are card 0's (its cache, its plan sink)
             if (use_mtp) mtp.set_source_R(tpv[0].final_R_all());   // the head card's rows (forwarded to it)
+#if defined(STRATA_HAVE_DFLASH2)
+            // [claude] df2q4 TP: the drafter on the head card binds to that card's head, captures its rounds on tpv[1]'s taps, and the
+            // two stages' prompt paths stage their own layers' taps (set_tap_partial; put together by df2_col per request)
+            if (use_df2) {
+                const strata::core::OnDevice on_h(tp_dev[1]);
+                std::string why_not;
+                if (df2.device() != tp_dev[1]) why_not = "the drafter is not on the head card";
+                else if (!tpv[1].tapping()) why_not = "the head card's verifier cannot tap";
+                else if (!df2.bind(wt, &gs.head, df2_vocab_path(), why_not) || !df2.prepare(tpv[1].tap_dev(), why_not) ||
+                         !df2_col.init((int) df2.tap_layers().size(), g.n_embd, tp_dev[1], why_not)) {
+                    if (why_not.empty()) why_not = "the drafter did not start";
+                }
+                for (int k = 0; k < 2 && why_not.empty(); ++k) {
+                    strata::prefill::Prefill& pk = k == 0 ? sp : gs.sp;
+                    const strata::core::OnDevice on_k(tp_dev[k]);
+                    pk.set_tap_partial(true);
+                    if (!pk.reserve_taps((int64_t) df2.tap_layers().size(), 2048, g.n_embd, why_not) && why_not.empty())
+                        why_not = "the prompt tap staging does not fit";
+                }
+                if (!why_not.empty()) {
+                    std::fprintf(stderr, "strata serve: --draft dflash2 (tensor parallel): %s; %s\n", why_not.c_str(),
+                                 df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP drafts instead");
+                    if (df2_solo) return 1;
+                    use_df2 = false;
+                } else {
+                    std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, tap %s, graphs captured in %.0f ms) on CUDA%d, the head card of "
+                                         "the tensor-parallel pair, %s\n", o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output",
+                                 df2.ms_capture, tp_dev[1], df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
+                }
+            }
+#endif
         }
         void* const tp_pool_user = tp_on ? (void*) &tp_drive : win_pool_user;
         strata::core::Verifier& dv = tp_on ? tpv[0] : ver;   // TENSOR PARALLEL: the pair's verifier runs the windows
+        strata::core::Verifier& df2v = tp_on ? tpv[1] : ver;   // [claude] df2q4: the verifier whose taps the drafter reads (TP: the head card's)
+        (void) df2v;
         void* const dv_pool_user = tp_on ? tp_pool_user : win_pool_user;
         // where the conversation's state is: the stages' sessions (the prompt path), or the TP sessions (the windows);
         // tp_to moves it when the next step needs it on the other side (tp_state_move)
@@ -15255,15 +15402,35 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: DFlash2: the drafter's ring holds this session's rows from %lld on (the reused prefix "
                                          "ends at %lld); its window starts there until the conversation moves past it\n",
                                  (long long) fl, (long long) read_from);
-                sp.set_taps(df2.tap_layers(), std::max<int64_t>(read_from, n - 2047), 2048, o.draft_tap_block);
-                sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
-                    if (!df2.context(taps, rows, pos0, e)) return false;
-                    df2.note_rows(cur.data() + pos0, rows, pos0);
-                    return true;
-                };
-            } else if (sp.on_taps) {   // the drafter stopped (it refused a round): the prompt path taps no more
+                const int64_t tap_first = std::max<int64_t>(read_from, n - 2047);
+                if (tp_on) {   // [claude] df2q4 TP: each stage taps its own layers (a DP chunk: all of them); df2_col puts each row together
+                    df2_col.begin(tap_first);
+                    for (int k = 0; k < 2; ++k) {
+                        strata::prefill::Prefill* pk = k == 0 ? &sp : &stages[0]->sp;
+                        pk->set_taps(df2.tap_layers(), tap_first, 2048, o.draft_tap_block);
+                        pk->on_taps = [&, pk](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                            return df2_col.add(taps, pk->tap_mask(), rows, pos0, [&](const float* t, int64_t m, int64_t p, std::string& fe) -> bool {
+                                if (!df2.context(t, m, p, fe)) return false;
+                                df2.note_rows(cur.data() + p, m, p);
+                                return true;
+                            }, e);
+                        };
+                    }
+                } else {
+                    sp.set_taps(df2.tap_layers(), tap_first, 2048, o.draft_tap_block);
+                    sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                        if (!df2.context(taps, rows, pos0, e)) return false;
+                        df2.note_rows(cur.data() + pos0, rows, pos0);
+                        return true;
+                    };
+                }
+            } else if (sp.on_taps) {   // the drafter stopped (it refused a round): the prompt paths tap no more
                 sp.on_taps = nullptr;
                 sp.set_taps({}, 0, 0);
+                if (tp_on) {
+                    stages[0]->sp.on_taps = nullptr;
+                    stages[0]->sp.set_taps({}, 0, 0);
+                }
             }
 #endif
             pp_total = n;
@@ -15472,7 +15639,7 @@ int main(int argc, char** argv) {
                     if (!dv.commit(T, e) || (use_mtp && !mtp.prefill(dv.final_R_all(), nxt.data(), T, q, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
                     if (use_df2 && q + T > n - 2047) {   // [claude] df2q4: the window's taps into the drafter's ring (the last 2047 prompt rows)
-                        if (!df2.context(dv.tap_dev(), T, q, e)) return false;
+                        if (!df2.context(df2v.tap_dev(), T, q, e)) return false;
                         df2.note_rows(win.data(), T, q);
                     }
 #endif
@@ -18201,13 +18368,13 @@ int main(int argc, char** argv) {
                     } else if (draft_now) {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        drafted = df2.draft(dv.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        drafted = df2.draft(df2v.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
                         if (drafted) {
                             for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                             df2.note_rows(window.data(), a + 1, p);
                         }
                     } else {
-                        drafted = df2.context(dv.tap_dev(), a + 1, p, err);
+                        drafted = df2.context(df2v.tap_dev(), a + 1, p, err);
                         if (drafted) df2.note_rows(window.data(), a + 1, p);
                     }
                     if (!drafted && use_mtp) {   // the drafter refused: the MTP drafts from here on (its K/V lacks the rows DFlash2 drafted: weaker drafts, the same tokens)
