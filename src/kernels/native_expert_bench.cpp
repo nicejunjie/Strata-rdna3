@@ -96,7 +96,12 @@ int main(int argc, char** argv) {
         float* dout;
         unsigned long long* dptr;
         int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc((void**) &dblob, blobs.size());
+        // [claude] q4exp: BENCH_ROT=n - n copies of the blobs, the calls rotate through them (n x G x ~2 MB > the 96 MB
+        // Infinity Cache: the weights stream from DRAM as in the engine, where a layer's experts are not cache-resident)
+        const int ROT = std::getenv("BENCH_ROT") ? std::max(1, std::atoi(std::getenv("BENCH_ROT"))) : 1;
+        std::vector<unsigned long long*> dptrs(ROT);
+        int rot_i = 0;
+        cudaMalloc((void**) &dblob, blobs.size() * ROT);
         cudaMalloc(&dx, x.size() * 4);
         cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36);
         cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF));
@@ -116,6 +121,13 @@ int main(int argc, char** argv) {
         }
         start[G] = NE;
         cudaMemcpy(dblob, blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
+        for (int r = 0; r < ROT; ++r) {
+            cudaMalloc((void**) &dptrs[r], (size_t) G * 8);
+            std::vector<unsigned long long> pr(ptr);
+            for (auto& v : pr) v += (unsigned long long) r * blobs.size();
+            if (r) cudaMemcpy(dblob + (size_t) r * blobs.size(), blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dptrs[r], pr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
+        }
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dptr, ptr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
         cudaMemcpy(dstart, start.data(), (size_t) (G + 1) * 4, cudaMemcpyHostToDevice);
@@ -125,7 +137,7 @@ int main(int argc, char** argv) {
         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
         auto run = [&](int m, int phase) {
             K::native_expert_set_mode(m, phase);
-            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
+            K::native_expert_grouped(L, dptrs[rot_i++ % ROT], dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
         };
         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
@@ -188,7 +200,7 @@ int main(int argc, char** argv) {
             ++failures;
         }
         K::native_expert_set_mode(-1, 0);
-        cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
+        cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr); for (auto* d : dptrs) cudaFree(d);
         cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     }
     std::printf("native_expert_bench: %d differing\n", failures);
