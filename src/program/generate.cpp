@@ -6102,6 +6102,9 @@ int main(int argc, char** argv) {
     // STRATA_TP_HEAD_SPLIT=1 (opt-in): vocabulary rows [V/2, V) of the head on the other card too - the head card
     // computes rows [0, V/2) and combines the two picks (greedy windows; Verifier::set_tp_head_split)
     strata::core::NativeHead tp_head_half;
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::unique_ptr<strata::core::NativeHead> df2_head_part[2];   // [claude] q4tp2: the draft head split's other row ranges on CUDA tp_dev[0]
+#endif
     int64_t tp_head_row0 = 0;
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4tp2: on by default in a selected-geometry build (the greedy windows; a sampled one runs the whole head, see
@@ -10635,17 +10638,41 @@ int main(int argc, char** argv) {
                     // (Dflash2Drafter::set_head_peer).  STRATA_DF2_HEAD_SPLIT=0: the head on this card alone, as before.
                     static const bool df2_hs_env = [] { const char* v = std::getenv("STRATA_DF2_HEAD_SPLIT"); return v == nullptr || v[0] != '0'; }();
                     if (df2_hs_env && gs.head.loaded()) {
+                        // [claude] q4tp2 + q4lat's prefix head: per row set (the round's usual head: the prefix, or the whole head; the
+                        // prefix's whole-head rounds) the other card's rows [row0, R) from the middle top-k block edge - the whole head's
+                        // are tp_head_half's (STRATA_TP_HEAD_SPLIT's copy) when they start there, other ranges load here
                         const int64_t V = gs.head.rows();
-                        const int64_t row0 = tp_head_row0 > 0 ? tp_head_row0 : V / 2 / 256 * 256;
                         std::string hs_err;
-                        if (!tp_head_half.loaded()) {
+                        const void* hw[2] = {nullptr, nullptr};
+                        double mib = 0;
+                        std::string ranges;
+                        for (int f = 0; f < 2 && hs_err.empty(); ++f) {
+                            const int64_t R = df2.draft_head_rows(f);
+                            if (R <= 0) continue;
+                            const int64_t row0 = strata::core::Dflash2Drafter::draft_head_row0(R);
                             const strata::core::OnDevice on0(tp_dev[0]);
-                            if (!tp_head_half.load_rows(o.native_head_shards, g.n_embd, V, row0, V, hs_err) && hs_err.empty()) hs_err = "the head rows did not load";
+                            strata::core::NativeHead* src = nullptr;
+                            if (R == V && (!tp_head_half.loaded() || tp_head_row0 == row0)) {
+                                if (!tp_head_half.loaded() && !tp_head_half.load_rows(o.native_head_shards, g.n_embd, V, row0, V, hs_err) && hs_err.empty())
+                                    hs_err = "the head rows did not load";
+                                src = &tp_head_half;
+                            } else {
+                                df2_head_part[f] = std::make_unique<strata::core::NativeHead>();
+                                if (!df2_head_part[f]->load_rows(o.native_head_shards, g.n_embd, V, row0, R, hs_err) && hs_err.empty())
+                                    hs_err = "the head rows did not load";
+                                src = df2_head_part[f].get();
+                            }
+                            if (hs_err.empty()) {
+                                hw[f] = src->weights();
+                                if (src != &tp_head_half || f == 0) mib += (double) src->weight_bytes() / 1048576.0;
+                                char b[96];
+                                std::snprintf(b, sizeof b, "%s[%lld, %lld) of %lld", ranges.empty() ? "" : " / ", (long long) row0, (long long) R, (long long) R);
+                                ranges += b;
+                            }
                         }
-                        if (hs_err.empty() && df2.set_head_peer(tp_dev[0], tp_head_half.weights(), tp_head_half.type(), row0, hs_err))
-                            std::fprintf(stderr, "strata serve: DFlash2 draft head split: CUDA%d vocabulary rows [%lld, %lld) (%.0f MiB), CUDA%d [0, %lld), the "
-                                                 "top-16 merged on CUDA%d (STRATA_DF2_HEAD_SPLIT=0: off)\n", tp_dev[0], (long long) row0, (long long) V,
-                                         (double) tp_head_half.weight_bytes() / 1048576.0, tp_dev[1], (long long) row0, tp_dev[1]);
+                        if (hs_err.empty() && df2.set_head_peer(tp_dev[0], gs.head.type(), hw, hs_err))
+                            std::fprintf(stderr, "strata serve: DFlash2 draft head split: CUDA%d vocabulary rows %s (%.0f MiB here), CUDA%d the rest, the "
+                                                 "top-16 merged on CUDA%d (STRATA_DF2_HEAD_SPLIT=0: off)\n", tp_dev[0], ranges.c_str(), mib, tp_dev[1], tp_dev[1]);
                         else
                             std::fprintf(stderr, "strata serve: DFlash2 draft head split: off (%s)\n", hs_err.c_str());
                     }

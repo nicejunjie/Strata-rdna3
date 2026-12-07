@@ -83,13 +83,18 @@ public:
     bool prepare(const float* taps_dev, std::string& err);
 
 #if __has_include("strata/core/geometry_selected.hpp")
-    /// [claude] q4tp2 (selected-geometry builds, tensor parallel): the draft head's vocabulary rows [row0, V) run on the other card
-    /// `dev`, which holds them at `half_w` (a NativeHead's load_rows of [row0, V), type `half_type`), while this card runs [0, row0):
-    /// this card sends the head's q8_1 rows over mapped host memory, each card takes the top-16 partials of its blocks, and this card
-    /// merges them (df2_topk_part_range / df2_topk_merge2: the picks df2_topk gives over the whole row).  Needs the whole head read in
-    /// place (no draft vocabulary file) and row0 on a top-k block edge; false (and `err`) otherwise, the drafter then runs as before.
+    /// [claude] q4tp2 (selected-geometry builds, tensor parallel): the draft head's rows [row0, R) run on the other card `dev` while
+    /// this card runs [0, row0): this card sends the head's q8_1 rows over mapped host memory, each card takes the top-16 partials of
+    /// its blocks, and this card merges them (df2_topk_part_range / df2_topk_merge2: the picks df2_topk gives over the R rows).
+    /// Two row counts R: set 0 the round's usual head (draft_head_rows(0): the prefix, or the whole head with no prefix), set 1 the
+    /// whole head of the prefix's whole-head rounds (draft_head_rows(1), 0 without a prefix).  For set i the other card holds rows
+    /// [row0[i], R_i) at w[i] (a NativeHead's load_rows, type `type`); row0[i] = draft_head_row0(i), the middle top-k block edge.
+    /// Needs the head read in place (no gathered draft vocabulary); false (and `err`) otherwise, the drafter then runs as before.
     /// Call after prepare(); the round graphs are captured again.
-    bool set_head_peer(int dev, const void* half_w, int half_type, int64_t row0, std::string& err);
+    bool set_head_peer(int dev, int type, const void* const w[2], std::string& err);
+    int64_t draft_head_rows(int set) const { return set == 0 ? n_dvocab_ : n_full_; }
+    static int64_t draft_head_row0(int64_t rows) { return rows <= 0 ? 0 : (rows + kDf2HeadBlocks - 1) / kDf2HeadBlocks * (kDf2HeadBlocks / 2); }
+    static constexpr int kDf2HeadBlocks = 64;   ///< df2_topk's blocks a row (kDf2TopBlocks)
     bool head_peer_on() const { return hs_on_; }
 #endif
     uint64_t vram_bytes() const { return vram_; }
@@ -169,6 +174,20 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4lat: the prefix draft head (bind): the round reads the head's first n_dvocab_ rows unless a token at or past them
+    // is in the last kHighWindow positions of the session, when it reads all n_full_ rows (exec_full_, the same round's graphs)
+    static constexpr int64_t kHighWindow = 512;
+    static constexpr int32_t kSpecialFrom = 248044;   ///< Qwen4's control / added tokens (token_type != 1): the chat template's, not text
+    bool high(int64_t tok) const { return tok >= n_dvocab_ && tok < kSpecialFrom; }
+    int64_t n_full_ = 0;            ///< the whole head's rows when the prefix is in use (0: no prefix)
+    int64_t last_high_ = -1;        ///< the last session position whose token is >= n_dvocab_
+    bool use_full_ = false;         ///< recording / running the whole-head round
+    cudaGraphExec_t exec_full_[kRows + 1] = {};
+public:
+    int64_t full_rounds = 0;        ///< rounds that read the whole head
+private:
+#endif
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
@@ -176,21 +195,24 @@ private:
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4tp2: the draft head split (set_head_peer)
     bool hs_on_ = false;
-    int hs_dev_ = -1, hs_split_ = 0;
-    int64_t hs_row0_ = 0;
-    const void* hs_w_ = nullptr;
+    int hs_dev_ = -1;
+    int hs_split_[2] = {};                  ///< per set (0: the round's usual head, 1: the prefix's whole-head rounds): the split block
+    int64_t hs_row0_[2] = {};
+    const void* hs_w_[2] = {};
     int hs_type_ = -1;
+    int hs_set() const { return use_full_ && n_full_ > 0 ? 1 : 0; }
+    int64_t hs_rows(int f) const { return f == 1 ? n_full_ : n_dvocab_; }
     cudaStream_t hs_cs_ = nullptr;          ///< the other card's stream
-    cudaGraphExec_t hs_exec_ = nullptr;     ///< the other card's part of a round: wait, copy the q8_1 rows, its half of the head, its partials, publish
+    cudaGraphExec_t hs_exec_[2] = {};       ///< the other card's part of a round, per set: wait, copy the q8_1 rows, its rows of the head, its partials, publish
     uint8_t* hs_xq0_ = nullptr;             ///< (other card) the head's q8_1 rows
-    float* hs_logits0_ = nullptr;           ///< (other card) [kDrafts][V - row0]
+    float* hs_logits0_ = nullptr;           ///< (other card) [kDrafts][R - row0], the larger set's
     uint32_t* hs_scr0_ = nullptr;           ///< (other card) its partials, df2_topk's scratch layout
     uint32_t* hs_cnt0_ = nullptr;           ///< (other card) handoff_publish's block counter
     uint32_t* hs_cnt1_ = nullptr;           ///< (this card) the same
     uint8_t *hs_hd1_ = nullptr, *hs_hd0_ = nullptr;   ///< hs_host_'s device addresses on this card and on the other
     uint8_t* hs_host_ = nullptr;            ///< mapped, portable: [0] q8_1 flag, [1] partials flag, [2] this card's wait error, [3] the other's; +64 the q8_1 rows; then the partials
     size_t hs_xq_bytes_ = 0;
-    void hs_record_peer(cudaStream_t cs);
+    void hs_record_peer(cudaStream_t cs, int f);
     void hs_free();
 #endif
 };
