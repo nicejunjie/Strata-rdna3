@@ -162,6 +162,10 @@ constexpr int kHelpEvents = 512;
 // chunk's tokens go through it in pieces of STRATA_DP_SHARE_TOK (default 2048) tokens
 // [claude] TP prefill (Prefill::run_tp, docs/STRATA_TP_PREFILL_DESIGN_20261101.txt): STRATA_TP_PREFILL=1
 inline bool tp_prefill_on() {
+    // [claude] tpq4-20261206: run_tp needs every layer on the fused native expert kernels (moe_fused_iq native_supported), which
+    // are written for Flash-Next's 2560 x 640 experts; on any other shape it would decline every prompt, so the TP prompt path
+    // (and its TP layout: own rows, loans, the GDN interleave) is off there, as STRATA_TP_PREFILL=0 - TP decode is not affected
+    if constexpr (!strata::core::kFlashNextShape) return false;
     static const bool v = [] { const char* e = std::getenv("STRATA_TP_PREFILL"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
