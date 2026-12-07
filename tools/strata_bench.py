@@ -323,7 +323,11 @@ class Suite:
         """Five pieces of text a coding agent would read: this folder's own documents when they exist (nothing personal),
         else generated filler of the same size."""
         names = []
-        for rel in ("README.md", "docs/HOW_IT_WORKS.md", "docs/DETAILS.md", "docs/INSTALL.md", "docs/MODELS.md", "docs/COMMUNITY_BENCHMARKS.md"):
+        # STRATA_BENCH_AGENT_TEXT=generated: always the seeded filler, so the agent workload does not depend on which
+        # checkout the tool runs from (a tree with docs/ makes the model quote them: draft acceptance and tok/s jump ~2x)
+        docs = () if os.environ.get("STRATA_BENCH_AGENT_TEXT") == "generated" else (
+            "README.md", "docs/HOW_IT_WORKS.md", "docs/DETAILS.md", "docs/INSTALL.md", "docs/MODELS.md", "docs/COMMUNITY_BENCHMARKS.md")
+        for rel in docs:
             p = ROOT / rel
             if p.is_file():
                 words = p.read_text(encoding="utf-8", errors="replace").split()
