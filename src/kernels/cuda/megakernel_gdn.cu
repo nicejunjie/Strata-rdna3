@@ -547,11 +547,139 @@ __global__ void __launch_bounds__(256) q80_mapped_kernel(const Q80Block* w, MkMa
     gemv_q80_body<NCOLS, true>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, 0, &m);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+// [claude] q4split-20261207 (not compiled into the Flash-Next shape): gemv_q80_body<NCOLS, true> (the mapped form, outside
+// the persistent kernel only) with every weight load of the row (IT iterations per virtual warp) issued before the first
+// dot product; per kbx the activation loads and the dot are gemv_q80_body's, so every (column, virtual warp) partial adds
+// the same values in the same order: bitwise.  STRATA_Q4_SPLIT=0: the interleaved body.
+#define STRATA_Q4_SPLIT_MAPPED 1
+static bool q4_split_mapped_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_SPLIT"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
+// the row lengths carried (n_in 1024 / 2048 / 4096), else 0: the interleaved body
+// (n_in 4096 only up to 4 columns: from 5 columns the 128-block row spills, 7-203 VGPRs)
+static int q4_split_mapped_bpr(int n_in, int ncols) {
+    const int bpr = n_in / Q80Traits::DIV;
+    // up to 6 columns (as native_mmvq's split, ph.cpp: 7-8 columns lose)
+    return q4_split_mapped_on() && ncols <= 6 && n_in % Q80Traits::DIV == 0 && (bpr == 32 || bpr == 64 || (bpr == 128 && ncols <= 4)) ? bpr : 0;
+}
+// BPR (== n_in / 32) is a template constant so that the bounds checks fold and the loads are one straight-line run
+template <int NCOLS, int BPR>
+__device__ __forceinline__ void gemv_q80_split_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                    float* __restrict__ y, int n_in, int n_out, int vb, int vtid,
+                                                    const MkMat* __restrict__ mm) {
+    using F = Q80Traits;
+    constexpr int blocks_per_row = BPR, IT = (BPR + F::BPI - 1) / F::BPI;
+    static_assert(BPR % (WARP / F::T) == 0, "mapped split: a virtual warp's blocks are whole lane groups");
+    const int lane = vtid & 31;
+    const int row = vb * 8 + vtid / 32;
+    if (row >= n_out) return;
+    int pitch = blocks_per_row, prow = row, cshift = 30, cgap = 0, cadd = 0;
+    if (mm->pitch > 0) {
+        pitch = mm->pitch;
+        int add = mm->radd[0];
+#pragma unroll
+        for (int k = 1; k < 8; ++k) if (k < mm->nr && row >= mm->rlo[k]) add = mm->radd[k];
+        prow = row + add;
+        cadd = mm->cadd;
+        if (mm->cw > 0) { cshift = __ffs(mm->cw) - 1; cgap = mm->cgap; }
+    }
+    const Q80Block* __restrict__ wrow = w + std::size_t(prow) * pitch;
+    const int x_stride = n_in / Q8K;
+    // the weights as Q80Traits::load reads them, but the fp16 scale kept raw (converted at its use, the same f32 value):
+    // converting it inside the load loop makes the compiler wait for each scale load right after issuing it
+    struct RawW { int v[2]; unsigned short dh; };
+    RawW wv[WARPS][IT];
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {
+        const int tid = lane + g * WARP;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            const int kbx = tid / F::T + it * F::BPI;
+            if ((g * WARP) / F::T + it * F::BPI < blocks_per_row) {   // compile-time after unrolling
+                const Q80Block* b = wrow + kbx + cadd + (kbx >> cshift) * cgap;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) wv[g][it].v[i] = load_int_b2(b->qs, kqs + i);
+                wv[g][it].dh = *reinterpret_cast<const unsigned short*>(&b->d);
+            }
+        }
+    }
+    float tmp[NCOLS][WARPS] = {};
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {
+        const int tid = lane + g * WARP;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            const int kbx = tid / F::T + it * F::BPI;
+            if ((g * WARP) / F::T + it * F::BPI < blocks_per_row) {
+                int u[NCOLS][2];
+                float d1[NCOLS];
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const Q81Block* xb = x + std::size_t(j) * x_stride + kbx * F::KBY;
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) u[j][i] = reinterpret_cast<const int*>(xb->qs)[kqs + i];
+                    d1[j] = __low2float(xb->ds);
+                }
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    int sumi = 0;
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) sumi = STRATA_DP4A(wv[g][it].v[i], u[j][i], sumi);
+                    tmp[j][g] += __half2float(__ushort_as_half(wv[g][it].dh)) * d1[j] * float(sumi);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = tmp[j][0];
+#pragma unroll
+        for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
+        v = warp_sum(v);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+    }
+}
+template <int NCOLS, int BPR>
+__global__ void __launch_bounds__(256) q80_mapped_split_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y, int n_in, int n_out) {
+    gemv_q80_split_body<NCOLS, BPR>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, &m);
+}
+template <int BPR>
+static void q80_mapped_split_launch(const Q80Block* W, const MkMat& m, const Q81Block* X, float* y, int n_in, int n_out, int ncols,
+                                    unsigned g, cudaStream_t s) {
+    if constexpr (BPR == 128) {   // up to 4 columns only (q4_split_mapped_bpr)
+        if (ncols > 4) { std::fprintf(stderr, "q80 mapped split: %d columns at n_in 4096\n", ncols); std::exit(1); }
+    }
+    switch (ncols) {
+        case 1: q80_mapped_split_kernel<1, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        case 2: q80_mapped_split_kernel<2, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        case 3: q80_mapped_split_kernel<3, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        case 4: q80_mapped_split_kernel<4, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        case 5: q80_mapped_split_kernel<5, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        case 6: q80_mapped_split_kernel<6, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        case 7: q80_mapped_split_kernel<7, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        case 8: q80_mapped_split_kernel<8, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
+        default: std::fprintf(stderr, "q80_mmvq_mapped: %d columns\n", ncols); std::exit(1);
+    }
+}
+#endif
+
 void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     const unsigned g = (unsigned) ((n_out + 7) / 8);
     const Q80Block* W = (const Q80Block*) w;
     const Q81Block* X = (const Q81Block*) xq;
+#if defined(STRATA_Q4_SPLIT_MAPPED)
+    switch (q4_split_mapped_bpr(n_in, ncols)) {
+        case 32: q80_mapped_split_launch<32>(W, m, X, y, n_in, n_out, ncols, g, s); return;
+        case 64: q80_mapped_split_launch<64>(W, m, X, y, n_in, n_out, ncols, g, s); return;
+        case 128: q80_mapped_split_launch<128>(W, m, X, y, n_in, n_out, ncols, g, s); return;
+        default: break;
+    }
+#endif
     switch (ncols) {
         case 1: q80_mapped_kernel<1><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
         case 2: q80_mapped_kernel<2><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
@@ -568,8 +696,12 @@ void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, in
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4tp2: q80_mapped_kernel with the TP exchange of its output fused (tp_tail.cuh): every block also stores its 8
 // rows x NCOLS outputs into the peer's inbox
-template <int NCOLS>
+template <int NCOLS, int BPR = 0>
 __global__ void __launch_bounds__(256) q80_mapped_xchg_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y, int n_in, int n_out, TpXArgs tx) {
+#if defined(STRATA_Q4_SPLIT_MAPPED)
+    if constexpr (BPR > 0) gemv_q80_split_body<NCOLS, BPR>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, &m);   // q4split
+    else
+#endif
     gemv_q80_body<NCOLS, true>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, 0, &m);
     __syncthreads();
     if ((int) threadIdx.x < NCOLS * 8) {
@@ -581,12 +713,37 @@ __global__ void __launch_bounds__(256) q80_mapped_xchg_kernel(const Q80Block* w,
 
 int q80_mmvq_mapped_xchg_blocks(int n_out) { return (n_out + 7) / 8; }
 
+template <int BPR>
+static void q80_mapped_xchg_launch(const Q80Block* W, const MkMat& m, const Q81Block* X, float* y, int n_in, int n_out, int ncols,
+                                   const TpXArgs& tx, unsigned g, cudaStream_t s) {
+    if constexpr (BPR == 128) {   // up to 4 columns only (q4_split_mapped_bpr)
+        if (ncols > 4) { std::fprintf(stderr, "q80 mapped split: %d columns at n_in 4096\n", ncols); std::exit(1); }
+    }
+    switch (ncols) {
+        case 1: q80_mapped_xchg_kernel<1, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 2: q80_mapped_xchg_kernel<2, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 3: q80_mapped_xchg_kernel<3, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 4: q80_mapped_xchg_kernel<4, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 5: q80_mapped_xchg_kernel<5, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 6: q80_mapped_xchg_kernel<6, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 7: q80_mapped_xchg_kernel<7, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 8: q80_mapped_xchg_kernel<8, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        default: std::fprintf(stderr, "q80_mmvq_mapped_xchg: %d columns\n", ncols); std::exit(1);
+    }
+}
+
 void q80_mmvq_mapped_xchg(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, const TpXArgs& tx, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     if (n_out % 8 != 0) { std::fprintf(stderr, "q80_mmvq_mapped_xchg: n_out %d is not a multiple of 8\n", n_out); std::exit(1); }
     const unsigned g = (unsigned) q80_mmvq_mapped_xchg_blocks(n_out);
     const Q80Block* W = (const Q80Block*) w;
     const Q81Block* X = (const Q81Block*) xq;
+    switch (q4_split_mapped_bpr(n_in, ncols)) {   // [claude] q4split
+        case 32: q80_mapped_xchg_launch<32>(W, m, X, y, n_in, n_out, ncols, tx, g, s); return;
+        case 64: q80_mapped_xchg_launch<64>(W, m, X, y, n_in, n_out, ncols, tx, g, s); return;
+        case 128: q80_mapped_xchg_launch<128>(W, m, X, y, n_in, n_out, ncols, tx, g, s); return;
+        default: break;
+    }
     switch (ncols) {
         case 1: q80_mapped_xchg_kernel<1><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
         case 2: q80_mapped_xchg_kernel<2><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
