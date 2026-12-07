@@ -42,6 +42,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
     prof_report();
     prof_free();
+#if __has_include("strata/core/geometry_selected.hpp")
+    hs_free();
+#endif
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : exec_)
@@ -456,10 +459,25 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         }
         native_quantize_q8_1(fn_ + N_, xq_, N_, kDrafts, cs);   // rows 1..7, the head's format
         df2_quant_rows(fn_ + N_, N_, kDrafts, xqp_, xdp_, cs);   // and the selector projection's
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (hs_on_) {   // [claude] q4tp2: the head split (set_head_peer): the q8_1 rows to the other card, rows [0, row0) here, its partials merged
+            volatile uint32_t* hf = (volatile uint32_t*) hs_hd1_;
+            handoff_publish((float*) (hs_hd1_ + 64), (const float*) xq_, (int64_t) (hs_xq_bytes_ / 4), nullptr, 0, nullptr, 0, hs_cnt1_,
+                            (uint32_t*) &hf[0], cs);
+            if (!skip_part("head")) native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) hs_row0_, kDrafts, cs);
+            stamp("native_mmvq");
+            df2_topk_part_range(logits_, hs_row0_, (int) n_dvocab_, 0, hs_split_, kDrafts, topscratch_, cs);
+            wait_handoff((const uint32_t*) &hf[1], 1u, (uint32_t*) &hf[2], 100000000ull, cs);
+            df2_topk_merge2(topscratch_, (const uint32_t*) (hs_hd1_ + 64 + hs_xq_bytes_), hs_split_, dvocab_, kDrafts, topval_, toptok_, cs);
+            stamp("df2_topk");
+        } else
+#endif
+        {
         if (!skip_part("head")) native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, kDrafts, cs);
         stamp("native_mmvq");
         df2_topk(logits_, (int) n_dvocab_, dvocab_, kDrafts, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
+        }
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
@@ -563,11 +581,25 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2: the head split's flags down before either card's part of the round starts (both finished the last round)
+    if (hs_on_) for (int i = 0; i < 4; ++i) ((volatile uint32_t*) hs_host_)[i] = 0u;
+    auto hs_launch = [&]() -> bool {
+        if (!hs_on_) return true;
+        const OnDevice on_peer(hs_dev_);
+        if (cudaGraphLaunch(hs_exec_, hs_cs_) == cudaSuccess) return true;
+        err = std::string("dflash2 draft (the other card's half of the head): ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    };
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (timing_) cudaEventRecord(ev_a_, cs_);
     // [claude] df2q4 serve: the ring's rows of this session start at floor_ (begin_request), above where the window would start: the
     // round runs without its graph with a window that starts at floor_ (a graph holds window_), so no row of another session is read
     const bool eager = floor_ > 0 && floor_ > s - (int64_t) window_ + 1 && !prof_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if ((eager || prof_) && !hs_launch()) return false;   // (these wait on the stream as they go: the other card's part goes first)
+#endif
     if (eager) {
         ++eager_rounds;
         round_window_ = (int) std::max<int64_t>(1, s - floor_ + 1);
@@ -586,10 +618,32 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
         prof_collect();
     } else
+    {
     if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!hs_launch()) return false;
+#endif
+    }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (hs_on_) {
+        {
+            const OnDevice on_peer(hs_dev_);
+            if (cudaStreamSynchronize(hs_cs_) != cudaSuccess) { err = std::string("dflash2 draft (the other card): ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        }
+        const volatile uint32_t* hf = (const volatile uint32_t*) hs_host_;
+        if (hf[2] != 0u || hf[3] != 0u) {   // a card waited 100 ms for the other: this round's drafts are unsure (the tokens are not), one card from now on
+            std::fprintf(stderr, "strata dflash2: the draft head split timed out (CUDA%d waited %u, CUDA%d %u); the head runs on CUDA%d alone from now on\n",
+                         device_, hf[2], hs_dev_, hf[3], device_);
+            hs_free();
+            for (cudaGraphExec_t& e : exec_)
+                if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+            for (int i = 0; i < kDrafts; ++i) ((volatile int32_t*) h_out_)[i] = -1;
+        }
+    }
+#endif
     for (int i = 0; i < kDrafts; ++i) {
         drafts[i] = ((volatile int32_t*) h_out_)[i];
         if (probs) probs[i] = ((volatile float*) h_out_)[16 + i];
@@ -648,5 +702,99 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
     if (cudaMemcpy(rows.data(), fn_, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "dflash2: debug copy"; return false; }
     return true;
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4tp2: the other card's part of a round (captured once on its stream): wait for the q8_1 rows, its vocabulary rows, the
+// partials of its top-k blocks, published to this card through the mapped staging
+void Dflash2Drafter::hs_record_peer(cudaStream_t cs) {
+    using namespace kernels;
+    volatile uint32_t* hf = (volatile uint32_t*) hs_hd0_;
+    const int rows = (int) (n_dvocab_ - hs_row0_);
+    wait_handoff((const uint32_t*) &hf[0], 1u, (uint32_t*) &hf[3], 100000000ull, cs);
+    copy_from_mapped((float*) hs_xq0_, (const float*) (hs_hd0_ + 64), (int64_t) (hs_xq_bytes_ / 4), cs);
+    native_mmvq(hs_type_, hs_w_, hs_xq0_, hs_logits0_, N_, rows, kDrafts, cs);
+    df2_topk_part_range(hs_logits0_, rows, (int) n_dvocab_, hs_split_, kDf2TopBlocks - hs_split_, kDrafts, hs_scr0_, cs);
+    handoff_publish((float*) (hs_hd0_ + 64 + hs_xq_bytes_), (const float*) hs_scr0_, (int64_t) kDrafts * kDf2TopBlocks * kDf2TopK * 2, nullptr, 0,
+                    nullptr, 0, hs_cnt0_, (uint32_t*) &hf[1], cs);
+}
+
+void Dflash2Drafter::hs_free() {
+    hs_on_ = false;
+    if (hs_dev_ >= 0) {
+        const OnDevice on_peer(hs_dev_);
+        if (hs_cs_) cudaStreamSynchronize(hs_cs_);
+        if (hs_exec_) cudaGraphExecDestroy(hs_exec_);
+        for (void* p : {(void*) hs_xq0_, (void*) hs_logits0_, (void*) hs_scr0_, (void*) hs_cnt0_})
+            if (p) cudaFree(p);
+        if (hs_cs_) cudaStreamDestroy(hs_cs_);
+    }
+    if (hs_cnt1_) { const OnDevice on(device_); cudaFree(hs_cnt1_); }
+    if (hs_host_) cudaFreeHost(hs_host_);
+    hs_exec_ = nullptr; hs_cs_ = nullptr; hs_xq0_ = nullptr; hs_logits0_ = nullptr; hs_scr0_ = nullptr; hs_cnt0_ = nullptr; hs_cnt1_ = nullptr;
+    hs_host_ = hs_hd0_ = hs_hd1_ = nullptr;
+    hs_dev_ = -1;
+}
+
+bool Dflash2Drafter::set_head_peer(int dev, const void* half_w, int half_type, int64_t row0, std::string& err) {
+    using namespace kernels;
+    if (!bound_) { err = "dflash2 head split: the drafter is not bound"; return false; }
+    if (dvocab_ != nullptr || dhead_ != nullptr) { err = "dflash2 head split: a draft vocabulary file names a subset of the head"; return false; }
+    const int64_t cs = (n_dvocab_ + kDf2TopBlocks - 1) / kDf2TopBlocks;
+    if (dev < 0 || dev == device_ || half_w == nullptr || half_type != head_type_ || row0 <= 0 || row0 >= n_dvocab_ || row0 % cs != 0) {
+        err = "dflash2 head split: the other card's rows do not start on a top-k block edge of this head";
+        return false;
+    }
+    hs_free();
+    hs_dev_ = dev;
+    hs_row0_ = row0;
+    hs_split_ = (int) (row0 / cs);
+    hs_w_ = half_w;
+    hs_type_ = half_type;
+    hs_xq_bytes_ = (native_q8_1_bytes(N_, kDrafts) + 255) / 256 * 256;
+    const size_t part_bytes = (size_t) kDrafts * kDf2TopBlocks * kDf2TopK * 2 * 4;
+    const size_t host_bytes = 64 + hs_xq_bytes_ + part_bytes;
+    bool ok = cudaHostAlloc((void**) &hs_host_, host_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+    if (ok) std::memset(hs_host_, 0, host_bytes);
+    {
+        const OnDevice on(device_);
+        ok = ok && cudaHostGetDevicePointer((void**) &hs_hd1_, hs_host_, 0) == cudaSuccess && cudaMalloc((void**) &hs_cnt1_, 64) == cudaSuccess &&
+             cudaMemset(hs_cnt1_, 0, 64) == cudaSuccess;
+    }
+    {
+        const OnDevice on(dev);
+        ok = ok && cudaHostGetDevicePointer((void**) &hs_hd0_, hs_host_, 0) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&hs_cs_, cudaStreamNonBlocking) == cudaSuccess &&
+             cudaMalloc((void**) &hs_xq0_, native_q8_1_bytes(N_, kRows) + 4096) == cudaSuccess &&
+             cudaMalloc((void**) &hs_logits0_, (size_t) kDrafts * (size_t) (n_dvocab_ - row0) * 4) == cudaSuccess &&
+             cudaMalloc((void**) &hs_scr0_, part_bytes) == cudaSuccess && cudaMalloc((void**) &hs_cnt0_, 64) == cudaSuccess &&
+             cudaMemset(hs_cnt0_, 0, 64) == cudaSuccess && cudaMemset(hs_xq0_, 0, native_q8_1_bytes(N_, kRows) + 4096) == cudaSuccess &&
+             cudaDeviceSynchronize() == cudaSuccess;
+        cudaGraph_t graph = nullptr;
+        if (ok && cudaStreamBeginCapture(hs_cs_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            try { hs_record_peer(hs_cs_); } catch (const std::exception& e) { err = std::string("dflash2 head split: ") + e.what(); ok = false; }
+            const cudaError_t ce = cudaStreamEndCapture(hs_cs_, &graph);
+            ok = ok && ce == cudaSuccess && cudaGraphInstantiate(&hs_exec_, graph, 0) == cudaSuccess;
+            if (graph) cudaGraphDestroy(graph);
+            if (ok) { cudaGraphUpload(hs_exec_, hs_cs_); ok = cudaStreamSynchronize(hs_cs_) == cudaSuccess; }
+        } else ok = false;
+    }
+    if (!ok) {
+        if (err.empty()) err = std::string("dflash2 head split: the other card's buffers or graph: ") + cudaGetErrorString(cudaGetLastError());
+        hs_free();
+        return false;
+    }
+    hs_on_ = true;
+    // the round graphs again, now with this card's half of the head
+    const OnDevice on(device_);
+    for (cudaGraphExec_t& e : exec_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    if (graph_taps_ != nullptr && !prof_) {
+        for (int i = 0; i < 8; ++i) h_meta_[i] = i;
+        for (int n = 1; n <= kRows; ++n)
+            if (!capture(n, graph_taps_, err)) { hs_free(); return false; }
+    }
+    return true;
+}
+#endif
 
 }  // namespace strata::core

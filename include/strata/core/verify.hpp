@@ -294,6 +294,14 @@ public:
     /// the picks are combined on the head card.  Call on both cards (the head card passes half = nullptr) before
     /// the first capture.  A sampled or penalized request gets the full logits again in finish_head.
     void set_tp_head_split(const NativeHead* half, int64_t row0) { tp_head_half_ = half; tp_head_row0_ = row0; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4tp2: the head split for greedy windows only - a window whose request samples or penalizes (finish_head's full-logits
+    /// case) runs graphs captured with the whole head on the head card.  Call on both cards after set_tp_head_split; run_tp picks the
+    /// set per window (tp_hs_mode) and keeps the other set aside (both sets are dropped wherever the window graphs are).
+    void tp_hs_init() { hs_avail_ = tp_head_half_ != nullptr || tp_head_row0_ > 0; hs_half_ = tp_head_half_; hs_row0_ = tp_head_row0_; hs_mode_ = true; }
+    bool tp_hs_wants_split() const;
+    void tp_hs_mode(bool split);
+#endif
     bool tp() const { return tp_; }
     int tp_rank() const { return tpl_.rank; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -751,6 +759,14 @@ private:
     unsigned* mk_counters_ = nullptr;
     const NativeHead* tp_head_half_ = nullptr;   // set_tp_head_split
     int64_t tp_head_row0_ = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool hs_avail_ = false, hs_mode_ = true;      // [claude] q4tp2: tp_hs_init / tp_hs_mode
+    const NativeHead* hs_half_ = nullptr;
+    int64_t hs_row0_ = 0;
+    cudaGraphExec_t hs_alt_[4][9] = {};           // the other head mode's exec_, exec_nr_, exec_l_, exec_nr_l_
+    bool hs_alt_lau_[4][9] = {};
+    void hs_drop_alt();
+#endif
     float *hv_own_ = nullptr, *hv_peer_ = nullptr;   // the split head's picks (T x 4 floats each)
     int32_t *h_hchk_ = nullptr, *m_hchk_ = nullptr;   // STRATA_TP_HEAD_CHECK: the full-vocabulary pick beside the split one (mapped)
     long long hchk_rows_ = 0, hchk_bad_ = 0;                         // STRATA_MEGAKERNEL: the persistent kernel's phase counters
