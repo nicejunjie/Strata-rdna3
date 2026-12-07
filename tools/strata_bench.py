@@ -204,6 +204,20 @@ def digest(r: dict) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------------- statistics
+def pooled_tps(ds):
+    """Sum of generated tokens over the sum of their decode times (tokens / decode tok/s per request), in stat() form."""
+    tok = t = 0.0
+    n = 0
+    for d in ds:
+        g, r = d.get("generated_tokens"), d.get("decode_tps")
+        if g and r:
+            tok, t, n = tok + g, t + g / r, n + 1
+    if not t:
+        return None
+    v = round(tok / t, 3)
+    return {"median": v, "min": v, "max": v, "n": n}
+
+
 def stat(values) -> dict | None:
     v = [x for x in values if isinstance(x, (int, float))]
     if not v:
@@ -228,7 +242,9 @@ class Suite:
         self.base, self.key, self.ctx, self.runs, self.think, self.log = base, key, ctx, runs, think, log
         self.clients, self.want_long = want_clients, want_long
         self.quick = quick
-        self.nonce = str(int(time.time()))
+        # STRATA_BENCH_NONCE=<text> fixes the session tag so every run sends the same prompts (repeatable A/B:
+        # the replies, and with them speculative acceptance, stay the same); default: a new tag per bench start
+        self.nonce = os.environ.get("STRATA_BENCH_NONCE") or str(int(time.time()))
         self.tokens_per_word, self.overhead = 1.1, 40
         self.out: dict = {"chat": {}, "prompts": {}, "agent": {}, "clients": {}, "skipped": {}, "failures": []}
 
@@ -367,6 +383,8 @@ class Suite:
                              "turn_ttft_s": stat(d["ttft_s"] for s in follow for d in s),
                              "last_turn_prompt_tokens": stat(s[-1]["prompt_tokens"] for s in follow if s),
                              "turn_decode_tps": stat(d["decode_tps"] for s in follow for d in s),
+                             # all follow-up turns' new tokens over their summed decode time: steadier than the median of 15
+                             "turn_decode_tps_pooled": pooled_tps([d for s in follow for d in s]),
                              "first_turn_ttft_s": stat(s[0]["ttft_s"] for s in sessions if s and s[0]["ok"])}
 
     def run_clients(self, n: int):
@@ -425,6 +443,7 @@ def summary_metrics(out: dict) -> dict:
         m["agent re-read tokens/session"] = a.get("reread_tokens")
         m["agent turn first token (s)"] = a.get("turn_ttft_s")
         m["agent decode tok/s"] = a.get("turn_decode_tps")
+        m["agent decode tok/s pooled"] = a.get("turn_decode_tps_pooled")
     c = out["clients"]
     if c:
         m[f"{c['clients']} clients total tok/s"] = c.get("total_tps")
