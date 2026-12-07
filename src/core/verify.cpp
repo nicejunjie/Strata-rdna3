@@ -2105,7 +2105,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q4fuse: the tail snapshot, the int8 K/V cells and the indexer keys' append in ONE launch
+                // (q4_qsa_append, bitwise the three); the batched int8 case without a side mixer only
+                bool q4ap = false;
+                if (!sidem && dec_batch && !g_no_batch_kv && !batch_rec_ && st.kv_int8 && !st.kv_hybrid && !st.kv_q4 &&
+                    st.max_cells <= INT32_MAX && strata::kernels::q4_qsa_append(strata::kernels::Q4QsaAppendArgs{}, s, rope_scaling(), cs)) {
+                    strata::kernels::Q4QsaAppendArgs a;
+                    a.k_q = st.k_q; a.v_q = st.v_q; a.k_scale = st.k_scale; a.v_scale = st.v_scale; a.page_table = st.page_table;
+                    a.kv_step = step_ + tb * kStepCount; a.kv_step_stride = kStepCount;
+                    a.kcur = kcur_ + tb * NKV * HD; a.vcur = vcur_ + tb * NKV * HD; a.cur_stride = (int) (NKV * HD);
+                    a.kv_heads = (int) s.n_head_kv; a.head_dim = (int) s.head_dim; a.page_size = (int) s.page_size; a.host = st.host;
+                    a.raw = idx_raw + tb * ID; a.pos_dev = step_ + tb * kStepCount + kStepPos; a.pos_stride = kStepCount; a.n_steps = (int) n;
+                    a.gamma = (const float*) wikn->data; a.eps = EPS;
+                    a.ib = strata::kernels::QsaIndexerBuffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    a.max_cells = (int) st.max_cells;
+                    if (grp == 0) { a.snap = tail_snap_ + (size_t) qi * TS; a.snap_n = (int) TS; }
+                    q4ap = strata::kernels::q4_qsa_append(a, s, rope_scaling(), cs);
+                }
+                if (q4ap) {
+                } else {
                 if (!sidem) idx_snap(cs);
+#else
+                if (!sidem) idx_snap(cs);
+#endif
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
                 if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -2154,6 +2177,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
                 }
                 if (!sidem) idx_append(cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+                }   // q4ap
+#endif
                 stamp(l, 9, grp);
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores

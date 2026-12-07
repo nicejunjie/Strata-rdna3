@@ -1,5 +1,8 @@
 #pragma once
 #include "strata/kernels/qsa.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/kv_stream.hpp"
+#endif
 #include "strata/kernels/rope_scaling.hpp"
 
 namespace strata::kernels {
@@ -66,4 +69,20 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4fuse (not in the Flash-Next shape): kv_append_q8_steps (int8 K/V, no hybrid), the indexer tail's
+/// copy_from_mapped snapshot (snap != nullptr) and native_qsa_indexer_append_steps (pos_base 0) in ONE launch, bitwise.
+struct Q4QsaAppendArgs {
+    int8_t* k_q = nullptr; int8_t* v_q = nullptr; uint16_t* k_scale = nullptr; uint16_t* v_scale = nullptr;
+    const int32_t* page_table = nullptr; const int32_t* kv_step = nullptr; int kv_step_stride = 0;
+    const float* kcur = nullptr; const float* vcur = nullptr; int cur_stride = 0;
+    int kv_heads = 0, head_dim = 0, page_size = 0;
+    KvHostPools host{};
+    const float* raw = nullptr; const int32_t* pos_dev = nullptr; int pos_stride = 0; int n_steps = 0;
+    const float* gamma = nullptr; float eps = 0.0f; QsaIndexerBuffers ib{}; int max_cells = 0;
+    float* snap = nullptr; int snap_n = 0;
+};
+/// a.raw == nullptr: only whether it is on (STRATA_Q4_APPEND=0 turns it off).  False: not applicable, nothing launched.
+bool q4_qsa_append(const Q4QsaAppendArgs& a, const QsaShapes& s, const RopeScaling& scaling, void* stream);
+#endif
 } // namespace strata::kernels
