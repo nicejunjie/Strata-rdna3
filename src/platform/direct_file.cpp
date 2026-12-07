@@ -312,9 +312,11 @@ struct DirectFile::Impl {
         p.cq_entries = 4096;
         // the submissions are the reader's bound: ~0.65 us of block-layer work per O_DIRECT read inside io_uring_enter on
         // the one worker thread (~0.9 M reads/s).  With SQPOLL a kernel thread does it; it sleeps after `idle` ms without
-        // a submission (a decode window's few reads re-wake it, a prompt's burst keeps it running)
+        // a submission (a decode window's few reads re-wake it, a prompt's burst keeps it running).  Off by default: on the
+        // engine the plain ring is as fast for fresh prompts (TP 17.6K-36.8K within 0.5 %) and decode is no slower without
+        // the spinning thread (46-prompt TP 8.46 / 8.54 vs 8.51 / 8.70 ms/window); STRATA_IO_URING_SQPOLL=<idle ms> turns it on
         const char* sp = std::getenv("STRATA_IO_URING_SQPOLL");
-        const unsigned idle = sp ? (unsigned) std::atoi(sp) : 5u;
+        const unsigned idle = sp ? (unsigned) std::atoi(sp) : 0u;
         if (idle > 0) { p.flags |= IORING_SETUP_SQPOLL; p.sq_thread_idle = idle; }
         int fd = (int) syscall(__NR_io_uring_setup, 1024u, &p);
         if (fd < 0 && idle > 0) {   // no SQPOLL here: the plain ring
