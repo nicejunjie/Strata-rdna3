@@ -3323,6 +3323,19 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
         wb = scratch;
     }
+#if STRATA_PF_POOL
+    // [claude] q4pf4-20261207: the router (N 256) and the indexer projections (N 128 / 512), K 2048, on the BF16 WMMA kernel
+    // (strata_pf_hcdown_bf16 with no second weight) instead of hipBLASLt's MT64x32x8 solution (~13 TFLOPS).  FP32 sums in
+    // another k order (rounding-level).  STRATA_PF_BF16W=0: hipBLASLt.
+    {
+        static const bool on = [] { const char* v = std::getenv("STRATA_PF_BF16W"); return v == nullptr || v[0] != '0'; }();
+        const int64_t n = w->ne1 > 0 ? w->ne1 : 1, k = w->ne0;
+        if (on && X_lo == nullptr && !x_f16 && (ldx == 0 || ldx == k) && (ldy == 0 || ldy == n) && T >= 64 && n >= 64 &&
+            n <= 1024 && k % 64 == 0 && w->q8_scale == nullptr && ((uintptr_t) X % 16) == 0 &&
+            strata_pf_hcdown_bf16(X, k, wb, wb, n, 0, Y, Y, T, k, stream ? stream : gm.stream()))   // (ni 0: the second weight / output are never touched)
+            return true;
+    }
+#endif
     const bool ct = g_cold.begin();
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
     if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
