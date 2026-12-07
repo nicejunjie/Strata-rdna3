@@ -45,6 +45,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
+
+// [claude] q4pf: a geometry header was selected at configure time (cmake/strata_geometry.cmake; the Flash-Next default build
+// selects none and compiles none of the q4pf host code below - its host .text and ISA stay the tip's)
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_FUSED_GEO_SEL 1
+#else
+#define STRATA_FUSED_GEO_SEL 0
+#endif
 
 namespace strata::prefill::fused {
 namespace {
@@ -75,7 +84,16 @@ constexpr bool T75_DEV = true;    // the Q2_0 stage epilogue in native_kernel: f
 constexpr int ASTAGES_DEV = ASTAGES;
 constexpr bool T75_DEV = false;
 #endif
-constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
+// [claude] q4pf: the widths from the compiled geometry (moe_fused.hpp; Flash-Next 2560 / 640 / 1280 / 2560, so its kernels are
+// unchanged): K of gate/up (n_embd) and of down (n_ff); the weight rows of gate/up (2 n_ff) and of down (n_embd)
+constexpr int GU_ROWS_K = kMoeEmbd, D_ROWS_K = kMoeFF;
+constexpr int GU_ROWS_N = kMoeGuRows, D_ROWS_N = kMoeEmbd;
+// every tiling assumption of this file's kernels: K of gate/up in whole 256-value super-blocks (the K-quant / IQ blocks)
+// and 64-value stages; K of down in whole 64-value stages (and 32-value blocks); the weight rows in whole 128-row work items
+// (NW_ROWS) and 256 / 128-row items (weight_rows(4 / 2)); the int8 H row (10 AB for Flash-Next) is D_ROWS_K / 64 blocks
+static_assert(GU_ROWS_K % 256 == 0 && D_ROWS_K % 64 == 0, "native experts: K of gate/up whole super-blocks, K of down whole stages");
+static_assert(GU_ROWS_N % 256 == 0 && D_ROWS_N % 256 == 0, "native experts: the weight rows are whole work items (128 and 256 rows)");
+static_assert(GU_ROWS_N == 2 * D_ROWS_K && D_ROWS_N == GU_ROWS_K, "native experts: gate/up is 2 n_ff x n_embd, down n_embd x n_ff");
 
 // the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
@@ -86,7 +104,10 @@ constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_
               //   sum w x = d_x (d_w sum q a + m_w sum a):
               // the activation blocks carry sum a per 32 values in their eight spare bytes (quant_act_nat_kernel and
               // the H epilogue write it for every path; no other format reads it)
-              T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0;
+              T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0,
+              // [claude] q4pf: Qwen4-35B-A3B's down formats (Q5_K, Q6_K; K = n_ff 512 = two super-blocks), FP16 pair kernel only
+              T_Q6_K = GGML_TYPE_Q6_K;
+static_assert(sizeof(block_q6_K) == 210, "the Q6_K block this file decodes");
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
               sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
@@ -96,13 +117,16 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
-         : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34 : 18;
+         : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
+         : t == T_Q6_K ? 210 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
-    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
+    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
 }
+// [claude] q4pf: the formats read a 256-value super-block at a time along K (a down in one of them needs n_ff % 256 == 0)
+__host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
@@ -329,6 +353,18 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
 #pragma unroll
             for (int k = 0; k < 8; ++k) w[10 + k] = ld32a(bp + 16 + 4 * k);   // qh
         }
+    } else if constexpr (T == T_Q6_K) {
+        // [claude] q4pf: sub-block ib (values 32 ib ..) of {ql[128], qh[64], scales[16] int8, d}: half n = ib / 4 of the
+        // block, quarter j = ib % 4: ql bytes 64 n + 32 (j & 1) .. (nibble j / 2), qh bytes 128 + 32 n .. (bits 2 j, 2 j + 1),
+        // scales 8 n + 2 j (values 0-15) and + 1 (16-31) - dequantize_row_q6_K's order.  w[16] = d | sc0 << 16 | sc1 << 24,
+        // w[17] = the shifts (4 (j / 2)) | (2 j) << 8
+        const int n = ib >> 2, j = ib & 3;
+        const uint8_t* ql = bp + 64 * n + 32 * (j & 1);
+        const uint8_t* qh = bp + 128 + 32 * n;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { w[k] = ld32a(ql + 4 * k); w[8 + k] = ld32a(qh + 4 * k); }
+        w[16] = ld16(bp + 208) | ((uint32_t) ld16(bp + 192 + 8 * n + 2 * j) << 16);
+        w[17] = (uint32_t) (4 * (j >> 1)) | ((uint32_t) (2 * j) << 8);
     } else if constexpr (T == T_Q5_1) {   // d, m, qh, qs[16]
 #pragma unroll
         for (int k = 0; k < 4; ++k) w[k] = ld32a(bp + 8 + 4 * k);
@@ -362,6 +398,18 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         }
         s0 = half_at(w[8]) * (float) sc;
         s1 = -(half_at(w[8] >> 16) * (float) mn);
+    } else if constexpr (T == T_Q6_K) {
+        // [claude] q4pf: q = (low nibble | 2 high bits << 4) - 32 per byte (0..63 - 32: no byte borrows from the next with
+        // the 0x80 bits set first), scales d * sc (int8) per 16 values
+        const uint32_t sl = w[17] & 255, sh = w[17] >> 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t u = ((w[k] >> sl) & 0x0F0F0F0Fu) | (((w[8 + k] >> sh) & 0x03030303u) << 4);
+            q[k] = ((u | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        }
+        const float d = half_at(w[16]);
+        s0 = d * (float) (int8_t) (w[16] >> 16);
+        s1 = d * (float) (int8_t) (w[16] >> 24);
     } else if constexpr (T == T_Q5_1) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -486,7 +534,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
     constexpr int TR = tile_rows(WW), WR = weight_rows(WW);
     constexpr int WT_BYTES = WR * WLD, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB;
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / WR;          // weight-row blocks per tile
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;          // weight-row blocks per tile
     constexpr int ACT_LD = NS * AB;                       // bytes per activation row: 3200 (a token), 800 (a row's H)
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
@@ -701,7 +749,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
-                        uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (blk >> 1) * AB;
+                        uint8_t* o = out + (size_t) (row0 + r) * (D_ROWS_K / 64 * AB) + (blk >> 1) * AB;
                         const int hh = blk & 1;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) __float2int_rn(h[i] * inv);
@@ -718,7 +766,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         const int r = nb0 + 8 * n + 2 * tig + (q & 1);
-                        if (r < nrows) dm[(size_t) (row0 + r) * 2560 + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = acc[i][n][q];
+                        if (r < nrows) dm[(size_t) (row0 + r) * D_ROWS_N + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = acc[i][n][q];
                     }
                 }
         }
@@ -822,7 +870,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if STRATA_NAT_WMMA
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;  // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / NW_ROWS;     // work items per tile
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;     // work items per tile
     constexpr int ACT_LD = NS * AB;
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
@@ -1012,7 +1060,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #pragma unroll 8
                     for (int j = 0; j < 32; ++j) am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-                    uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (size_t) fb * AB;
+                    uint8_t* o = out + (size_t) (row0 + r) * (D_ROWS_K / 64 * AB) + (size_t) fb * AB;
                     uint32_t wd[8] = {};
                     int csum = 0;
 #pragma unroll
@@ -1038,11 +1086,11 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                         if (r < nrows) {
 #if STRATA_NAT_W12
                             // columns rbase + 32 wm + 16 mt + 8 hi .. + 7: contiguous, 32-byte aligned (dm: 16, checked in experts_native)
-                            float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + 8 * hi);
+                            float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * D_ROWS_N + rbase + 32 * wm + 16 * mt + 8 * hi);
                             d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
                             d[1] = make_float4(acc[mt][nt][4], acc[mt][nt][5], acc[mt][nt][6], acc[mt][nt][7]);
 #else
-                            float* d = dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + hi;
+                            float* d = dm + (size_t) (row0 + r) * D_ROWS_N + rbase + 32 * wm + 16 * mt + hi;
 #pragma unroll
                             for (int i = 0; i < 8; ++i) d[2 * i] = acc[mt][nt][i];
 #endif
@@ -1114,7 +1162,7 @@ native_h11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _F
                   const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr int NS = KD / 64;                           // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / NW_ROWS;     // work items per tile
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;     // work items per tile
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
@@ -1274,7 +1322,7 @@ native_h11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _F
                         hw[j] = nh_pack(fminf(fmaxf(hs[r][32 * hh + 2 * j], -65504.0f), 65504.0f),
                                         fminf(fmaxf(hs[r][32 * hh + 2 * j + 1], -65504.0f), 65504.0f));
                     }
-                    uint4* o4 = reinterpret_cast<uint4*>(out + (size_t) (row0 + r) * 640 + fb * 64 + 32 * hh);
+                    uint4* o4 = reinterpret_cast<uint4*>(out + (size_t) (row0 + r) * D_ROWS_K + fb * 64 + 32 * hh);
 #pragma unroll
                     for (int k = 0; k < 4; ++k) o4[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
                 }
@@ -1287,7 +1335,7 @@ native_h11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _F
                     for (int nt = 0; nt < 2; ++nt) {
                         const int r = 32 * wn + 16 * nt + l16;
                         if (r < nrows) {
-                            float* d = dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + hi;
+                            float* d = dm + (size_t) (row0 + r) * D_ROWS_N + rbase + 32 * wm + 16 * mt + hi;
 #pragma unroll
                             for (int i = 0; i < 8; ++i) d[2 * i] = acc[mt][nt][i];
                         }
@@ -1424,9 +1472,12 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr int NS = KD / 64;
-    constexpr int NFB = (GU ? 1280 : 2560) / NW_ROWS;
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;
     constexpr int BS = block_bytes(WT);
-    constexpr bool K16 = per16(WT);
+    constexpr bool K16 = per16(WT) || WT == T_Q6_K;           // [claude] q4pf: Q6_K's scale per 16 values
+    // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs)
+    constexpr bool SB = GU || kq_sb(WT);
+    static_assert(!SB || KD % 256 == 0, "a super-block format along K needs whole super-blocks");
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     constexpr int TP = NT * kTileRows;                    // tokens of a work item
     constexpr int NTH = 128 * NT;                         // threads (NW_THREADS at NT = 2)
@@ -1511,10 +1562,10 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         const uint8_t* wrow = GU ? blob + ((ud & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ud >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ud) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {
-            if (GU) return wrow + (s >> 2) * BS;
+            if (SB) return wrow + (s >> 2) * BS;
             return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
-        auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
+        auto sub = [&](int s) { return SB ? 2 * (s & 3) + uj : uj; };
         auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {
             if (!dec) return;
             if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
@@ -1655,7 +1706,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                                 hw[j] = nh_pack(fminf(fmaxf(hv[2 * j], -65504.0f), 65504.0f),
                                                 fminf(fmaxf(hv[2 * j + 1], -65504.0f), 65504.0f));
                             }
-                            *reinterpret_cast<uint4*>(out + (size_t) (row0 + r) * 640 + fb * 64 + 16 * wm + 8 * mt) =
+                            *reinterpret_cast<uint4*>(out + (size_t) (row0 + r) * D_ROWS_K + fb * 64 + 16 * wm + 8 * mt) =
                                 make_uint4(hw[0], hw[1], hw[2], hw[3]);
                         }
                     }
@@ -1673,11 +1724,11 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                         if (r < nrows) {
 #endif
 #if STRATA_NH_DPERM
-                            float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + 8 * hi);
+                            float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * D_ROWS_N + rbase + 32 * wm + 16 * mt + 8 * hi);
                             d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
                             d[1] = make_float4(acc[mt][nt][4], acc[mt][nt][5], acc[mt][nt][6], acc[mt][nt][7]);
 #else
-                            float* d = dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + hi;
+                            float* d = dm + (size_t) (row0 + r) * D_ROWS_N + rbase + 32 * wm + 16 * mt + hi;
 #pragma unroll
                             for (int i = 0; i < 8; ++i) d[2 * i] = acc[mt][nt][i];
 #endif
@@ -2032,8 +2083,50 @@ int pick_ww(int64_t n, int n_expert) {
 
 }  // namespace
 
+#if STRATA_FUSED_GEO_SEL
+// [claude] q4pf: a shape other than Flash-Next's (q4_lite: n_embd 2048, n_ff 512) takes the fused experts on gfx11's FP16 pair kernels
+// (native_h11p_kernel, STRATA_PF_F16=2, both products: STRATA_PF_F16_PAIRS unset or 3) for the pairs of Qwen4-35B-A3B's UD-Q4_K_M
+// pack - gate/up Q4_K / Q5_K / IQ4_XS with a Q5_K / Q6_K down (whole super-blocks along n_ff); the widths are the compiled
+// geometry's (GU_ROWS_* / D_ROWS_*).  STRATA_PF_FUSED=0 or STRATA_PF_FUSED_NATIVE=0: MMQ as before.
+constexpr bool kKqDown = !strata::core::kFlashNextShape && D_ROWS_K % 256 == 0;
+bool kq_pair_shape(int gu_type, int d_type) {
+#if defined(__HIPCC__)
+    if constexpr (!kKqDown) return false;
+    const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS;
+    const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K;
+    return gu_ok && d_ok;
+#else
+    (void) gu_type; (void) d_type;
+    return false;
+#endif
+}
+bool kq_shape_supported(int gu_type, int d_type) {
+#if defined(__HIPCC__)
+    if (!kq_pair_shape(gu_type, d_type)) return false;
+    static const bool on = [] {
+        const char* n = std::getenv("STRATA_PF_FUSED_NATIVE");
+        const char* f = std::getenv("STRATA_PF_FUSED");
+        const char* h = std::getenv("STRATA_PF_F16");
+        const char* m = std::getenv("STRATA_PF_F16_PAIRS");
+        return !(n != nullptr && n[0] == '0') && !(f != nullptr && f[0] == '0') && h != nullptr && h[0] == '2' &&
+               (m == nullptr || std::atoi(m) == 3);
+    }();
+    if (!on) return false;
+    const DevInfo& d = dev_info();
+    return d.ok && !d.w12;
+#else
+    (void) gu_type; (void) d_type;
+    return false;
+#endif
+}
+#endif
+
 bool native_supported(int gu_type, int d_type) {
+#if STRATA_FUSED_GEO_SEL
+    if constexpr (!strata::core::kFlashNextShape) return kq_shape_supported(gu_type, d_type);   // [claude] q4pf (above)
+#else
     if constexpr (!strata::core::kFlashNextShape) return false;   // [claude] q4port: these kernels are written for 2560 x 640 experts
+#endif
     static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
@@ -2115,9 +2208,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
             std::exit(1);
         }
-        const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / NW_ROWS),
+        const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / NW_ROWS),
                                                            (int64_t) d.sms * (occ_gu ? occ_blocks(d.w12, g.gu_type, true) : wgp_blocks(d.occ)));
-        const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / NW_ROWS),
+        const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / NW_ROWS),
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
@@ -2178,8 +2271,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t) d.sms * d.occ);
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t) d.sms * d.occ);
+    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ);
+    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ);
     switch (g.gu_type) {
         case T_IQ2_XXS: launch<T_IQ2_XXS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ2_XS: launch<T_IQ2_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
@@ -2250,7 +2343,11 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
 #if defined(__HIPCC__)
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
+#if STRATA_FUSED_GEO_SEL
+    if (!d.ok || d.w12 || !(kq_pair_shape(g.gu_type, g.d_type) || (gu_covered(g.gu_type) && d_covered(g.d_type)))) {   // [claude] q4pf
+#else
     if (!d.ok || d.w12 || !gu_covered(g.gu_type) || !d_covered(g.d_type)) {
+#endif
         std::fprintf(stderr, "prefill fused experts (FP16): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
@@ -2269,8 +2366,8 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / NW_ROWS), (int64_t) d.sms * occ);
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / NW_ROWS), (int64_t) d.sms * occ);
+    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / NW_ROWS), (int64_t) d.sms * occ);
+    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / NW_ROWS), (int64_t) d.sms * occ);
     const _Float16* x = (const _Float16*) xh;
     _Float16* h = (_Float16*) hh;
     static const bool pairs = [] {   // STRATA_PF_F16=2: 128-token work items
@@ -2286,7 +2383,7 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         const char* v = std::getenv("STRATA_PF_F16_OCC_D");
         return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 0;
     }();
-    const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (1280 / NW_ROWS), gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (2560 / NW_ROWS);
+    const int64_t gp_gu_items = (tiles / 2 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS), gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
 #define STRATA_GP_GU(T) ((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks<T, true>(occ_fix)))
 #define STRATA_GP_D(T) ((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks<T, false>(occ_d > 0 ? occ_d : occ_fix)))
     // [claude] STRATA_PF_F16_QUAD=M (with STRATA_PF_F16=2; unset or 0: off): 256-token items (native_h11p_kernel NT = 4,
@@ -2300,8 +2397,8 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         const char* v = std::getenv("STRATA_PF_F16_QUAD_OCC");
         return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 1;
     }();
-    const unsigned gq_gu = (unsigned) std::min<int64_t>((tiles / 4 + (b.e1 - b.e0)) * (1280 / NW_ROWS), (int64_t) d.sms * qocc);
-    const unsigned gq_d = (unsigned) std::min<int64_t>((tiles / 4 + (b.e1 - b.e0)) * (2560 / NW_ROWS), (int64_t) d.sms * qocc);
+    const unsigned gq_gu = (unsigned) std::min<int64_t>((tiles / 4 + (b.e1 - b.e0)) * (GU_ROWS_N / NW_ROWS), (int64_t) d.sms * qocc);
+    const unsigned gq_d = (unsigned) std::min<int64_t>((tiles / 4 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS), (int64_t) d.sms * qocc);
 #define STRATA_NH_GU(T) do { bool qd_ = false; \
                              if constexpr (quad_fits(T)) { if (quad && (pair_mask & 1)) { native_h11p_kernel<T, true, 4><<<gq_gu, 512, 0, s>>>(b, g, tb, x, src, h, nullptr); qd_ = true; } } \
                              if (qd_) {} else if (pgu) native_h11p_kernel<T, true><<<STRATA_GP_GU(T), NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); \
@@ -2322,6 +2419,18 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
                             if constexpr (quad_fits(T)) { if (quad && (pair_mask & 2)) { native_h11p_kernel<T, false, 4><<<gq_d, 512, 0, s>>>(b, g, tb, h, src, nullptr, dm); qd_ = true; } } \
                             if (qd_) {} else if (pd) native_h11p_kernel<T, false><<<STRATA_GP_D(T), NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm); \
                             else native_h11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm); } while (0)
+#if STRATA_FUSED_GEO_SEL
+    // [claude] q4pf: the K-quant downs (a generic lambda, so a shape without whole super-blocks along n_ff instantiates none)
+    auto kq_down = [&](auto on) -> bool {
+        if constexpr (decltype(on)::value) {
+            if (g.d_type == T_Q5_K) { STRATA_NH_D(T_Q5_K); return true; }
+            if (g.d_type == T_Q6_K) { STRATA_NH_D(T_Q6_K); return true; }
+        }
+        return false;
+    };
+    if (kq_down(std::integral_constant<bool, kKqDown>{})) {}
+    else
+#endif
     if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);
     else if (g.d_type == T_Q5_1) STRATA_NH_D(T_Q5_1);
     else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
