@@ -3999,6 +3999,347 @@ template<int TG> void launch_gu(dim3 grid, cudaStream_t s, const unsigned long l
 template<int TD> void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                                   const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                                   float* out);
+template<int TG, bool LX, int RPW, bool TS>
+__device__ __forceinline__ void q4f_gu_kernel(const int g, const int bx, block_q8_1* __restrict__ s_x, const unsigned long long* __restrict__ grp_ptr,
+                                                     const int32_t* __restrict__ grp_start,
+                                                     const int32_t* __restrict__ n_groups,
+                                                     const int32_t* __restrict__ ent_tok,
+                                                     const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                     float* __restrict__ gate, float* __restrict__ up) {
+    using F = Fmt<TG>;
+    using S = S27<TG>;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = bx * GU_ROWS * RPW + warp;
+    const bool live = row0 + GU_ROWS * (RPW - 1) < 2 * L.n_ff;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* wr[RPW];
+    int rr[RPW];
+    bool upq[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) {
+        const int row = row0 + q * GU_ROWS;
+        upq[q] = row >= L.n_ff;
+        rr[q] = upq[q] ? row - (int) L.n_ff : row;
+        wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
+    }
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        const block_q8_1* xbase = xq;
+        int off[GRP_NC];
+        if constexpr (LX) {
+            __syncthreads();   // the previous chunk is done with s_x
+            for (int i = threadIdx.x; i < n * xb; i += 256) {
+                const int c = i / xb, j = i - c * xb;
+                memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+            }
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_XMAX;
+            xbase = s_x;
+            __syncthreads();
+        } else {
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+        }
+        if (!live) continue;
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        for (int k = lane; k < nb * F::ipb; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename S::W w[RPW];
+#pragma unroll
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] += S::apply(w[q], xbase + off[c] + kbx * (F::qk / 32), iqs);
+        }
+        if constexpr (TS) {
+            constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
+            float v[P];
+#pragma unroll
+            for (int j = 0; j < P; ++j) v[j] = j < RPW * GRP_NC ? s[j / GRP_NC][j % GRP_NC] : 0.0f;
+            const float sum = s26ts::tsum<P>(v, lane);
+            const int j = s26ts::tsum_token<P>(lane);
+            if (lane == s26ts::tsum_lane<P>(j) && j < RPW * GRP_NC) {
+                const int c = j % GRP_NC;
+#pragma unroll
+                for (int q = 0; q < RPW; ++q)
+                    if (j / GRP_NC == q && c < n) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = sum;
+            }
+            continue;
+        }
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
+    }
+}
+
+template<int TD, bool LX, int RPW, bool TS>
+__device__ __forceinline__ void q4f_down_kernel(const int g, const int bx, block_q8_1* __restrict__ s_h, const unsigned long long* __restrict__ grp_ptr,
+                                                       const int32_t* __restrict__ grp_start,
+                                                       const int32_t* __restrict__ n_groups,
+                                                       const int32_t* __restrict__ ent_dst,
+                                                       const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                       float* __restrict__ out) {
+    using F = Fmt<TD>;
+    using S = S27<TD>;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = bx * 8 * RPW + warp;
+    const bool live = r0 + 8 * (RPW - 1) < L.n_embd;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* wr[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) wr[q] = blob + L.down_off + (size_t) (r0 + 8 * q) * L.d_row;
+    const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        const block_q8_1* hbase = hq;
+        int off[GRP_NC];
+        if constexpr (LX) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < n * hb; i += 256) {
+                const int c = i / hb, j = i - c * hb;
+                memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
+            }
+            __syncthreads();
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
+            hbase = s_h;
+        } else {
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+        }
+        if (!live) continue;
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        for (int k = lane; k < nb * F::ipb; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename S::W w[RPW];
+#pragma unroll
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] += S::apply(w[q], hbase + off[c] + kbx * (F::qk / 32), iqs);
+        }
+        if constexpr (TS) {
+            constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
+            float v[P];
+#pragma unroll
+            for (int j = 0; j < P; ++j) v[j] = j < RPW * GRP_NC ? s[j / GRP_NC][j % GRP_NC] : 0.0f;
+            const float sum = s26ts::tsum<P>(v, lane);
+            const int j = s26ts::tsum_token<P>(lane);
+            const int q = j / GRP_NC, c = j % GRP_NC;
+            if (lane == s26ts::tsum_lane<P>(j) && j < RPW * GRP_NC && c < n)
+                out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = sum;
+            continue;
+        }
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
+    }
+}
+
+// [claude] q4lat: STRATA_Q4F - one launch per layer for the Q4_K / Q5_K gate/up + Q5_K / Q6_K down experts.  Blocks take
+// tiles by an atomic ticket: first every group's gate/up tiles (group-major), then every group's down tiles.  The block
+// that finishes a group's last gate/up tile runs s26_swiglu_q8_1_kernel's expression over the group's entries and marks
+// the group ready; a down tile waits for its group's mark.  A waiting block waits only on tiles that running blocks have
+// already taken (tickets are taken in order, gate/up tiles never wait): no grid barrier, no wait on a block that may not be
+// resident, whatever else shares the card.  The tile bodies are s27_gu_kernel / s27_down_kernel's (q4f_gu_kernel /
+// q4f_down_kernel, generated from them with blockIdx -> the tile) and the SwiGLU is the same expression: every output is
+// the three-launch path's bits.  The counters are per (device, stream) slot; the last block to leave resets them.
+constexpr int Q4F_SLOTS = 16, Q4F_GMAX = 256;
+struct Q4fCtr { unsigned ticket, done, pad[2]; unsigned grp[Q4F_GMAX]; };
+__device__ Q4fCtr q4f_ctr[Q4F_SLOTS];
+
+__device__ __forceinline__ void q4f_swiglu_group(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
+                                                 block_q8_1* __restrict__ y, long long i0, long long i1) {
+#pragma clang fp contract(off)
+    for (long long i = i0 + threadIdx.x; i < i1; i += 256) {   // i1 - i0 = entries x n_ff, a multiple of 256: whole warps
+        const float g = gate[i];
+        const float xi = (g / (1.0f + __expf(-g))) * up[i];
+        h[i] = xi;
+        float amax = fabsf(xi), sum = xi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t q = q8_1_quant(xi, d, amax);
+        const long long ib = i / 32, iqs = i % 32;
+        y[ib].qs[iqs] = q;
+        if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
+    }
+}
+
+// IQ4_XS gate/up: native_gu_multi_kernel<TG, false, true>'s full-warp rows (n_embd 2048 is not its 80-dot sub-16 shape;
+// no tail scale, so its s * 1.0f is s), GU_ROWS * Q4F_SLABS rows per tile, one slab after the other
+constexpr int Q4F_SLABS = 4;
+template<int TG>
+__device__ __forceinline__ void q4f_gu_rows(const int g, const int bx, const unsigned long long* __restrict__ grp_ptr,
+                                            const int32_t* __restrict__ grp_start, const int32_t* __restrict__ ent_tok,
+                                            const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                            float* __restrict__ gate, float* __restrict__ up) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+    const uint32_t* s_grid = nullptr;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+#pragma unroll 1
+    for (int sub = 0; sub < Q4F_SLABS; ++sub) {
+        const int row = (bx * Q4F_SLABS + sub) * GU_ROWS + warp;
+        const bool is_up = row >= L.n_ff;
+        const int r = is_up ? row - (int) L.n_ff : row;
+        float* dst = is_up ? up : gate;
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const int off1[1] = { ent_tok[e] * xb };
+                float s1[1];
+                row_dot_multi<TG, 1, true, false>(wr, xq, off1, 1, nb, lane, s1, s_grid);
+                if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+            } else if (n == 2) {
+                const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+                float s2[2];
+                row_dot_multi<TG, 2, true, false>(wr, xq, off2, 2, nb, lane, s2, s_grid);
+                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+            } else if (n == 3) {
+                const int off3[3] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb };
+                float s3[3];
+                row_dot_multi<TG, 3, true, false>(wr, xq, off3, 3, nb, lane, s3, s_grid);
+                if (lane < 3) dst[(size_t) (e + lane) * L.n_ff + r] = s3[lane];
+            } else {
+                const int off4[4] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb, ent_tok[e + 3] * xb };
+                float s4[4];
+                row_dot_multi<TG, 4, true, false>(wr, xq, off4, 4, nb, lane, s4, s_grid);
+                if (lane < 4) dst[(size_t) (e + lane) * L.n_ff + r] = s4[lane];
+            }
+        }
+    }
+}
+
+template<int TG, int TD, int RG, int RD>
+__global__ void __launch_bounds__(256) q4f_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                  const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                                                  const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
+                                                  NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up,
+                                                  float* __restrict__ h, block_q8_1* __restrict__ hq, float* __restrict__ out,
+                                                  Q4fCtr* __restrict__ c) {
+    __shared__ block_q8_1 s_b[GRP_NC * S26_XMAX];
+    __shared__ int s_t, s_last;
+    const int G = *n_groups;
+    const int ngu = (int) (2 * L.n_ff / (GU_ROWS * (TG == 23 ? Q4F_SLABS : RG))), nd = (int) (L.n_embd / (8 * RD));
+    const int tot_gu = G * ngu, tot = tot_gu + G * nd;
+    // thread 0 takes the next ticket while the block works on the current one.  Still no wait on a block that may not run:
+    // a ticket taken behind a gate/up tile is processed after that tile, which never waits; a ticket taken behind a down
+    // tile is itself a down tile (or past the end), and down tiles wait only on gate/up tiles.
+    unsigned nxt = 0;
+    if (threadIdx.x == 0) nxt = atomicAdd(&c->ticket, 1u);
+    for (;;) {
+        __syncthreads();   // every thread has read the previous s_t / s_last
+        if (threadIdx.x == 0) {
+            s_t = (int) nxt;
+            if ((int) nxt < tot) nxt = atomicAdd(&c->ticket, 1u);
+        }
+        __syncthreads();
+        const int t = s_t;
+        if (t >= tot) break;
+        if (t < tot_gu) {
+            const int g = t / ngu;
+            if constexpr (TG == 23) q4f_gu_rows<TG>(g, t - g * ngu, grp_ptr, grp_start, ent_tok, X, L, gate, up);
+            else q4f_gu_kernel<TG, true, RG, true>(g, t - g * ngu, s_b, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x == 0) s_last = atomicAdd(&c->grp[g], 1u) == (unsigned) (ngu - 1);
+            __syncthreads();
+            if (s_last) {
+                __threadfence();   // every wave: the other blocks' gate / up rows (no stale L0 lines)
+                q4f_swiglu_group(gate, up, h, hq, (long long) grp_start[g] * L.n_ff, (long long) grp_start[g + 1] * L.n_ff);
+                __threadfence();
+                __syncthreads();
+                if (threadIdx.x == 0) atomicAdd(&c->grp[g], 1u);   // ngu + 1: the group's hq is ready
+            }
+        } else {
+            const int u = t - tot_gu, g = u / nd;
+            if (threadIdx.x == 0)
+                while (__hip_atomic_load(&c->grp[g], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) (ngu + 1))
+                    __builtin_amdgcn_s_sleep(1);
+            __syncthreads();
+            __threadfence();   // every wave: hq as the SwiGLU block wrote it
+            q4f_down_kernel<TD, true, RD, true>(g, u - g * nd, s_b, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        }
+    }
+    if (threadIdx.x == 0) {
+        __threadfence();
+        if (atomicAdd(&c->done, 1u) == gridDim.x - 1) {   // every block has left the loop: reset for the next launch
+            for (int g = 0; g < G; ++g) atomicExch(&c->grp[g], 0u);
+            atomicExch(&c->ticket, 0u);
+            atomicExch(&c->done, 0u);
+        }
+    }
+}
+
+Q4fCtr* q4f_slot(cudaStream_t s) {
+    static std::mutex m;
+    static std::vector<std::pair<std::pair<int, cudaStream_t>, int>> map;
+    static int next[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int sdev = dev;
+    if (s != nullptr && (hipStreamGetDevice(s, &sdev) != hipSuccess || sdev != dev)) return nullptr;   // the slot is the current device's
+    std::lock_guard<std::mutex> lk(m);
+    int slot = -1;
+    for (auto& e : map)
+        if (e.first.first == dev && e.first.second == s) slot = e.second;
+    if (slot < 0) {
+        if (dev < 0 || dev >= 64 || next[dev] >= Q4F_SLOTS) return nullptr;
+        slot = next[dev]++;
+        map.push_back({{dev, s}, slot});
+    }
+    Q4fCtr* base = nullptr;
+    if (hipGetSymbolAddress((void**) &base, HIP_SYMBOL(q4f_ctr)) != hipSuccess) return nullptr;
+    return base + slot;
+}
+// STRATA_Q4F=0: the three-launch q4e path; STRATA_Q4F_BLOCKS: the persistent grid (384: ~2 resident rounds at 9 waves/SIMD)
+template<int TG, int TD>
+bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    constexpr int RG = 4, RD = TD == 13 ? 8 : 4;
+    if (cap_groups > Q4F_GMAX) return false;
+    Q4fCtr* c = q4f_slot(s);
+    if (c == nullptr) return false;
+    const int64_t tiles = cap_groups * (2 * L.n_ff / (GU_ROWS * (TG == 23 ? Q4F_SLABS : RG)) + L.n_embd / (8 * RD));
+    const unsigned nb = (unsigned) std::min<int64_t>(blocks, tiles);
+    q4f_kernel<TG, TD, RG, RD><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c);
+    return true;
+}
 // STRATA_Q4E=0: the default kernels.  STRATA_Q4E_RG / _RD (rows per warp of the gate/up / down; RD 0 = launch_down),
 // _LX (activations in LDS), _TS (STRATA_TSUM's butterfly): measurement knobs.
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
@@ -4006,6 +4347,21 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
     static const int on = q4e_env("STRATA_Q4E", 1), rg = q4e_env("STRATA_Q4E_RG", 4), rd_env = q4e_env("STRATA_Q4E_RD", -1),
                      lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
+    static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
+                     q4f_max = q4e_env("STRATA_Q4F_MAX", 64), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1);
+    // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
+    // (several entries a group) keep the three launches
+    if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
+        (L.gu_type == 12 || L.gu_type == 13 || (L.gu_type == 23 && q4f_iq)) && (L.d_type == 13 || L.d_type == 14)) {
+        bool ok;
+        if (L.gu_type == 23) ok = L.d_type == 13 ? q4f_launch<23, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                                 : q4f_launch<23, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 12) ok = L.d_type == 13 ? q4f_launch<12, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                                 : q4f_launch<12, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else ok = L.d_type == 13 ? q4f_launch<13, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                 : q4f_launch<13, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (ok) return true;
+    }
     if (!on || cap_groups < min_cap || L.n_embd != 2048 || L.n_ff != 512 || L.had_block > 0 || L.tail_off != 0) return false;
     const int rd = rd_env >= 0 ? rd_env : (L.d_type == 13 ? 8 : 4);   // bench (31 groups, 2 entries each): Q5_K 8, Q6_K 4
     if (!(L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23) || !(L.d_type == 13 || L.d_type == 14)) return false;
