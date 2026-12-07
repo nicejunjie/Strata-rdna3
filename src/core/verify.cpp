@@ -101,6 +101,21 @@ strata::kernels::MkMat mkmat_of(const strata::core::WeightRef* w) {
     for (int k = 0; k < 8; ++k) { m.rlo[k] = w->map_rlo[k]; m.radd[k] = w->map_radd[k]; }
     return m;
 }
+// [claude] q4tpx (STRATA_TP_UNION, default on; not compiled into the Flash-Next shape): TP by id, rank 0 (tp_dev_plan_).
+// While every (layer, expert) of the window is resident on one of the two cards (the union of both residency tables),
+// the host has no rows to compute for card 0: card 0's window then runs as card 1's does (its resident experts planned
+// on the device, no doorbell publish, no flag-B / CPU-row waits, no empty PCIe-group launches; the all-reduce as card 1).
+// refresh_ar() keeps ar_off_ for rank 0 = "the union is not complete": the doorbell graph (exec_nr_) runs those windows.
+// Compiled only where a geometry header is selected (cmake/strata_geometry.cmake adds none for Flash-Next): the Flash-Next
+// build keeps its source text, so its host code is byte-identical.
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_Q4TPX_UNION 1
+bool tp_union_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_TP_UNION"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
+inline bool tp_r0_union(bool tp_dev_plan, bool ar_off) { return !kFlashNextShape && tp_dev_plan && !ar_off && tp_union_env(); }
+#endif
 }  // namespace
 
 namespace {
@@ -2308,7 +2323,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= 8 && T <= 8)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 8, cs);
+#if defined(STRATA_Q4TPX_UNION)
+        if (tp_gpu_only_ || tp_r0_union(tp_dev_plan_, ar_off_)) {   // TP by id: this card's resident experts planned on the device (the rest are the other card's)
+#else
         if (tp_gpu_only_) {   // TP by id: this card's resident experts planned on the device (the rest are the other card's)
+#endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, nullptr, true);
@@ -2463,7 +2482,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
+#if defined(STRATA_Q4TPX_UNION)
+        if (tp_gpu_only_ || tp_r0_union(tp_dev_plan_, ar_off_)) {   // TP by id: this card's hits into zeroed rows, the combine with its half of the shared expert, the all-reduce
+#else
         if (tp_gpu_only_) {   // TP by id: this card's hits into zeroed rows, the combine with its half of the shared expert, the all-reduce
+#endif
             // [claude] STRATA_TP_NOMEMSET=1: no memset - the combine reads only the rows this card's experts wrote (the plan's
             // dst[0, counts[1])) and 0.0f for the rest: bitwise the same sums (native_moe_combine_multi_rows).  =2: both, and
             // the two outputs compared on the device (a check; the memset path's output is the one used)
@@ -2912,6 +2935,23 @@ std::string Verifier::profile_report() {
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
+#if defined(STRATA_Q4TPX_UNION)
+    if constexpr (!kFlashNextShape) {   // [claude] q4tpx: TP rank 0's union of both cards' tables (tp_r0_union)
+        if (tp_dev_plan_ && tp_union_env() && tp_peer_ != nullptr && h_res_ != nullptr && tp_peer_->h_res_ != nullptr && g_ != nullptr) {
+            const int64_t ne = g_->n_expert, n = (tp_le_ - tp_lb_) * ne;
+            const int32_t *r0 = h_res_ + tp_lb_ * ne, *r1 = tp_peer_->h_res_ + tp_lb_ * ne;
+            bool off = false;
+            for (int64_t i = 0; i < n && !off; ++i) off = r0[i] < 0 && r1[i] < 0;
+            if (off != ar_off_) {
+                ar_off_ = off;
+                std::fprintf(stderr, "strata verify: tensor parallel: %s\n",
+                             off ? "an expert is on neither card: card 0 rings the host (the doorbell graph)"
+                                 : "every expert is on one of the two cards: card 0 runs without the host (STRATA_TP_UNION=0: off)");
+            }
+            return;
+        }
+    }
+#endif
     if (!all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
     const int64_t ne = g_->n_expert;
     const int32_t* r = h_res_ + lb_ * ne;
@@ -3777,7 +3817,11 @@ bool Verifier::serve_rings(int T, PoolMultiFn pool, void* user, bool do_ple, con
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
     };
+#if defined(STRATA_Q4TPX_UNION)
+    if ((ar_on() || tp_r0_union(tp_dev_plan_, ar_off_)) && !test_stall) {
+#else
     if (ar_on() && !test_stall) {
+#endif
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
