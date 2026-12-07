@@ -225,6 +225,22 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    {   // [claude] q4lat: Q8_0 gate / up / down at n_ff 512 (Qwen4): two launches, bitwise the five below
+        static const bool batch_q4 = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+        if (!pair && native_bf16 && (n_tok == 1 || batch_q4) && nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 &&
+            q4_shared_q80(n_tok, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, (int) n_embd, (int) n_ff, false, nullptr, nullptr, nullptr)) {
+            // (the scalar gate's dot rides in the gate/up launch as one more block; the down kernel takes its sigmoid)
+            if (q4_shared_q80(n_tok, x_q8_1, nw.gate_data, nw.up_data, nw.down_data, gate, g, out, (int) n_embd, (int) n_ff,
+                              !gate_deferred, x, gate_inp_bf16, stream)) {
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+                return;
+            }
+            throw std::runtime_error("shared_expert_multi: the q4 shared path refused its buffers");
+        }
+    }
+#endif
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls)
     // STRATA_RDNA_PAIR: gate and up in one RDNA GEMV launch when they share a format the RDNA kernels take (bitwise)
     const bool rpair = nw.gate_type == nw.up_type &&

@@ -34,6 +34,9 @@
 #include "q8_1_il.cuh"
 #endif
 #include "strata/kernels/pdl.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/bf16_bits.hpp"   // [claude] q4lat: the shared gate in q4s_gu_kernel
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -3385,5 +3388,180 @@ bool rdna_mmvq_pair(int type, const void* w1, const void* w2, const void* xq, fl
         default: return false;
     }
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4lat-20261206 (not compiled into the Flash-Next shape): Qwen4-35B-A3B's shared expert (Q8_0 gate / up / down,
+// n_embd 2048, n_ff 512) in two launches instead of five: shared_expert_multi ran gate and up as two small_mmvq calls
+// (512 rows each), the SwiGLU + q8_1 pass, the down GEMV (the wave-exact kernel) and the sigmoid row scale - each a
+// launch of a few microseconds on a tiny grid.  Here
+//   q4s_gu_kernel:   a wave a (gate or up) row, its sum in native_mmvq_multi_kernel's order (four virtual warps'
+//                    partials added in warp order, then warp_sum); the block's 4 gate and 4 up rows meet in LDS and
+//                    native_swiglu_quantize_q8_1_kernel's SwiGLU expression writes h (floats);
+//   q4s_down_kernel: every block quantizes h as native_swiglu_quantize_q8_1_kernel does (a wave a 32-value block:
+//                    warp_max, warp_sum, q8_1_finite, q8_1_quant, q8_1_ds) into LDS, a wave a down row in
+//                    native_mmvq_wave_exact_kernel's order, and sigmoid_scale_rows's expression on the result.
+// Same expressions on the same values in the same order: every output is bitwise the five launches' (harness q4s).
+namespace {
+using Q4sF = SmallTraits<Q80Block, 8>;
+template<int NC>
+__device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q81Block* __restrict__ x, int x_stride,
+                                        int bpr, int lane, float (&v)[NC]) {
+    float tmp[NC][WARPS] = {};
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {
+        const int tid = lane + g * WARP;
+        const int kqs = Q4sF::kqs(tid);
+        for (int kbx = tid / Q4sF::T; kbx < bpr; kbx += Q4sF::BPI) {
+            const Q4sF::W wv = Q4sF::load(wr + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NC; ++j) tmp[j][g] += Q4sF::apply(wv, x + std::size_t(j) * x_stride + kbx * Q4sF::KBY, kqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        float s = tmp[j][0];
+#pragma unroll
+        for (int g = 1; g < WARPS; ++g) s += tmp[j][g];
+        v[j] = warp_sum(s);
+    }
+}
+template<int NC>
+__global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
+                                                     const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
+                                                     const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
+                                                     float* __restrict__ g) {
+    if (int(blockIdx.x) == n_ff / 4) {
+        // the scalar gate's dot (raw; the down kernel takes its sigmoid): bf16_f32_mmvf_multi_kernel<256, NC> / the
+        // single-row bf16_f32_mmvf_kernel<256> (the block size mmvf_block_size picks at n_embd 1024..): pairs, two ordered
+        // FMAs, the warp sum, the 8 warps' partials (the rest zero) summed by one warp
+        __shared__ float partials[NC][32];
+        const int t = int(threadIdx.x);
+        if (t < 32) {
+#pragma unroll
+            for (int k = 0; k < NC; ++k) partials[k][t] = 0.0f;
+        }
+        __syncthreads();
+        const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(wgi);
+        float acc[NC];
+#pragma unroll
+        for (int k = 0; k < NC; ++k) acc[k] = 0.0f;
+        for (int pair = t; pair < n_embd / 2; pair += 256) {
+            const uint32_t weight = weights2[pair];
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                const float2 input = reinterpret_cast<const float2*>(xf + std::size_t(k) * n_embd)[pair];
+                acc[k] = __fmaf_rn(w0, input.x, acc[k]);
+                acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < NC; ++k) acc[k] = warp_sum(acc[k]);
+        if ((t & 31) == 0) {
+#pragma unroll
+            for (int k = 0; k < NC; ++k) partials[k][t / 32] = acc[k];
+        }
+        __syncthreads();
+        if (t < 32) {
+#pragma unroll
+            for (int k = 0; k < NC; ++k) acc[k] = warp_sum(partials[k][t]);
+        }
+        if (t == 0) {
+#pragma unroll
+            for (int k = 0; k < NC; ++k) g[k] = acc[k];
+        }
+        return;
+    }
+    __shared__ float s_v[2][4][NC];
+    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
+    const int bpr = n_embd / 32;
+    const bool is_up = w >= 4;
+    const int r = int(blockIdx.x) * 4 + (w & 3);
+    float v[NC];
+    q4s_row<NC>((is_up ? wu : wg) + std::size_t(r) * bpr, x, n_embd / Q8K, bpr, lane, v);
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < NC; ++j) s_v[is_up][w & 3][j] = v[j];
+    }
+    __syncthreads();
+    const int t = int(threadIdx.x);
+    if (t < 4 * NC) {
+        const int ri = t & 3, j = t >> 2;
+        const float gi = s_v[0][ri][j], ui = s_v[1][ri][j];
+        h[std::size_t(j) * n_ff + blockIdx.x * 4 + ri] = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), ui);
+    }
+}
+template<int NC>
+__global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restrict__ wd, const float* __restrict__ h,
+                                                       const float* __restrict__ g, float* __restrict__ out, int n_embd,
+                                                       int n_ff, int scale) {
+    __shared__ Q81Block s_x[NC * 16];   // n_ff 512: 16 q8_1 blocks a column
+    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
+    const int hb = n_ff / Q8K;
+    constexpr int PB = (NC * 16 + 7) / 8;   // q8_1 blocks a wave (n_ff 512), their values loaded first
+    float hv[PB];
+#pragma unroll
+    for (int i = 0; i < PB; ++i) {
+        const int b = w + 8 * i;
+        hv[i] = b < NC * hb ? h[std::size_t(b) * Q8K + lane] : 0.0f;
+    }
+#pragma unroll
+    for (int i = 0; i < PB; ++i) {
+        const int b = w + 8 * i;
+        if (b >= NC * hb) break;
+        const float xi = hv[i];
+        const float amax = warp_max(fabsf(xi));
+        const float sum = warp_sum(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        s_x[b].qs[lane] = q8_1_quant(xi, d, amax);
+        if (lane == 0) s_x[b].ds = q8_1_ds(d, sum);
+    }
+    __syncthreads();
+    const int row = int(blockIdx.x) * 8 + w;
+    float v[NC];
+    q4s_row<NC>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v);
+#pragma unroll
+    for (int j = 0; j < NC; ++j)
+        if (lane == j) {
+            float o = v[j];
+            if (scale) {
+                const float gt = __fdividef(1.0f, 1.0f + __expf(-g[j]));
+                o *= gt;
+            }
+            out[std::size_t(j) * n_embd + row] = o;
+        }
+}
+template<int NC>
+void q4s_launch(const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g, float* out,
+                int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, cudaStream_t s) {
+    q4s_gu_kernel<NC><<<unsigned(n_ff / 4 + (xf != nullptr ? 1 : 0)), 256, 0, s>>>(
+        static_cast<const Q80Block*>(wg), static_cast<const Q80Block*>(wu), static_cast<const Q81Block*>(xq), h, n_embd, n_ff,
+        xf, wgi, g);
+    q4s_down_kernel<NC><<<unsigned(n_embd / 8), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
+}
+}  // namespace
+
+bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g,
+                   float* out, int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_SHEXP"); return v == nullptr || v[0] != '0'; }();
+    if (!on || ncols < 1 || ncols > 8 || n_ff != 512 || n_embd % 1024 != 0) return false;
+    if (out == nullptr) return true;   // the query form: applicable, nothing launched
+    if (!xq || !wg || !wu || !wd || !h || (scale && (!g || !xf || !wgi)) || !stream) return false;
+    if (!scale) xf = nullptr, wgi = nullptr;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 1: q4s_launch<1>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 2: q4s_launch<2>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 3: q4s_launch<3>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 4: q4s_launch<4>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 5: q4s_launch<5>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 6: q4s_launch<6>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 7: q4s_launch<7>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        default: q4s_launch<8>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+    }
+    launch_check();
+    return true;
+}
+#endif
 
 } // namespace strata::kernels
