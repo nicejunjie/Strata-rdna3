@@ -67,4 +67,11 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4fuse: bf16_gemv_fp32_mmvf_multi(x, ldx, w -> y, ldy, n_out) and the same for (w2 -> y2, ldy2, n_out2), n_tok rows
+/// (1..8; 1 = the bf16_gemv_fp32_mmvf call), in ONE launch, bitwise those calls.  False: not applicable, nothing launched
+/// (STRATA_Q4_BFPAIR=0, STRATA_MMVF_ROWS=1, shapes).  Not compiled into the Flash-Next shape.
+bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
+                       const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok, void* stream);
+#endif
 }  // namespace strata::kernels

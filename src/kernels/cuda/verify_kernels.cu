@@ -168,6 +168,29 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): gdn_conv_ab_kernel for 2+ tokens with the a/b
+// projections spread over the token rows too - the a/b blocks of grid row t compute token t alone (gdn_ab_body for one
+// token on row t's input, gate and beta), where the original's blockIdx.y == 0 blocks walked all T tokens one after
+// another (a 64-row GEMV whose chain grew with T).  A token's accumulator gets the same fmaf sequence and the same xor
+// tree either way, so every gate / beta is bitwise the original's; the conv blocks are unchanged.
+__global__ void __launch_bounds__(S) q4f_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
+                                                        const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
+                                                        float eps, int t_begin, bool commit, const float* __restrict__ x,
+                                                        const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                        const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) {
+    const int ab_blocks = (2 * h_v + 1) / 2;
+    if ((int) blockIdx.x >= ab_blocks) {
+        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+    } else if (threadIdx.x < 64) {
+        const size_t t = blockIdx.y;
+        gdn_ab_body<1, true>((int) blockIdx.x, x + t * (size_t) n, wa, wb, dt, ssm_a, gate + t * (size_t) h_v,
+                             beta + t * (size_t) h_v, n, h_v, 1);
+    }
+}
+#endif
+
 // State-only commit kernel: each head's 128 independent state columns are split across 4 blocks of 32 columns
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
 // DBG (STRATA_DBG_GDN=1, #937): a window count the launch never allowed (n_keep is read from device memory; n_max is the
@@ -833,6 +856,126 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
     check("row_top_prob");
 }
 
+namespace {
+#if __has_include("strata/core/geometry_selected.hpp") && defined(__HIPCC__)
+// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): the 1-GPU window's greedy pick and its #879 finite flags
+// in ONE launch over many blocks a row.  sampler_greedy_kernel (one 1024-thread block a row, ~59 us at T1 for 248,320 logits)
+// answers the LOWEST index of the largest non-NaN value above -inf, else 0 - an order-free rule, so any partition picks
+// the same token (argmax_rows' CUDA kernel rests on the same fact).  The flags: logits_nonfinite_kernel's chunks
+// [b * per, +per) with per = ceil(n / kNonfiniteBlocks), each now scanned by kQ4Sub blocks whose OR the row's last block
+// writes - the same word per chunk.  The last block (atomic counter, the scratch's, re-zeroed by it) merges the picks.
+__device__ __forceinline__ void q4_arg_take(float ov, int oi, float& bv, int& bi) {
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+}
+// argmax_rows' arg_block (the CUDA-only section above's), for this HIP kernel
+__device__ __forceinline__ void q4_arg_block(float& bv, int& bi, int none) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off, 32);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off, 32);
+        q4_arg_take(ov, oi, bv, bi);
+    }
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = (int) (blockDim.x >> 5);
+        bv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+        bi = lane < nw ? si[lane] : none;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off, 32);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off, 32);
+            q4_arg_take(ov, oi, bv, bi);
+        }
+    }
+}
+constexpr int kQ4Sub = 4, kQ4ArgBlocks = kNonfiniteBlocks * kQ4Sub, kQ4ArgThreads = 256;
+struct Q4ArgRow {
+    unsigned counter;
+    unsigned pad[3];
+    float v[kQ4ArgBlocks];
+    int i[kQ4ArgBlocks];
+    int bad[kQ4ArgBlocks];
+};
+__global__ void __launch_bounds__(kQ4ArgThreads) q4f_argmax_nf_kernel(const float* __restrict__ logits, int n, Q4ArgRow* __restrict__ rows,
+                                                                    int32_t* __restrict__ out, uint32_t* __restrict__ flags,
+                                                                    float* __restrict__ vi, int base, int sentinel) {
+    const int row = (int) blockIdx.y, b = (int) blockIdx.x;
+    Q4ArgRow* r = rows + row;
+    const float* l = logits + (size_t) row * n;
+    const int per = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks, sub = (per + kQ4Sub - 1) / kQ4Sub;
+    const int c0 = (b / kQ4Sub) * per, cend = min(n, c0 + per);
+    const int lo = min(cend, c0 + (b % kQ4Sub) * sub), hi = min(cend, lo + sub);
+    float bv = __int_as_float(0xff800000);   // -inf
+    int bi = n, bad = 0;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += kQ4ArgThreads) {
+        const float s = l[v];
+        bad |= (__float_as_uint(s) & 0x7f800000u) == 0x7f800000u;
+        if (s > bv) { bv = s; bi = v; }
+    }
+    bad = __syncthreads_or(bad);
+    q4_arg_block(bv, bi, n);
+    __shared__ bool last;
+    if (threadIdx.x == 0) {
+        r->v[b] = bv;
+        r->i[b] = bi;
+        r->bad[b] = bad;
+        __threadfence();
+        last = atomicAdd(&r->counter, 1u) == (unsigned) (kQ4ArgBlocks - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    bv = __int_as_float(0xff800000);
+    bi = n;
+    if ((int) threadIdx.x < kQ4ArgBlocks) {
+        bv = ((volatile const float*) r->v)[threadIdx.x];
+        bi = ((volatile const int*) r->i)[threadIdx.x];
+    }
+    if (flags != nullptr && (int) threadIdx.x < kNonfiniteBlocks) {
+        int any = 0;
+        for (int k = 0; k < kQ4Sub; ++k) any |= ((volatile const int*) r->bad)[threadIdx.x * kQ4Sub + k];
+        flags[row * kNonfiniteBlocks + threadIdx.x] = any ? 1u : 0u;
+    }
+    int anybad = 0;
+    if (vi != nullptr && (int) threadIdx.x < kQ4ArgBlocks) anybad = ((volatile const int*) r->bad)[threadIdx.x];
+    anybad = __syncthreads_or(anybad);
+    q4_arg_block(bv, bi, n);
+    if (threadIdx.x == 0) {
+        if (vi != nullptr) {   // head_argmax_part_kernel's record: value, global id or the sentinel, any non-finite, 0
+            vi[row * 4 + 0] = bv;
+            vi[row * 4 + 1] = __int_as_float(bi < n ? bi + base : sentinel);
+            vi[row * 4 + 2] = anybad ? 1.0f : 0.0f;
+            vi[row * 4 + 3] = 0.0f;
+        } else {
+            out[row] = bi < n ? bi : 0;
+        }
+        r->counter = 0;
+    }
+}
+}  // namespace
+
+bool q4_argmax_nf(const float* logits, int n_rows, int n, void* scratch, int32_t* out, uint32_t* flags, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_ARGMAX"); return v == nullptr || v[0] != '0'; }();
+    if (!on || n_rows <= 0 || n < kQ4ArgBlocks || !logits || !scratch || !out || !stream) return false;
+    q4f_argmax_nf_kernel<<<dim3((unsigned) kQ4ArgBlocks, (unsigned) n_rows), kQ4ArgThreads, 0, (cudaStream_t) stream>>>(
+        logits, n, (Q4ArgRow*) scratch, out, flags, nullptr, 0, 0);
+    check("q4_argmax_nf");
+    return true;
+}
+bool q4_head_argmax_part_nf(const float* logits, int n_rows, int n, int base, int sentinel, float* vi, uint32_t* flags,
+                            void* scratch, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_ARGMAX"); return v == nullptr || v[0] != '0'; }();
+    if (!on || n_rows <= 0 || n < kQ4ArgBlocks || !logits || !scratch || !vi || !stream) return false;
+    q4f_argmax_nf_kernel<<<dim3((unsigned) kQ4ArgBlocks, (unsigned) n_rows), kQ4ArgThreads, 0, (cudaStream_t) stream>>>(
+        logits, n, (Q4ArgRow*) scratch, nullptr, flags, vi, base, sentinel);
+    check("q4_head_argmax_part_nf");
+    return true;
+}
+namespace {
+#endif
+}  // namespace
 #if !defined(__HIPCC__)   // warp-32 kernels: an AMD card keeps the one-block row_top_prob and sampler_greedy_kernel
 namespace {
 
@@ -970,7 +1113,11 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
     check("row_top_prob_split");
 }
 #else
+#if __has_include("strata/core/geometry_selected.hpp")
+uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(Q4ArgRow); }   // [claude] q4fuse: q4_argmax_nf's
+#else
 uint64_t argmax_rows_scratch_bytes(int) { return 0; }
+#endif
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
     std::fprintf(stderr, "argmax_rows: not built for this backend\n");
     std::exit(1);
@@ -1140,6 +1287,15 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const bool q4_ab = [] { const char* v = std::getenv("STRATA_Q4_AB"); return v == nullptr || v[0] != '0'; }();
+    if (q4_ab && n_tok >= 2) {
+        q4f_conv_ab_kernel<<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                               w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+        check("gdn_conv_ab_multi");
+        return;
+    }
+#endif
     switch (n_tok) {
         case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
