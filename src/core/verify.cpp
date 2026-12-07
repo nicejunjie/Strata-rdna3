@@ -1779,7 +1779,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         !il_path(wg, (int) ZV) &&
                         strata::kernels::rdna_mmvq_pair(wqkv->native_type, wqkv->native_data, wg->native_data, xq_,
                                                         qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, (int) C,
-                                                        (int) ZV, n, cs);
+                                                        (int) ZV, n, cs)
+#if __has_include("strata/core/geometry_selected.hpp")   // [claude] q4fuse: Q8_0 qkv and z in one wave-exact launch (bitwise)
+                        || (!mapped && !br && !side_proj && wqkv->native_type == 8 && wg->native_type == 8 &&
+                            !il_path(wqkv, (int) C) && !il_path(wg, (int) ZV) &&
+                            strata::kernels::q4_q80_wave_pair(wqkv->native_data, wg->native_data, xq_, qkv + (size_t) tb * C,
+                                                              z_ + (size_t) tb * ZV, (int) N, (int) C, (int) ZV, n, cs))
+#endif
+                        ;
                     if (!side_proj && !z_paired) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                     stamp(l, 2, grp);
                     if (batch_rec_) {   // contiguous rows may be proposals for the same slot

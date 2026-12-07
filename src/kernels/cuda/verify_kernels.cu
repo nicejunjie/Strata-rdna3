@@ -168,6 +168,29 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): gdn_conv_ab_kernel for 2+ tokens with the a/b
+// projections spread over the token rows too - the a/b blocks of grid row t compute token t alone (gdn_ab_body for one
+// token on row t's input, gate and beta), where the original's blockIdx.y == 0 blocks walked all T tokens one after
+// another (a 64-row GEMV whose chain grew with T).  A token's accumulator gets the same fmaf sequence and the same xor
+// tree either way, so every gate / beta is bitwise the original's; the conv blocks are unchanged.
+__global__ void __launch_bounds__(S) q4f_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
+                                                        const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
+                                                        float eps, int t_begin, bool commit, const float* __restrict__ x,
+                                                        const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                        const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) {
+    const int ab_blocks = (2 * h_v + 1) / 2;
+    if ((int) blockIdx.x >= ab_blocks) {
+        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+    } else if (threadIdx.x < 64) {
+        const size_t t = blockIdx.y;
+        gdn_ab_body<1, true>((int) blockIdx.x, x + t * (size_t) n, wa, wb, dt, ssm_a, gate + t * (size_t) h_v,
+                             beta + t * (size_t) h_v, n, h_v, 1);
+    }
+}
+#endif
+
 // State-only commit kernel: each head's 128 independent state columns are split across 4 blocks of 32 columns
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
 // DBG (STRATA_DBG_GDN=1, #937): a window count the launch never allowed (n_keep is read from device memory; n_max is the
@@ -1140,6 +1163,15 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const bool q4_ab = [] { const char* v = std::getenv("STRATA_Q4_AB"); return v == nullptr || v[0] != '0'; }();
+    if (q4_ab && n_tok >= 2) {
+        q4f_conv_ab_kernel<<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                               w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+        check("gdn_conv_ab_multi");
+        return;
+    }
+#endif
     switch (n_tok) {
         case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;

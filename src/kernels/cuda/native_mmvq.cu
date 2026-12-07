@@ -3562,6 +3562,86 @@ bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, co
     launch_check();
     return true;
 }
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): two Q8_0 matrices that read the same q8_1 input
+// (the GDN layer's qkv and z projections) in one launch of native_mmvq_wave_exact_kernel's layout: blocks [0, b1) are
+// the first matrix's rows, the rest the second's, and every row runs that kernel's body line for line (the same loads,
+// the same four virtual-warp partials, the same warp_sum) - so each output is bitwise its own native_mmvq call's.
+namespace {
+template<int NCOLS>
+__launch_bounds__(256)
+__global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, const Q80Block* __restrict__ w2,
+                                           const Q81Block* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                           int n_in, int n1, int n2, int b1) {
+    using F = SmallTraits<Q80Block, 8>;
+    const bool second = int(blockIdx.x) >= b1;
+    const Q80Block* __restrict__ w = second ? w2 : w1;
+    float* __restrict__ y = second ? y2 : y1;
+    const int n_out = second ? n2 : n1;
+    const int lane = int(threadIdx.x) & 31;
+    const int row = (second ? int(blockIdx.x) - b1 : int(blockIdx.x)) * 8 + int(threadIdx.x) / 32;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    float tmp[NCOLS][WARPS] = {};
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {
+        const int tid = lane + g * WARP;
+        const int kqs = F::kqs(tid);
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j)
+                tmp[j][g] += F::apply(wv, x + std::size_t(j) * x_stride + kbx * F::KBY, kqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = tmp[j][0];
+#pragma unroll
+        for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
+        v = warp_sum(v);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+    }
+}
+}  // namespace
+
+bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in, int n1, int n2,
+                      int ncols, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_PAIR"); return v == nullptr || v[0] != '0'; }();
+    static const int rr = [] { const char* v = std::getenv("STRATA_MMVQ_R"); return v ? std::atoi(v) : 1; }();
+    // only where both native_mmvq calls would run native_mmvq_wave_exact_kernel (small_mmvq's wave rule, not packed)
+    auto wave_rows = [](int ni, int no) { return !g_wave_shapes || ni <= 1024 || (ni <= 2560 && no >= 1024); };
+    if (!on || g_wave_off || !g_wave_exact || (ncols > 1 && (rr == 2 || rr == 4)) || ncols < 1 || ncols > 8 ||
+        n_in <= 0 || n_in % 32 != 0 || n1 <= 0 || n2 <= 0 || !wave_rows(n_in, n1) || !wave_rows(n_in, n2) ||
+        !w1 || !w2 || !xq || !y1 || !y2 || !stream)
+        return false;
+    const auto& reg = q8_packed_registry();
+    if (reg.count(w1) || reg.count(w2)) return false;
+    const auto* a = static_cast<const Q80Block*>(w1);
+    const auto* b = static_cast<const Q80Block*>(w2);
+    const auto* x = static_cast<const Q81Block*>(xq);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int b1 = (n1 + 7) / 8, b2 = (n2 + 7) / 8;
+    const unsigned grid = unsigned(b1 + b2);
+    switch (ncols) {
+        case 1: q4f_wave_exact_pair_kernel<1><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 2: q4f_wave_exact_pair_kernel<2><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 3: q4f_wave_exact_pair_kernel<3><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 4: q4f_wave_exact_pair_kernel<4><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 5: q4f_wave_exact_pair_kernel<5><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 6: q4f_wave_exact_pair_kernel<6><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 7: q4f_wave_exact_pair_kernel<7><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        default: q4f_wave_exact_pair_kernel<8><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+    }
+    launch_check();
+    return true;
+}
+#else
+bool q4_q80_wave_pair(const void*, const void*, const void*, float*, float*, int, int, int, int, void*) { return false; }
+#endif
+
 #endif
 
 } // namespace strata::kernels

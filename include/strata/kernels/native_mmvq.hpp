@@ -188,6 +188,11 @@ void native_mmvq_il_tune(int rows);
 /// (STRATA_Q4_SHEXP=0 turns it off).  out == nullptr: only whether it applies.  Not compiled into the Flash-Next shape.
 bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g,
                    float* out, int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, void* stream);
+/// [claude] q4fuse: native_mmvq(Q8_0 w1 -> y1) and native_mmvq(Q8_0 w2 -> y2) on the same q8_1 input in ONE launch, bitwise
+/// the two calls, where both would run the RDNA wave-exact kernel.  False: not applicable, nothing launched
+/// (STRATA_Q4_PAIR=0 turns it off).  Not compiled into the Flash-Next shape.
+bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in, int n1, int n2,
+                      int ncols, void* stream);
 #endif
 
 } // namespace strata::kernels
