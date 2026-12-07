@@ -6103,8 +6103,15 @@ int main(int argc, char** argv) {
     // computes rows [0, V/2) and combines the two picks (greedy windows; Verifier::set_tp_head_split)
     strata::core::NativeHead tp_head_half;
     int64_t tp_head_row0 = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2: on by default in a selected-geometry build (the greedy windows; a sampled one runs the whole head, see
+    // Verifier::tp_hs_init) - 0.3 ms less a window (q4tp2-REPORT.md); STRATA_TP_HEAD_SPLIT=0 turns it off
+    if (tp_on && (std::getenv("STRATA_TP_HEAD_SPLIT") == nullptr || std::atoi(std::getenv("STRATA_TP_HEAD_SPLIT")) != 0) &&
+        stages[0]->head.loaded()) {
+#else
     if (tp_on && std::getenv("STRATA_TP_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("STRATA_TP_HEAD_SPLIT")) != 0 &&
         stages[0]->head.loaded()) {
+#endif
         const strata::core::OnDevice on(tp_dev[0]);
         const int64_t V = stages[0]->head.rows();
         const int64_t row0 = V / 2 / 256 * 256;
@@ -10556,6 +10563,9 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (tp_head_row0 > 0) tpv[r].set_tp_head_split(r == 0 ? &tp_head_half : nullptr, tp_head_row0);
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (tp_head_row0 > 0) tpv[r].tp_hs_init();   // [claude] q4tp2: the whole head again for a sampled window
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
                 // [claude] df2q4 TP: the head card's verifier taps for the drafter.  Both cards hold every hyper-connection stream in full (the
                 // block outputs are exchanged every layer), so its `mixed` rows are the whole attention input, as on one card.

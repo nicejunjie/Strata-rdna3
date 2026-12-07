@@ -794,6 +794,9 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_l_)
         if (e) cudaGraphExecDestroy(e);
+#if __has_include("strata/core/geometry_selected.hpp")
+    hs_drop_alt();
+#endif
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -4059,6 +4062,16 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
         if (pos0 + T > x->ss_->qsa_states[x->ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     }
     if (tp_head_ == tp_peer_->tp_head_) { err = "verify: exactly one tensor-parallel card runs the head"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    {   // [claude] q4tp2: the split head for a greedy window, the whole head on the head card for a sampled or penalized one
+        const Verifier* hv = tp_head_ ? this : tp_peer_;
+        if (hs_avail_ && tp_peer_->hs_avail_) {
+            const bool want = hv->tp_hs_wants_split();
+            for (Verifier* x : v)
+                if (x->hs_mode_ != want) x->tp_hs_mode(want);
+        }
+    }
+#endif
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
         x->refresh_ar();
@@ -4354,6 +4367,9 @@ void Verifier::megakernel_off() {
         for (auto* arr : {v->exec_, v->exec_nr_, v->exec_l_, v->exec_nr_l_})
             for (int t = 0; t < 9; ++t)
                 if (arr[t] != nullptr) { graph_nodes_.erase(arr[t]); (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
+#if __has_include("strata/core/geometry_selected.hpp")
+        v->hs_drop_alt();
+#endif
     }
 }
 
@@ -4687,6 +4703,9 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     for (int t = 0; t < 9; ++t) {
         for (cudaGraphExec_t* e : {&exec_[t], &exec_nr_[t], &exec_l_[t], &exec_nr_l_[t]}) drop(*e);
         launched_[t] = launched_nr_[t] = launched_l_[t] = launched_nr_l_[t] = false;   // a cold first launch again
+#if __has_include("strata/core/geometry_selected.hpp")
+        for (int a = 0; a < 4; ++a) { drop(hs_alt_[a][t]); hs_alt_lau_[a][t] = false; }   // [claude] q4tp2: the other head mode's too
+#endif
     }
     // the batch layouts go in pairs: evict_batch_graph destroys a key's window and commit graph together and looks for the
     // key in exec_bm_ only, so a commit graph left without its window graph could never be evicted
@@ -5550,5 +5569,36 @@ void Verifier::absorb_stats(Verifier& o) {
     prof_windows_ += o.prof_windows_;
     o.prof_windows_ = 0;
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4tp2: finish_head's full-logits case (a sampled or penalized request, a logit bias) wants the whole head in the window
+bool Verifier::tp_hs_wants_split() const {
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    return !(head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr));
+}
+
+// the window graphs of the other head mode come in, this mode's are kept aside (both cards switch together: run_tp)
+void Verifier::tp_hs_mode(bool split) {
+    if (split == hs_mode_ || !hs_avail_) return;
+    cudaGraphExec_t* sets[4] = {exec_, exec_nr_, exec_l_, exec_nr_l_};
+    bool* laus[4] = {launched_, launched_nr_, launched_l_, launched_nr_l_};
+    for (int a = 0; a < 4; ++a)
+        for (int t = 0; t < 9; ++t) {
+            std::swap(sets[a][t], hs_alt_[a][t]);
+            std::swap(laus[a][t], hs_alt_lau_[a][t]);
+        }
+    hs_mode_ = split;
+    tp_head_half_ = split ? hs_half_ : nullptr;
+    tp_head_row0_ = split ? hs_row0_ : 0;
+}
+
+void Verifier::hs_drop_alt() {
+    for (int a = 0; a < 4; ++a)
+        for (int t = 0; t < 9; ++t) {
+            if (hs_alt_[a][t] != nullptr) { graph_nodes_.erase(hs_alt_[a][t]); (void) cudaGraphExecDestroy(hs_alt_[a][t]); hs_alt_[a][t] = nullptr; }
+            hs_alt_lau_[a][t] = false;
+        }
+}
+#endif
 
 }  // namespace strata::core
