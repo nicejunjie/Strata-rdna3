@@ -1131,6 +1131,90 @@ struct SmallTraits<Q80Block, 8> {
     }
 };
 
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// [claude] q4split-20261207 (not compiled into the Flash-Next shape): the split-load GEMV body.  A wave issues ALL of its
+// row's weight loads (every virtual warp g, every iteration it: <= IT x (2 dwords + scale) a lane) before the first dot
+// product, instead of the interleaved `for (kbx) { load; apply; }`, so the whole row's bytes are in flight at once (pdl
+// harness: -6.5..-6.8% on the 30-layer Q8_0 GDN dense chain at T1/T3).  The apply adds each (column, virtual warp)
+// partial over the same kbx in the same order with the same F::apply, so every output is bitwise the interleaved one's.
+// STRATA_Q4_SPLIT=0: the interleaved bodies.
+#define STRATA_Q4_SPLIT_BODY 1
+// column limits (ph.cpp, DRAM-resident weights, gfx1100): the split body wins at 1-6 columns (-4..-25%) and loses at 7-8
+// (+5..+20%; the shared expert from 5 columns, the 4096-wide multi-row kernel only at 8)
+constexpr int kSplitMaxNc = 6, kSplitMaxNcMulti = 7, kSplitMaxNcShared = 4;
+static bool q4_split_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_SPLIT"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
+// the per-block weight registers: F's own, except Q8_0, whose W converts the fp16 scale to f32 inside load - that
+// conversion waits for the scale load right after issuing it (s_waitcnt vmcnt after every block), which serializes the
+// row's loads again; SplitF<Q8_0> keeps the raw fp16 bits and converts them in apply (the same f32 value: bitwise)
+template<typename F> struct SplitF { using T = F; };
+struct Q80SplitF {
+    using Block = Q80Block;
+    using Base = SmallTraits<Q80Block, 8>;
+    static constexpr int DIV = Base::DIV, T = Base::T, KBY = Base::KBY, BPI = Base::BPI;
+    __device__ static int kqs(int tid) { return Base::kqs(tid); }
+    struct W { int v[2]; unsigned short dh; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2(w->qs, iqs + i);
+        r.dh = *reinterpret_cast<const unsigned short*>(&w->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        typename Base::W b;
+        b.v[0] = r.v[0];
+        b.v[1] = r.v[1];
+        b.d0 = __half2float(__ushort_as_half(r.dh));
+        return Base::apply(b, x, iqs);
+    }
+};
+template<> struct SplitF<SmallTraits<Q80Block, 8>> { using T = Q80SplitF; };
+// BPR (the row's weight blocks) is a template constant: every bounds check below folds at compile time, so the loads are
+// one straight-line run (a runtime check puts each block's loads in its own branch, and the compiler then waits inside it)
+template<typename F, int BPR> struct SplitW {
+    static_assert(BPR % (WARP / F::T) == 0, "split: a virtual warp's blocks are whole lane groups");
+    static constexpr int IT = (BPR + F::BPI - 1) / F::BPI;
+    typename SplitF<F>::T::W w[WARPS][IT];
+};
+// the virtual-warp (g) form of native_mmvq_wave_exact_kernel: tid = lane + 32 g, kbx = tid / T + it * BPI
+template<typename F, int BPR>
+__device__ __forceinline__ constexpr bool split_has(int g, int it) { return (g * WARP) / F::T + it * F::BPI < BPR; }
+template<typename F, int BPR>
+__device__ __forceinline__ void split_load(SplitW<F, BPR>& r, const typename F::Block* __restrict__ wr, int lane) {
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {
+        const int tid = lane + g * WARP;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int it = 0; it < SplitW<F, BPR>::IT; ++it) {
+            const int kbx = tid / F::T + it * F::BPI;
+            if (split_has<F, BPR>(g, it)) r.w[g][it] = SplitF<F>::T::load(wr + kbx, kqs);
+        }
+    }
+}
+template<typename F, int NC, int BPR>
+__device__ __forceinline__ void split_apply(const SplitW<F, BPR>& r, const Q81Block* __restrict__ x, int x_stride, int lane,
+                                            float (&tmp)[NC][WARPS]) {
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {
+        const int tid = lane + g * WARP;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int it = 0; it < SplitW<F, BPR>::IT; ++it) {
+            const int kbx = tid / F::T + it * F::BPI;
+            if (split_has<F, BPR>(g, it)) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) tmp[j][g] += SplitF<F>::T::apply(r.w[g][it], x + std::size_t(j) * x_stride + kbx * F::KBY, kqs);
+            }
+        }
+    }
+}
+
+#endif
+
 template<>
 struct SmallTraits<IQ4NLBlock, 4> {
     using Block = IQ4NLBlock;
@@ -1478,6 +1562,82 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
     }
 }
 
+#if defined(STRATA_Q4_SPLIT_BODY)
+// [claude] q4split: native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false> (the exact multi-column layout, a
+// 4-warp block of ROWS rows) with every (row, iteration) weight load issued before the first dot product; each (column,
+// row) partial adds the same blocks in the same kbx order, the cross-warp and warp reductions are copied line for line
+template<typename F, int NCOLS, int ROWS, int BPR>
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_multi_split_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                               float* __restrict__ y, int n_in, int n_out) {
+    constexpr int BPI = F::BPI;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    constexpr int blocks_per_row = BPR;   // n_in / F::DIV, checked at launch
+    constexpr int IT = (BPR + BPI - 1) / BPI;
+    static_assert(BPR % (WARPS * WARP / F::T) == 0, "multi split: whole lane rounds");
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(tid);
+    using SF = typename SplitF<F>::T;   // raw fp16 scale (see SplitF)
+    typename SF::W wv[IT][ROWS];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int kbx = tid / F::T + it * BPI;
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i)
+            wv[it][i] = SF::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+    }
+    float tmp[NCOLS][ROWS] = {};
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int kbx = tid / F::T + it * BPI;
+        {
+            const int kby = kbx * F::KBY;
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += SF::apply(wv[it][i], x + std::size_t(j) * x_stride + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+template<typename F, int NCOLS, int ROWS>
+bool multi_split_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, unsigned blocks, cudaStream_t s) {
+    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        return false;
+    } else {
+        if (!q4_split_on()) return false;
+        const dim3 threads(WARP, WARPS);
+        if (NCOLS > kSplitMaxNcMulti || n_in % F::DIV != 0 || n_out % ROWS != 0) return false;   // whole blocks of rows: no row check in the kernel
+        switch (n_in / F::DIV) {   // the row lengths carried (n_in 1024 / 2048 / 4096)
+            case 32: native_mmvq_multi_split_kernel<F, NCOLS, ROWS, 32><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); return true;
+            case 64: native_mmvq_multi_split_kernel<F, NCOLS, ROWS, 64><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); return true;
+            case 128: native_mmvq_multi_split_kernel<F, NCOLS, ROWS, 128><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); return true;
+            default: return false;
+        }
+    }
+}
+#endif
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1507,6 +1667,9 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     constexpr int ROWS = 2;
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+#if defined(STRATA_Q4_SPLIT_BODY)
+    if (!s26_tsum_on() && multi_split_launch<F, NCOLS, ROWS>(w, x, y, n_in, n_out, blocks, s)) return;
+#endif
     if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
 }
@@ -1925,6 +2088,47 @@ __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restric
 }
 #endif
 
+#if defined(STRATA_Q4_SPLIT_BODY)
+template<typename F, int NCOLS, int BPR>
+__launch_bounds__(256)
+__global__ void native_mmvq_wave_split_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & 31;
+    const int row = int(blockIdx.x) * 8 + int(threadIdx.x) / 32;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    SplitW<F, BPR> r;   // BPR == blocks_per_row (launch)
+    split_load<F, BPR>(r, w + std::size_t(row) * blocks_per_row, lane);
+    float tmp[NCOLS][WARPS] = {};
+    split_apply<F, NCOLS, BPR>(r, x, x_stride, lane, tmp);
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = tmp[j][0];
+#pragma unroll
+        for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
+        v = warp_sum(v);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+    }
+}
+// native_mmvq_wave_exact_kernel's launch in the split form (Q8_0 only: Qwen4's dense projections): true when it ran
+template<typename F, int NCOLS>
+bool wave_split_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, unsigned blocks, cudaStream_t s) {
+    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        return false;
+    } else {
+        if (!q4_split_on() || NCOLS > kSplitMaxNc) return false;
+        if (n_in % F::DIV != 0) return false;
+        switch (n_in / F::DIV) {   // the row lengths carried (n_in 512 / 1024 / 2048)
+            case 16: native_mmvq_wave_split_kernel<F, NCOLS, 16><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out); return true;
+            case 32: native_mmvq_wave_split_kernel<F, NCOLS, 32><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out); return true;
+            case 64: native_mmvq_wave_split_kernel<F, NCOLS, 64><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out); return true;
+            default: return false;
+        }
+    }
+}
+#endif
+
 template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1943,6 +2147,9 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
     }
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (g_wave_exact) {
+#if defined(STRATA_Q4_SPLIT_BODY)
+        if (wave_split_launch<F, NCOLS>(w, x, y, n_in, n_out, blocks, s)) return;
+#endif
         native_mmvq_wave_exact_kernel<F, NCOLS><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
         return;
     }
@@ -3407,10 +3614,21 @@ bool rdna_mmvq_pair(int type, const void* w1, const void* w2, const void* xq, fl
 // Same expressions on the same values in the same order: every output is bitwise the five launches' (harness q4s).
 namespace {
 using Q4sF = SmallTraits<Q80Block, 8>;
-template<int NC>
+// [claude] q4split: BPR > 0 (== bpr) = the split-load body (every weight load of the row first; pre: already loaded by the
+// caller)
+template<int NC, int BPR = 0>
 __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q81Block* __restrict__ x, int x_stride,
-                                        int bpr, int lane, float (&v)[NC]) {
+                                        int bpr, int lane, float (&v)[NC], const SplitW<Q4sF, (BPR > 0 ? BPR : 16)>* pre = nullptr) {
     float tmp[NC][WARPS] = {};
+    if constexpr (BPR > 0) {
+        if (pre != nullptr) {
+            split_apply<Q4sF, NC, BPR>(*pre, x, x_stride, lane, tmp);
+        } else {
+            SplitW<Q4sF, BPR> r;
+            split_load<Q4sF, BPR>(r, wr, lane);
+            split_apply<Q4sF, NC, BPR>(r, x, x_stride, lane, tmp);
+        }
+    } else {
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -3421,6 +3639,7 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
             for (int j = 0; j < NC; ++j) tmp[j][g] += Q4sF::apply(wv, x + std::size_t(j) * x_stride + kbx * Q4sF::KBY, kqs);
         }
     }
+    }
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
         float s = tmp[j][0];
@@ -3429,7 +3648,7 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
         v[j] = warp_sum(s);
     }
 }
-template<int NC>
+template<int NC, bool SPLIT = false>
 __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                             const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                             const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
@@ -3482,7 +3701,7 @@ __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __res
     const bool is_up = w >= 4;
     const int r = bid * 4 + (w & 3);
     float v[NC];
-    q4s_row<NC>((is_up ? wu : wg) + std::size_t(r) * bpr, x, n_embd / Q8K, bpr, lane, v);
+    q4s_row<NC, SPLIT ? 64 : 0>((is_up ? wu : wg) + std::size_t(r) * bpr, x, n_embd / Q8K, bpr, lane, v);   // SPLIT: n_embd 2048
     if (lane == 0) {
 #pragma unroll
         for (int j = 0; j < NC; ++j) s_v[is_up][w & 3][j] = v[j];
@@ -3495,20 +3714,27 @@ __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __res
         h[std::size_t(j) * n_ff + bid * 4 + ri] = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), ui);
     }
 }
-template<int NC>
+template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                                      const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                                      const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
                                                      float* __restrict__ g) {
-    q4s_gu_body<NC>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g);
+    q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g);
 }
-template<int NC>
+// SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
+// before its wait)
+template<int NC, bool SPLIT = false>
 __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
                                               const float* __restrict__ g, float* __restrict__ out, int n_embd,
-                                              int n_ff, int scale) {
+                                              int n_ff, int scale, const SplitW<Q4sF, 16>* pre = nullptr) {
     __shared__ Q81Block s_x[NC * 16];   // n_ff 512: 16 q8_1 blocks a column
     const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
     const int hb = n_ff / Q8K;
+    SplitW<Q4sF, 16> wpre;
+    if constexpr (SPLIT) {
+        if (pre != nullptr) wpre = *pre;
+        else split_load<Q4sF, 16>(wpre, wd + std::size_t(bid * 8 + w) * hb, lane);
+    }
     constexpr int PB = (NC * 16 + 7) / 8;   // q8_1 blocks a wave (n_ff 512), their values loaded first
     float hv[PB];
 #pragma unroll
@@ -3530,7 +3756,8 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
     __syncthreads();
     const int row = bid * 8 + w;
     float v[NC];
-    q4s_row<NC>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v);
+    if constexpr (SPLIT) q4s_row<NC, 16>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v, &wpre);
+    else q4s_row<NC>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v);
 #pragma unroll
     for (int j = 0; j < NC; ++j)
         if (lane == j) {
@@ -3542,19 +3769,27 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
             out[std::size_t(j) * n_embd + row] = o;
         }
 }
-template<int NC>
+template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restrict__ wd, const float* __restrict__ h,
                                                        const float* __restrict__ g, float* __restrict__ out, int n_embd,
                                                        int n_ff, int scale) {
-    q4s_down_body<NC>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
+    q4s_down_body<NC, SPLIT>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
 }
+template<int NC, bool SPLIT>
+void q4s_launch_t(const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g, float* out,
+                  int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, cudaStream_t s) {
+    q4s_gu_kernel<NC, SPLIT><<<unsigned(n_ff / 4 + (xf != nullptr ? 1 : 0)), 256, 0, s>>>(
+        static_cast<const Q80Block*>(wg), static_cast<const Q80Block*>(wu), static_cast<const Q81Block*>(xq), h, n_embd, n_ff,
+        xf, wgi, g);
+    q4s_down_kernel<NC, SPLIT><<<unsigned(n_embd / 8), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
+}
+// [claude] q4split: the split bodies where their iteration counts hold (n_embd 2048: 2, n_ff 512: 1)
+static bool q4s_split(int n_embd, int n_ff, int nc) { return q4_split_on() && nc <= kSplitMaxNcShared && n_embd == 2048 && n_ff == 512; }
 template<int NC>
 void q4s_launch(const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g, float* out,
                 int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, cudaStream_t s) {
-    q4s_gu_kernel<NC><<<unsigned(n_ff / 4 + (xf != nullptr ? 1 : 0)), 256, 0, s>>>(
-        static_cast<const Q80Block*>(wg), static_cast<const Q80Block*>(wu), static_cast<const Q81Block*>(xq), h, n_embd, n_ff,
-        xf, wgi, g);
-    q4s_down_kernel<NC><<<unsigned(n_embd / 8), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
+    if (q4s_split(n_embd, n_ff, NC)) q4s_launch_t<NC, true>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s);
+    else q4s_launch_t<NC, false>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s);
 }
 
 // [claude] q4topk: the window's routing (top-k rows, the device plan) and the shared expert (q4s_gu / q4s_down tiles) as the
@@ -3576,7 +3811,7 @@ struct Q4sJob {
 struct Q4rsCtr { unsigned ticket, rows, gu, done; };
 constexpr int kQ4rsSlots = 64;
 __device__ Q4rsCtr g_q4rs_ctr[kQ4rsSlots];
-template<int NC>
+template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __restrict__ logits, int* __restrict__ ids,
                                                               float* __restrict__ weights, RouterPlanArgs pa, Q4sJob j,
                                                               Q4rsCtr* __restrict__ c, int sgu) {
@@ -3596,18 +3831,22 @@ __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __res
             q4_plan_body(pa);
         }
     } else if (t < NC + sgu) {
-        q4s_gu_body<NC>(t - NC, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
+        q4s_gu_body<NC, SPLIT>(t - NC, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
                         static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff, j.xf, j.wgi, j.g);
         __threadfence();
         __syncthreads();
         if (tid == 0) atomicAdd(&c->gu, 1u);
     } else {
+        // [claude] q4split (SPLIT): the down tile's weights are loaded before it waits for the gate/up tiles
+        SplitW<Q4sF, 16> wpre;
+        if constexpr (SPLIT) split_load<Q4sF, 16>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * (j.n_ff / Q8K), tid & 31);
         if (tid == 0)
             while (__hip_atomic_load(&c->gu, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < unsigned(sgu))
                 __builtin_amdgcn_s_sleep(1);
         __syncthreads();
         __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
-        q4s_down_body<NC>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0);
+        q4s_down_body<NC, SPLIT>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0,
+                                 SPLIT ? &wpre : nullptr);
     }
     if (tid == 0) {
         __threadfence();
@@ -3681,7 +3920,10 @@ bool q4_route_shared_launch(const float* logits, int n_tokens, int* ids, float* 
     const unsigned nb = unsigned(n_tokens + sgu + sdn);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (n_tokens) {
-#define Q4RS(NC) case NC: q4_route_shared_kernel<NC><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); break;
+#define Q4RS(NC) case NC: \
+        if (q4s_split(j.n_embd, j.n_ff, NC)) q4_route_shared_kernel<NC, true><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+        else q4_route_shared_kernel<NC, false><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+        break;
         Q4RS(1) Q4RS(2) Q4RS(3) Q4RS(4) Q4RS(5) Q4RS(6) Q4RS(7) Q4RS(8)
 #undef Q4RS
     }
@@ -3709,7 +3951,7 @@ void q4_shared_flush(void* stream) {
 // the first matrix's rows, the rest the second's, and every row runs that kernel's body line for line (the same loads,
 // the same four virtual-warp partials, the same warp_sum) - so each output is bitwise its own native_mmvq call's.
 namespace {
-template<int NCOLS>
+template<int NCOLS, int BPR>
 __launch_bounds__(256)
 __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, const Q80Block* __restrict__ w2,
                                            const Q81Block* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
@@ -3725,6 +3967,11 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
     float tmp[NCOLS][WARPS] = {};
+    if constexpr (BPR > 0) {   // [claude] q4split: the split-load body (STRATA_Q4_SPLIT; BPR == blocks_per_row), same sums, same order
+        SplitW<F, BPR> r;
+        split_load<F, BPR>(r, w + std::size_t(row) * blocks_per_row, lane);
+        split_apply<F, NCOLS, BPR>(r, x, x_stride, lane, tmp);
+    } else {
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -3736,6 +3983,7 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
                 tmp[j][g] += F::apply(wv, x + std::size_t(j) * x_stride + kbx * F::KBY, kqs);
         }
     }
+    }
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
         float v = tmp[j][0];
@@ -3743,6 +3991,20 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
         for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
         v = warp_sum(v);
         if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+    }
+}
+template<int BPR>
+void q4_pair_launch(const Q80Block* a, const Q80Block* b, const Q81Block* x, float* y1, float* y2, int n_in, int n1, int n2,
+                    int b1, int ncols, unsigned grid, cudaStream_t s) {
+    switch (ncols) {
+        case 1: q4f_wave_exact_pair_kernel<1, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 2: q4f_wave_exact_pair_kernel<2, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 3: q4f_wave_exact_pair_kernel<3, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 4: q4f_wave_exact_pair_kernel<4, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 5: q4f_wave_exact_pair_kernel<5, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 6: q4f_wave_exact_pair_kernel<6, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 7: q4f_wave_exact_pair_kernel<7, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        default: q4f_wave_exact_pair_kernel<8, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
     }
 }
 }  // namespace
@@ -3765,15 +4027,10 @@ bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1,
     const auto s = static_cast<cudaStream_t>(stream);
     const int b1 = (n1 + 7) / 8, b2 = (n2 + 7) / 8;
     const unsigned grid = unsigned(b1 + b2);
-    switch (ncols) {
-        case 1: q4f_wave_exact_pair_kernel<1><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 2: q4f_wave_exact_pair_kernel<2><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 3: q4f_wave_exact_pair_kernel<3><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 4: q4f_wave_exact_pair_kernel<4><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 5: q4f_wave_exact_pair_kernel<5><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 6: q4f_wave_exact_pair_kernel<6><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 7: q4f_wave_exact_pair_kernel<7><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        default: q4f_wave_exact_pair_kernel<8><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+    switch (q4_split_on() && ncols <= kSplitMaxNc ? n_in / 32 : 0) {   // [claude] q4split: the row lengths carried (n_in 1024 / 2048)
+        case 32: q4_pair_launch<32>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s); break;
+        case 64: q4_pair_launch<64>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s); break;
+        default: q4_pair_launch<0>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s); break;
     }
     launch_check();
     return true;
