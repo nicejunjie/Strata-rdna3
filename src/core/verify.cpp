@@ -115,6 +115,11 @@ bool tp_union_env() {
     return on;
 }
 inline bool tp_r0_union(bool tp_dev_plan, bool ar_off) { return !kFlashNextShape && tp_dev_plan && !ar_off && tp_union_env(); }
+// [claude] q4tp2: STRATA_TP_ROUTE_SHARE (default on): the shared expert's card takes the other card's routing (verify pre())
+bool tp_route_share_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_TP_ROUTE_SHARE"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
 #endif
 }  // namespace
 
@@ -2272,6 +2277,57 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             ;
         const bool rpub = rpub_base && !always_publish_ && !tp_gpu_only_, rpub_all = rpub_base && always_publish_ && !tp_gpu_only_;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4tp2 (STRATA_TP_ROUTE_SHARE, default on): under TP the card with the shared expert (rank 1) does not route - it
+        // runs the shared expert first and then takes rank 0's routing of the rows (w_ then ids_, one exchange), so the router
+        // leaves the critical card's path (both cards routed before: the same kernel on the same bits, so the ids are the same).
+        const bool my_shexp_q = !tp_ || tp_shexp_split() || (tp_shexp_mode() == 1) == (tpl_.rank == 1);
+        const bool rshare = tp_ && !tp_shexp_split() && tp_route_share_on();
+        const bool rs_recv = rshare && my_shexp_q, rs_send = rshare && !my_shexp_q;
+        float* const rs_buf = w_ + tb * K;
+        const int64_t rs_n = (int64_t) ((reinterpret_cast<const float*>(ids_) + (size_t) te * K) - rs_buf);
+        bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
+        bool sh_done = false;
+        auto shexp_run = [&]() -> bool {
+            const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+                            *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
+            if (!wgi || !wsg || !wsu || !wsd) return false;
+            if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
+                !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
+                return false;
+            NativeSharedWeights nsw;
+            nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+            nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+            nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+            nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
+            // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
+            // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
+            // native_quantize_q8_1 write the same bytes)
+            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            if (!shared_expert_native_bf16_enabled()) {
+                if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
+                else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
+            }
+            try {
+                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
+                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, tp_ && tp_shexp_split() ? g.n_ff / 2 : g.n_ff, sh_stream,
+                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                sg_gated_[grp] = sg_ready;
+            } catch (const std::exception& e) {
+                err = std::string("verify shared expert: ") + e.what();
+                return false;
+            }
+            if (sh_fork) cudaEventRecord(ev_join_, sh_cs_);
+            return true;
+        };
+        if (rs_recv) {
+            if (!shexp_run()) return false;
+            sh_done = true;
+            tp_xchg(rs_buf, rs_n, 2);
+        } else
+#endif
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)
@@ -2311,6 +2367,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (rs_send) tp_xchg(rs_buf, rs_n, 1);   // [claude] q4tp2: the routing to the shared expert's card
+#endif
         // STRATA_ROUTE_PRIOR=lambda (opt-in, changes the output): the top-10 picked again with a logit bonus for the
         // resident experts; the weights stay the router's (route_prior.cu)
         static const float route_prior = [] { const char* v = std::getenv("STRATA_ROUTE_PRIOR"); return v ? (float) std::atof(v) : 0.0f; }();
@@ -2392,6 +2451,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, nullptr, true);
         }
         stamp(l, 17, grp);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (my_shexp_q && !sh_done && !shexp_run()) return false;   // [claude] q4tp2: (the route-share card ran it before the routing)
+#else
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         // STRATA_TP_SHEXP: the shared expert whole on one card (the other skips it: its `shared_` rows stay zero), or split
         const bool my_shexp = !tp_ || tp_shexp_split() || (tp_shexp_mode() == 1) == (tpl_.rank == 1);
@@ -2428,6 +2490,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             if (sh_fork) cudaEventRecord(ev_join_, sh_cs_);
         }
+#endif
         if (strata::kernels::cpu::expert_layout().native) {
             // APR: Hadamard-folded gate/up take H (s * x); xm itself stays as it is (the shared expert above and the
             // doorbell copy for the CPU pool, which rotates its own in native_quant_act). The q8_1 image of xm that
