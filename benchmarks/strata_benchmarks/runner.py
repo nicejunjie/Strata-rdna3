@@ -47,6 +47,7 @@ class Server:
         self.proc = None
 
     def __enter__(self):
+        self.cfg.setdefault('log', str(self.out / 'engine.log'))   # the engine's own log next to the results
         path = self.out / 'resolved-config.json'
         path.write_text(json.dumps(self.cfg, indent=1) + '\n')
         with (self.out / 'server.log').open('w') as log:

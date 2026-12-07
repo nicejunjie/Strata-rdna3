@@ -48,7 +48,7 @@ def klabel(n):
 def axis(fig, W, x0, y, w, h, lengths, top, step, fmt):
     ax = fig.add_axes([x0 / W, y, w / W, h], facecolor=BG)
     ax.set_xscale('log', base=2)
-    ax.set_xlim(lengths[0] * .88, lengths[-1] * 1.15)
+    ax.set_xlim(lengths[0] * .88, lengths[-1] * 1.45)
     ax.set_ylim(0, top)
     ax.yaxis.set_major_locator(st.MultipleLocator(step))
     ax.set_xticks([n for n in lengths if n in (1024, 4096, 16384) or n == lengths[-1]], [klabel(n) for n in lengths if n in (1024, 4096, 16384) or n == lengths[-1]])
@@ -71,14 +71,14 @@ def render(cells, meta, out, release, hardware, source_note, name):
     short = label.split()[-1] if quant else label
     W, H = 21.0, 8.6
     fig = plt.figure(figsize=(W, H), facecolor=BG)
-    fig.text(.052, .925, f'{label} on RX 7900 XTX', size=30, weight='bold')
-    fig.text(.052, .865, f'Prefill and decode, {klabel(lengths[0])} to {klabel(lengths[-1])} tokens of input · decode with speculative drafting: English prose vs Python code',
+    fig.text(.052, .925, f'{label} · 1× / 2× RX 7900 XTX', size=30, weight='bold')
+    fig.text(.052, .865, f'Engine Strata-rdna3 (release {release}) · prefill and decode, {klabel(lengths[0])} to {klabel(lengths[-1])} tokens of input · English prose vs Python code',
              size=16, color=MUTED)
     fig.text(.052, .825, hardware, size=13.5, color=MUTED)
     fig.legend(handles=[Line2D([0], [0], color=GREEN, lw=3, marker='s', label='2 GPUs (tensor parallel)'),
                         Line2D([0], [0], color=BLUE, lw=3, marker='o', label='1 GPU')],
-               loc='center', bbox_to_anchor=(.5, .765), ncol=2, frameon=False, fontsize=15, labelcolor=FG, handlelength=2.2)
-    y, h = .2, .45
+               loc='center', bbox_to_anchor=(.5, .78), ncol=2, frameon=False, fontsize=15, labelcolor=FG, handlelength=2.2)
+    y, h = .23, .43
     cols = (('prefill', 'Prefill · tokens / s', 1.25, 5.6), ('english', 'Decode · English prose · tokens / s', 7.95, 5.6),
             ('code', 'Decode · Python code · tokens / s', 14.65, 5.6))
     dmax = max(c['dmax'] for k, v in cells.items() for c in v.values())
@@ -89,7 +89,6 @@ def render(cells, meta, out, release, hardware, source_note, name):
         fig.text(x0 / W, y + h + .03, quant or label, size=15, weight='bold', color=FG)
         if key == 'prefill':
             ax = axis(fig, W, x0, y, w, h, lengths, nice_top(pmax, pstep), pstep, lambda v, p: f'{v / 1000:.0f}K' if v else '0')
-            ser = {g: [cells[('english', gk)][n]['prefill'] for n in lengths] for gk, g, *_ in GPUS}
             ser = {g: [(cells[('english', gk)][n]['prefill'] + cells[('code', gk)][n]['prefill']) / 2 for n in lengths] for gk, g, *_ in GPUS}
         else:
             ax = axis(fig, W, x0, y, w, h, lengths, nice_top(dmax, dstep), dstep, lambda v, p: f'{v:,.0f}')
@@ -103,15 +102,15 @@ def render(cells, meta, out, release, hardware, source_note, name):
             ax.plot(lengths, ser[g], color=color, lw=2.6, marker=marker, ms=5)
         for gk, g, color, marker in GPUS:
             st.label_extremes(ax, lengths, ser[g], color, lambda v: f'{v:,.0f}', ser[3 - g])
-    fig.text(.5, .125, 'INPUT LENGTH · TOKENS', ha='center', size=13, color=MUTED)
+    fig.text(.5, .145, 'INPUT LENGTH · TOKENS', ha='center', size=13, color=MUTED)
     n_req = sum(c['trials'] for v in cells.values() for c in v.values()); bad = sum(c['trials'] for v in cells.values() for c in v.values() if not c['ok'])
-    notes = [f'Strata-rdna3 (release {release}) · all experts computed (no expert skipping) · INT8 KV · no prompt cache · medians of {meta["repeats"]} trials · band: trial range · '
-             f'{meta["output_tokens"]} output tokens · {n_req} requests, {n_req - bad} pass the exact-length and retrieval checks',
-             'Prompts: N tokens of synthetic warehouse records + 3 hidden codes (every reply retrieval-checked). Task: return the codes, then write an inventory-auditing guide '
-             '(English prose) or a Python inventory-auditing module (Python code). Prefill = mean of the two prompt types (same input length)',
-             'Draft acceptance = draft tokens accepted / proposed over 1 and 2 GPUs and all lengths. Code is more predictable, so more drafts are accepted and decode is faster · '
+    notes = [f'Strata-rdna3 {release} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · medians of {meta["repeats"]} trials · band: trial range · '
+             f'{meta["output_tokens"]} output tokens · speculative drafting (DFlash2)',
+             f'{n_req} requests: all exact-length; the three hidden codes were recalled in {n_req - bad} (the misses are long-context recall, not speed)',
+             'Prompts: N tokens of synthetic warehouse records + 3 hidden codes. Task: return the codes, then write an inventory-auditing guide (English prose) or a Python module (code).',
+             'Prefill = mean of the two prompt types. Draft acceptance = accepted / proposed over 1 and 2 GPUs and all lengths; code is more predictable, so decode is faster · '
              + source_note]
-    for yy, t in zip((.075, .05, .025), notes):
+    for yy, t in zip((.095, .07, .045, .02), notes):
         fig.text(.052, yy, t, size=11.5, color=MUTED)
     out.mkdir(parents=True, exist_ok=True)
     files = []

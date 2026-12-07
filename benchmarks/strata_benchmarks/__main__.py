@@ -37,6 +37,13 @@ def main(argv=None):
     f = sub.add_parser('freeze-prompts', help='generate a frozen prompt set with a tokenizer dir')
     f.add_argument('--family', required=True); f.add_argument('--tokenizer', type=Path, required=True)
     f.add_argument('--lengths', required=True); f.add_argument('--repeats', type=int, default=3)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['chart']:        # pass-through suites keep their own options
+        from . import chart
+        return chart.main(argv[1:])
+    if argv[:1] == ['strata-bench']:
+        from . import strata_bench
+        return strata_bench.main(argv[1:])
     args = ap.parse_args(argv)
     if args.suite == 'context-sweep':
         from . import context_sweep
