@@ -13,6 +13,7 @@
 #define STRATA_PF_POOL 1   // [claude] q4pf2: the prompt pool (Prefill::set_prompt_pool), selected geometries only
 #endif
 #if STRATA_PF_POOL
+#include "strata/kernels/kv_q8.hpp"   // [claude] q4pf3: KV_Q8_GROUP (run_tp's resident foreign K/V)
 #define PF_SLOT(m, s) (m).slot_ptr(s)
 #else
 #define PF_SLOT(m, s) (m).cache->device_slot(s)
@@ -3714,8 +3715,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
+#if STRATA_PF_POOL
+        // [claude] q4pf3: a TP read computes only this path's rows [o0, o0 + To) of every layer: it taps those (the other path
+        // taps the rest; df2_col puts them together).  Every row of the chunk fed the drafter whichever path's taps came first -
+        // the other half's rows stale (draft acceptance after a TP read: 61% -> 37% at 32K) - and on an own-rows layout
+        // (STRATA_TP_PREFILL_OWNROWS) the block-input tap read `mixed` past its rows: the "compact rows" fault at chunks > 4096
+        const int64_t tap_lo = tp ? o0 : 0, tap_hi = tp ? o0 + To : T;
+        const int64_t tap_t0 = tap_dev_ != nullptr && !tap_slot.empty() ? std::min<int64_t>(tap_hi, std::max<int64_t>(tap_lo, tap_first_ - p0)) : T;
+        const int64_t tap_rows = tap_t0 < tap_hi ? tap_hi - tap_t0 : 0;
+#else
         const int64_t tap_t0 = tap_dev_ != nullptr && !tap_slot.empty() ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
+#endif
         if (tap_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the chunk's tapped rows"; return false; }
 #else
         const int64_t tap_t0 = 0, tap_rows = 0;
@@ -4835,7 +4846,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // other GPU's first half as soon as it lands, then (after the full post) the a/b rows and the second
                         // half.  Row pieces of the same GEMMs (hip_pf_gemm_rows: bit-identical).  STRATA_TEST_TPIDLE_P4=0:
                         // the a/b projections first and one take before all the other GPU's rows (the earlier order).
-                        static const bool p4 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P4"); return v == nullptr || v[0] != '0'; }();
+                        static const bool p4 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P4");
+#if STRATA_PF_POOL   // [claude] q4pf3: off by default on q4_lite (the row pieces' smaller GEMMs cost more than the hidden
+                     // transfer: 16K / 32K +1.5 / +3% with P3 and P4 off; =1 turns it on)
+                            return v != nullptr && v[0] != '0';
+#else
+                            return v == nullptr || v[0] != '0';
+#endif
+                        }();
                         auto half_of = [&](int64_t rows) -> int64_t { return (p4 && rows >= 256) ? rows / 2 / 32 * 32 : 0; };
                         const int64_t hs = half_of(To), hp = half_of(Tp);   // this GPU's split of its rows / the other's of its own
                         if (p4) {
@@ -4894,7 +4912,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // out-projects each piece as it lands - the out-projection of the first pieces hides the last one's
                         // transfer.  Row pieces of the same GEMM (pfg kernels: a row's K order does not depend on M; every
                         // piece >= 64 rows): the same bits (tests/hip/pf_gemm_rows.cpp).  STRATA_TEST_TPIDLE_P3=0: one post.
-                        static const bool p3 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P3"); return v == nullptr || v[0] != '0'; }();
+                        static const bool p3 = [] { const char* v = std::getenv("STRATA_TEST_TPIDLE_P3");
+#if STRATA_PF_POOL   // [claude] q4pf3: off by default on q4_lite (the row pieces' smaller GEMMs cost more than the hidden
+                     // transfer: 16K / 32K +1.5 / +3% with P3 and P4 off; =1 turns it on)
+                            return v != nullptr && v[0] != '0';
+#else
+                            return v == nullptr || v[0] != '0';
+#endif
+                        }();
                         // the piece ends of a range of nt rows: the first sub-range end at or past nt (j + 1) / 4 (deduplicated)
                         auto piece_ends = [&](int64_t nt) {
                             std::vector<int64_t> ends;
@@ -8260,6 +8285,32 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             cp(f.idx_tail, o.idx_tail, (size_t) ((blk - 1) * Di) * 4);
             cp(f.idx_dead, o.idx_dead, (size_t) Di * 4);
             cp(f.idx_block_pos, o.idx_block_pos, 4);
+#if STRATA_PF_POOL
+            // [claude] q4pf3: resident K/V (no --kv-resident): the foreign layer keeps its own VRAM K/V, which every TP
+            // chunk writes in full (both halves' rows: this card's and the exchanged ones).  The cells before pos0 are the
+            // owner's: copied in [page][kv_head][PS][...] order (both page tables are the identity; a shared arena's
+            // table was overwritten by the TP session, so it is written again first)
+            if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages && f.kv_elastic < 0 && o.kv_elastic < 0) {
+                if (X.dp_foreign_shared_) strata::kernels::kv_ring_table(f.page_table, f.n_pages, f.n_slots, X.impl_->cs);
+                const uint64_t PS = (uint64_t) qs.page_size, HD = (uint64_t) g.head_dim;
+                const uint64_t np = std::min<uint64_t>((uint64_t) f.n_pages, ((uint64_t) pos0 + PS - 1) / PS);
+                const uint64_t rows = np * (uint64_t) g.n_head_kv * PS;
+                const uint64_t srow = HD / (uint64_t) strata::kernels::KV_Q8_GROUP * 2;
+                const uint64_t q4row = strata::kernels::kv_q4_bytes_per_head((int) HD);
+                if (rows > 0) {
+                    if (f.k_pool && o.k_pool) cp(f.k_pool, o.k_pool, rows * HD * 2);
+                    if (f.v_pool && o.v_pool) cp(f.v_pool, o.v_pool, rows * HD * 2);
+                    if (f.k_q && o.k_q) cp(f.k_q, o.k_q, rows * HD);
+                    if (f.v_q && o.v_q) cp(f.v_q, o.v_q, rows * HD);
+                    if (f.k_scale && o.k_scale) cp(f.k_scale, o.k_scale, rows * srow);
+                    if (f.v_scale && o.v_scale) cp(f.v_scale, o.v_scale, rows * srow);
+                    if (f.k_q4 && o.k_q4) cp(f.k_q4, o.k_q4, rows * q4row);
+                    if (f.v_q4 && o.v_q4) cp(f.v_q4, o.v_q4, rows * q4row);
+                }
+            } else if (f.kv_mode != 1 || o.kv_mode != 1) {
+                ok = false;
+            }
+#endif
         }
         if (F->ple.ready() && O.ple.ready() && F->ple.hist != nullptr && O.ple.hist != nullptr)
             cp(F->ple.hist, O.ple.hist, (size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * 4);
