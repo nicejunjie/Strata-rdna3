@@ -3017,11 +3017,9 @@ int main(int argc, char** argv) {
         else if (a == "--tensor-parallel") {
             o.tensor_parallel = 2;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "1" || std::string(argv[i + 1]) == "2")) o.tensor_parallel = std::atoi(next("--tensor-parallel"));
-            if constexpr (!strata::core::kFlashNextShape) {   // [claude] q4port: the TP layout is Flash-Next's (head halves, interleave)
-                std::fprintf(stderr, "strata generate: --tensor-parallel is written for Flash-Next's shape; this %s build runs the layer split without it\n",
-                             strata::core::kGeometryName);
-                o.tensor_parallel = 0;
-            }
+            // [claude] tpq4-20261206: the TP layout (head halves, the GDN interleave) is derived from the compiled shape, so every
+            // shape takes it (the q4port gate that turned it off off Flash-Next is gone; core/tp.cpp tp_geometry refuses heads that
+            // do not divide)
         }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");

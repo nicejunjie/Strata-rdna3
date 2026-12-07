@@ -83,9 +83,9 @@ struct ModelGeometry {
 
 namespace strata::core {
 
-/// [claude] q4port: true when the build is compiled for Flash-Next's shape (the default).  Strata-rdna3's own decode / prompt
-/// paths that were written for that shape only (the two-card tensor-parallel layout, the GDN column interleave) check it and
-/// stay off for any other shape.
+/// [claude] q4port: true when the build is compiled for Flash-Next's shape (the default).  Strata-rdna3's own paths that were
+/// written for that shape only (rdna_gr, the fused IQ prompt experts, the Q8 hc read) check it and stay off for any other shape
+/// (tpq4-20261206: the two-card tensor-parallel layout and the GDN column interleave are derived from the shape and no longer check it).
 inline constexpr bool kFlashNextShape = [] {
     constexpr ModelGeometry f{};
     constexpr const ModelGeometry& g = kCompiledGeometry;

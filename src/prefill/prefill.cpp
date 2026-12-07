@@ -2,6 +2,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/tp_gdn_layout.hpp"   // [claude] tpq4-20261206: the GDN head-half index math (any shape)
 #include "strata/artifact/gguf_reader.hpp"   // [claude] TP prefill: block_geometry (native_rows)
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
@@ -714,10 +715,17 @@ inline LoanShape loan_shape(bool loan, size_t T, bool f16_io, int64_t n_expert) 
             loan && (p & 16) ? loan_qf_rows(T, f16_io) : T, loan && (p & 32) ? loan_qf_rows(T, f16_io) : T,
             !loan ? 0 : (p & 8) ? 2 : (p & 1) ? 1 : 0};
 }
-constexpr int64_t kGdnIlCols = 1024;   // a head half's column block (8 heads x 128): the interleave's offset and slack
-// (review-fable-design.md R4: the column sets of the two halves are the 1024-blocks 1024 r + 2048 k of a C = 5 x 2048 qkv row
-// and a ZV = 3 x 2048 z row, so +-1024 maps one half's set onto the other's)
-static_assert(!strata::core::kFlashNextShape || (C == 5 * 2 * kGdnIlCols && ZV == 3 * 2 * kGdnIlCols), "the interleave assumes C = 5 x 2048 and ZV = 3 x 2048 columns");
+// [claude] tpq4-20261206: the TP GDN head-half layout of the compiled shape (tp_gdn_layout.hpp)
+using TpGdn = tp_gdn::Layout<strata::core::kCompiledGeometry.ssm_state_size, strata::core::kCompiledGeometry.ssm_k_heads, HV>;
+static_assert(TpGdn::C == C && TpGdn::ZV == ZV, "the TP GDN layout is the compiled shape's");
+constexpr int64_t kGdnIlCols = TpGdn::kBlk;   // a head half's column block (8 heads x 128 = 1024): the interleave's offset and slack
+// (review-fable-design.md R4: the column sets of the two halves are the 1024-blocks 1024 r + 2048 k of a C = (2 + R) x 2048 qkv
+// row and a ZV = R x 2048 z row, R = HV / HK (Flash-Next 3: 5 x 2048 / 3 x 2048; q4_lite 2: 4 x 2048 / 2 x 2048), so +-1024 maps
+// one half's set onto the other's)
+static_assert(C == TpGdn::kQkvRanges * 2 * kGdnIlCols && ZV == TpGdn::kZRanges * 2 * kGdnIlCols, "the interleave assumes C = (2 + R) x 2048 and ZV = R x 2048 columns");
+static_assert(!strata::core::kFlashNextShape || (C == 5 * 2 * kGdnIlCols && ZV == 3 * 2 * kGdnIlCols && kGdnIlCols == 1024), "Flash-Next: C = 5 x 2048, ZV = 3 x 2048");
+// (latent, not TP: the QSA prompt buffers q / attn / attn_h are carved ZV wide - n_head x head_dim on both shapes)
+static_assert(ZV == kQW, "the QSA query width equals the GDN value width (carve sizes q / attn with ZV)");
 int64_t g_mtp_rows = -1;   // Prefill::set_mtp_rows (-1: unknown = every row; 0: no drafter)
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -4761,7 +4769,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // here, and the out-projection runs on this GPU's rows with every head's input (one card's GEMM)
                         const int r = dp_index_;
                         Impl& pm = *dp_peer_->impl_;
-                        constexpr int64_t SH = 128, HKH = 8, CQ = 10240;   // head size, k-heads a half, the qkv channels (run_impl's C is the chunk)
+                        constexpr int64_t SH = TpGdn::kBlk / TpGdn::HKH, HKH = TpGdn::HKH, CQ = TpGdn::C;   // head size, k-heads a half, the qkv channels (run_impl's C is the chunk); [claude] tpq4: 128 / 8 / 10240 Flash-Next, 128 / 8 / 8192 q4_lite
+                        static_assert(!strata::core::kFlashNextShape || (SH == 128 && HKH == 8 && CQ == 10240), "Flash-Next's TP GDN numbers");
                         // [claude] l2-20261129: the interleaved layout's locals (LoanShape): qkv / hbuf and z / y share an allocation,
                         // card 0 at +0 / +kGdnIlCols, card 1 at +kGdnIlCols / +0 - each card's columns land in the other's gaps
                         static_assert(HKH * SH == kGdnIlCols, "the interleave offset is a head half's column block");
@@ -4789,12 +4798,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         auto inproj = [&](int64_t t0, int64_t nt) -> bool {
                             const uint16_t* X = m.mixed_h + t0 * N;
-                            // qkv channels: q heads [8r, 8r + 8), k heads 16 + the same, v heads 32 + [16 j + 8 r, + 8) (j < 3)
-                            const int64_t qr[5] = {r * HKH * SH, (16 + r * HKH) * SH, (32 + r * HKH) * SH, (48 + r * HKH) * SH,
-                                                   (64 + r * HKH) * SH};
+                            // qkv channels: q heads [8r, 8r + 8), k heads 16 + the same, v heads 32 + [16 j + 8 r, + 8) (j < R:
+                            // [claude] tpq4: R = HV / HK, 3 Flash-Next = {8r, 16+8r, 32+8r, 48+8r, 64+8r} x 128, 2 q4_lite)
+                            const auto qr = TpGdn::qkv_starts(r);
                             for (const int64_t r0 : qr)
                                 if (!native_rows(m.gemm, wqkv, X, qkv_o + t0 * CQ, nt, r0, HKH * SH, CQ, v.name("attn_qkv.weight"), err)) return false;
-                            const int64_t zr[3] = {(r * HKH) * SH, (16 + r * HKH) * SH, (32 + r * HKH) * SH};
+                            const auto zr = TpGdn::z_starts(r);   // {8r, 16+8r, 32+8r} x 128 Flash-Next, {8r, 16+8r} x 128 q4_lite
                             for (const int64_t r0 : zr)
                                 if (!native_rows(m.gemm, wg, X, z_o + t0 * ZV, nt, r0, HKH * SH, ZV, v.name("attn_gate.weight"), err)) return false;
                             return true;
