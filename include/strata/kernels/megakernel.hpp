@@ -15,6 +15,14 @@ namespace strata::kernels {
 struct MkMat { int pitch = 0, nr = 0, cw = 0, cgap = 0, cadd = 0; int rlo[8] = {}, radd[8] = {}; };
 /// [claude] y = W x for a mapped Q8_0 matrix (the fallback where the persistent kernel does not run): n_in / n_out logical
 void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+}  // namespace strata::kernels
+#include "strata/kernels/verify_kernels.hpp"
+namespace strata::kernels {
+/// [claude] q4tp2: q80_mmvq_mapped with the TP exchange of y fused (tp_tail.cuh); its grid (the publishing blocks)
+int q80_mmvq_mapped_xchg_blocks(int n_out);
+void q80_mmvq_mapped_xchg(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, const TpXArgs& tx, void* stream);
+#endif
 struct MkGdnArgs {
     // the layer input and its q8_1 image (T columns)
     const float* x = nullptr;        ///< (T, n_embd)
@@ -49,6 +57,10 @@ struct MkGdnArgs {
     int phases = 5;                  ///< diagnostics: run only the first `phases` phases
     int chunk = 0;                   ///< diagnostics: items per scheduler grab in every phase (0 = the per-phase defaults)
     int grid = 0;                    ///< diagnostics: force the grid (0 = the co-resident count)
+#if __has_include("strata/core/geometry_selected.hpp")
+    TpXArgs tx;                      ///< [claude] q4tp2: tx.cnt set: the last block out runs the TP all-reduce of bo (tp_tail.cuh, one publishing block)
+    int64_t tx_n = 0;                ///< ... over these floats of bo (T x n_embd)
+#endif
     int diag = 0;                    ///< diagnostics bits: 1 dynamic chunks of 1, 2 skip the quantize body, 4 barrier between GEMV items, 8 qkv rows only, 16 x_stride 0, 32 no quantize phase (STRATA_QFUSE), 128 no all-wave fence, 256 the dynamic scheduler
 };
 

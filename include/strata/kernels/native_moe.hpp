@@ -47,4 +47,15 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
 void native_moe_combine_multi_rows(const float* parts, const int32_t* dst, const int32_t* count, const float* weights,
                                    const float* shared, const float* shared_gate, float* output, int64_t n_embd, int64_t k,
                                    int n_tok, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+struct TpXArgs;
+/// [claude] q4tp2: native_moe_combine_multi (shared_gate null) / native_moe_combine_multi_hits_gated with the TP exchange of
+/// the output fused (tp_tail.cuh).  Returns the grid's block count (the publishing blocks); count_only: launch nothing.
+/// ... and native_moe_combine_multi_rows (STRATA_TP_NOMEMSET=1); -1: no fused twin for these arguments (launch nothing)
+int native_moe_combine_rows_xchg(const float* parts, const int32_t* dst, const int32_t* count, const float* weights,
+                                 const float* shared, const float* shared_gate, float* output, int64_t n_embd, int64_t k,
+                                 int n_tok, const TpXArgs& tx, void* stream, bool count_only);
+int native_moe_combine_xchg(const float* parts, const float* weights, const float* shared, const float* shared_gate,
+                            float* output, int64_t n_embd, int64_t k, int n_tok, const TpXArgs& tx, void* stream, bool count_only);
+#endif
 }

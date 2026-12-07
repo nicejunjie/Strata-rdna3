@@ -7,6 +7,9 @@
 // and a block straddling the q/k heads and the v heads would otherwise diverge at the barrier; every element's
 // arithmetic is unchanged).  mk_gdn_parity checks every output against the library's kernels bit for bit.
 #include "strata/kernels/megakernel.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/tp_tail.cuh"
+#endif
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/dp4a.hpp"
 
@@ -403,6 +406,9 @@ __device__ __forceinline__ void run_phase(const MkGdnArgs& a, int k, unsigned n,
 
 // The last block out zeroes the counters for the next launch (stream order puts that before the next kernel), so
 // a launch needs no memset node.  counters[14] counts the blocks out; [5..7] are diagnostics and are cleared too; [15] (a stalled phase) stays.
+#if __has_include("strata/core/geometry_selected.hpp")
+__device__ __forceinline__ int& mk_last_sh() { __shared__ int s; return s; }
+#endif
 __device__ __forceinline__ void mk_exit(const MkGdnArgs& a) {
     __syncthreads();
     __threadfence();
@@ -412,7 +418,25 @@ __device__ __forceinline__ void mk_exit(const MkGdnArgs& a) {
             __threadfence();
             if (threadIdx.x < 15) __hip_atomic_store(a.counters + threadIdx.x, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (a.tx.cnt != nullptr && threadIdx.x == 0) mk_last_sh() = out + 1 == gridDim.x;
+#endif
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2: the TP all-reduce of bo in the last block out (every other block's out-projection rows are written:
+    // they counted themselves out after a fence) - its copy into the peer's inbox, then tp_fused_tail as one publishing block
+    if (a.tx.cnt != nullptr) {
+        __syncthreads();
+        if (mk_last_sh()) {
+            __threadfence();
+            const int64_t n4 = (int64_t) a.tx_n / 4;
+            const volatile float4* b4 = (const volatile float4*) a.bo;
+            float4* p4 = (float4*) a.tx.peer_inbox;
+            for (int64_t i = threadIdx.x; i < n4; i += blockDim.x) p4[i] = const_cast<const float4*>(b4)[i];
+            tp_fused_tail(a.bo, a.tx_n, a.tx);
+        }
+    }
+#endif
 }
 
 #ifndef MK_WAVES_PER_EU
@@ -540,6 +564,42 @@ void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, in
         default: std::fprintf(stderr, "q80_mmvq_mapped: %d columns\n", ncols); std::exit(1);
     }
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4tp2: q80_mapped_kernel with the TP exchange of its output fused (tp_tail.cuh): every block also stores its 8
+// rows x NCOLS outputs into the peer's inbox
+template <int NCOLS>
+__global__ void __launch_bounds__(256) q80_mapped_xchg_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y, int n_in, int n_out, TpXArgs tx) {
+    gemv_q80_body<NCOLS, true>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, 0, &m);
+    __syncthreads();
+    if ((int) threadIdx.x < NCOLS * 8) {
+        const int j = (int) threadIdx.x / 8, row = (int) blockIdx.x * 8 + (int) threadIdx.x % 8;
+        if (row < n_out) tx.peer_inbox[(size_t) j * n_out + row] = y[(size_t) j * n_out + row];
+    }
+    tp_fused_tail(y, (int64_t) NCOLS * n_out, tx);
+}
+
+int q80_mmvq_mapped_xchg_blocks(int n_out) { return (n_out + 7) / 8; }
+
+void q80_mmvq_mapped_xchg(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, const TpXArgs& tx, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    if (n_out % 8 != 0) { std::fprintf(stderr, "q80_mmvq_mapped_xchg: n_out %d is not a multiple of 8\n", n_out); std::exit(1); }
+    const unsigned g = (unsigned) q80_mmvq_mapped_xchg_blocks(n_out);
+    const Q80Block* W = (const Q80Block*) w;
+    const Q81Block* X = (const Q81Block*) xq;
+    switch (ncols) {
+        case 1: q80_mapped_xchg_kernel<1><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 2: q80_mapped_xchg_kernel<2><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 3: q80_mapped_xchg_kernel<3><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 4: q80_mapped_xchg_kernel<4><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 5: q80_mapped_xchg_kernel<5><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 6: q80_mapped_xchg_kernel<6><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 7: q80_mapped_xchg_kernel<7><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        case 8: q80_mapped_xchg_kernel<8><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
+        default: std::fprintf(stderr, "q80_mmvq_mapped_xchg: %d columns\n", ncols); std::exit(1);
+    }
+}
+#endif
 
 unsigned* mk_counters_alloc() {
     unsigned* p = nullptr;

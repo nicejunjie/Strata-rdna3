@@ -129,7 +129,12 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
 #if defined(STRATA_USE_HIP)
     // [claude] STRATA_TP_INBOX=vram: the pages in the receiving card's VRAM (see tp.hpp).  Needs peer access both ways;
     // any failure falls back to the pinned pages below with a note.
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2: the VRAM pages by default (the fused exchanges read them; STRATA_TP_INBOX=host: the pinned pages)
+    static const bool want_vram = [] { const char* v = std::getenv("STRATA_TP_INBOX"); return v == nullptr || std::strcmp(v, "host") != 0; }();
+#else
     static const bool want_vram = [] { const char* v = std::getenv("STRATA_TP_INBOX"); return v != nullptr && std::strcmp(v, "vram") == 0; }();
+#endif
     if (want_vram) {
         bool ok = true;
         int can01 = 0, can10 = 0;

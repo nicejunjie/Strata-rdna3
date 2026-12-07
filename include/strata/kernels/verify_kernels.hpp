@@ -230,5 +230,22 @@ void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t
                  void* stream, bool vram = false);
 /// Spin until *flag >= *epoch_d + k (a mapped host flag the host raises: the TP PLE rows, gathered once for both cards).
 void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4tp2: the arguments of an exchange fused into its producer (tp_tail.cuh): `peer_inbox` / `my_inbox` already
+/// offset like the producer's output, mode 0 all-reduce or 1 send, `pub` = the card's publishing blocks so far, this
+/// kernel's whole grid included.
+struct TpXArgs {
+    float* peer_inbox = nullptr;
+    const float* my_inbox = nullptr;
+    uint32_t* peer_flag = nullptr;
+    const uint32_t* my_flag = nullptr;
+    const uint32_t* epoch_d = nullptr;
+    unsigned* cnt = nullptr;
+    uint32_t k = 0, pub = 0;
+    int rank = 0, mode = 0;
+    bool vram = false;
+    unsigned long long* trace = nullptr;   ///< diagnostics (STRATA_TP_XTRACE): [k][4] ns - tail entered, flag raised, peer's flag seen, done
+};
+#endif
 
 }  // namespace strata::kernels

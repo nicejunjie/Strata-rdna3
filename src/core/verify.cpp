@@ -116,6 +116,37 @@ bool tp_union_env() {
 }
 inline bool tp_r0_union(bool tp_dev_plan, bool ar_off) { return !kFlashNextShape && tp_dev_plan && !ar_off && tp_union_env(); }
 // [claude] q4tp2: STRATA_TP_ROUTE_SHARE (default on): the shared expert's card takes the other card's routing (verify pre())
+// [claude] q4tp2 diagnostics STRATA_TP_XTRACE=dir: the fused exchanges' tail times ([k][4] ns per window) appended to
+// dir/xtrace-dev<device>.bin (int32 T, then 256 x 4 uint64) after every TP window
+unsigned long long* tp_xtrace_buf(int dev) {
+    static const char* dir = std::getenv("STRATA_TP_XTRACE");
+    static unsigned long long* buf[16] = {};
+    if (dir == nullptr || dev < 0 || dev >= 16) return nullptr;
+    if (buf[dev] == nullptr) {
+        int cur = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(dev);
+        if (cudaMalloc((void**) &buf[dev], 256 * 4 * 8) != cudaSuccess) buf[dev] = nullptr;
+        else cudaMemset(buf[dev], 0, 256 * 4 * 8);
+        cudaSetDevice(cur);
+    }
+    return buf[dev];
+}
+void tp_xtrace_dump(int dev, int T) {
+    static const char* dir = std::getenv("STRATA_TP_XTRACE");
+    unsigned long long* b = tp_xtrace_buf(dev);
+    if (dir == nullptr || b == nullptr) return;
+    std::vector<unsigned long long> h(256 * 4);
+    if (cudaMemcpy(h.data(), b, h.size() * 8, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    cudaMemset(b, 0, h.size() * 8);
+    const std::string fn = std::string(dir) + "/xtrace-dev" + std::to_string(dev) + ".bin";
+    if (FILE* f = std::fopen(fn.c_str(), "ab")) {
+        const int32_t t = T;
+        std::fwrite(&t, 4, 1, f);
+        std::fwrite(h.data(), 8, h.size(), f);
+        std::fclose(f);
+    }
+}
 bool tp_route_share_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_TP_ROUTE_SHARE"); return v == nullptr || v[0] != '0'; }();
     return on;
@@ -1435,6 +1466,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         tp_exchange(buf, tpl_.peer_inbox[par], tpl_.inbox[par], tpl_.peer_flag, tpl_.flag, tp_epoch_d_, tp_k, tp_pub,
                     tp_cnt_, n, tpl_.rank, mode, cs, tpl_.flag_h == nullptr && tpl_.flag_dev >= 0);
     };
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2 STRATA_TP_XFUSE (default on): an all-reduce fused into the kernel that produces its data (tp_tail.cuh) -
+    // the same exchange numbering and publish count as tp_xchg, the producer's grid as its publishing blocks
+    static const bool xfuse = [] { const char* v = std::getenv("STRATA_TP_XFUSE"); return v == nullptr || v[0] != '0'; }();
+    auto tp_xargs = [&](int blocks, int mode) {
+        strata::kernels::TpXArgs a;
+        a.trace = tp_xtrace_buf(device_);
+        ++tp_k;
+        if (mode != 2) tp_pub += (uint32_t) blocks;
+        const int par = (int) (tp_k & 1u);
+        a.peer_inbox = tpl_.peer_inbox[par]; a.my_inbox = tpl_.inbox[par]; a.peer_flag = tpl_.peer_flag; a.my_flag = tpl_.flag;
+        a.epoch_d = tp_epoch_d_; a.cnt = tp_cnt_; a.k = tp_k; a.pub = tp_pub; a.rank = tpl_.rank; a.mode = mode;
+        a.vram = tpl_.flag_h == nullptr && tpl_.flag_dev >= 0;
+        static int said[16] = {};
+        if (device_ >= 0 && device_ < 16 && !said[device_]) {
+            said[device_] = 1;
+            std::fprintf(stderr, "strata verify: TP exchanges fused into their producers on CUDA%d (STRATA_TP_XFUSE; inbox %s%s)\n", device_,
+                         a.vram ? "VRAM" : "host", a.trace ? ", traced" : "");
+        }
+        return a;
+    };
+    const bool xfuse_on = xfuse && tp_ && !noxchg;
+#endif
     // the ring a layer's group rings on the host: counted from this card's first OWNED layer under TP
     auto ringof = [&](int64_t l, int grp) { return (uint32_t) ((l - (tp_ ? tp_lb_ : lb_)) * G + grp + 1); };
     bool inputs_pending = false;
@@ -1728,10 +1782,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.bo = bo_; a.n_embd = (int) N; a.conv_channels = (int) C; a.value_dim = (int) ZV; a.h_k = (int) HK; a.h_v = (int) HV;
                     a.eps = EPS; a.counters = mk_counters_; a.stall = m_mk_stall_;
                     if (q8_attn) a.diag |= 32;   // STRATA_QFUSE: xq_ already holds the input's q8_1 image - no quantize phase
+#if __has_include("strata/core/geometry_selected.hpp")
+                    const bool mk_x = xfuse_on && tb == 0;   // [claude] q4tp2: the all-reduce in the kernel's last block out
+                    if (mk_x) { a.tx = tp_xargs(1, 0); a.tx_n = (int64_t) n * N; }
+#endif
                     mk_gdn_dense(a, n, cs);
                     stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);   // (profile: the kernel lands in stage 2)
                     il_ready = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (tp_ && !mk_x) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);
+#else
                     if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);   // TP: the half-width partial sums added
+#endif
                 } else {
                     // [claude] a mapped TP alias: only mm() reads it (no side projection, branch or RDNA pair)
                     const bool mapped = wqkv->map_pitch > 0 || wg->map_pitch > 0 || wout->map_pitch > 0;
@@ -1862,8 +1924,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
                     if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                     else il_ready = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (xfuse_on && wout->map_pitch > 0) {   // [claude] q4tp2: the all-reduce fused into the mapped GEMV
+                        const strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
+                        strata::kernels::q80_mmvq_mapped_xchg(wout->native_data, mkmat_of(wout), xq_, bo_ + tb * N, (int) ZV, (int) N, n, xa, cs);
+                    } else {
+                        mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                        if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);
+                    }
+#else
                     mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                     if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);   // TP: the half-width partial sums added
+#endif
                 }
             } else {
                 // ======================= QSA =======================
@@ -2233,8 +2305,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 14, grp);
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (xfuse_on && wo->map_pitch > 0) {   // [claude] q4tp2: the all-reduce fused into the mapped GEMV
+                    const strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
+                    strata::kernels::q80_mmvq_mapped_xchg(wo->native_data, mkmat_of(wo), xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, xa, cs);
+                } else {
+                    mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                    if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);
+                }
+#else
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
                 if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);   // TP: the half-width partial sums added
+#endif
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -2566,6 +2648,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 20, grp);
             if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
                 cudaStreamWaitEvent(cs, ev_join_, 0);
+#if __has_include("strata/core/geometry_selected.hpp")
+            const float* rx_sg = sg_gated_[grp] ? sh_g_ + tb : nullptr;
+            const int rx_blocks = xfuse_on && nomemset == 1 ?
+                native_moe_combine_rows_xchg(parts_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, rx_sg, bo_ + tb * N, N, K, n,
+                                             strata::kernels::TpXArgs{}, cs, true) : -1;
+            if (rx_blocks > 0) {   // [claude] q4tp2: the all-reduce fused into the combine (STRATA_TP_NOMEMSET=1's)
+                try {
+                    native_moe_combine_rows_xchg(parts_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, rx_sg, bo_ + tb * N, N, K, n,
+                                                 tp_xargs(rx_blocks, 0), cs, false);
+                } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+            } else if (xfuse_on && nomemset == 0) {   // [claude] q4tp2: the all-reduce fused into the combine
+                try {
+                    const bool gated = sg_gated_[grp];
+                    const float* P = gated ? parts_out : parts_ + (size_t) tb * K * N;
+                    const float* SG = gated ? sh_g_ + tb : nullptr;
+                    const int blocks = native_moe_combine_xchg(P, w_ + tb * K, shared_ + tb * N, SG, bo_ + tb * N, N, K, n,
+                                                               strata::kernels::TpXArgs{}, cs, true);
+                    native_moe_combine_xchg(P, w_ + tb * K, shared_ + tb * N, SG, bo_ + tb * N, N, K, n, tp_xargs(blocks, 0), cs, false);
+                } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+            } else {
+#endif
             try {   // (STRATA_LFUSE / STRATA_COMBINE_CPU: the shared expert's gate rode in the router GEMV: the combine applies it)
                 if (nomemset != 1) {
                     if (sg_gated_[grp])
@@ -2581,6 +2684,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
             tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);
+#if __has_include("strata/core/geometry_selected.hpp")
+            }
+#endif
         } else if (!tp_own(l)) {   // TP: this layer's block output comes from the card that owns its experts
             tp_xchg(bo_ + tb * N, (int64_t) n * N, 2);
         } else {
@@ -3378,6 +3484,20 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
 
 void Verifier::collect_profile() {
     cudaMemcpy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4tp2 diagnostics: STRATA_PROF_DUMP=dir appends every window's raw stamps (int32 T, int32 n, n x uint64 ns)
+    // to dir/prof-dev<device>.bin - the two TP cards' timelines, window by window
+    static const char* dump_dir = std::getenv("STRATA_PROF_DUMP");
+    if (dump_dir != nullptr) {
+        const std::string fn = std::string(dump_dir) + "/prof-dev" + std::to_string(device_) + ".bin";
+        if (FILE* f = std::fopen(fn.c_str(), "ab")) {
+            const int32_t hdr[2] = {(int32_t) last_t_, (int32_t) prof_h_.size()};
+            std::fwrite(hdr, 4, 2, f);
+            std::fwrite(prof_h_.data(), 8, prof_h_.size(), f);
+            std::fclose(f);
+        }
+    }
+#endif
     accumulate_profile(prof_h_.data());
 }
 
@@ -4137,6 +4257,9 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
 #endif
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
+#if __has_include("strata/core/geometry_selected.hpp")
+        (void) tp_xtrace_buf(x->device_);   // (allocated outside a capture)
+#endif
         x->refresh_ar();
         x->refresh_long(pos0);
         if (!x->capture(T, err) || !x->capture_commit(err)) return false;
@@ -4226,6 +4349,9 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
             x->copy_used_ = false;
         }
         if (x->prof_on_) x->collect_profile();
+#if __has_include("strata/core/geometry_selected.hpp")
+        tp_xtrace_dump(x->device_, T);
+#endif
         ++x->windows;
     }
     Verifier* h = tp_head_ ? this : tp_peer_;
