@@ -49,7 +49,10 @@ template <class T> size_t ndiff(const std::vector<T>& a, const std::vector<T>& b
 int main(int argc, char** argv) {
     using namespace strata::kernels;
     const bool selftest = argc > 1 && std::string(argv[1]) == "--selftest";
-    const int N = 2560, HK = 8, HV = 24, S = 128;   // TP's half geometry (card 0)
+    // TP's half geometry (card 0); [claude] q4tp2: STRATA_MK_N / _HK / _HV for other shapes (Qwen4's card: 2048 / 8 / 16)
+    const int N = std::getenv("STRATA_MK_N") ? std::atoi(std::getenv("STRATA_MK_N")) : 2560;
+    const int HK = std::getenv("STRATA_MK_HK") ? std::atoi(std::getenv("STRATA_MK_HK")) : 8;
+    const int HV = std::getenv("STRATA_MK_HV") ? std::atoi(std::getenv("STRATA_MK_HV")) : 24, S = 128;
     const int C = 2 * HK * S + HV * S, ZV = HV * S;
     const float eps = 1e-6f;
     const int T = std::getenv("STRATA_MK_T") ? std::atoi(std::getenv("STRATA_MK_T")) : 4;   // 1..8 tokens
