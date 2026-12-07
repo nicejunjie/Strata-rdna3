@@ -710,6 +710,103 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     return hipGetLastError() == hipSuccess;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4pf4-20261207: the skinny BF16 projections of the selected geometries (q4_lite: the GDN alpha + beta pair,
+// 2 x 32 columns, and the shared expert's scalar gate, 1 column; K 2048).  hipBLASLt took 0.65-0.70 ms per call on
+// a 8K-row chunk (a split-K MT128x32x16 solution, ~50 GB/s of the activation); these read X once.  Block = 4 waves
+// on the same 32 rows (2 WMMA row tiles), each wave a quarter of K (16 per WMMA, in k order), the quarters added in
+// wave order through LDS: a fixed order per output (not hipBLASLt's bits; FP32 sums like it).  Up to 64 columns from
+// two row-major weights W0 (n0 rows) and W1 (n1 rows), stride K; output column c < n0 -> Y[m * ldy + c], c >= n0 ->
+// Y[m * ldy + y1off + c - n0].
+namespace pfg {
+constexpr int SK_W = 4, SK_RT = 2;
+template <int NT>
+__global__ void __launch_bounds__(32 * SK_W) kernel_skinny_bf16(const uint16_t* __restrict__ X, int ldx,
+                                                                const uint16_t* __restrict__ W0, int n0,
+                                                                const uint16_t* __restrict__ W1, int n1, int y1off,
+                                                                float* __restrict__ Y, int ldy, int M, int K) {
+    __shared__ f8 red[SK_W - 1][32][SK_RT * NT];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int m0 = blockIdx.x * 16 * SK_RT, kq = K / SK_W, kb = wave * kq;
+    const uint16_t* xr[SK_RT];
+#pragma unroll
+    for (int i = 0; i < SK_RT; ++i) xr[i] = X + (size_t) min(m0 + 16 * i + l16, M - 1) * ldx;
+    const uint16_t* wr[NT];
+    bool wz[NT];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        const int c = 16 * j + l16;
+        wz[j] = c >= n0 + n1;
+        wr[j] = wz[j] ? W0 : (c < n0 ? W0 + (size_t) c * K : W1 + (size_t) (c - n0) * K);
+    }
+    f8 acc[SK_RT][NT];
+#pragma unroll
+    for (int i = 0; i < SK_RT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k = kb; k < kb + kq; k += 16) {
+        hb16 a[SK_RT], b[NT];
+#pragma unroll
+        for (int i = 0; i < SK_RT; ++i) a[i] = hx_frag(xr[i] + k);
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            b[j] = hx_frag(wr[j] + k);
+            if (wz[j]) b[j] = hb16{};
+        }
+#pragma unroll
+        for (int i = 0; i < SK_RT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j], acc[i][j]);
+    }
+    if (wave > 0) {
+#pragma unroll
+        for (int i = 0; i < SK_RT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) red[wave - 1][lane][i * NT + j] = acc[i][j];
+    }
+    __syncthreads();
+    if (wave != 0) return;
+#pragma unroll
+    for (int w = 0; w < SK_W - 1; ++w)
+#pragma unroll
+        for (int i = 0; i < SK_RT; ++i)
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[i][j] += red[w][lane][i * NT + j];
+#pragma unroll
+    for (int i = 0; i < SK_RT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int c = 16 * j + l16;
+            if (c >= n0 + n1) continue;
+            const int col = c < n0 ? c : y1off + (c - n0);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 16 * i + 2 * e + hi;
+                if (m < M) Y[(size_t) m * ldy + col] = acc[i][j][e];
+            }
+        }
+}
+}  // namespace pfg
+
+bool strata_pf_skinny_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W0, int64_t n0, const uint16_t* W1,
+                           int64_t n1, int64_t y1off, float* Y, int64_t ldy, int64_t T, int64_t K, void* stream) {
+    const int64_t n = n0 + (W1 ? n1 : 0);
+    if (!X || !W0 || !Y || T < 1 || n0 < 1 || n > 64 || K % (16 * pfg::SK_W) != 0 || ldx < K || ldx % 8 != 0) return false;
+    if (((uintptr_t) X | (uintptr_t) W0 | (uintptr_t) (W1 ? W1 : W0)) % 16 != 0) return false;
+    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30) || ldy < 1) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const unsigned grid = (unsigned) ((T + 16 * pfg::SK_RT - 1) / (16 * pfg::SK_RT));
+    const int nn1 = W1 ? (int) n1 : 0;
+#define SK_GO(NT) pfg::kernel_skinny_bf16<NT><<<grid, 32 * pfg::SK_W, 0, s>>>(X, (int) ldx, W0, (int) n0, W1, nn1, (int) y1off, Y, (int) ldy, (int) T, (int) K)
+    if (n <= 16) SK_GO(1);
+    else if (n <= 32) SK_GO(2);
+    else SK_GO(4);
+#undef SK_GO
+    return hipGetLastError() == hipSuccess;
+}
+#endif
+
 #else
 // Non-HIP / Non-GFX11 compilation fallback
 bool strata_pf_gemm_f16(const uint16_t*, const uint16_t*, float*, int64_t, int64_t, int64_t, int64_t, float, void*) {
@@ -721,6 +818,12 @@ bool strata_pf_gemm_f16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, f
 }
 // No padded product in this build (no gfx11 target): prefill.cpp does not pad an activation's row stride.
 bool strata_pf_padded_gemm_available() { return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+bool strata_pf_skinny_bf16(const uint16_t*, int64_t, const uint16_t*, int64_t, const uint16_t*, int64_t, int64_t, float*,
+                           int64_t, int64_t, int64_t, void*) {
+    return false;
+}
+#endif
 bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t, float*, float*,
                            int64_t, int64_t, void*) {
     return false;

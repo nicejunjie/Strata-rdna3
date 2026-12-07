@@ -53,3 +53,12 @@ inline bool strata_pf_padded_gemm_available() { return false; }
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream = nullptr);
+
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+/// [claude] q4pf4: Y[t, c] = sum_k X[t, k] W[c, k] for up to 64 columns from two BF16 weights (W0: n0 rows, W1: n1 rows,
+/// row stride K; W1 may be null), FP32 out: c < n0 at Y[t * ldy + c], the W1 rows at Y[t * ldy + y1off + c - n0].  X BF16,
+/// token stride ldx >= K (a multiple of 8), K a multiple of 64, 16-byte aligned operands.  WMMA, the four K quarters
+/// added in a fixed order.  False (nothing launched) otherwise / off gfx11.  Selected-geometry builds only.
+bool strata_pf_skinny_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W0, int64_t n0, const uint16_t* W1,
+                           int64_t n1, int64_t y1off, float* Y, int64_t ldy, int64_t T, int64_t K, void* stream);
+#endif

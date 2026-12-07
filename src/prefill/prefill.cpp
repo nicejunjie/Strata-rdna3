@@ -3330,6 +3330,52 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     return true;
 }
 
+#if STRATA_PF_POOL
+// [claude] q4pf4-20261207: the skinny BF16 projections (GDN alpha + beta in one launch, the shared expert's scalar gate) on
+// strata_pf_skinny_bf16 instead of hipBLASLt's split-K solution (0.65-0.70 ms a call at 8K rows: ~5% of a prompt).
+// STRATA_PF_SKINNY=0: hipBLASLt as before.  STRATA_PF_SKINNY_CHECK=<n> (test): the first n calls also run hipBLASLt and
+// print the difference.  A BF16x2 low part (X_lo) keeps hipBLASLt.
+bool skinny_proj(Gemm& gm, const core::WeightRef* w0, const core::WeightRef* w1, const uint16_t* X, const uint16_t* X_lo,
+                 float* Y, int64_t ldy, int64_t y1off, int64_t T, int64_t K, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_SKINNY"); return v == nullptr || v[0] != '0'; }();
+    static std::atomic<int> checks{[] { const char* v = std::getenv("STRATA_PF_SKINNY_CHECK"); return v ? std::atoi(v) : 0; }()};
+    if (!on || X_lo != nullptr || T < 64) return false;
+    auto ok_w = [&](const core::WeightRef* w) {
+        return w && w->kind == core::WeightKind::Bf16InF32 && w->data && w->q8_scale == nullptr && w->ne0 == K;
+    };
+    if (!ok_w(w0) || (w1 && !ok_w(w1))) return false;
+    const int64_t n0 = w0->ne1 > 0 ? w0->ne1 : 1, n1 = w1 ? (w1->ne1 > 0 ? w1->ne1 : 1) : 0;
+    if (n0 + n1 > 64) return false;
+    std::vector<float> ref;
+    const bool check = checks.load() > 0 && checks.fetch_sub(1) > 0;
+    if (check) {   // hipBLASLt first (the reference), into Y
+        gm.bf16(X, (const uint16_t*) w0->data, Y, T, n0, K, ldy);
+        if (w1) gm.bf16(X, (const uint16_t*) w1->data, Y + y1off, T, n1, K, ldy);
+        ref.resize((size_t) T * ldy);
+        cudaMemcpyAsync(ref.data(), Y, ref.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    }
+    if (!strata_pf_skinny_bf16(X, K, (const uint16_t*) w0->data, n0, w1 ? (const uint16_t*) w1->data : nullptr, n1, y1off, Y,
+                               ldy, T, K, stream))
+        return false;
+    if (check) {
+        std::vector<float> got(ref.size());
+        cudaMemcpyAsync(got.data(), Y, got.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        cudaStreamSynchronize((cudaStream_t) stream);
+        double e2 = 0, r2 = 0, emax = 0, rmax = 0; int64_t same = 0, cnt = 0;
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t c = 0; c < n0 + n1; ++c) {
+                const size_t i = (size_t) t * ldy + (c < n0 ? c : y1off + c - n0);
+                const double d = (double) got[i] - ref[i];
+                e2 += d * d; r2 += (double) ref[i] * ref[i]; emax = std::max(emax, std::fabs(d)); rmax = std::max(rmax, (double) std::fabs(ref[i]));
+                same += got[i] == ref[i]; ++cnt;
+            }
+        std::fprintf(stderr, "strata: STRATA_PF_SKINNY_CHECK T %lld n %lld+%lld K %lld: rel RMS %.3e, max |diff| %.3e (max |ref| %.3e), "
+                             "%lld of %lld bitwise equal\n", (long long) T, (long long) n0, (long long) n1, (long long) K,
+                     std::sqrt(e2 / std::max(r2, 1e-30)), emax, rmax, (long long) same, (long long) cnt);
+    }
+    return true;
+}
+#endif
 }  // namespace
 
 namespace {
@@ -4650,6 +4696,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
                     uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
                     const float* emb = m.ple_emb + s0 * N;
+#if STRATA_PF_POOL
+                    // [claude] q4pf4-20261207: the value (N x N) and key (HD x N) projections as one BF16 WMMA GEMM over e16
+                    // (strata_pf_hcdown_bf16: X read once; hipBLASLt ran them at ~3 TFLOPS, 25-30 ms a chunk); FP32 sums in
+                    // another k order (rounding-level).  STRATA_PF_SKINNY=0: hipBLASLt.
+                    static const bool ple_wmma = [] { const char* v = std::getenv("STRATA_PF_SKINNY"); return v == nullptr || v[0] != '0'; }();
+                    if (ple_wmma && pw.key_bf16 != nullptr && e16_lo == nullptr && nb >= 64) {
+                        to_bf16(emb, e16, nb * N, m.cs, e16_lo);
+                        if (!strata_pf_hcdown_bf16(e16, N, pw.value_bf16, pw.key_bf16, N, HD, val, key, nb, N, m.cs)) {
+                            m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
+                            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+                        }
+                    } else
+#endif
+                    {
                     if (pw.key_bf16 != nullptr) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                         m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
@@ -4661,6 +4721,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
                     if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                    }
                     if (tp && s0 == 0) {
                         if (dp_index_ == 1 && !tp_take(1, kXPle, m.cs, err)) return false;
                         if (dp_index_ == 0 && tp_chunk_ > 0 && !tp_take(1, kXPle2, m.cs, err, tp_chunk_ - 1)) return false;
@@ -4860,8 +4921,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (hs > 0 && (!tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (hs * N) * 2, err) || !tp_post(l, kXGi0, err))) return false;
                             if (!tp_send(l, kXGin, pm.mixed_h + (o0 + hs) * N, mixedh_o + hs * N, (size_t) ((To - hs) * N) * 2, err)) return false;
                         }
+#if STRATA_PF_POOL
+                        if (!skinny_proj(m.gemm, wa, wb, mixedbf_o, mixedbflo_o, m.ab + o0 * 2 * HV, 2 * HV, HV, To, N, m.cs))
+#endif
+                        {
                         if (!bf16_proj(m.gemm, wa, mixedbf_o, m.ab + o0 * 2 * HV, To, v.name("ssm_alpha.weight"), err, 2 * HV, mixedbflo_o)) return false;
                         if (!bf16_proj(m.gemm, wb, mixedbf_o, m.ab + o0 * 2 * HV + HV, To, v.name("ssm_beta.weight"), err, 2 * HV, mixedbflo_o)) return false;
+                        }
                         if ((!p4 && !tp_send(l, kXGin, pm.mixed_h + o0 * N, mixedh_o, (size_t) (To * N) * 2, err)) ||
                             !tp_send(l, kXGin, pm.tp_in_ab, m.ab + o0 * 2 * HV, (size_t) (To * 2 * HV) * 4, err) ||
                             !tp_post(l, kXGin, err))
@@ -4969,8 +5035,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
                     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+#if STRATA_PF_POOL
+                    if (!skinny_proj(m.gemm, wa, wb, m.mixed_bf, m.mixed_bf_lo, m.ab, 2 * HV, HV, T, N, m.cs))
+#endif
+                    {
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    }
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
@@ -5452,8 +5523,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         swiglu_pair(sgt_o, sup_o, shh_o, To, m.cs);
                         if (!native_proj(m.gemm, wsd, shh_o, shr_o, To, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
+#if STRATA_PF_POOL
+                        if (!skinny_proj(m.gemm, wgi, nullptr, mixedbf_o, mixedbflo_o, sg_o, 1, 0, To, N, m.cs))
+#endif
+                        {
                         m.gemm.bf16(mixedbf_o, (const uint16_t*) wgi->data, sg_o, To, 1, N);
                         if (mixedbflo_o) m.gemm.bf16(mixedbflo_o, (const uint16_t*) wgi->data, sg_o, To, 1, N, 0, 1.0f);
+                        }
                         if (!tp_take(l, kXMin, m.cs, err)) return false;
                         pt.mark(kPfGather, cs);
                         if (cudaMemcpyAsync(Xq8 + po0 * rb, m.tp_in_min, (size_t) Tp * rb, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
@@ -5679,8 +5755,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
+#if STRATA_PF_POOL
+                        if (!skinny_proj(m.gemm, wgi, nullptr, m.mixed_bf, m.mixed_bf_lo, m.sg, 1, 0, T, N, m.cs))
+#endif
+                        {
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
+                        }
                         return true;
                     };
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
@@ -8220,9 +8301,13 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         static const bool xprio = [] { const char* v = std::getenv("STRATA_TP_PREFILL_XPRIO"); return v && std::atoi(v) != 0; }();
         if (ok && xm.tp_cs == nullptr) {
             int lo = 0, hi = 0;
+            static const bool xq = [] { const char* v = std::getenv("STRATA_TP_PREFILL_XQ"); return v && std::atoi(v) != 0; }();
             if (xprio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
                 ok = hipStreamCreateWithPriority(&xm.tp_cs, hipStreamNonBlocking, hi) == hipSuccess;
-            else
+            else if (xq) {   // [claude] q4pf4 test: a CU-masked stream (every CU) - the runtime gives it its own HW queue
+                const uint32_t all[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+                ok = hipExtStreamCreateWithCUMask(&xm.tp_cs, 8, all) == hipSuccess;
+            } else
                 ok = cudaStreamCreateWithFlags(&xm.tp_cs, cudaStreamNonBlocking) == cudaSuccess;
         }
         if (ok && xm.tp_rdy == nullptr) ok = cudaEventCreateWithFlags(&xm.tp_rdy, cudaEventDisableTiming) == cudaSuccess;
