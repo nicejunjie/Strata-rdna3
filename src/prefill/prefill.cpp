@@ -8314,13 +8314,18 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         static const bool xprio = [] { const char* v = std::getenv("STRATA_TP_PREFILL_XPRIO"); return v && std::atoi(v) != 0; }();
         if (ok && xm.tp_cs == nullptr) {
             int lo = 0, hi = 0;
+#if STRATA_PF_POOL
+            // [claude] q4pf4 test (measured 5-8 % slower; kept for the record): STRATA_TP_PREFILL_XQ=1 puts the exchange on a
+            // CU-masked stream (every CU) - the runtime gives it its own HW queue
             static const bool xq = [] { const char* v = std::getenv("STRATA_TP_PREFILL_XQ"); return v && std::atoi(v) != 0; }();
-            if (xprio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
-                ok = hipStreamCreateWithPriority(&xm.tp_cs, hipStreamNonBlocking, hi) == hipSuccess;
-            else if (xq) {   // [claude] q4pf4 test: a CU-masked stream (every CU) - the runtime gives it its own HW queue
+            if (xq && !xprio) {
                 const uint32_t all[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
                 ok = hipExtStreamCreateWithCUMask(&xm.tp_cs, 8, all) == hipSuccess;
             } else
+#endif
+            if (xprio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
+                ok = hipStreamCreateWithPriority(&xm.tp_cs, hipStreamNonBlocking, hi) == hipSuccess;
+            else
                 ok = cudaStreamCreateWithFlags(&xm.tp_cs, cudaStreamNonBlocking) == cudaSuccess;
         }
         if (ok && xm.tp_rdy == nullptr) ok = cudaEventCreateWithFlags(&xm.tp_rdy, cudaEventDisableTiming) == cudaSuccess;
