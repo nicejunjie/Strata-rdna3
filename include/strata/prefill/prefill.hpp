@@ -355,6 +355,14 @@ public:
     /// [claude] loan-20261128: the most prompt rows the drafter's K/V batch takes (--mtp-window + 64; 0: no drafter;
     /// -1: unknown = every row).  A compact TP region keeps room for that batch at the size the earlier layout gave it.
     static void set_mtp_rows(int64_t rows);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4pf2-20261206 PROMPT POOL (a selected geometry only): extra VRAM copies of experts this path's cache does
+    /// not hold (a TP-by-id card holds half of every layer; its layer split stage's other half lives here, so the layer
+    /// split prompt streams nothing).  `map[l * n_expert + e]`: index into `ptrs`, or -1.  The prompt path reads its
+    /// residency as the decode table it was given (init's host_res, read live at every prompt) plus these.
+    void set_prompt_pool(std::vector<int32_t> map, std::vector<const uint8_t*> ptrs);
+    int64_t prompt_pool_size() const;
+#endif
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,

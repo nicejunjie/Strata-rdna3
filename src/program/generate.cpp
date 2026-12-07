@@ -12975,6 +12975,78 @@ int main(int argc, char** argv) {
                                  (long long) (later_reserve + 768 - sf_mib));
             }
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4pf2-20261206 PROMPT POOL: tensor parallel by id deals each card half of EVERY layer's experts, but the
+        // prompt is read layer split (stage 0 on CUDA0, layers [0, split); stage 1 on CUDA1, the rest), so each stage
+        // streamed the other half of its own layers from the host in every chunk (q4_lite, 4096-token chunks: 2560
+        // experts ~4.7 GiB a card a chunk at ~14 GB/s - the TP config's prompt 28% below the plain layer split).  A
+        // card with the room keeps a prompt-only copy of those experts in VRAM: decode never sees them (its tables
+        // and caches are unchanged), the prompt path reads them as resident (Prefill::set_prompt_pool).  The room left
+        // after it: at least max(1536 MiB, 3 x --vram-reserve-mib).  STRATA_TP_PROMPT_POOL=0: off (the A/B).
+        if (tp2 && stages.size() == 1 && !host_res.empty() && !host_res1.empty() && srcp != nullptr) {
+            static const bool pool_on = [] { const char* v = std::getenv("STRATA_TP_PROMPT_POOL"); return v == nullptr || v[0] != '0'; }();
+            const strata::kernels::cpu::ExpertLayout& play = strata::kernels::cpu::expert_layout();
+            for (int c = 0; pool_on && c < 2; ++c) {
+                strata::prefill::Prefill& psp = c == 0 ? sp : stages[0]->sp;
+                const std::vector<int32_t>& tbl = c == 0 ? host_res : host_res1;
+                const int64_t lb = c == 0 ? 0 : split_at[0], le = c == 0 ? split_at[0] : g.n_layers;
+                int dev = stages[0]->dev;
+                if (c == 0 && cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); continue; }   // the main card: current here
+                const strata::core::OnDevice on(c == 0 ? -1 : dev);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                const int64_t keep = std::max<int64_t>(1536ll << 20, 3ll * ((int64_t) o.vram_reserve_mib << 20));
+                int64_t room = (int64_t) fb - keep;
+                std::vector<int32_t> map(tbl.size(), -1);
+                std::vector<std::pair<int64_t, int64_t>> take;   // (pair index, byte offset)
+                int64_t bytes = 0, missing = 0;
+                for (int64_t l = lb; l < le; ++l) {
+                    const int64_t nb = ((int64_t) play.blob_bytes(l) + 255) / 256 * 256;
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const size_t i = (size_t) (l * g.n_expert + e);
+                        if (tbl[i] >= 0) continue;
+                        ++missing;
+                        if (bytes + nb > room) continue;
+                        take.emplace_back((int64_t) i, bytes);
+                        bytes += nb;
+                    }
+                }
+                if (take.empty()) {
+                    if (missing > 0)
+                        std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: no room for its stage's %lld other experts "
+                                             "(%.2f GiB free)\n", dev, (long long) missing, (double) fb / 1073741824.0);
+                    continue;
+                }
+                uint8_t* base = nullptr;
+                if (cudaMalloc((void**) &base, (size_t) bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: %.2f GiB did not allocate\n", dev, (double) bytes / 1073741824.0);
+                    continue;
+                }
+                std::vector<const uint8_t*> ptrs;
+                ptrs.reserve(take.size());
+                bool ok = true;
+                for (const auto& [i, off] : take) {
+                    const int64_t l = i / g.n_expert, e = i % g.n_expert;
+                    const uint8_t* b = srcp->blob_stable(l, e);
+                    if (b == nullptr || cudaMemcpy(base + off, b, (size_t) play.blob_bytes(l), cudaMemcpyHostToDevice) != cudaSuccess) { ok = false; break; }
+                    map[(size_t) i] = (int32_t) ptrs.size();
+                    ptrs.push_back(base + off);
+                }
+                if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    cudaFree(base);
+                    std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: the copy failed; off\n", dev);
+                    continue;
+                }
+                psp.set_prompt_pool(std::move(map), std::move(ptrs));
+                std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: %lld of its stage's (layers [%lld, %lld)) %lld other experts "
+                                     "in %.2f GiB of VRAM for the layer split prompt (STRATA_TP_PROMPT_POOL=0: off); %.2f GiB left free\n",
+                             dev, (long long) psp.prompt_pool_size(), (long long) lb, (long long) le, (long long) missing,
+                             (double) bytes / 1073741824.0, (double) ((int64_t) fb - bytes) / 1073741824.0);
+            }
+        }
+#endif
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
