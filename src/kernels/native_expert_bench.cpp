@@ -142,7 +142,24 @@ int main(int argc, char** argv) {
                 ++ndiff;
                 worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
             }
+        static const bool graph = std::getenv("BENCH_GRAPH") != nullptr;   // [claude] q4lat: the calls captured in one graph (the engine's launch cost)
         auto time = [&](int m, int phase) {
+            if (graph) {
+                cudaGraph_t gr; cudaGraphExec_t ge;
+                cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                for (int i = 0; i < iters; ++i) run(m, phase);
+                cudaStreamEndCapture(s, &gr);
+                cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0);
+                cudaGraphLaunch(ge, s); cudaGraphLaunch(ge, s);
+                cudaEventRecord(e0, s);
+                cudaGraphLaunch(ge, s);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
+                return 1e3 * ms / iters;
+            }
             for (int i = 0; i < 10; ++i) run(m, phase);
             cudaEventRecord(e0, s);
             for (int i = 0; i < iters; ++i) run(m, phase);

@@ -382,6 +382,160 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4lat (not compiled into the Flash-Next shape): Qwen4's 256-expert top-8 with the selection as two rank rounds
+// instead of k wave-0 argmax passes (each 5 dependent shuffle pairs; ~3.7 us of the fast kernel's ~5 us of work a call on
+// gfx1100): an expert's rank in its wave's 32 (8 float4 LDS reads), then the rank of the waves' top-k candidates among the
+// nw * k of them - the rank among all for every expert of the top k, since the experts above one of them are candidates
+// too; candidate slots (wave, local rank) are in index order among equal probabilities, so the order is the fast kernel's
+// (p descending, index ascending).  The max, the exponentials, the bracketed 1 / sum (and its serial fallback), p, the rank-
+// order renormalisation sum and the divisions are router_top10_fast_kernel's expressions: ids and weights are bitwise its
+// (rtk/mb.cpp: 65,536 rows with ties, equal rows, -inf and NaN, 0 mismatches).  A row with a NaN probability takes the fast
+// kernel's selection and tail verbatim.  One block of NE threads a token.
+template <int NE, int KK>
+__global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restrict__ logits, int n_tokens,
+                                                  int* __restrict__ ids, float* __restrict__ weights) {
+    __shared__ float s_red[NE / 32];
+    __shared__ double s_dred[NE / 32];
+    __shared__ double s_ex[NE];
+    __shared__ float s_p[NE];
+    __shared__ float s_w[32];
+    __shared__ int s_wi[32];
+    __shared__ float s_cp[NE];
+    __shared__ int s_ci[NE];
+    __shared__ float s_inv;
+    constexpr int k = KK;
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    constexpr int nw = NE / 32;
+    const float* l = logits + (size_t) t * NE;
+    const float lv = l[tid];
+    float mx = lv;
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if (lane == 0) s_red[warp] = mx;
+    __syncthreads();
+    mx = s_red[0];
+#pragma unroll
+    for (int w = 1; w < nw; ++w) mx = fmaxf(mx, s_red[w]);
+    const double x = exp((double) lv - (double) mx);
+    s_ex[tid] = x;
+    double part = x;
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xffffffffu, part, off);
+    if (lane == 0) s_dred[warp] = part;
+    __syncthreads();
+    double tot = 0.0;
+#pragma unroll
+    for (int w = 0; w < nw; ++w) tot += s_dred[w];
+    const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
+    const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
+    float inv;
+    if (tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {
+        inv = f_lo;
+    } else {
+        if (tid == 0) {
+            double sum = 0.0;
+            for (int e = 0; e < NE; ++e) sum += s_ex[e];
+            s_inv = (float) (1.0 / sum);
+        }
+        __syncthreads();
+        inv = s_inv;
+    }
+    const float p = (float) (x * inv);
+    s_p[tid] = p;
+    __syncthreads();
+    // rank in the order (p descending, index ascending) - the fast kernel's argmax order - in two rounds: an expert's rank in
+    // its wave's 32, then, for the ones ranked under k there (every expert of the top k is), the rank among those candidates,
+    // which is its rank among all for every expert of the top k (the experts above one of them are all candidates too)
+    const bool nan_row = __syncthreads_or(p != p);
+    if (!nan_row) {
+        int c = 0;
+        const float4* p4 = reinterpret_cast<const float4*>(s_p + warp * 32);
+#pragma unroll
+        for (int j4 = 0; j4 < 8; ++j4) {
+            const float4 q = p4[j4];
+            const int j = 4 * j4;
+            c += (q.x > p || (q.x == p && j < lane)) ? 1 : 0;
+            c += (q.y > p || (q.y == p && j + 1 < lane)) ? 1 : 0;
+            c += (q.z > p || (q.z == p && j + 2 < lane)) ? 1 : 0;
+            c += (q.w > p || (q.w == p && j + 3 < lane)) ? 1 : 0;
+        }
+        constexpr int kc = k;
+        if (c < kc) { s_cp[warp * kc + c] = p; s_ci[warp * kc + c] = tid; }   // slot order = index order among equal p (warps ascending, ranks by index)
+        __syncthreads();
+        constexpr int nc = nw * kc;
+        if (tid < nc) {
+            const float cp = s_cp[tid];
+            int r = 0;
+            const float4* c4 = reinterpret_cast<const float4*>(s_cp);
+#pragma unroll
+            for (int j4 = 0; j4 < nc / 4; ++j4) {
+                const float4 q = c4[j4];
+                const int j = 4 * j4;
+                r += (q.x > cp || (q.x == cp && j < tid)) ? 1 : 0;
+                r += (q.y > cp || (q.y == cp && j + 1 < tid)) ? 1 : 0;
+                r += (q.z > cp || (q.z == cp && j + 2 < tid)) ? 1 : 0;
+                r += (q.w > cp || (q.w == cp && j + 3 < tid)) ? 1 : 0;
+            }
+            if (r < k) { s_w[r] = cp; s_wi[r] = s_ci[tid]; }
+        }
+        __syncthreads();
+        if (tid < k) {
+            double s = 0.0;
+            for (int i = 0; i < k; ++i) s += (double) s_w[i];
+            const double sc = fmax(s, 6.103515625e-05);
+            ids[(size_t) t * k + tid] = s_wi[tid];
+            weights[(size_t) t * k + tid] = (float) ((double) s_w[tid] / sc);
+        }
+        return;
+    }
+    // NaN probabilities: the fast kernel's selection and tail, verbatim
+    if (warp != 0) return;
+    constexpr int PER = NE / 32;
+    float pv[PER];
+    unsigned live = 0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) { pv[j] = s_p[lane + 32 * j]; live |= 1u << j; }
+    float my_w = 0.0f;
+    int my_id = 0, nsel = 0;
+    for (int i = 0; i < k; ++i) {
+        float bv = -INFINITY;
+        int bi = NE;
+#pragma unroll
+        for (int j = 0; j < PER; ++j)
+            if (((live >> j) & 1u) && pv[j] > bv) { bv = pv[j]; bi = lane + 32 * j; }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (bi >= NE) break;
+        if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
+        if (lane == i) { my_w = bv; my_id = bi; }
+        nsel = i + 1;
+    }
+    if (nsel == k) {
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) s += (double) __shfl_sync(0xffffffffu, my_w, i);
+        const double sc = fmax(s, 6.103515625e-05);
+        if (lane < k) {
+            ids[(size_t) t * k + lane] = my_id;
+            weights[(size_t) t * k + lane] = (float) ((double) my_w / sc);
+        }
+    } else {
+        if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
+        __threadfence();
+        if (lane == 0) {
+            double s = 0.0;
+            for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
+            const double sc = fmax(s, 6.103515625e-05);
+            for (int i = 0; i < k; ++i)
+                weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
+        }
+    }
+}
+#endif
+
 void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
                     int mode) {   // mode 0: router_top10_kernel, 1: the HIP fast kernel, 2: the fast kernel's serial path
     int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
@@ -431,6 +585,13 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
 #endif
         if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude] q4lat: Qwen4's 256 x 8 routing on the rank kernel above (bitwise the fast kernel's; STRATA_Q4_TOPK=0: it)
+            static const bool q4_rank = [] { const char* v = std::getenv("STRATA_Q4_TOPK"); return v == nullptr || v[0] != '0'; }();
+            if (q4_rank && n_expert == 256 && k == 8)
+                q4_topk_rank_kernel<256, 8><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, ids, weights);
+            else
+#endif
             launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
