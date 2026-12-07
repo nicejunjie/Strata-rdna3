@@ -248,6 +248,9 @@ inline bool g_qfuse_hc() {
 // out GEMV) as one persistent kernel instead of six nodes (megakernel_gdn.cu; bitwise the six - mk_gdn_parity)
 // [claude] issue #18: g_mk_off - a window's persistent kernel stalled once (Verifier::megakernel_off): off for the process
 std::atomic<bool> g_mk_off{false};
+#if __has_include("strata/core/geometry_selected.hpp")
+inline bool q4_mk_on() { static const bool on = [] { const char* v = std::getenv("STRATA_Q4_MK"); return v != nullptr && v[0] == '1'; }(); return on; }
+#endif
 inline bool g_megakernel() { static const bool on = [] { const char* v = std::getenv("STRATA_MEGAKERNEL"); return v != nullptr && std::atoi(v) != 0; }(); return on && !g_mk_off.load(std::memory_order_relaxed); }
 // fork 34a35db + b063c13 (Eddoursul), STRATA_SIDE_MIXER=1 / =2: the mixer's work that reads only the layer's input on
 // branches of the window's graph (bitwise the same outputs); 0 = in line, and no branch stream is created.  Unset: 2 on a
@@ -1706,7 +1709,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // (TP verifiers or a single verifier over the whole model - one window at a time; the pipelined layer split overlaps two windows on a card, the
                 // persistent kernel's blocks are then not all resident and every phase wait times out: 3 tok/s, 2026-10-22)
                 const bool use_mk = g_megakernel() && (tp_ || (lb_ == 0 && le_ == g.n_layers && next_ == nullptr)) && !br && !sidem && !side_proj && !batch_rec_ && !self_commit && tb == 0 && n >= 1 &&
-                                    n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 && wout->native_type == 8;
+                                    n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 && wout->native_type == 8
+#if __has_include("strata/core/geometry_selected.hpp")
+                                    // [claude] q4fuse: off in the q4 shape unless STRATA_Q4_MK=1 - with the fused node path
+                                    // (qkv+z pair, conv+a/b per row) the six nodes beat the persistent kernel on the TP
+                                    // pair: 6 interleaved 46-prompt pairs, 9.96 vs 10.06 ms/window, replies identical
+                                    && q4_mk_on()
+#endif
+                                    ;
                 if (g_megakernel()) {   // once a verifier: whether the persistent kernel covers this window's layers, and why not
                     static int said = 0;
                     if (said < 4 && l == lb_ && grp == 0) {
