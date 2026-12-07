@@ -242,4 +242,102 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): a QSA layer's three norm + RoPE steps - the keys,
+// the queries (read out of the q|gate rows, the split copy folded in) and the indexer queries - in ONE launch instead of
+// up to seven (copy, then native_qsa_rms_norm_weighted's norm<256> and native_rope_apply's apply<false> per group).  A
+// block is one row of one group: it runs norm<256>'s body line for line (the same partial sums, warp_sum, block sum,
+// rsqrtf and (scale * x) * gamma), keeps the normalized row in LDS, and then apply<false>'s body for the row's pairs (the
+// same angle code and the same `a * c - b * s` / `a * s + b * c`).  Each output is bitwise the separate launches'
+// (checked by results/qwen4-20261206/q4fuse/harness/nr_parity).
+namespace {
+__device__ __forceinline__ float q4nr_warp_sum(float value) {
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+    return value;
+}
+struct Q4NrArgs {
+    Q4NormRopeGroup g[3];
+    float epsilon, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale;
+    int n_rot;
+    const int32_t* mtab;
+};
+__global__ void __launch_bounds__(256) q4f_norm_rope_kernel(const Q4NrArgs a) {
+    int row = (int) blockIdx.x, gi = 0;
+    while (gi < 2 && row >= a.g[gi].rows) { row -= a.g[gi].rows; ++gi; }
+    const Q4NormRopeGroup& g = a.g[gi];
+    const int n_cols = g.cols;
+    const int tid = threadIdx.x;
+    const float* input = g.x + (size_t) row * g.in_stride;
+    // norm<256>
+    float partial = 0.0f;
+    for (size_t col = tid; col < size_t(n_cols); col += 256) {
+        const float x = input[col];
+        partial += x * x;
+    }
+    __shared__ float sums[32];
+    __shared__ float yv[256];
+    partial = q4nr_warp_sum(partial);
+    const int lane = tid % 32;
+    if (lane == 0) sums[tid / 32] = partial;
+    __syncthreads();
+    partial = lane < 256 / 32 ? sums[lane] : 0.0f;
+    partial = q4nr_warp_sum(partial);
+    const float mean = partial / n_cols;
+    const float scale = rsqrtf(mean + a.epsilon);
+    for (size_t col = tid; col < size_t(n_cols); col += 256)
+        yv[col] = scale * input[col] * g.gamma[col];
+    __syncthreads();
+    // apply<false> (128 threads a row in the original: pair = threadIdx.x)
+    const int pair = tid;
+    if (pair >= 128 || pair >= n_cols / 2) return;
+    float* out = g.out + (size_t) row * n_cols;
+    if (pair >= a.n_rot / 2) {
+        out[2 * pair] = yv[2 * pair];
+        out[2 * pair + 1] = yv[2 * pair + 1];
+        return;
+    }
+    float c, s;
+    const float theta_extrap = mrope_pos(a.mtab, g.pos[row], pair) * powf(a.theta_scale, float(pair));
+    rope_scaled_angle(theta_extrap, a.freq_scale, a.corr_low, a.corr_high, a.ext_factor, a.mscale, pair, c, s);
+    const float av = yv[pair], bv = yv[pair + a.n_rot / 2];
+    out[pair] = av * c - bv * s;
+    out[pair + a.n_rot / 2] = av * s + bv * c;
+}
+}  // namespace
+
+bool q4_norm_rope3(const Q4NormRopeGroup* groups, int n_groups, int n_rot, float epsilon, const RopeScaling& scaling,
+                   void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_NR"); return v == nullptr || v[0] != '0'; }();
+    if (!on || n_rot != 64 || !std::isfinite(epsilon) || epsilon < 0.0f || rope_scaling_invalid(scaling) != nullptr ||
+        rope_table_for(scaling).cos != nullptr || native_norm_rope_usable(128, 64))
+        return false;
+    if (groups == nullptr) return true;   // the query form: applicable, nothing launched
+    if (n_groups < 1 || n_groups > 3 || !stream) return false;
+    Q4NrArgs a{};
+    int rows = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (i < n_groups) {
+            const Q4NormRopeGroup& g = groups[i];
+            if (!g.x || !g.gamma || !g.out || !g.pos || g.rows < 1 || (g.cols != 128 && g.cols != 256) || g.in_stride < g.cols)
+                return false;
+            a.g[i] = g;
+            rows += g.rows;
+        } else {
+            a.g[i] = Q4NormRopeGroup{};   // rows 0: never selected
+        }
+    }
+    if (rows > 65535) return false;
+    a.epsilon = epsilon;
+    a.theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
+    const RopeKernelArgs k = scaling.kernel_args(n_rot);
+    a.freq_scale = k.freq_scale; a.corr_low = k.corr_low; a.corr_high = k.corr_high; a.ext_factor = k.ext_factor;
+    a.mscale = k.attn_factor; a.n_rot = n_rot; a.mtab = mrope_table();
+    q4f_norm_rope_kernel<<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return true;
+}
+#endif
 }

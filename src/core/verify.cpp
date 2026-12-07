@@ -2053,10 +2053,49 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q4fuse: the query and indexer-query projections move up here, and the keys', queries' and indexer
+                // queries' norm + RoPE (and the q/gate split copy) run as ONE launch (q4_norm_rope3, bitwise the separate
+                // launches); q_chain / idx_query below are then skipped.  A one-token window or the batched rows only, no
+                // branch / side mixer / rotated KV / fused AMD norm-rope.  The indexer's key and query projections (both
+                // BF16 on mixed_) then also run as one launch (q4_bf16_mmvf_pair, bitwise the two).
+                bool q4nr = !sidem && !side_proj && !qbr && !batch_rec_ && !fuse_nr && (qb || n == 1) && !st.kv_rot &&
+                            !st.kv_hybrid && native_qsa_enabled() && native_rope_enabled() && wq->map_pitch == 0 &&
+                            strata::kernels::q4_norm_rope3(nullptr, 0, (int) s.n_rot, EPS, rope_scaling(), cs);
+                bool q4ik = false;
+                if (q4nr)
+                    q4ik = strata::kernels::q4_bf16_mmvf_pair(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID,
+                                                              ID, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
+                                                              IQ * ID, N, (int) n, cs);
+                if (!sidem && !q4ik) idx_key(cs);
+#else
                 if (!sidem) idx_key(cs);
+#endif
                 stamp(l, 7, grp);
                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (q4nr) {
+                    mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    if (q4ik) {
+                    } else if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                             IQ * ID, N, IQ * ID, n, cs);
+                    else bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, (int) N,
+                                             (int) (IQ * ID), cs);
+                    // positions: the batched form's per-row arrays, or the one token's (as the per-token calls read them)
+                    const strata::kernels::Q4NormRopeGroup grp3[3] = {
+                        {kcur_ + tb * NKV * HD, (int) HD, (const float*) wkn->data, kcur_ + tb * NKV * HD, (int) (n * NKV), (int) HD,
+                         qb ? pos_k + tb * NKV : pos_ + tb * NH},
+                        {qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data, qcur_ + tb * NH * HD, (int) (n * NH),
+                         (int) HD, pos_ + tb * NH},
+                        {qidx_ + tb * IQ * ID, (int) ID, (const float*) wiqn->data, qidx_ + tb * IQ * ID, (int) (n * IQ), (int) ID,
+                         qb ? pos_i + tb * IQ : pos_ + tb * NH}};
+                    if (!strata::kernels::q4_norm_rope3(grp3, 3, (int) s.n_rot, EPS, rope_scaling(), cs)) {
+                        err = "verify: q4_norm_rope3 refused its groups";   // (the shapes are checked by the query above)
+                        return false;
+                    }
+                } else
+#endif
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -2119,8 +2158,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
                 } else {
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (!q4nr) {
+#endif
                     if (!side_proj && !q_chain(cs)) return false;
                     if (!sidem) idx_query(cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    }
+#endif
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
@@ -2228,6 +2273,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q4fuse: the gate and the out projection's quantization in one launch (bitwise the two)
+                const bool q4gq = (qb || (n == 1 && native_qsa_enabled())) &&
+                                  strata::kernels::q4_gate_quantize_q8_1(nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr);
+                if (q4gq) {
+                    strata::kernels::q4_gate_quantize_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                           xq_, (int) (n * NH), (int) HD, cs);
+                    il_ready = false;
+                } else
+#endif
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
@@ -2239,6 +2294,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (!q4gq)
+#endif
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
                 if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);   // TP: the half-width partial sums added

@@ -3642,6 +3642,43 @@ bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1,
 bool q4_q80_wave_pair(const void*, const void*, const void*, float*, float*, int, int, int, int, void*) { return false; }
 #endif
 
+// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): the QSA output gate (native_qsa_gate_apply's
+// `attn * (1 / (1 + expf(-raw)))`) and native_quantize_q8_1_kernel's quantization of its result in ONE launch: thread i
+// computes element i as the gate kernel does, stores it (the f32 copy the separate path left behind) and quantizes it
+// with the quantize kernel's code - every byte equal to the two launches'.
+namespace {
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void q4f_gate_quantize_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+                                         float* __restrict__ out, Q81Block* __restrict__ y, int head_dim, int n_total) {
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_total) return;   // n_total is a multiple of 32: only whole warps return
+    const std::size_t head = std::size_t(i) / head_dim, channel = std::size_t(i) % head_dim;
+    const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+    const float sigmoid = 1.0f / (1.0f + expf(-raw));
+    const float xi = attn[i] * sigmoid;
+    out[i] = xi;
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+}  // namespace
+
+bool q4_gate_quantize_q8_1(const float* attn, const float* q_full, float* out, void* x_q8_1, int n_head_rows, int head_dim,
+                           void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_GQ"); return v == nullptr || v[0] != '0'; }();
+    if (!on) return false;
+    if (attn == nullptr) return true;   // the query form
+    if (!q_full || !out || !x_q8_1 || !stream || n_head_rows < 1 || head_dim < 32 || head_dim % 32 != 0) return false;
+    const int n_total = n_head_rows * head_dim;
+    q4f_gate_quantize_kernel<<<unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0,
+                               static_cast<cudaStream_t>(stream)>>>(attn, q_full, out, static_cast<Q81Block*>(x_q8_1), head_dim,
+                                                                    n_total);
+    launch_check();
+    return true;
+}
 #endif
 
 } // namespace strata::kernels
