@@ -1,0 +1,166 @@
+"""No-GPU tests of the standard benchmark package (python -m unittest discover -s benchmarks/tests, or pytest benchmarks/tests)."""
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BENCH = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BENCH))
+from strata_benchmarks import PROTOCOLS, ab_window, context_sweep, prompts, protocol  # noqa: E402
+
+# the request the Flash Next history sent (app/benchmark_machine.payload), key for key
+FLASH_HISTORY_KEYS = {'model', 'messages', 'max_tokens', 'temperature', 'seed', 'cache_prompt', 'chat_template_kwargs', 'stream', 'stream_options'}
+# pins of the frozen sets: a change of any prompt text changes the digest (new set = new protocol version)
+PINS = {('FlashNext', 'english'): None, ('FlashNext', 'code'): None, ('Qwen4', 'english'): None, ('Qwen4', 'code'): None}
+
+
+def frozen_files(family, text):
+    return sorted((prompts.FROZEN / family / text).glob('*-r*.json'))
+
+
+class FrozenPrompts(unittest.TestCase):
+    def test_sets_complete_and_self_consistent(self):
+        for family, lengths in context_sweep.LENGTHS.items():
+            for text in ('english', 'code'):
+                for n in lengths:
+                    for r in range(3):
+                        v = json.loads(prompts.frozen_path(family, text, n, r).read_text())
+                        self.assertEqual(v['input_tokens'], n)
+                        self.assertEqual(hashlib.sha256(v['text'].encode()).hexdigest(), v['text_sha256'])
+                        for code in prompts.CODES:
+                            self.assertIn(code, v['text'])
+                self.assertTrue(prompts.frozen_path(family, text, lengths[0], 9).exists(), 'discarded warm-up variant')
+
+    def test_text_types_differ_only_in_task(self):
+        for family, lengths in context_sweep.LENGTHS.items():
+            e, c = prompts.load_frozen(family, 'english', 1024, 0), prompts.load_frozen(family, 'code', 1024, 0)
+            self.assertIn('inventory auditing guide', e)
+            self.assertIn('Python module', c)
+            self.assertNotEqual(e, c)
+
+    def test_frozen_text_is_what_the_generator_builds(self):
+        """The frozen text is build(count, repeat, text, padding) for some count / padding (no hidden edits)."""
+        for family in context_sweep.LENGTHS:
+            for text in ('english', 'code'):
+                t = prompts.load_frozen(family, text, 1024, 1)
+                count = t.count('\nRecord ')
+                pad = t.split('\nPadding:')[1].split('\n')[0].count(' x')
+                self.assertEqual(prompts.build(count, 1, text, pad), t)
+
+    def test_generator_deterministic(self):
+        a = prompts.generate(lambda p: list(range(len(p.split()))), 300, 0, 'code')
+        b = prompts.generate(lambda p: list(range(len(p.split()))), 300, 0, 'code')
+        self.assertEqual(a, b)
+        self.assertEqual(len(a[1]), 300)
+
+    def test_request_body_matches_flash_history(self):
+        b = prompts.request_body('x', 256, 'qwen-flash-q4')
+        self.assertEqual(set(b), FLASH_HISTORY_KEYS)
+        self.assertEqual((b['temperature'], b['seed'], b['cache_prompt'], b['max_tokens']), (0, 42, False, 256))
+        self.assertEqual(b['chat_template_kwargs'], {'enable_thinking': False})
+        self.assertEqual(prompts.request_body('x', reasoning_effort_none=True)['reasoning_effort'], 'none')
+
+    def test_regeneration_matches_frozen_when_tokenizer_present(self):
+        """Needs the model's tokenizer dir: STRATA_BENCH_TOKENIZER_<FAMILY> (e.g. _QWEN4, _FLASHNEXT) and optionally STRATA_BENCH_SRC_<FAMILY> (a Strata source whose chat-template support the model needs); one family per run (a process loads one Strata source); skipped otherwise."""
+        done = 0
+        for family in context_sweep.LENGTHS:
+            d = os.environ.get('STRATA_BENCH_TOKENIZER_' + family.upper())
+            if not d or not Path(d).exists():
+                continue
+            enc = prompts.encoder(d, src=os.environ.get('STRATA_BENCH_SRC_' + family.upper()))
+            for text in ('english', 'code'):
+                p, ids = prompts.generate(enc, 1024, 0, text)
+                self.assertEqual(p, prompts.load_frozen(family, text, 1024, 0), (family, text))
+                done += 1
+        if not done:
+            self.skipTest('no tokenizer dir given')
+
+
+class Metadata(unittest.TestCase):
+    def test_meta_fields_and_validate(self):
+        with tempfile.NamedTemporaryFile() as exe:
+            exe.write(b'engine'); exe.flush()
+            m = protocol.meta('context-sweep', PROTOCOLS['context-sweep'], family='Qwen4', engine=exe.name, config={'args': ['--x']}, inputs_sha256='ab' * 32)
+        protocol.validate(m)
+        self.assertEqual(m['engine_sha256'], hashlib.sha256(b'engine').hexdigest())
+        self.assertEqual(m['protocol'], 'ctxsweep-v1')
+        self.assertTrue(m['tool_git_sha'])
+        with self.assertRaises(AssertionError):
+            protocol.validate({k: v for k, v in m.items() if k != 'inputs_sha256'})
+
+    def test_texts_sha_order_independent(self):
+        self.assertEqual(protocol.texts_sha256(['a', 'b']), protocol.texts_sha256(['b', 'a']))
+        self.assertNotEqual(protocol.texts_sha256(['a', 'b']), protocol.texts_sha256(['a', 'c']))
+
+    def test_corpus_pinned(self):
+        self.assertEqual(len(protocol.tree_sha256(protocol.BENCH / 'corpus')), 64)
+        self.assertTrue((protocol.BENCH / 'corpus/README.md').exists())
+
+    def test_dry_run_writes_meta(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'cfg.json'; exe = Path(d) / 'exe'; exe.write_bytes(b'e')
+            cfg.write_text(json.dumps({'exe': 'x', 'args': ['--prefill', '8192'], 'gpu': [0, 1], 'port': 1}))
+            m = context_sweep.run(family='Qwen4', text='code', out=Path(d) / 'o', config=cfg, exe=str(exe), port=18400, dry_run=True, log=lambda *a: None)
+            on_disk = json.loads((Path(d) / 'o/meta.json').read_text())
+        self.assertEqual(on_disk['protocol'], 'ctxsweep-v1')
+        self.assertEqual(on_disk['gpus'], 2)
+        self.assertEqual(on_disk['engine_sha256'], hashlib.sha256(b'e').hexdigest())
+        self.assertEqual(on_disk['config']['args'][-2:], ['--conversation-cache-mib', '0'])   # protocol: no prompt cache
+        self.assertEqual(on_disk['lengths'], context_sweep.LENGTHS['Qwen4'])
+        self.assertEqual(m['inputs_sha256'], on_disk['inputs_sha256'])
+
+
+class Summaries(unittest.TestCase):
+    def test_cell_summary(self):
+        r = {'ttft_s': .5, 'timings': {'prompt_per_second': 5000, 'predicted_per_second': 200, 'draft_n': 600, 'draft_n_accepted': 400, 'predicted_n': 256, 'predicted_ms': 1280}}
+        s = context_sweep.summary(r)
+        self.assertEqual(s['draft_accepted'], 400)
+        self.assertAlmostEqual(s['tokens_per_window'], 256 / 1)   # windows = predicted_n - accepted = max(1, -144) -> 1 (guard)
+        r['timings'].update(draft_n_accepted=156)
+        s = context_sweep.summary(r)
+        self.assertAlmostEqual(s['tokens_per_window'], 2.56); self.assertAlmostEqual(s['ms_per_window'], 12.8)
+
+    def test_ab_window_summary_and_compare(self):
+        rows = [{'prompt': 'q', 'text': 'a', 'timings': {'predicted_n': 96, 'predicted_ms': 400, 'draft_n': 60, 'draft_n_accepted': 66}}] * 2
+        s = ab_window.summarize(rows)
+        self.assertEqual(s['windows'], max(1, 192 - 132)); self.assertAlmostEqual(s['ms_per_window'], 800 / 60)
+        with tempfile.TemporaryDirectory() as d:
+            for name, ms in (('a', 400), ('b', 380)):
+                rr = [dict(x, timings=dict(x['timings'], predicted_ms=ms)) for x in rows]
+                (Path(d) / name).write_text(json.dumps({'meta': {'engine_sha256': name}, 'summary': ab_window.summarize(rr), 'replies': rr}))
+            out = ab_window.compare(Path(d) / 'a', Path(d) / 'b', log=lambda *a: None)
+        self.assertEqual(out['replies_identical'], '2/2'); self.assertLess(out['ms_per_window'][2], 0)
+
+    def test_ab_prompt_count(self):
+        self.assertEqual(len(ab_window.prompts()), 46)
+
+
+class Chart(unittest.TestCase):
+    def test_chart_from_synthetic_results(self):
+        try:
+            from strata_benchmarks import chart
+        except ImportError:
+            self.skipTest('matplotlib missing')
+        lengths = [1024, 4096, 16384]
+        with tempfile.TemporaryDirectory() as d:
+            for key in ('1gpu', 'tp'):
+                for text in ('english', 'code'):
+                    od = Path(d) / f'{key}-{text}'; od.mkdir()
+                    (od / 'meta.json').write_text(json.dumps(dict(model='M-1B Q4', quant='Q4', protocol='ctxsweep-v1', engine_sha256='ab', repeats=3, output_tokens=256)))
+                    for n in lengths:
+                        for r in range(3):
+                            (od / f'n{n}-r{r}.json').write_text(json.dumps(dict(
+                                target=n, retrieval_pass=True, exact_input_pass=True, output_length_pass=True,
+                                summary=dict(prefill_tps=5000 + n / 10, decode_tps=150 + r, ttft_s=1.0, draft_offered=100, draft_accepted=60, tokens_per_window=2.5, ms_per_window=12))))
+            cells, meta = chart.load(d)
+            files, ls = chart.render(cells, meta, Path(d) / 'o', 'rel', 'hw', 'src', 'c')
+            chart.write_tables(cells, meta, Path(d) / 'o', ls)
+            self.assertTrue(all(p.exists() and p.stat().st_size > 1000 for p in files))
+            self.assertEqual(len((Path(d) / 'o/source-data.csv').read_text().splitlines()), 1 + 12)
+
+
+if __name__ == '__main__':
+    unittest.main()

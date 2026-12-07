@@ -400,6 +400,8 @@ Start it with `strata launch --model ist-das-2.00bpw` (or `ist-das-1.75bpw`, `is
 
 ## How fast is it?
 
+**Standard benchmarks** (context sweep on English and code, the official `strata_bench`, the 46-prompt A/B, frozen prompts and charts): [benchmarks/](benchmarks/README.md).
+
 Based on a 12 GB graphics card (RTX 5070, Ryzen 5 7600, 64 GB RAM). See results from other cards:
 [speed of each model](docs/MODELS.md#how-fast-is-each-size), [community results](docs/COMMUNITY_BENCHMARKS.md).
 
