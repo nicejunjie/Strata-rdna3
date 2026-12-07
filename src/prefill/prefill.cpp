@@ -722,6 +722,17 @@ inline LoanShape loan_shape(bool loan, size_t T, bool f16_io, int64_t n_expert) 
 // [claude] tpq4-20261206: the TP GDN head-half layout of the compiled shape (tp_gdn_layout.hpp)
 using TpGdn = tp_gdn::Layout<strata::core::kCompiledGeometry.ssm_state_size, strata::core::kCompiledGeometry.ssm_k_heads, HV>;
 static_assert(TpGdn::C == C && TpGdn::ZV == ZV, "the TP GDN layout is the compiled shape's");
+// Flash-Next: the row starts are the literals this file had ({8r, 16+8r, 32+8r, 48+8r, 64+8r} x 128 and {8r, 16+8r, 32+8r} x 128)
+static_assert(!strata::core::kFlashNextShape || [] {
+    for (int64_t r = 0; r < 2; ++r) {
+        const auto q = TpGdn::qkv_starts(r);
+        const auto z = TpGdn::z_starts(r);
+        if (q.size() != 5 || z.size() != 3) return false;
+        for (int64_t i = 0; i < 5; ++i) if (q[(size_t) i] != (16 * i + 8 * r) * 128) return false;
+        for (int64_t i = 0; i < 3; ++i) if (z[(size_t) i] != (16 * i + 8 * r) * 128) return false;
+    }
+    return true;
+}(), "Flash-Next's TP GDN row starts");
 constexpr int64_t kGdnIlCols = TpGdn::kBlk;   // a head half's column block (8 heads x 128 = 1024): the interleave's offset and slack
 // (review-fable-design.md R4: the column sets of the two halves are the 1024-blocks 1024 r + 2048 k of a C = (2 + R) x 2048 qkv
 // row and a ZV = R x 2048 z row, R = HV / HK (Flash-Next 3: 5 x 2048 / 3 x 2048; q4_lite 2: 4 x 2048 / 2 x 2048), so +-1024 maps
