@@ -1,0 +1,76 @@
+"""python -m strata_benchmarks <suite> ...   suites: context-sweep, strata-bench, ab-window, chart, freeze-prompts"""
+import argparse
+import sys
+from pathlib import Path
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='strata_benchmarks', description=__doc__)
+    sub = ap.add_subparsers(dest='suite', required=True)
+    c = sub.add_parser('context-sweep', help='English + code context sweep by input length')
+    c.add_argument('--family', required=True, help='FlashNext | Qwen4 (selects the frozen prompt set and default lengths)')
+    c.add_argument('--text', required=True, choices=['english', 'code'])
+    c.add_argument('--out', type=Path, required=True)
+    g = c.add_mutually_exclusive_group(required=True)
+    g.add_argument('--config', type=Path, help='Strata run config JSON: the sweep starts its own server (this repo\'s serve/server.py)')
+    g.add_argument('--url', help='an OpenAI-compatible endpoint that is already running (prompt cache must be off)')
+    c.add_argument('--exe', help='engine binary overriding the config\'s "exe"')
+    c.add_argument('--port', type=int, default=18460)
+    c.add_argument('--key', default='')
+    c.add_argument('--model', default='strata', help='"model" field of the requests')
+    c.add_argument('--quant', default='')
+    c.add_argument('--model-label', default='', help='display name, e.g. "Qwen4-35B-A3B UD-Q4_K_M"')
+    c.add_argument('--lengths'); c.add_argument('--repeats', type=int, default=3); c.add_argument('--output-tokens', type=int, default=256)
+    c.add_argument('--python', help='python for the server (default: this one)')
+    c.add_argument('--server-src', help='Strata source checkout whose serve/server.py runs the config (default: this repo)')
+    c.add_argument('--arg', action='append', default=[], help='extra engine argument "--flag value"')
+    c.add_argument('--dry-run', action='store_true', help='load the frozen prompts, write meta.json, start nothing')
+    s = sub.add_parser('strata-bench', help='tools/strata_bench.py with the pinned nonce and agent corpus')
+    s.add_argument('rest', nargs=argparse.REMAINDER)
+    a = sub.add_parser('ab-window', help='46-prompt greedy A/B: ms/window, replies, drafts')
+    a.add_argument('--config', type=Path, required=True); a.add_argument('--exe'); a.add_argument('--out', type=Path, required=True)
+    a.add_argument('--port', type=int, default=18461); a.add_argument('--python'); a.add_argument('--server-src'); a.add_argument('--quick', action='store_true')
+    a.add_argument('--compare', type=Path, nargs=2, metavar=('BASE.json', 'NEW.json'), help='compare two result files instead of running')
+    ch = sub.add_parser('chart', help='social charts from context-sweep results')
+    ch.add_argument('--help-chart', action='store_true')
+    ch.add_argument('rest', nargs=argparse.REMAINDER)
+    f = sub.add_parser('freeze-prompts', help='generate a frozen prompt set with a tokenizer dir')
+    f.add_argument('--family', required=True); f.add_argument('--tokenizer', type=Path, required=True)
+    f.add_argument('--lengths', required=True); f.add_argument('--repeats', type=int, default=3)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['chart']:        # pass-through suites keep their own options
+        from . import chart
+        return chart.main(argv[1:])
+    if argv[:1] == ['strata-bench']:
+        from . import strata_bench
+        return strata_bench.main(argv[1:])
+    args = ap.parse_args(argv)
+    if args.suite == 'context-sweep':
+        from . import context_sweep
+        context_sweep.run(family=args.family, text=args.text, out=args.out, lengths=[int(x) for x in args.lengths.split(',')] if args.lengths else None,
+                          repeats=args.repeats, output_tokens=args.output_tokens, config=args.config, exe=args.exe, port=args.port, url=args.url,
+                          key=args.key, model=args.model, quant=args.quant, model_label=args.model_label, python=args.python, server_src=args.server_src,
+                          extra_args=args.arg, dry_run=args.dry_run)
+    elif args.suite == 'strata-bench':
+        from . import strata_bench
+        return strata_bench.main(args.rest)
+    elif args.suite == 'ab-window':
+        from . import ab_window
+        return ab_window.main(args)
+    elif args.suite == 'chart':
+        from . import chart
+        return chart.main(args.rest)
+    elif args.suite == 'freeze-prompts':
+        from . import prompts
+        enc = prompts.encoder(args.tokenizer)
+        ns = [int(x) for x in args.lengths.split(',')]
+        for text in ('english', 'code'):
+            for n in ns:
+                for r in range(args.repeats):
+                    prompts.freeze(args.family, text, n, r, enc)
+            prompts.freeze(args.family, text, ns[0], 9, enc)
+        print('frozen under', prompts.FROZEN / args.family)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

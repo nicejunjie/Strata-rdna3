@@ -24,6 +24,8 @@
 > [!NOTE]
 > **This is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) tuned for AMD RDNA3 (RX 7900 XTX, gfx1100).**
 > The upstream README follows below unchanged. This section describes what the fork adds and how fast it runs.
+>
+> **Benchmarks:** every number this fork publishes comes from the standard benchmark package in [`benchmarks/`](benchmarks/README.md) (English and code context sweep, the official `strata_bench` with a pinned workload, the 46-prompt A/B; frozen prompts, results carry the protocol id and engine hash).
 
 ## RDNA3 / RX 7900 XTX fork
 
@@ -399,6 +401,8 @@ Every size, download and what fits where: [docs/MODELS.md](docs/MODELS.md).
 Start it with `strata launch --model ist-das-2.00bpw` (or `ist-das-1.75bpw`, `ist-das-2.25bpw`). Details, speeds per card and the manual install: [docs/DEEPSEEK41.md](docs/DEEPSEEK41.md).
 
 ## How fast is it?
+
+**Standard benchmarks** (context sweep on English and code, the official `strata_bench`, the 46-prompt A/B, frozen prompts and charts): [benchmarks/](benchmarks/README.md).
 
 Based on a 12 GB graphics card (RTX 5070, Ryzen 5 7600, 64 GB RAM). See results from other cards:
 [speed of each model](docs/MODELS.md#how-fast-is-each-size), [community results](docs/COMMUNITY_BENCHMARKS.md).
