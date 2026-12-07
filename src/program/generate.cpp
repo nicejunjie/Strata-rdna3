@@ -6253,7 +6253,6 @@ int main(int argc, char** argv) {
         }
         dp_on = ok;
 #if __has_include("strata/core/geometry_selected.hpp")
-        if (dp_on && tp_on) setenv("STRATA_TP_PREFILL_OWNROWS", "0", 1);   // [claude] q4pf2: full rows (see init_prompt_paths)
         if (!dp_on) g_dp_resident = false;
         if (g_dp_resident) {
             g_dp_resident_ctx = o.max_context;
@@ -10072,9 +10071,9 @@ int main(int argc, char** argv) {
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude] q4pf2: TP prefill (STRATA_TP_PREFILL, a TP-pair default) on the TP config, whose stages keep their
-            // own prompt buffers: with the DP link on (streamed K/V: --kv-resident, STRATA_KV_HOST_DMA=1) those layouts
-            // carve the exchange buffers too (the loan path sets this per request).  Full rows (STRATA_TP_PREFILL_OWNROWS=0):
-            // the same buffers read the short prompts by the pipeline, and the compact region faulted at chunks > 4096.
+            // own prompt buffers: with the DP link on those layouts carve the exchange buffers too (the loan path sets this
+            // per request).  [claude] q4pf3: own rows (STRATA_TP_PREFILL_OWNROWS, the TP-pair default) again - the fault at
+            // chunks > 4096 was the DFlash2 block-input tap reading every row of the own-row `mixed` (prefill.cpp tap_lo)
             if (tp_on && dp_on && strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(true);
 #endif
             for (size_t i = 0; i < stages.size(); ++i) {
