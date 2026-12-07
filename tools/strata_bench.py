@@ -323,12 +323,16 @@ class Suite:
         """Five pieces of text a coding agent would read: this folder's own documents when they exist (nothing personal),
         else generated filler of the same size."""
         names = []
-        # STRATA_BENCH_AGENT_TEXT=generated: always the seeded filler, so the agent workload does not depend on which
-        # checkout the tool runs from (a tree with docs/ makes the model quote them: draft acceptance and tok/s jump ~2x)
-        docs = () if os.environ.get("STRATA_BENCH_AGENT_TEXT") == "generated" else (
+        # STRATA_BENCH_AGENT_TEXT pins the agent corpus so results do not depend on which checkout the tool runs from
+        # (the corpus sets the replies and so the draft acceptance: the Qwen4 history used the qwen4 tree's docs ~260 tok/s
+        # TP agent; this tree's docs or the seeded filler read 450-600): "generated" = seeded filler only; a folder path =
+        # that folder's README.md + docs/ (frozen Qwen4 history corpus: production/results/qwen4-20261206/agent-corpus)
+        pick = os.environ.get("STRATA_BENCH_AGENT_TEXT", "")
+        base = ROOT if not pick or pick == "generated" else Path(pick)
+        docs = () if pick == "generated" else (
             "README.md", "docs/HOW_IT_WORKS.md", "docs/DETAILS.md", "docs/INSTALL.md", "docs/MODELS.md", "docs/COMMUNITY_BENCHMARKS.md")
         for rel in docs:
-            p = ROOT / rel
+            p = base / rel
             if p.is_file():
                 words = p.read_text(encoding="utf-8", errors="replace").split()
                 if len(words) >= AGENT_WORDS // 2:
