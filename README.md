@@ -24,6 +24,8 @@
 > [!NOTE]
 > **This is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) tuned for AMD RDNA3 (RX 7900 XTX, gfx1100).**
 > The upstream README follows below unchanged. This section describes what the fork adds and how fast it runs.
+>
+> **Benchmarks:** every number this fork publishes comes from the standard benchmark package in [`benchmarks/`](benchmarks/README.md) (English and code context sweep, the official `strata_bench` with a pinned workload, the 46-prompt A/B; frozen prompts, results carry the protocol id and engine hash).
 
 ## RDNA3 / RX 7900 XTX fork
 
