@@ -13569,6 +13569,21 @@ int main(int argc, char** argv) {
         // card with the room keeps a prompt-only copy of those experts in VRAM: decode never sees them (its tables
         // and caches are unchanged), the prompt path reads them as resident (Prefill::set_prompt_pool).  The room left
         // after it: at least max(1536 MiB, 3 x --vram-reserve-mib).  STRATA_TP_PROMPT_POOL=0: off (the A/B).
+        // [claude] q4ctx: the elastic K/V may take expert slots from either card; the TP prompt then still computes every expert
+        // on its deal's card (Prefill::set_tp_deal) - a partition of every layer's experts, recorded here, at load
+        if (tp2 && stages.size() == 1 && strata::core::qsa_kv_elastic() && host_res.size() == host_res1.size() && !host_res.empty()) {
+            std::vector<uint8_t> d0(host_res.size()), d1(host_res.size());
+            bool part = true;
+            for (size_t i = 0; i < host_res.size(); ++i) {
+                d0[i] = host_res[i] >= 0; d1[i] = host_res1[i] >= 0;
+                part = part && d0[i] != d1[i];
+            }
+            if (part) {
+                sp.set_tp_deal(std::move(d0));
+                stages[0]->sp.set_tp_deal(std::move(d1));
+            } else std::fprintf(stderr, "strata serve: tensor parallel: the two caches do not split the experts; the prompt's TP "
+                                        "share follows residency\n");
+        }
         if (tp2 && stages.size() == 1 && !host_res.empty() && !host_res1.empty() && srcp != nullptr) {
             static const bool pool_on = [] { const char* v = std::getenv("STRATA_TP_PROMPT_POOL"); return v == nullptr || v[0] != '0'; }();
             const strata::kernels::cpu::ExpertLayout& play = strata::kernels::cpu::expert_layout();

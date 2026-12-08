@@ -368,6 +368,10 @@ public:
     /// [claude] q4ctx C3 TP: the staging pool (all pages) in caller-owned memory [base, base + bytes) - the K/V's own chunks,
     /// mapped into a range of the caller's; kv_stage_reserve(0) lets it go
     bool kv_stage_attach(uint8_t* base, uint64_t bytes, std::string& err);
+    /// [claude] q4ctx: the TP-by-id decode deal ([l * n_expert + e] = 1: this card's half, as its cache held it at load).  Set,
+    /// the TP prompt computes every expert on the card that owns it in the deal, held or not (a K/V that took expert slots
+    /// streams them there): the same two partial sums - so the same bits - whatever the K/V took
+    void set_tp_deal(std::vector<uint8_t> deal) { tp_deal_ = std::move(deal); }
     /// [claude] q4ctx C6: the cells this request's prompt reaches - the selection scores' rows (and so the loan) hold that
     /// reach in one batch row (elastic K/V; below its start size nothing changes).  Opt-in: STRATA_Q4_SEL_REACH=1
     static void set_sel_reach(int64_t cells);
@@ -413,6 +417,9 @@ private:
     int64_t tp_chunk_ = 0;
     int64_t tp_report_from_ = 0;            // the first prompt position the drafter's path reports (n - min_last)
     std::vector<uint8_t> tp_mine_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::vector<uint8_t> tp_deal_;          // [claude] q4ctx: set_tp_deal (empty: residency decides, as before)
+#endif
     bool tp_post(int64_t l, int x, std::string& err);                    // this GPU's exchange x of layer l is sent
     bool tp_take(int64_t l, int x, void* stream, std::string& err, int64_t want = -1);   // the other GPU's has landed
                                                                                           // (for chunk `want`, -1: this one)

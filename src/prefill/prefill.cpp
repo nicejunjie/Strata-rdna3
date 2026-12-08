@@ -8595,6 +8595,15 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             for (int64_t e = 0; e < E; ++e) {
                 const size_t i = (size_t) (l * E + e);
                 int who;
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q4ctx: both decks of the deal set (elastic K/V on a TP pair): its owner computes it, held or not
+                const bool deal_on = a.tp_deal_.size() == a.tp_mine_.size() && b.tp_deal_.size() == b.tp_mine_.size();
+                if (deal_on && a.tp_deal_[i] != b.tp_deal_[i]) {
+                    who = a.tp_deal_[i] ? 0 : 1;
+                    (who == 0 ? a : b).tp_mine_[i] = 1;
+                    continue;
+                }
+#endif
 #if STRATA_PF_POOL
                 // [claude] q4pf2: an expert both cards hold (one of them in its prompt pool) is computed where it is
                 // NOT a pool slot - the TP decode deal's half, so the cards share each layer's rows as decode does
