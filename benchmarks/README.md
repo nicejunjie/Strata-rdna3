@@ -51,7 +51,7 @@ Run the GPU ones under your GPU lock, 1 GPU and 2 GPU config each (Qwen4: `strat
 Charts (one image: prefill | English decode | code decode, 1 GPU and 2 GPUs as two lines, quant name above every panel, draft acceptance pooled and shown once per decode panel):
 
 ```
-python -m strata_benchmarks chart --dir <folder with 1gpu-english 1gpu-code tp-english tp-code> --out <folder>/charts --release <release name>
+python -m strata_benchmarks chart --dir <folder with 1gpu-english 1gpu-code tp-english tp-code> --out <folder>/charts --release <release name> [--panel-label "Qwen4-35B-A3B UD-Q4_K_M"]
 ```
 writes `context-sweep-combined.png/.svg`, `source-data.csv`, `summary.md`. Needs matplotlib. Model, quant, lengths come from the results' `meta.json`.
 

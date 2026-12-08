@@ -1,6 +1,6 @@
 """Social charts from context-sweep results: ONE image, columns prefill | decode on English prose | decode on Python code, 1 GPU and 2 GPUs as two lines.
 
-  python -m strata_benchmarks chart --dir SWEEPS --out OUTDIR --release claude-20261207e-main [--hardware TEXT] [--source-note TEXT]
+  python -m strata_benchmarks chart --dir SWEEPS --out OUTDIR --release claude-20261207e-main [--hardware TEXT] [--source-note TEXT] [--panel-label TEXT]
 SWEEPS holds <gpus>-<text> folders (1gpu-english, 1gpu-code, tp-english, tp-code: any <1gpu|tp>) written by `context-sweep`.  The model name, quant,
 family, engine and lengths come from the results' meta.json, so the chart needs no per-model code.  Writes OUT/<name>.png/.svg, source-data.csv and
 summary.md.  Style rules: quant name on top of every panel; draft acceptance shown once above each decode panel (pooled over 1 and 2 GPUs)."""
@@ -88,7 +88,7 @@ def nice_top(v, step):
     return step * -(-v * 1.12 // step)
 
 
-def render(cells, meta, out, release, hardware, source_note, name):
+def render(cells, meta, out, release, hardware, source_note, name, panel_label=None):
     lengths = sorted(cells[('english', '1gpu')])
     label, quant = meta['model'], meta.get('quant') or ''
     short = label.split()[-1] if quant else label
@@ -109,7 +109,7 @@ def render(cells, meta, out, release, hardware, source_note, name):
     dstep = 50 if dmax > 150 else 25; pstep = 2000 if pmax > 9000 else 1000
     for key, head, x0, w in cols:
         fig.text(x0 / W, y + h + .085, head, size=15, weight='bold', color=FG)
-        fig.text(x0 / W, y + h + .03, quant or label, size=15, weight='bold', color=FG)
+        fig.text(x0 / W, y + h + .03, panel_label or quant or label, size=15, weight='bold', color=FG)
         if key == 'prefill':
             ax = axis(fig, W, x0, y, w, h, lengths, nice_top(pmax, pstep), pstep, lambda v, p: f'{v / 1000:.0f}K' if v else '0')
             ser = {g: [(cells[('english', gk)][n]['prefill'] + cells[('code', gk)][n]['prefill']) / 2 for n in lengths] for gk, g, *_ in GPUS}
@@ -172,9 +172,10 @@ def main(rest):
     ap.add_argument('--release', default='unknown'); ap.add_argument('--name', default='context-sweep-combined')
     ap.add_argument('--hardware', default='2× / 1× RX 7900 XTX · 24 GiB/card · Ryzen 9 9950X3D2 · 128 GB DDR5-6000 · PCIe 4.0 x8')
     ap.add_argument('--source-note', default='github.com/nicejunjie/Strata-rdna3')
+    ap.add_argument('--panel-label', help='text above every panel (default: the quant name, else the model label), e.g. "Qwen4-35B-A3B UD-Q4_K_M"')
     a = ap.parse_args(rest)
     cells, meta = load(a.dir)
-    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name)
+    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name, a.panel_label)
     write_tables(cells, meta, a.out, lengths)
     print('\n'.join(str(p) for p in files + [a.out / 'source-data.csv', a.out / 'summary.md']))
     return 0
