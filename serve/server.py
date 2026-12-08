@@ -81,6 +81,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
+from serve import ds4_pics  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -3917,6 +3918,8 @@ class Service:
         self.fifo = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+        self.dsi = None                               # DeepSeek-V4.1: the tower is in the engine, not in strata-vision
+        self.dsi_dir = None                           # where its DSI1 files are written (set_family)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
         # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
@@ -4027,6 +4030,12 @@ class Service:
             self._force_text = dsml.to_dsml_force
         if family == "qwen4":                             # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+        # Pictures: this engine reads them with a tower of its own (src/dsv41/ds4_vision.cu), so the server
+        # sends it the pixels in a DSI1 file instead of strata-vision's embeddings (serve/ds4_pics.py).  A pack
+        # without the tower's tensors has nothing to send to, and the engine says so itself ("this engine has
+        # no vision tower"); the pack says it too, in ds4.txt's vision.* and image_token_id.
+        self.dsi = ds4_pics.geometry(getattr(self.engine, "model_path", None))
+        self.dsi_dir = ds4_pics.temp_dir() if self.dsi else None
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -4891,7 +4900,7 @@ class Service:
             for n, item in enumerate(content):
                 if not isinstance(item, dict) or item.get("type") != "image":
                     continue
-                why = "this server has no image encoder" if self.vision is None else None
+                why = "this server has no image encoder" if self.vision is None and self.dsi is None else None
                 if why is None:
                     src = item["source"]
                     try:
@@ -4901,6 +4910,14 @@ class Service:
                             raise ValueError("offline mode cannot download an image URL")
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
+                        if self.dsi is not None:
+                            # the engine reads the pixels itself (prepare() below writes the DSI1 file); here the
+                            # picture is only checked - a broken one still becomes the note instead of a 400 - and
+                            # its bytes kept, so prepare() does not read or download it a second time
+                            data = src if isinstance(src, bytes) else Vision.load(src)
+                            ds4_pics.prepare(data, self.dsi)
+                            fetched[item["source"]] = data
+                            continue
                         with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
                             self._vision_up()         # an elastic encoder is not running until a picture needs it
                             if keeps:
@@ -4935,11 +4952,9 @@ class Service:
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
-            if self.vision is None:
+            if self.vision is None and self.dsi is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -4948,36 +4963,58 @@ class Service:
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
-            with self._turn(cancel):
-                self._vision_up()
-                try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
-            # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-            # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-            # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-            literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-            out, k = [], 0
-            for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start:
-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                    if k == len(encoded):
-                        raise ValueError("the prompt and its images do not match")
-                    out += [pad] * encoded[k][1]
-                    k += 1
-                elif t == pad:
-                    out += literal
-                else:
-                    out.append(t)
-            if k != len(encoded):
-                raise ValueError("the prompt and its images do not match")
-            ids = out
+            pics = None
+            if self.dsi is not None:
+                # DeepSeek-V4.1 reads the picture itself: its tower is inside the engine, so the pixels go to it in
+                # a DSI1 file (written below, where a request refused after this point is cleaned up like an encode)
+                # and the prompt carries the image token once per row of that picture's span.  The template writes
+                # one token per image block and raises when a text block holds that token, so every image token of
+                # the prompt is one of these pictures, in order.
+                pics = [ds4_pics.prepare(s, self.dsi) for s in images]
+                img, out, k = self.dsi["image_token"], [], 0
+                for t in ids:
+                    if t == img and k < len(pics):
+                        pics[k]["start"] = len(out)
+                        out += [t] * pics[k]["span"]
+                        k += 1
+                    else:
+                        out.append(t)
+                if k != len(pics):
+                    raise ValueError("the prompt and its images do not match")
+                ids = out
+            else:
+                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+                start = self.tok.encode(VISION_START, parse_special=True)[0]
+                # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
+                # run on the GPU at the same time - an encode during a running request left that request stuck at
+                # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
+                # same FIFO as the requests.
+                with self._turn(cancel):
+                    self._vision_up()
+                    try:
+                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                   else [self.vision.encode(src) for src in images])
+                    finally:
+                        self.last_image_at = time.time()
+                # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
+                # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
+                # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
+                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+                out, k = [], 0
+                for j, t in enumerate(ids):
+                    if t == pad and j > 0 and ids[j - 1] == start:
+                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+                        if k == len(encoded):
+                            raise ValueError("the prompt and its images do not match")
+                        out += [pad] * encoded[k][1]
+                        k += 1
+                    elif t == pad:
+                        out += literal
+                    else:
+                        out.append(t)
+                if k != len(encoded):
+                    raise ValueError("the prompt and its images do not match")
+                ids = out
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -5012,13 +5049,19 @@ class Service:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
             # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-            combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
-            self.embeddings.path = combined             # first, so a half-written one is found as well
-            # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
-            # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
-            # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-            self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-            write_temporary(combined, [p for p, _ in encoded])
+            if self.dsi is not None:
+                # DeepSeek-V4.1: the pictures' pixels, one DSI1 file for the whole request (serve/ds4_pics.py).
+                # No img_keys: the engine hashes a DSI1 picture's own pixels, which is what #2228 wanted the cache
+                # to match on.
+                self.embeddings.path = ds4_pics.write(self.dsi_dir, pics)
+            else:
+                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+                self.embeddings.path = combined         # first, so a half-written one is found as well
+                # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
+                # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
+                # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
+                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
+                write_temporary(combined, [p for p, _ in encoded])
         if self.family == "deepseek41" and req is not None and req.get("strata_prefix") is None and not images:
             lead = self.deepseek_shared_start(messages)
             if lead:
