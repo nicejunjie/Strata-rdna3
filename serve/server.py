@@ -4975,17 +4975,7 @@ class Service:
                 # is taken from there, not decoded a second time.
                 pics = [prepared[src] if src in prepared else ds4_pics.prepare(fetch(src), self.dsi)
                         for src in images]
-                img, out, k = self.dsi["image_token"], [], 0
-                for t in ids:
-                    if t == img and k < len(pics):
-                        pics[k]["start"] = len(out)
-                        out += [t] * pics[k]["span"]
-                        k += 1
-                    else:
-                        out.append(t)
-                if k != len(pics):
-                    raise ValueError("the prompt and its images do not match")
-                ids = out
+                pics, ids = ds4_pics.positions(pics, ids, self.dsi["image_token"])
             else:
                 images = [fetch(src) for src in images]      # a URL is fetched here, as its bytes are wanted now
                 pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]

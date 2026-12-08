@@ -120,6 +120,20 @@ class Dsi1(unittest.TestCase):
             self.assertEqual([b for *_x, b in got], [bytes(range(6)), bytes(range(9, 18))])
             self.assertEqual(rest, b"")                   # nothing past the last picture
 
+    def test_a_picture_sent_twice_keeps_its_own_position(self):
+        """positions(): the same dict twice - one tool picture prepared once and met twice in the conversation -
+        must not carry the second position twice, or the engine reads both copies at one prompt place."""
+        one = {"start": None, "width": 2, "height": 1, "span": 3, "rgb": bytes(6)}
+        token, ids = 129264, [1, 129264, 7, 129264, 8]
+        pics, out = ds4_pics.positions([one, one], ids, token)
+        self.assertEqual([p["start"] for p in pics], [1, 5])     # the second copy sits after the first's span
+        self.assertEqual(out.count(token), 6)                    # both spans are in the prompt
+        self.assertIsNone(one["start"])                          # the caller's picture is untouched
+
+    def test_prompt_and_images_must_match(self):
+        with self.assertRaises(ValueError):
+            ds4_pics.positions([{"start": None, "span": 2}], [1, 2, 3], 129264)
+
     def test_temp_dir_is_one_directory_for_the_process(self):
         # one mkdtemp per server start used to leave an empty directory behind for good
         self.assertEqual(ds4_pics.temp_dir(), ds4_pics.temp_dir())

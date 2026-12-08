@@ -127,6 +127,28 @@ def prepare(source, g: dict) -> dict:
     return {"width": bw, "height": bh, "span": span, "rgb": im.tobytes()}
 
 
+def positions(pics: list, ids: list, image_token: int) -> tuple[list, list]:
+    """The prompt's image token raised to each picture's span rows, with every picture's position in the prompt
+    kept in its "start".  The template writes one token per image block and refuses a text block that holds that
+    token, so every image token of the prompt is one of these pictures, in order.
+
+    The pictures are copied before their position is written: one and the same dict twice - a tool picture
+    appearing twice in a conversation, prepared once by the note check - would otherwise carry the second
+    position twice, and the engine would put both copies of its pixels at one prompt place.
+    -> (the copied pictures, the expanded prompt)."""
+    placed, out, k = [dict(p) for p in pics], [], 0
+    for t in ids:
+        if t == image_token and k < len(placed):
+            placed[k]["start"] = len(out)
+            out += [t] * placed[k]["span"]
+            k += 1
+        else:
+            out.append(t)
+    if k != len(placed):
+        raise ValueError("the prompt and its images do not match")
+    return placed, out
+
+
 def _load(source) -> bytes:
     """Bytes of a path or a URL - the same reader the encoder's path uses, so a data:/http(s): source behaves."""
     from serve.server import Vision
