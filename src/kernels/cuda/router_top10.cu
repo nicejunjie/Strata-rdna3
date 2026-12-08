@@ -52,6 +52,7 @@
 //     comparisons and that is the right trade here: n = 512, every comparison is independent, and the old
 //     version was O(k*n) with a serial `exp` inside.
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 
 #include <cuda_runtime.h>
 
@@ -403,7 +404,7 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
 // kernel's selection and tail verbatim.  One block of NE threads a token.
 template <int NE, int KK>
 __global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restrict__ logits, int n_tokens,
-                                                  int* __restrict__ ids, float* __restrict__ weights) {
+                                                  int* __restrict__ ids, float* __restrict__ weights) { STRATA_KACQ();
     q4_topk_rank_body<NE, KK>(logits, n_tokens, ids, weights, (int) blockIdx.x);
 }
 
@@ -415,7 +416,7 @@ __global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restric
 template <int NE, int KK>
 __global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restrict__ logits, int n_tokens,
                                                           int* __restrict__ ids_out, float* __restrict__ weights,
-                                                          RouterPlanArgs pa, unsigned* __restrict__ ctr) {
+                                                          RouterPlanArgs pa, unsigned* __restrict__ ctr) { STRATA_KACQ();
     static_assert(NE >= kQ4PlanMax && NE % 32 == 0, "q4_topk_plan_kernel: the plan needs 128 threads of the block");
     q4_topk_rank_body<NE, KK>(logits, n_tokens, ids_out, weights, (int) blockIdx.x);
     __shared__ unsigned s_tk;

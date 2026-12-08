@@ -1,6 +1,7 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 
 #include "strata/core/emulate.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include <cstdlib>
@@ -829,7 +830,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
 template <int PER>
 __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                              int64_t cap, int32_t* __restrict__ ids) {
+                                                              int64_t cap, int32_t* __restrict__ ids) { STRATA_KACQ();
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
@@ -1151,7 +1152,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps, int nq,
                                                                               int64_t max_blocks, float* __restrict__ out,
-                                                                              bool early_exit, QsaScoreRows srow = {}) {
+                                                                              bool early_exit, QsaScoreRows srow = {}) { STRATA_KACQ();
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
@@ -1193,7 +1194,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(con
                                                                              const float* __restrict__ dead,
                                                                              const float* __restrict__ q_idx,
                                                                              const int32_t* __restrict__ steps, int nq,
-                                                                             int64_t max_blocks, float* __restrict__ out) {
+                                                                             int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
     __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
     if (threadIdx.x < nq) {
         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];

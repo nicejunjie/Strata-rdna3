@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/mrope.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -428,7 +429,7 @@ __device__ __forceinline__ void q4f_kv_q8_body(int bx, int by, int bz, int8_t* _
 template <bool TAB>
 __global__ void __launch_bounds__(THREADS) q4f_qsa_append_kernel(Q4QsaAppendArgs a, float theta_scale, float freq_scale,
                                                                 float corr_low, float corr_high, float ext_factor, float mscale,
-                                                                const int32_t* __restrict__ mtab, RopeTab rt) {
+                                                                const int32_t* __restrict__ mtab, RopeTab rt) { STRATA_KACQ();
     if (blockIdx.x == 0) {
         if (a.snap != nullptr) {
             const volatile float4* src = (const volatile float4*) a.ib.tail;

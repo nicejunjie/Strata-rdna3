@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
@@ -159,7 +160,7 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
-                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) {
+                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) { STRATA_KACQ();
     const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
     if ((int) blockIdx.x >= ab_blocks) {
         gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
@@ -179,7 +180,7 @@ __global__ void __launch_bounds__(S) q4f_conv_ab_kernel(int conv_blocks, float* 
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
-                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) {
+                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) { STRATA_KACQ();
     const int ab_blocks = (2 * h_v + 1) / 2;
     if ((int) blockIdx.x >= ab_blocks) {
         gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
@@ -314,7 +315,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
-                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}) {
+                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}) { STRATA_KACQ();
     if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
         const int gi = blockIdx.y, f = grp.first[gi];
         state = grp.state[gi];
@@ -596,7 +597,7 @@ __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, c
     out[(size_t) t * n + i] = __fadd_rn(product, of ? of[group] : 0.0f);
 }
 
-__global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
+__global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) { STRATA_KACQ();
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
@@ -635,7 +636,7 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 }
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
-                                   uint4* __restrict__ dst, long long per) {
+                                   uint4* __restrict__ dst, long long per) { STRATA_KACQ();
     const long long total = (long long) *n * per;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
@@ -648,7 +649,7 @@ __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
 }
 
-__global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes) {
+__global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes) { STRATA_KACQ();
     const int k = threadIdx.x;
     if (k < *n) ptr[k] = base + (unsigned long long) k * (unsigned long long) bytes;
 }
@@ -900,7 +901,7 @@ struct Q4ArgRow {
 };
 __global__ void __launch_bounds__(kQ4ArgThreads) q4f_argmax_nf_kernel(const float* __restrict__ logits, int n, Q4ArgRow* __restrict__ rows,
                                                                     int32_t* __restrict__ out, uint32_t* __restrict__ flags,
-                                                                    float* __restrict__ vi, int base, int sentinel) {
+                                                                    float* __restrict__ vi, int base, int sentinel) { STRATA_KACQ();
     const int row = (int) blockIdx.y, b = (int) blockIdx.x;
     Q4ArgRow* r = rows + row;
     const float* l = logits + (size_t) row * n;
@@ -1178,7 +1179,7 @@ __global__ void __launch_bounds__(256) head_argmax_part_kernel(const float* __re
     }
 }
 __global__ void head_argmax_combine_kernel(const float* __restrict__ own, const float* __restrict__ peer, int n_rows,
-                                           int32_t* __restrict__ out, uint32_t* __restrict__ flags) {
+                                           int32_t* __restrict__ out, uint32_t* __restrict__ flags) { STRATA_KACQ();
     const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (t >= n_rows) return;
     const float v1 = own[t * 4], v0 = peer[t * 4];
@@ -1439,12 +1440,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 }
 
 namespace {
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) { STRATA_KACQ();
     while (*flag < value) strata_spin_pause();
     __threadfence_system();
 }
 __global__ void wait_flag_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
-                                          const volatile int32_t* src, int n) {
+                                          const volatile int32_t* src, int n) { STRATA_KACQ();
     if (threadIdx.x == 0) {
         while (*flag < value) strata_spin_pause();
         __threadfence_system();
@@ -1471,7 +1472,7 @@ __device__ __forceinline__ unsigned long long strata_now_ns() {
 // marking *err = 1 (mapped) so the host fails the window instead of using a stale hand-off.  The window's later
 // kernels still run (on whatever the hand-off buffer holds) so the graph completes and no stream is left hanging.
 __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err,
-                                    unsigned long long timeout_ns) {
+                                    unsigned long long timeout_ns) { STRATA_KACQ();
     const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
     while (*flag < value) {
         strata_spin_pause();
@@ -1486,7 +1487,7 @@ __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t valu
 
 __global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, int64_t na, const float* __restrict__ b,
                                        int64_t nb, const float* __restrict__ c, int64_t nc, uint32_t* counter,
-                                       uint32_t* flag, const volatile uint32_t* drop) {
+                                       uint32_t* flag, const volatile uint32_t* drop) { STRATA_KACQ();
     const int64_t n = na + nb + nc;
     volatile float* const out = dst;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
@@ -1545,7 +1546,7 @@ static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count m
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring, volatile uint32_t* plan_err, bool partial) {
+                                     uint32_t ring, volatile uint32_t* plan_err, bool partial) { STRATA_KACQ();
     __shared__ int32_t s_ids[kResidentPlanMax];
     __shared__ int32_t s_excl[kResidentPlanMax];
     __shared__ int32_t s_wsum[4];
@@ -1975,7 +1976,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 
 // ---- TENSOR PARALLEL (verify_kernels.hpp): the cross-card exchange through coherent pinned host memory
 namespace {
-__global__ void tp_window_begin_kernel(uint32_t* epoch_d, unsigned* cnt, const volatile uint32_t* epoch_h) {
+__global__ void tp_window_begin_kernel(uint32_t* epoch_d, unsigned* cnt, const volatile uint32_t* epoch_h) { STRATA_KACQ();
     *epoch_d = *epoch_h;
     *cnt = 0u;
 }
@@ -1993,7 +1994,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_exchange_kernel(float4* __restr
                                                                    volatile uint32_t* peer_flag,
                                                                    const volatile uint32_t* my_flag,
                                                                    const uint32_t* __restrict__ epoch_d, uint32_t k,
-                                                                   uint32_t pub, unsigned* cnt, int rank, int n4) {
+                                                                   uint32_t pub, unsigned* cnt, int rank, int n4) { STRATA_KACQ();
     const uint32_t want = *epoch_d + k;
     const int stride = gridDim.x * blockDim.x;
     if (MODE != 2) {
@@ -2034,7 +2035,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_exchange_kernel(float4* __restr
         mine[i] = r;
     }
 }
-__global__ void tp_wait_epoch_kernel(const volatile uint32_t* flag, const uint32_t* __restrict__ epoch_d, uint32_t k) {
+__global__ void tp_wait_epoch_kernel(const volatile uint32_t* flag, const uint32_t* __restrict__ epoch_d, uint32_t k) { STRATA_KACQ();
     const uint32_t want = *epoch_d + k;
     while (*flag < want) strata_spin_pause();
     __threadfence_system();
@@ -2088,3 +2089,21 @@ void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, vo
 }
 
 }  // namespace strata::kernels
+
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+// [claude] q4aql-20261207 (not compiled into the Flash-Next shape): own-packet decode dispatch (strata/core/own_dispatch.hpp)
+// finds the HSA queue HIP submits a stream's work to: one wave reports its queue pointer (the AQL queue's hsa_queue_t)
+// and the address of its own dispatch packet (inside that queue's ring, a cross-check), then a ready word.
+namespace strata::kernels {
+namespace {
+__global__ void own_dispatch_probe_kernel(unsigned long long* out) {
+    if (threadIdx.x != 0) return;
+    out[0] = (unsigned long long) (uintptr_t) __builtin_amdgcn_queue_ptr();
+    out[1] = (unsigned long long) (uintptr_t) __builtin_amdgcn_dispatch_ptr();
+    __threadfence_system();
+    *(volatile unsigned long long*) &out[2] = 1ull;
+}
+}  // namespace
+void own_dispatch_probe(unsigned long long* out, cudaStream_t stream) { own_dispatch_probe_kernel<<<1, 32, 0, stream>>>(out); }
+}  // namespace strata::kernels
+#endif

@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -263,7 +264,7 @@ struct Q4NrArgs {
     int n_rot;
     const int32_t* mtab;
 };
-__global__ void __launch_bounds__(256) q4f_norm_rope_kernel(const Q4NrArgs a) {
+__global__ void __launch_bounds__(256) q4f_norm_rope_kernel(const Q4NrArgs a) { STRATA_KACQ();
     int row = (int) blockIdx.x, gi = 0;
     while (gi < 2 && row >= a.g[gi].rows) { row -= a.g[gi].rows; ++gi; }
     const Q4NormRopeGroup& g = a.g[gi];

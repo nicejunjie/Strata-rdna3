@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -4572,7 +4573,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 
         const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
         const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
         NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up, float* __restrict__ h, block_q8_1* __restrict__ hq,
-        float* __restrict__ out, Q4fCtr* __restrict__ c) {
+        float* __restrict__ out, Q4fCtr* __restrict__ c) { STRATA_KACQ_IF(TG == 12);   // [claude] q4aql: the other tilings keep the packet acquire (+2.0..2.5 us in-kernel)
     __shared__ block_q8_1 s_b[GRP_NC * S26_XMAX];
     __shared__ int s_t, s_last;
     constexpr bool QG = V > 0 && TG != 23, QD = V > 0;   // the q4x gate/up and down bodies
@@ -5082,7 +5083,7 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 
 namespace {
 __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
-                                  const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
+                                  const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) { STRATA_KACQ();
     const int t = blockIdx.y;
     const int64_t b = blockIdx.x;
     const uint8_t* row = table + (size_t) tokens[t] * row_bytes;

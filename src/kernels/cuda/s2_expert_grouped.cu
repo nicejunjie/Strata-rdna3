@@ -14,6 +14,7 @@
 // The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
 // the same reason.  `bench/micro/moe_hit_parity.cu` is the check.
 #include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -712,7 +713,7 @@ __global__ void hit_select_multi_kernel(const int32_t* __restrict__ ids, const i
 }
 
 __global__ void add_hits_kernel(float* __restrict__ parts, const float* __restrict__ hit_out,
-                                const int32_t* __restrict__ dst, const int32_t* __restrict__ count, int n_embd) {
+                                const int32_t* __restrict__ dst, const int32_t* __restrict__ count, int n_embd) { STRATA_KACQ();
     const int h = blockIdx.y;
     if (h >= *count) return;
     const size_t row = (size_t) dst[h] * (size_t) n_embd;

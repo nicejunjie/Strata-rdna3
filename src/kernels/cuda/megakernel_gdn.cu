@@ -7,6 +7,7 @@
 // and a block straddling the q/k heads and the v heads would otherwise diverge at the barrier; every element's
 // arithmetic is unchanged).  mk_gdn_parity checks every output against the library's kernels bit for bit.
 #include "strata/kernels/megakernel.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/tp_tail.cuh"
 #endif
@@ -543,7 +544,7 @@ void launch(const MkGdnArgs& a, cudaStream_t s) {
 
 // [claude] the mapped Q8_0 GEMV outside the persistent kernel (8 rows a 256-thread block)
 template <int NCOLS>
-__global__ void __launch_bounds__(256) q80_mapped_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y, int n_in, int n_out) {
+__global__ void __launch_bounds__(256) q80_mapped_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y, int n_in, int n_out) { STRATA_KACQ();
     gemv_q80_body<NCOLS, true>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, 0, &m);
 }
 
@@ -644,7 +645,7 @@ __device__ __forceinline__ void gemv_q80_split_body(const Q80Block* __restrict__
     }
 }
 template <int NCOLS, int BPR>
-__global__ void __launch_bounds__(256) q80_mapped_split_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y, int n_in, int n_out) {
+__global__ void __launch_bounds__(256) q80_mapped_split_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y, int n_in, int n_out) { STRATA_KACQ();
     gemv_q80_split_body<NCOLS, BPR>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, &m);
 }
 template <int BPR>
