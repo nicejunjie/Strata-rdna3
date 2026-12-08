@@ -1197,6 +1197,18 @@ struct Prefill::Impl {
     int64_t dm_rows = 0, qf_rows = 0;
     bool qr_own = false, gdn_il = false, sh_own = false;   // [claude] l2-20261129: QSA / MoE own-row buffers, the GDN column interleave
     int64_t qr_rows = 0, sh_rows = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx-20261208: the rows a read that is not TP may take per chunk in this layout - a compact TP region's
+    // own-row buffers hold only a TP read's half (a DP or pipeline read on TP's layout: the streamed K/V's DP plan)
+    int64_t solo_cap() const {
+        int64_t c = T;
+        if (qf_own) c = std::min(c, qf_rows);
+        if (qr_own) c = std::min(c, qr_rows);
+        if (sh_own) c = std::min(c, sh_rows);
+        if (gdn_il) c = std::min(c, T / 2);
+        return c < T ? std::max<int64_t>(256, c / 256 * 256) : c;
+    }
+#endif
     size_t h_floats = 0;
     uint8_t* canary[2] = {nullptr, nullptr};   // STRATA_TEST_LOAN_CANARY
     int64_t canary_bad = 0, canary_layers = 0;
@@ -3633,7 +3645,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return false;
     }
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
+#if __has_include("strata/core/geometry_selected.hpp")
+    const int64_t C = std::min(forced > 0 ? forced : planned_C > 0 ? planned_C : m.T, tp ? m.T : m.solo_cap());
+#else
     const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+#endif
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
@@ -7967,7 +7983,11 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         err = "prefill DP: the two paths are not linked";
         return false;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    const int64_t C = std::min({chunk, a.impl_->solo_cap(), b.impl_->solo_cap()});   // [claude] q4ctx: a compact TP layout's rows
+#else
     const int64_t C = std::min({chunk, a.impl_->T, b.impl_->T});   // the current layouts (relayout may be < T_max)
+#endif
     if (pos0 % strata::kernels::qsa_real_shapes().idx_block != 0) {
         // a continuation from the middle of a K/V block: the owner may hold that block resident (decode's map) and
         // the other path's append would not reach its slot - the pipeline reads such a prompt
