@@ -9307,6 +9307,18 @@ int main(int argc, char** argv) {
         }
     };
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx C3: a request whose context needs more than STRATA_Q4_STREAM_AT cells (default: the floor) streams its K/V (the session
+    // switched at its start: qsa_stream_begin) instead of taking more expert slots; one that needs fewer switches back
+    bool kvg_force_trim = false, kvs_restore = false;
+    const int64_t kvs_at = [&]() -> int64_t {
+        const char* v = std::getenv("STRATA_Q4_STREAM_AT");
+        // default: past the floor (the cells the K/V holds without an expert slot) - streaming beat taking expert slots
+        // at 131K (211 vs 200 tok/s decode, the same prefill) and 262K (197 vs 148); 0 turns it off
+        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : g_q4ctx_kv_floor;
+    }();
+    struct JoinTh { std::thread t; ~JoinTh() { if (t.joinable()) t.join(); } } kvs_pin;   // the host copy, pinned at load
+#endif
     auto kvg_start = [&](int64_t top) {
 #if __has_include("strata/core/geometry_selected.hpp")
         if (multi_gpu) return;   // [claude] q4ctx: a TP pair's elastic K/V starts with kvt (after its prompt pool)
@@ -9317,7 +9329,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude] q4ctx C3: a streamed request's prompt path also borrows the staging pool (one layer's whole K/V, as
         // --kv-resident's): the K/V and the indexer keys take their slots below that larger loan, never inside it
-        if (const char* v = std::getenv("STRATA_Q4_STREAM_AT"); v != nullptr && std::atoll(v) > 0 && g.n_qsa_layers() > 0) {
+        if (kvs_at > 0 && !multi_gpu && g.n_qsa_layers() > 0) {
             const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
             const uint64_t stage = (uint64_t) q0.n_pages *
                                    strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0));
@@ -9341,15 +9353,6 @@ int main(int argc, char** argv) {
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
-#if __has_include("strata/core/geometry_selected.hpp")
-    // [claude] q4ctx C3: a request whose context needs more than STRATA_Q4_STREAM_AT cells streams its K/V (the session
-    // switched at its start: qsa_stream_begin) instead of taking more expert slots; one that needs fewer switches back
-    bool kvg_force_trim = false, kvs_restore = false;
-    const int64_t kvs_at = [&]() -> int64_t {
-        const char* v = std::getenv("STRATA_Q4_STREAM_AT");
-        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 0;
-    }();
-#endif
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
         if (!kvg.on || cells <= kvg.cells) return true;
         const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
@@ -10684,6 +10687,20 @@ int main(int argc, char** argv) {
             }
         }
         kvg_start(borrow != nullptr ? (int64_t) lend_first : xcache.slots());
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (kvg.on && !multi_gpu && kvs_at > 0 && g.n_qsa_layers() > 0) {   // [claude] q4ctx C3: pinned beside the start-up
+            const int dev0 = 0;
+            kvs_pin.t = std::thread([&, dev0] {
+                (void) cudaSetDevice(dev0);
+                std::string pe;
+                for (int64_t q = ss.qsa_ord0; q < ss.qsa_ord0 + ss.qsa_alloc; ++q)
+                    if (!strata::core::qsa_stream_prepare(ss.qsa_states[q], g, pe)) {
+                        std::fprintf(stderr, "strata generate: the K/V's host copy for streaming: %s (made at the switch)\n", pe.c_str());
+                        break;
+                    }
+            });
+        }
+#endif
         // the penalty-history buffer: one row per verify-window row (`penalty_rows`), each the last
         // `penalty_last_n` tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for
         // the widest window; a request without penalties gets a null buffer and takes the byte-for-byte
@@ -15608,6 +15625,7 @@ int main(int argc, char** argv) {
                 const int64_t want = n + 256;
                 if (streamed != (want > kvs_at)) {
                     const auto ts = Clock::now();
+                    if (kvs_pin.t.joinable()) kvs_pin.t.join();
                     kv_quiesce();
                     (void) cudaDeviceSynchronize();
                     std::string se;

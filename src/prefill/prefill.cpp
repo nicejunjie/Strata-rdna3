@@ -3623,13 +3623,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     // read once (STRATA_KV_PREFETCH=1/0: the next streamed layer's KV prefix is staged on its own stream)
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx C3: on by default (on its own high-priority stream it overlaps the compute: 262K streamed, the GPU
+    // timeline 47.4 -> 45.0 s, the resident one's)
+    static const bool kv_prefetch_on = [] {
+        const char* e = std::getenv("STRATA_KV_PREFETCH");
+        return e ? std::atoi(e) != 0 : true;
+    }();
+#else
     static const bool kv_prefetch_on = [] {
         const char* e = std::getenv("STRATA_KV_PREFETCH");
         return e ? std::atoi(e) != 0 : false;
     }();
+#endif
     const bool kv_prefetch = kv_prefetch_on;
     if (kv_prefetch) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx C3: its own hardware queue (the highest priority), so the copy runs beside the compute stream's
+        // kernels instead of queued behind them (STRATA_KV_PREFETCH_PRIO=0: a default stream, as before)
+        static const bool kv_prio = [] { const char* e = std::getenv("STRATA_KV_PREFETCH_PRIO"); return e == nullptr || e[0] != '0'; }();
+        int kv_lo = 0, kv_hi = 0;
+#if defined(STRATA_USE_HIP)
+        if (kv_prio && !m.kv_copy) (void) hipDeviceGetStreamPriorityRange(&kv_lo, &kv_hi);
+        if ((!m.kv_copy && (kv_prio ? hipStreamCreateWithPriority(&m.kv_copy, cudaStreamNonBlocking, kv_hi)
+#else
+        if (kv_prio && !m.kv_copy) (void) cudaDeviceGetStreamPriorityRange(&kv_lo, &kv_hi);
+        if ((!m.kv_copy && (kv_prio ? cudaStreamCreateWithPriority(&m.kv_copy, cudaStreamNonBlocking, kv_hi)
+#endif
+                                    : cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking)) != cudaSuccess) ||
+#else
         if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+#endif
             (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
             (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
             err = "prefill: KV prefetch stream/events";

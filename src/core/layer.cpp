@@ -1307,16 +1307,12 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 
 #if STRATA_ELASTIC_IDX
 // [claude] q4ctx-20261208 C3: the run-time switch of an elastic state to KV streaming and back (layer.hpp)
-bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err) {
-    if (st.kv_elastic < 0 || st.kv_mode != 0) { err = "not an elastic resident state"; return false; }
+bool qsa_stream_prepare(const QsaState& st, const ModelGeometry& g, std::string& err) {
+    if (st.kv_elastic < 0) { err = "not an elastic state"; return false; }
     ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
-    if (p.alias) { err = "an alias pool"; return false; }
     const QsaShapes s = qsa_shapes(g);
     const int fmt = qsa_kv_format(st);
     const int64_t pages = st.n_pages;
-    const int64_t mapped = pool_slots_mapped(p, true);
-    const int64_t S = std::min(mapped, resident_pages);
-    if (S < 1024) { err = "fewer than 1024 resident pages"; return false; }
     if (!p.host.present()) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
@@ -1347,6 +1343,19 @@ bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pag
             H.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
     }
+    return true;
+}
+bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err) {
+    if (st.kv_elastic < 0 || st.kv_mode != 0) { err = "not an elastic resident state"; return false; }
+    ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    if (p.alias) { err = "an alias pool"; return false; }
+    const QsaShapes s = qsa_shapes(g);
+    const int fmt = qsa_kv_format(st);
+    const int64_t pages = st.n_pages;
+    const int64_t mapped = pool_slots_mapped(p, true);
+    const int64_t S = std::min(mapped, resident_pages);
+    if (S < 1024) { err = "fewer than 1024 resident pages"; return false; }
+    if (!qsa_stream_prepare(st, g, err)) return false;
     if (p.map_cap < S) {
         if (p.map_mem != nullptr) cudaFree(p.map_mem);
         p.map_mem = nullptr;

@@ -326,6 +326,8 @@ void qsa_kv_elastic_alias_next(const QsaState* src, int64_t n);
 /// lifts the cap and makes the state fully resident again (identity table); `qsa_stream_restore` then copies the
 /// host copy's first `cells` cells into the K/V (after the caller grew it).  Synchronous; nothing may be running on
 /// the device; the graphs that read the state must be captured again.
+/// The pinned host copy alone, made ahead (a thread at load: pinning 10 GiB takes over a second).
+bool qsa_stream_prepare(const QsaState& st, const ModelGeometry& g, std::string& err);
 bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err);
 void qsa_stream_end(QsaState& st);
 bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells);
