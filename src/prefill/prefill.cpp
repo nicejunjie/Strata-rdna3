@@ -147,6 +147,9 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
 #endif
 
 namespace strata::prefill {
+#if __has_include("strata/core/geometry_selected.hpp")
+static int64_t g_sel_reach = 0;   // [claude] q4ctx C6: Prefill::set_sel_reach
+#endif
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -1561,6 +1564,10 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 }
 }  // namespace
 #if __has_include("strata/core/geometry_selected.hpp")
+void Prefill::set_sel_reach(int64_t cells) {
+    static const bool off = [] { const char* v = std::getenv("STRATA_Q4_SEL_REACH"); return v != nullptr && v[0] == '0'; }();
+    g_sel_reach = off ? 0 : (cells + 65535) / 65536 * 65536;   // 64K steps: a loan laid out once serves nearby lengths
+}
 bool Prefill::kv_stage_reserve(int64_t pages, std::string& err) {
     Impl& m = *impl_;
     if (pages <= 0) {   // back to resident: the own pool goes (a carved one stays with its layout)
@@ -1691,9 +1698,12 @@ inline bool loan_y_fits(size_t T) { return loan_yh_offset(T) + T * (ZV + (pf_pad
 // whose queries reach past that takes fewer queries with rows of its own reach (prefill_sel_batch): the same scores and
 // ids per query, more launches only past the start size.
 #if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4ctx C6: the request's reach (set_sel_reach, at request start): a long prompt's rows hold its whole reach again
+// (a 1M prompt took 128 queries a batch instead of 256: +10 % qsa select at 1M); the loan of a short one is unchanged
 int64_t sel_row_blocks(const core::SessionState& ss, const strata::kernels::QsaShapes& s) {
     const int64_t full = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    if (const int64_t init = core::qsa_kv_elastic_init_cells(); init > 0) return std::min(full, init / s.idx_block + 2);
+    if (const int64_t init = core::qsa_kv_elastic_init_cells(); init > 0)
+        return std::min(full, std::max(init, g_sel_reach) / s.idx_block + 2);
     return full;
 }
 #define STRATA_SEL_ROWS(ss, s) sel_row_blocks(ss, s)

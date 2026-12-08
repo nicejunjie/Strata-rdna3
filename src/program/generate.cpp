@@ -13873,6 +13873,16 @@ int main(int argc, char** argv) {
         // [claude] planner rev 5 apply (review 13): with --planner the engine reads the pack's canned start prompts BEFORE it says
         // READY - injected into its own command queue (8 GEN lines: 64 tokens each, no checkpoint, the pack's forced limit, PLAN_PROBE),
         // their output to /dev/null - then derives, applies, and only then prints READY.  The server sees one READY, later.
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx C3: the K/V's host copies are pinned before READY - a first request beside the pinning paid ~150 ms
+        // (the runtime's host-register calls hold launches back)
+        if (kvs_pin.t.joinable()) {
+            const auto tj = Clock::now();
+            kvs_pin.t.join();
+            std::fprintf(stderr, "strata serve: the K/V's host copies for streaming pinned (waited %.0f ms at READY)\n",
+                         std::chrono::duration<double, std::milli>(Clock::now() - tj).count());
+        }
+#endif
         char ready_buf[64];
         std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP
         // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
@@ -15792,6 +15802,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (kvg.on) strata::prefill::Prefill::set_sel_reach(n + 256);   // [claude] q4ctx C6: the scores' rows hold this reach
 #endif
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
