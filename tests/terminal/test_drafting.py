@@ -486,3 +486,33 @@ class ControlReportsWhetherTheEngineServesIt(unittest.TestCase):
                 code, out, err = run_cli(["drafting", "plan", "--mode", "auto", "--family", "gyro", "--data-dir", tempfile.gettempdir(), "--output", "json"])
                 self.assertEqual(code, 0, err)
                 self.assertIs(json.loads(out)["serves"], served)
+
+
+class CustomPackTest(unittest.TestCase):
+    """[claude] 12-08: a run config that names its own DFlash2 pack (the Qwen4 configs of docs/qwen4/) starts DFlash2 with that pack and no MTP layer."""
+
+    def test_named_pack_block_input(self):
+        import tempfile, os
+        from strata_control import drafting
+        with tempfile.TemporaryDirectory() as d:
+            pack = os.path.join(d, "q4.pack")
+            with open(pack, "wb") as f:
+                f.write(b"DF2P" + b"\0" * (2 << 20))
+            cfg = {"drafting": "dflash2", "dflash2": {"pack": pack, "family": "qwen4", "tap": "block-input"},
+                   "args": ["--pack", "/m/p", "--mtp", "/m/mtp-rt", "--spec", "8", "--mtp-draft-vocab", "/m/v.bin", "--draft-conf", "0.35"]}
+            dec = drafting.apply(cfg, klass="other")
+            self.assertEqual(dec.drafter, "dflash2")
+            self.assertEqual(cfg["args"], ["--pack", "/m/p", "--spec", "8", "--mtp-draft-vocab", "/m/v.bin", "--draft-conf", "0.35",
+                                           "--draft", "dflash2", "--draft-model", pack, "--draft-fallback", "none", "--draft-tap", "block-input"])
+
+    def test_missing_named_pack_is_mtp_with_note(self):
+        from strata_control import drafting
+        cfg = {"drafting": "dflash2", "dflash2": {"pack": "/nonexistent/x.pack"}, "args": ["--mtp", "/m/mtp-rt"]}
+        dec = drafting.apply(cfg, klass="other")
+        self.assertEqual((dec.drafter, dec.note), ("mtp", drafting.NOT_DOWNLOADED))
+        self.assertEqual(cfg["args"], ["--mtp", "/m/mtp-rt"])
+
+    def test_no_block_unchanged(self):
+        from strata_control import drafting
+        self.assertIsNone(drafting.apply_custom({"drafting": "dflash2", "args": ["--mtp", "x"]}))
+        self.assertIsNone(drafting.apply_custom({"drafting": "mtp", "dflash2": {"pack": "/x"}, "args": []}))

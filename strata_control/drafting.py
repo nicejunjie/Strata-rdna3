@@ -212,9 +212,85 @@ def data_dir_of(args: list[Any]) -> Path | None:
     return None
 
 
+# --------------------------------------------------------------------------------------------------- a run config's own drafter pack
+#
+# [claude] 12-08: a run config may name its own DFlash2 pack - ``"dflash2": {"pack": "<path>", "family": "<name>", "tap": "block-input"}`` (or
+# ``"draft_model"`` / ``"draft_tap"`` beside ``"drafting"``) - as the Qwen4-35B-A3B configs of docs/qwen4/ do.  Naming the pack is the person's
+# assertion that this drafter is the one for this model, so neither the Flash-Next family gate nor ENGINE_SERVES_DFLASH2 (which is about the pinned
+# Flash-Next pack) applies: the start gets ONE drafter, DFlash2 - ``--draft dflash2 --draft-model <pack> --draft-fallback none`` (+ ``--draft-tap``
+# when the pack reads block inputs), and no ``--mtp <dir>`` (the MTP layer is not loaded beside it; ``--mtp-draft-vocab`` stays, DFlash2 reads it).
+# The window and the confidence are the config's own (``--spec`` / ``--draft-conf`` in its args or user_args).  Without that block nothing changes.
+# Before this, main's server dropped such a config to the MTP silently ("DFlash2 is for Qwen3.8-Flash-Next only"): a Qwen4 config then decoded at
+# about half its speed (results/qwen4-social-20261208: TP 16K English 125 vs 264 tok/s).  The same rule as upstream's drafting.custom_pack /
+# custom_tap, cut down to what this fork's engine takes.
+
+TAP_STYLES = ("output", "block-input")
+CUSTOM_DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-fallback": True, "--draft-tap": True}
+MTP_DIR_FLAGS = {"--mtp": True}
+
+
+def custom_pack(cfg: dict[str, Any] | None) -> Path | None:
+    """The DFlash2 pack the run config names itself (``"dflash2": {"pack": ...}``, ``"dflash2": "<path>"`` or ``"draft_model"``), else None."""
+    if not isinstance(cfg, dict):
+        return None
+    block = cfg.get("dflash2")
+    raw: Any = block.get("pack") if isinstance(block, dict) else block if isinstance(block, str) else None
+    text = str(raw or cfg.get("draft_model") or "").strip()
+    return Path(text).expanduser() if text else None
+
+
+def custom_tap(cfg: dict[str, Any] | None) -> str | None:
+    """The tap style given for that pack (``"dflash2": {"tap": ...}`` or ``"draft_tap"``): ``output`` | ``block-input``; None for the default or an unknown word."""
+    if not isinstance(cfg, dict):
+        return None
+    block = cfg.get("dflash2")
+    text = str((block.get("tap") if isinstance(block, dict) else None) or cfg.get("draft_tap") or "").strip().lower()
+    return text if text in TAP_STYLES else None
+
+
+def _strip_table(args: list[Any], table: dict[str, bool]) -> list[str]:
+    out: list[str] = []
+    items = [str(a) for a in args]
+    i = 0
+    while i < len(items):
+        if items[i] in table:
+            i += 2 if table[items[i]] and i + 1 < len(items) and not items[i + 1].startswith("--") else 1
+            continue
+        out.append(items[i])
+        i += 1
+    return out
+
+
+def apply_custom(cfg: dict[str, Any]) -> Decision | None:
+    """A config that names its own pack, with ``"drafting"`` dflash2 or auto: its arguments get that pack (in place) and the Decision says so; a
+    named pack that is not there starts the MTP with NOT_DOWNLOADED.  None when the config names no pack or chose mtp / off (the usual rules then)."""
+    pack = custom_pack(cfg)
+    asked = normalize(cfg.get("drafting"))
+    if pack is None or asked not in ("dflash2", "auto"):
+        return None
+    args = _strip_table(cfg.get("args") or [], CUSTOM_DRAFT_FLAGS)
+    try:
+        here = pack.is_file() and pack.stat().st_size > (1 << 20)
+    except OSError:
+        here = False
+    if not here:
+        cfg["args"] = args
+        return Decision(asked, "mtp", NOT_DOWNLOADED)
+    tap = custom_tap(cfg)
+    flags = ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none") + (("--draft-tap", tap) if tap and tap != "output" else ())
+    cfg["args"] = _strip_table(args, MTP_DIR_FLAGS) + list(flags)
+    if cfg.get("mtp") is False:
+        cfg["mtp"] = True                                     # an explicit drafter overrides an older "mtp": false (the MTP layer is not loaded either way)
+    return Decision(asked, "dflash2", flags=flags)
+
+
 def apply(cfg: dict[str, Any], *, klass: str, data_dir: str | Path | None = None, family: str | None = None) -> Decision:
-    """Put the config's ``"drafting"`` choice on its engine arguments (in place). ``off`` is the draft layer's own switch (``"mtp": false``)."""
+    """Put the config's ``"drafting"`` choice on its engine arguments (in place). ``off`` is the draft layer's own switch (``"mtp": false``).
+    A config that names its own DFlash2 pack goes through apply_custom first."""
     from strata_control import draft_layer
+    custom = apply_custom(cfg)
+    if custom is not None:
+        return custom
     decision = decide(cfg.get("drafting"), klass=klass, model_name=cfg.get("model_name"), family=family, data_dir=data_dir)
     if cfg.get("drafting") is None and decision.drafter == "mtp":
         return decision                                       # nobody chose and Auto is the MTP: the arguments stay exactly as they are
