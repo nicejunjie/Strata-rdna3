@@ -1,7 +1,7 @@
 # Installing Strata
 
 Everything about installing, starting, updating and configuring Strata, on Windows, Linux and Mac, with an NVIDIA
-or an AMD graphics card or an Apple Silicon Mac. The short version is in the [README](../README.md#install). An AI
+or an AMD graphics card or an Apple Silicon Mac. The short version is in the [README](../UPSTREAM_README.md#install). An AI
 coding assistant can do all of this for you with [AI_SETUP.md](AI_SETUP.md).
 
 There are three ways to install it. Take the first one unless you have a reason not to:
