@@ -1,4 +1,5 @@
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -45,7 +46,7 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
 
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                    float* __restrict__ y, int n_in) {
+                                    float* __restrict__ y, int n_in) { STRATA_KACQ();
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -77,7 +78,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_tok,
-                                          const uint16_t* __restrict__ w_aux, float* y_aux, int64_t ldy_aux, int n_main) {
+                                          const uint16_t* __restrict__ w_aux, float* y_aux, int64_t ldy_aux, int n_main) { STRATA_KACQ();
     // blocks from n_main on: the aux matrix's rows (STRATA_COMBINE_CPU's shared gate row in the router launch), each
     // the same arithmetic as its own launch
     const bool aux = (int) blockIdx.x >= n_main;

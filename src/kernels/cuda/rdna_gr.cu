@@ -5,6 +5,7 @@
 //   up:   every block folds the 8 partials into lo (and block 0 into inject_out / rs) in its prologue, then four lanes
 //         per w_up row, two xor steps per token.  No counters, no inter-block order: safe on any stream.
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -73,7 +74,7 @@ __device__ __forceinline__ float dot8(const uint4 w, const float4 x0, const floa
 }
 
 template <int T, int RW>
-__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_down(RdnaGr m) {
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_down(RdnaGr m) { STRATA_KACQ();
     __shared__ __align__(16) float xs[T][H];
     __shared__ float sq[WV][T];
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
@@ -854,7 +855,7 @@ __device__ __forceinline__ void up_any(const RdnaGr& m, const int bx) {
 }
 
 template <int T, bool Q8 = false, bool A8 = false>
-__global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
+__global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) { STRATA_KACQ();
     up_any<T, Q8, A8>(m, blockIdx.x);
 }
 
@@ -930,7 +931,7 @@ __device__ __forceinline__ void grid_barrier_ticket(unsigned long long* cnt, uns
     __threadfence();   // every wave: the other blocks' partials and sums
 }
 template <int T>
-__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2(RdnaGr m) {
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2(RdnaGr m) { STRATA_KACQ();
     constexpr int RW2 = gr2_rw<T>(), NB2 = gr2_nbx<T>();
     // the int8 rows (row groups 0..15) or, in the inject group, two tokens' float rows: one LDS region
     constexpr int XQW = T * (H / 4) > 2 * H ? T * (H / 4) : 2 * H;

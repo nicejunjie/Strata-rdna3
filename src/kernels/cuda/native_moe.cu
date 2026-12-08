@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/dp4a.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
@@ -69,7 +70,7 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
 }
 __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ weights,
                                  const float4* __restrict__ shared4, float4* __restrict__ output4,
-                                 int64_t n4) {
+                                 int64_t n4) { STRATA_KACQ();
     const int64_t tk = blockIdx.y;
     parts4 += tk * KU * n4;
     weights += tk * KU;
@@ -474,7 +475,7 @@ __global__ void combine_k10_vec4_xchg(const float4* __restrict__ parts4, const f
 template<bool ZADD, bool GATED>
 __global__ void combine_rows_xchg(const float* __restrict__ parts, const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
                                   const float* __restrict__ weights, const float* __restrict__ shared, float* __restrict__ output,
-                                  int64_t n_embd, int k, const float* __restrict__ sg, TpXArgs tx) {
+                                  int64_t n_embd, int k, const float* __restrict__ sg, TpXArgs tx) { STRATA_KACQ();
     float* const out0 = output;
     __shared__ int s_mask;
     const int64_t tk = blockIdx.y;

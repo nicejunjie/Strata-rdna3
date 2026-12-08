@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -160,7 +161,7 @@ __device__ __forceinline__ float warp_max(float x) {
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
-__global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in) {
+__global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in) { STRATA_KACQ();
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     Q81Block* STRATA_PDL_RESTRICT y = y_;
     pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
@@ -792,7 +793,7 @@ template<typename Weight, int Qi, bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) {
+                                         float* __restrict__ y, int n_in, int n_out) { STRATA_KACQ();
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -1263,7 +1264,7 @@ template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = f
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
-                                         const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+                                         const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) { STRATA_KACQ();
     const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_;
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
@@ -1569,7 +1570,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 template<typename F, int NCOLS, int ROWS, int BPR>
 __launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_split_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                               float* __restrict__ y, int n_in, int n_out) {
+                                               float* __restrict__ y, int n_in, int n_out) { STRATA_KACQ();
     constexpr int BPI = F::BPI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -2059,7 +2060,7 @@ template<typename F, int NCOLS>
 __launch_bounds__(256)
 __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restrict__ w,
                                              const Q81Block* __restrict__ x,
-                                             float* __restrict__ y, int n_in, int n_out) {
+                                             float* __restrict__ y, int n_in, int n_out) { STRATA_KACQ_IF(NCOLS < 7);   // [claude] q4aql: 7-8 columns keep the packet acquire (+1.4 us in-kernel)
     const int lane = int(threadIdx.x) & 31;
     const int row = int(blockIdx.x) * 8 + int(threadIdx.x) / 32;
     if (row >= n_out) return;
@@ -2092,7 +2093,7 @@ __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restric
 template<typename F, int NCOLS, int BPR>
 __launch_bounds__(256)
 __global__ void native_mmvq_wave_split_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                              float* __restrict__ y, int n_in, int n_out) {
+                                              float* __restrict__ y, int n_in, int n_out) { STRATA_KACQ();
     const int lane = int(threadIdx.x) & 31;
     const int row = int(blockIdx.x) * 8 + int(threadIdx.x) / 32;
     if (row >= n_out) return;
@@ -3718,7 +3719,7 @@ template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                                      const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                                      const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
-                                                     float* __restrict__ g) {
+                                                     float* __restrict__ g) { STRATA_KACQ();
     q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g);
 }
 // SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
@@ -3772,7 +3773,7 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
 template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restrict__ wd, const float* __restrict__ h,
                                                        const float* __restrict__ g, float* __restrict__ out, int n_embd,
-                                                       int n_ff, int scale) {
+                                                       int n_ff, int scale) { STRATA_KACQ();
     q4s_down_body<NC, SPLIT>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
 }
 template<int NC, bool SPLIT>
@@ -3814,7 +3815,7 @@ __device__ Q4rsCtr g_q4rs_ctr[kQ4rsSlots];
 template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __restrict__ logits, int* __restrict__ ids,
                                                               float* __restrict__ weights, RouterPlanArgs pa, Q4sJob j,
-                                                              Q4rsCtr* __restrict__ c, int sgu) {
+                                                              Q4rsCtr* __restrict__ c, int sgu) { STRATA_KACQ();
     __shared__ unsigned s_tk, s_last;
     const int tid = int(threadIdx.x);
     if (tid == 0) s_tk = atomicAdd(&c->ticket, 1u);
@@ -3955,7 +3956,7 @@ template<int NCOLS, int BPR>
 __launch_bounds__(256)
 __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, const Q80Block* __restrict__ w2,
                                            const Q81Block* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
-                                           int n_in, int n1, int n2, int b1) {
+                                           int n_in, int n1, int n2, int b1) { STRATA_KACQ_IF(NCOLS < 7);   // [claude] q4aql: 7-8 columns keep the packet acquire (+1.5 us in-kernel)
     using F = SmallTraits<Q80Block, 8>;
     const bool second = int(blockIdx.x) >= b1;
     const Q80Block* __restrict__ w = second ? w2 : w1;
@@ -4046,7 +4047,7 @@ bool q4_q80_wave_pair(const void*, const void*, const void*, float*, float*, int
 namespace {
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void q4f_gate_quantize_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
-                                         float* __restrict__ out, Q81Block* __restrict__ y, int head_dim, int n_total) {
+                                         float* __restrict__ out, Q81Block* __restrict__ y, int head_dim, int n_total) { STRATA_KACQ();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_total) return;   // n_total is a multiple of 32: only whole warps return
     const std::size_t head = std::size_t(i) / head_dim, channel = std::size_t(i) % head_dim;

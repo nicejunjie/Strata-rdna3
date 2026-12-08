@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_gr_postops.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -68,7 +69,7 @@ __global__ void pre_gated(const float* __restrict__ xn, float* __restrict__ gate
 }
 __global__ void post(const float* residual, const float* __restrict__ block_out,
                      const float* __restrict__ inject, float* output,
-                     int n_embd, int hc, float scale) {
+                     int n_embd, int hc, float scale) { STRATA_KACQ();
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(n_embd) * hc) return;
     const std::size_t t = blockIdx.y;

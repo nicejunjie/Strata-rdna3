@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_gr_norm.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -45,7 +46,7 @@ __device__ __forceinline__ float norm_warp_sum(float value) {
 template<int BlockSize>
 __global__ void weighted_rms_norm(const float* __restrict__ input,
                                    const float* __restrict__ gamma,
-                                   float* __restrict__ output, int n_cols, float epsilon) {
+                                   float* __restrict__ output, int n_cols, float epsilon) { STRATA_KACQ();
     const int tid = threadIdx.x;
     const std::size_t row = std::size_t(blockIdx.y) * gridDim.x + blockIdx.x;
     const std::size_t row_offset = row * n_cols;

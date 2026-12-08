@@ -84,5 +84,11 @@ struct Q4QsaAppendArgs {
 };
 /// a.raw == nullptr: only whether it is on (STRATA_Q4_APPEND=0 turns it off).  False: not applicable, nothing launched.
 bool q4_qsa_append(const Q4QsaAppendArgs& a, const QsaShapes& s, const RopeScaling& scaling, void* stream);
+/// [claude] q4dec4: q4_norm_rope3 (groups: the keys first, written to a.kcur) and q4_qsa_append in ONE launch, bitwise the
+/// two: each key row's block quantizes and stores its own row's int8 K cells right after its norm + RoPE.  False: not
+/// applicable (STRATA_Q4_NRAP=0, other shapes), nothing launched.  Declared with native_rope.hpp's Q4NormRopeGroup.
+struct Q4NormRopeGroup;
+bool q4_nr_append(const Q4NormRopeGroup* groups3, int n_rot, float epsilon, const Q4QsaAppendArgs& a, const QsaShapes& s,
+                  const RopeScaling& scaling, void* stream);
 #endif
 } // namespace strata::kernels

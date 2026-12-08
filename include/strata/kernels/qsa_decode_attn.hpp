@@ -49,6 +49,14 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4dec4: qsa_decode_attn_batch whose merge also applies the output gate and the q8_1 quantization
+/// (q4_gate_quantize_q8_1 on its result, bitwise): gated [n_q * n_head, 256] f32, y_q81 the q8_1 image.  False: nothing
+/// launched (not applicable: the caller runs the two steps).  attn still receives the ungated merge.
+bool qsa_decode_attn_batch_gq(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q,
+                              const float* q_full, float* gated, void* y_q81, void* stream);
+#endif
 
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;

@@ -208,6 +208,7 @@ private:
     int64_t hs_rows(int f) const { return f == 1 ? n_full_ : n_dvocab_; }
     cudaStream_t hs_cs_ = nullptr;          ///< the other card's stream
     cudaGraphExec_t hs_exec_[2] = {};       ///< the other card's part of a round, per set: wait, copy the q8_1 rows, its rows of the head, its partials, publish
+    class OwnDispatch* od_ = nullptr;      ///< [claude] q4aql: own-packet dispatch of the round graphs (own_dispatch.hpp); ~Dflash2Drafter deletes it
     uint8_t* hs_xq0_ = nullptr;             ///< (other card) the head's q8_1 rows
     float* hs_logits0_ = nullptr;           ///< (other card) [kDrafts][R - row0], the larger set's
     uint32_t* hs_scr0_ = nullptr;           ///< (other card) its partials, df2_topk's scratch layout

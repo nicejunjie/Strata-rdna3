@@ -14,6 +14,7 @@
 // The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
 // A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -43,7 +44,7 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
-__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
+__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) { STRATA_KACQ();
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= NG_HC_DIM) return;
     float* column = history + (size_t) channel * NG_HIST;
@@ -113,7 +114,7 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
 /// `mag = sqrt(clamp(|s|, 1e-6, inf))` and `gate = sigmoid(sgn(s) * mag)`.  The clamp is a floor on |s|, so
 /// it only bites near zero; the SIGN is carried separately, which is what keeps the gate symmetric about 0.5.
 __global__ void gate_kernel(const float* __restrict__ key, const float* __restrict__ query,
-                            float* __restrict__ gate, int n_embd, float inv_sqrt_n) {
+                            float* __restrict__ gate, int n_embd, float inv_sqrt_n) { STRATA_KACQ();
     __shared__ double scratch[8];
     const int c = blockIdx.x;
     const float* kc = key + (size_t) c * n_embd;

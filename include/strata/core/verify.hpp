@@ -64,6 +64,9 @@ struct AdaptGate {
 
 class NativeHead;
 class RemoteExpertOpt;
+#if __has_include("strata/core/geometry_selected.hpp")
+class OwnDispatch;   // [claude] q4aql: own_dispatch.hpp
+#endif
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -569,6 +572,9 @@ private:
     /// syncs or enqueues on cs_.  Null until the first launch.
     std::unique_ptr<GraphLauncher> launcher_;
     std::map<cudaGraphExec_t, size_t> graph_nodes_;   ///< #12: each instantiated graph's node count (launch_threaded)
+#if __has_include("strata/core/geometry_selected.hpp")
+    OwnDispatch* od_ = nullptr;   ///< [claude] q4aql: the window's own-packet dispatch (own_dispatch.hpp); null until used, ~Verifier deletes it
+#endif
     bool launch_pending() const { return launcher_ != nullptr && launcher_->pending(); }
     cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr);
     cudaError_t window_query();

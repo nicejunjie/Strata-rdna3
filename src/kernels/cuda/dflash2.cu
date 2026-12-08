@@ -1,5 +1,6 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 
 #include "strata/core/geometry.hpp"   // [claude] df2q4: kFlashNextShape (the Qwen4 attention is compiled into the other shapes only)
 #include "strata/kernels/dp4a.hpp"
@@ -48,7 +49,7 @@ __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict
     out[i] = resid ? resid[i] + acc : acc;
 }
 
-__global__ void rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {
+__global__ void rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) { STRATA_KACQ();
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
     const double inv = pow((double) theta, -(double) (2 * i) / (double) HD);
@@ -250,7 +251,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     const int a = blockIdx.x;                      // kvh * 32 + qi
     const int kvh = a >> 5, qi = a & 31, d = threadIdx.x;
     float M = -INFINITY;
@@ -430,7 +431,7 @@ __global__ void __launch_bounds__(128) attn_part_gqa_kernel(const float* __restr
 
 // the merge of attn_part_gqa_kernel's chunks: one block (HD threads) per (K/V head, query group, query); grid KV * QG * 32
 template <int KV, int GQA>
-__global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     constexpr int QG = GQA * kDf2Rows / 32, GS = Df2Log2<GQA>::v, NHQ = KV * GQA;
     const int a = blockIdx.x;                      // (kvh * QG + query group) * 32 + qi
     const int b = a >> 5, qi = a & 31, d = threadIdx.x;
@@ -458,7 +459,7 @@ __global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __
 template <int KV, int GQA, int QB, int QPT, int NT>
 __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                          const float* __restrict__ kblk, const float* __restrict__ vblk,
-                                                         const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part) {
+                                                         const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part) { STRATA_KACQ();
     constexpr int HD = 128, NQB = GQA * 8 / QB, GS = Df2Log2<GQA>::v, NHQ = KV * GQA, QG = GQA * 8 / 32, CH = kDf2Chunk;
     constexpr int QS = 132, PSS = QB + 1;
     constexpr int DPT = QB * HD / NT / QPT;   // PV: dims a thread
@@ -758,7 +759,7 @@ __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub,
 }
 
 template <int WARPS, int R>
-__global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+__global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) { STRATA_KACQ();
     constexpr int PER = 8 / R;   // warps per 8-row group
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wg = blockIdx.x * WARPS + warp;
@@ -767,6 +768,81 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_r_kernel(Df2Segs segs, const 
     while (si + 1 < segs.n && row_g >= segs.s[si + 1].row0) ++si;
     const Df2Seg sg = segs.s[si];
     gemm_r_rows<R>(sg, row_g - sg.row0, sub, lane, xq, xd, n_in, ncols, nullptr);
+}
+// [claude] q4dec3: gemm_r_rows with the step count a constant (STEPS = n_in / 512) and the weights (int4 + scale) of PF steps
+// loaded before the first of those steps' dot products (the #pragma unroll 1 loop waited on each step's 512-byte load in
+// turn: 12 dependent HBM trips at n_in 6144, 20 at the fc's 10240).  Every acc[r][c] takes the same fmaf sequence in the same
+// step order and the same butterfly: bitwise gemm_r_rows.
+#ifndef DF2_PF6144
+#define DF2_PF6144 3
+#endif
+template <int R, int STEPS, int PF>
+__device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub, int lane, const int8_t* __restrict__ xq,
+                                             const float* __restrict__ xd, int ncols) {
+    static_assert(STEPS % PF == 0, "gemm_rp_rows: whole prefetch groups");
+    constexpr int n_in = STEPS * 512, nb = n_in / 32;
+    const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
+    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
+    const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
+    float acc[R][8];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+#pragma unroll 1
+    for (int s0 = 0; s0 < STEPS; s0 += PF) {
+        int4 w[PF][R];
+        float dw[PF][R];
+#pragma unroll
+        for (int p = 0; p < PF; ++p)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                w[p][r] = wq[(size_t) (s0 + p) * 256 + r * 32];
+                dw[p][r] = __half2float(wd[(size_t) (s0 + p) * 128 + r * 16]);
+            }
+#pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            const int st = s0 + p;
+            float xs[8];
+#pragma unroll
+            for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w[p][r].x, x.x, 0);
+                    isum = STRATA_DP4A(w[p][r].y, x.y, isum);
+                    isum = STRATA_DP4A(w[p][r].z, x.z, isum);
+                    isum = STRATA_DP4A(w[p][r].w, x.w, isum);
+                    acc[r][c] = fmaf(dw[p][r] * xs[c], (float) isum, acc[r][c]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            float v = acc[r][c];
+            v += __shfl_xor_sync(0xffffffffu, v, 16);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane == 0 && c < ncols) sg.y[(size_t) c * sg.n_out + row0 + sub + r] = v;
+        }
+}
+template <int WARPS, int R, int STEPS, int PF>
+__global__ void __launch_bounds__(WARPS * 32) gemm_rp_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int ncols) { STRATA_KACQ();
+    constexpr int PER = 8 / R;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wg = blockIdx.x * WARPS + warp;
+    const int row_g = (wg / PER) * 8, sub = (wg % PER) * R;
+    int si = 0;
+    while (si + 1 < segs.n && row_g >= segs.s[si + 1].row0) ++si;
+    const Df2Seg sg = segs.s[si];
+    gemm_rp_rows<R, STEPS, PF>(sg, row_g - sg.row0, sub, lane, xq, xd, ncols);
 }
 #endif
 
@@ -783,7 +859,7 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
 }
 
 // rows [ncols][K] -> planar; grid (ceil(K / 32 / 8), ncols), 256 threads (a warp per block)
-__global__ void quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= K) return;
     quant_block(x[(size_t) col * K + blk * 32 + lane], blk, col, K, xq, xd);
@@ -791,7 +867,7 @@ __global__ void quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __
 
 // RMS norm of row `col` (N values) then the planar quantization of the normalized values; also writes them when xn != null.  One block of 256 per row.
 __global__ void rms_quant_kernel(const float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int N, float eps,
-                                 int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                 int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ float red[8];
     float ss = 0.0f;
@@ -830,7 +906,7 @@ __global__ void conv_quant_kernel(const float* __restrict__ x, const float* __re
 // One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560), so the quantization needs no exchange.
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                                                               float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int H, int group,
-                                                              float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                                              float eps, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int groups = H / group, nb = H / 32;
     __shared__ float red[32];
@@ -919,7 +995,7 @@ __global__ void kv_ring_kernel(const float* __restrict__ kin, const float* __res
 }
 
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 threads
-__global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= I) return;
     const size_t i = (size_t) b * I + blk * 32 + lane;
@@ -947,7 +1023,7 @@ __global__ void q8_tile_kernel(const uint8_t* __restrict__ blocks, int8_t* __res
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
-__global__ void topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
+__global__ void topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) { STRATA_KACQ();
     __shared__ float vals[TK_CHUNK_MAX];
     __shared__ float wv[8];
     __shared__ int wi[8];
@@ -985,7 +1061,7 @@ __global__ void topk_part_kernel(const float* __restrict__ logits, int n, float*
 }
 
 __global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
-                                  float* __restrict__ val, int32_t* __restrict__ tok) {
+                                  float* __restrict__ val, int32_t* __restrict__ tok) { STRATA_KACQ();
     constexpr int NC = kDf2TopBlocks * kDf2TopK;
     __shared__ float sv[NC];
     __shared__ int si[NC];
@@ -1023,7 +1099,7 @@ __global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t*
 // ---- the selector's walk: one block of 256 threads
 __global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) { STRATA_KACQ();
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
@@ -1062,7 +1138,7 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
     }
 }
 
-__global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
+__global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) { STRATA_KACQ();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
     if (i >= n) return;
@@ -1183,6 +1259,11 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     // [claude] q4dfuse: one row a warp (two from n_in 8192 on, the fc), 4 warps a block.  Q8 GEMM alone, 1 XTX, bitwise equal to gemm8_kernel<4>:
     // akp/mkp 10.1 -> 4.3 us, q/k/v 16.1 -> 10.2, o 12.6 -> 8.6, gate/up 42.9 -> 37.8, down 41.7 -> 21.3, fc 61.8 -> 30.3, context k/v 9.5 -> 3.9.
     if (g_gemm_variant == 0) {
+        // [claude] q4dec3: the prefetching form at the drafter's widths (harness grh: o 8.1 -> 7.7 us, gate/up 39.1 -> 38.6, down 15.8 -> 13.9;
+        // the fc (n_in 10240) keeps gemm_r_kernel: every prefetch depth was slower there).  STRATA_DF2_GEMM_PF=0: gemm_r_kernel as before
+        static const bool pf = [] { const char* v = std::getenv("STRATA_DF2_GEMM_PF"); return v == nullptr || v[0] != '0'; }();
+        if (pf && n_in == 2048) { gemm_rp_kernel<4, 1, 4, 2><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
+        if (pf && n_in == 6144) { gemm_rp_kernel<4, 1, 12, DF2_PF6144><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
         if (n_in >= 8192) gemm_r_kernel<4, 2><<<rows / 8, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
         else gemm_r_kernel<4, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
         check("gemm_r");
@@ -1259,7 +1340,7 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
 // same tie-break, so the picks equal df2_topk's over the whole row.
 namespace {
 __global__ void topk_part_range_kernel(const float* __restrict__ logits, int64_t ld, int n, int blk0, float* __restrict__ cval,
-                                       int32_t* __restrict__ cidx) {
+                                       int32_t* __restrict__ cidx) { STRATA_KACQ();
     __shared__ float vals[TK_CHUNK_MAX];
     __shared__ float wv[8];
     __shared__ int wi[8];
@@ -1297,7 +1378,7 @@ __global__ void topk_part_range_kernel(const float* __restrict__ logits, int64_t
 
 __global__ void topk_merge2_kernel(const float* __restrict__ cval_a, const int32_t* __restrict__ cidx_a, const float* cval_b,
                                    const int32_t* cidx_b, int split, const int32_t* __restrict__ idx_map, float* __restrict__ val,
-                                   int32_t* __restrict__ tok) {
+                                   int32_t* __restrict__ tok) { STRATA_KACQ();
     constexpr int NC = kDf2TopBlocks * kDf2TopK;
     __shared__ float sv[NC];
     __shared__ int si[NC];
@@ -1412,7 +1493,7 @@ __device__ __forceinline__ void df2_norm_rope_warp(const float* __restrict__ in,
 // block j (groups 2j, 2j + 1 of both taps; group 16), then the convolution of its 32 channels for the 8 rows; the rest: 4 finish rows each.
 __global__ void __launch_bounds__(128) gemm_conv_quant_kernel(Df2Seg sg, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in,
                                                               const float* __restrict__ x, const float* __restrict__ base, int H, int group,
-                                                              int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                                              int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     __shared__ float sdyn[4 * 8];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int groups = H / group, nq = H / 32;
@@ -1462,7 +1543,7 @@ __global__ void __launch_bounds__(128) gemm_swiglu_quant_kernel(Df2Segs segs, co
 __global__ void __launch_bounds__(128) gemm_qkv_norm_rope_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in,
                                                                  const float* __restrict__ gq, const float* __restrict__ gk, const float* __restrict__ table,
                                                                  float* __restrict__ qo, float* __restrict__ ko, int q_heads, int k_heads, float eps,
-                                                                 uint32_t* __restrict__ cnt) {
+                                                                 uint32_t* __restrict__ cnt) { STRATA_KACQ();
     constexpr int HD = kDf2Hd;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_b = blockIdx.x * 4;
@@ -1492,7 +1573,7 @@ __global__ void __launch_bounds__(128) gemm_qkv_norm_rope_kernel(Df2Segs segs, c
 __global__ void __launch_bounds__(128) gemm_kv_ring_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in, int ncols,
                                                            const float* __restrict__ gk, const int32_t* __restrict__ pos, const float* __restrict__ table,
                                                            float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps,
-                                                           uint32_t* __restrict__ cnt) {
+                                                           uint32_t* __restrict__ cnt) { STRATA_KACQ();
     constexpr int HD = kDf2Hd;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_b = blockIdx.x * 4;
