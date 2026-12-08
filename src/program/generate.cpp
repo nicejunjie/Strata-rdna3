@@ -2660,10 +2660,23 @@ static void prime_hw_queues() {
         return;
 #else
         cudaDeviceProp prop{};
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4work-20261207: the q4_lite build primes gfx1100 (7900 XTX) too, with "nnn" (below).  Unprimed, its
+        // compute stream and the expert staging stream share a pipe in every start measured.  strata_bench 1 GPU Qwen4,
+        // both cards held, 2 rounds: 16K prompt 6,639 -> 6,952 tok/s (+4.7 %) with chat / agent decode unchanged
+        // (257.0 -> 256.6, 232.8 -> 232.7); "nn" and "h" gave the same prompt gain but cost decode 1-2.6 % (chat
+        // 257.6 -> 250.9), "n" no gain.  GPU_MAX_HW_QUEUES=3: "nn" (three would take every queue).
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+            !(strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName) || strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100"))) {
+            (void) cudaGetLastError();
+            return;
+        }
+#else
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
             (void) cudaGetLastError();
             return;
         }
+#endif
         // #3480: with the runtime capped to two hardware queues (GPU_MAX_HW_QUEUES=1 or 2, the user's own setting) the two
         // primed queues are all of them: the high-priority draft stream and the side stream share them and a 4K prompt
         // reads 39% slower (RX 9060 XT, 681-753 against 1188-1238 tok/s).  Not primed then; a spec in
@@ -2675,6 +2688,9 @@ static void prime_hw_queues() {
             return;
         }
         spec = "nn";
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100") && !(cap != nullptr && std::atoi(cap) == 3)) spec = "nnn";
+#endif
 #endif
     }
     if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }

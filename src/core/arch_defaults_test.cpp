@@ -232,7 +232,13 @@ int main() {
         CHECK(has(a2, "STRATA_PF_FUSED_KQ", "1") && has(a2, "STRATA_PREFILL_CPU_SHARE", "auto"));
         CHECK(has(a2, "STRATA_REFILL_HEAD_TP_MIN", "8449"));                                     // 2 * kDpMinLast + 1
         CHECK(!has(a1, "STRATA_PF_FUSED_KQ", "1") && !has(a1, "STRATA_REFILL_HEAD_TP_MIN", "8449"));   // one card: no tier B
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4work-20261207: a selected geometry's tier C streams every chunk and has no CPU share
+        CHECK(has(a1, "STRATA_PREFILL_STREAM_MIN", "1") && !has(a1, "STRATA_PREFILL_CPU_SHARE", "0.6") &&
+              !has(a1, "STRATA_PREFILL_CPU_SHARE", "auto"));
+#else
         CHECK(has(a1, "STRATA_PREFILL_CPU_SHARE", "0.6") && !has(a1, "STRATA_PREFILL_CPU_SHARE", "auto"));  // tier C unchanged
+#endif
         for (const auto& t : {gfx1100_default_env("gfx1100", 2, false), gfx1100_default_env("gfx1100", 1, true),
                               gfx1100_default_env("gfx1100", 0, true)})                      // two cards without TP, one card, count unknown
             for (const auto& kv : t) CHECK(kv.first != "STRATA_PF_FUSED_KQ" && kv.first != "STRATA_REFILL_HEAD_TP_MIN" &&

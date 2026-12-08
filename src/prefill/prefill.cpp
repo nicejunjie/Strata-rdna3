@@ -2131,6 +2131,29 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qr_rows = (int64_t) qr_rows; m.qr_own = qr_rows < T; m.gdn_il = yin == 2;
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, dm_rows);
         m.h_floats = mb.h;
+#if STRATA_PF_POOL
+        // [claude] q4work-20261207: the prompt selection's query batch (scores + tail + top-k launches per batch).  256
+        // queries made 3 x 32 launches per QSA layer and 8K chunk; the largest of 2048 / 1024 / 512 (at most T) whose
+        // score rows keep the QSA set inside the region the other two sets already bind (old and loan shapes), so the
+        // region, the loan and every other buffer stay as they were.  Each query's scores and top-k are its own:
+        // the same ids.  STRATA_Q4_SEL_BATCH=<n>: that batch (256 = before).
+        {
+            static const int64_t sb_env = [] { const char* v = std::getenv("STRATA_Q4_SEL_BATCH"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+            const uint64_t other_old = std::max(gdn_set_bytes(T), moe_set_bytes(T, m.g->n_expert, fz));
+            const uint64_t other_new = std::max(gdn_set_bytes(T, yin), moe_set_bytes(T, m.g->n_expert, fz, dm_rows, sh_rows));
+            m.sel_batch = 256;
+            if (sb_env > 0) m.sel_batch = sb_env;
+            else
+                for (int64_t sb : {(int64_t) 2048, (int64_t) 1024, (int64_t) 512}) {
+                    if (sb > (int64_t) T) continue;
+                    if (qsa_set_bytes(T, m.cap, m.max_blocks, sb, m.attn_batch, s) > std::max(other_old, qsa_set_bytes(T, m.cap, m.max_blocks, 256, m.attn_batch, s))) continue;
+                    if (loan && qsa_set_bytes(T, m.cap, m.max_blocks, sb, m.attn_batch, s, qf_rows, qr_rows) >
+                                    std::max(other_new, qsa_set_bytes(T, m.cap, m.max_blocks, 256, m.attn_batch, s, qf_rows, qr_rows))) continue;
+                    m.sel_batch = sb;
+                    break;
+                }
+        }
+#endif
         const uint64_t region_old = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s),
                                               moe_set_bytes(T, m.g->n_expert, fz)});
         const uint64_t region = !loan ? region_old : loan_region(region_old, std::max({gdn_set_bytes(T, yin), qsa_set_bytes(T, m.cap,
