@@ -106,9 +106,21 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
         };
         t.insert(t.end(), b.begin(), b.end());
     } else if (!tensor_parallel && n_devices == 1) {   // tier C: one card
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4work-20261207: a selected geometry (q4_lite: every expert in the card's cache, only the prompt's loan
+        // streams) streams EVERY prompt chunk (STRATA_PREFILL_STREAM_MIN=1) and has no CPU share.  The share's staged
+        // chunks (below 3072 tokens: host grouping + dequant + CPU rows) cost 2-2.4x the streamed read at every length
+        // measured on a 7900 XTX (383 tokens 265 -> 112 ms, 815 340 -> 162, 1,471 455 -> 233, 2,689 662 -> 379), and with
+        // nothing staged STRATA_PREFILL_EQUAL also evens out a short last chunk (17,701 = 8192 + 8192 + 1317 -> 3 x ~5.9K:
+        // 2,748 -> 2,470 ms; 10,561 1,697 -> 1,409; 35,517 5,212 -> 4,900).
+        const std::vector<std::pair<std::string, std::string>> c = {
+            {"STRATA_ADAPT_OVERLAP", "1"}, {"STRATA_PREFILL_STREAM_MIN", "1"}, {"STRATA_PREFILL_EQUAL", "1"},
+        };
+#else
         const std::vector<std::pair<std::string, std::string>> c = {
             {"STRATA_ADAPT_OVERLAP", "1"}, {"STRATA_PREFILL_CPU_SHARE", "0.6"}, {"STRATA_PREFILL_EQUAL", "1"},
         };
+#endif
         t.insert(t.end(), c.begin(), c.end());
     }
     return t;
