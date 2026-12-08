@@ -9101,6 +9101,9 @@ int main(int argc, char** argv) {
         int64_t pool_live = 0, pool_full = 0, pool_published = -1;
         int64_t keep = 0;                 // free VRAM the fresh chunks leave (bytes)
         int64_t from_free = 0, from_pool = 0, from_cache = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::unique_ptr<strata::core::VmmRange> stage;   // [claude] q4ctx C3: a streamed TP read's staging pool (the K/V's chunks)
+#endif
     };
     KvCard kvc[2];
     bool kvt_on = false;
@@ -9216,10 +9219,13 @@ int main(int argc, char** argv) {
         if (!ok) std::fprintf(stderr, "strata: CUDA%d's K/V could not grow to %lld cells\n", c.dev, (long long) target);
         return ok;
     };
-    auto kvt_card_trim = [&](KvCard& c, int64_t target) -> bool {
+    // [claude] q4ctx C3: `mid` (the TP switch's staging pool) runs once the K/V's chunks are freed, before the cache and the
+    // prompt pool take any memory back
+    auto kvt_card_trim = [&](KvCard& c, int64_t target, const std::function<bool()>& mid = {}) -> bool {
         const strata::core::OnDevice on(c.dev);
         const uint64_t G = strata::core::vmm_granularity();
         (void) strata::core::qsa_kv_elastic_shrink_dev(target, [&](strata::core::VmmChunk h) { c.spare.push_back(h); }, c.dev);
+        if (mid && !mid()) return false;   // it may take chunks out of c.spare
         // the cache's slots first, then the pool: from the chunks the K/V gave back, else new ones while the card has room
         auto take = [&]() -> strata::core::VmmChunk {
             if (!c.spare.empty()) {
@@ -9344,7 +9350,7 @@ int main(int argc, char** argv) {
             const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
             const strata::kernels::QsaShapes qs = strata::kernels::qsa_real_shapes();
             const uint64_t stage = (kvs_at > 0 ? (uint64_t) q0.n_pages * strata::kernels::kv_block_bytes(qs, strata::core::qsa_kv_format(q0)) : 0) +
-                                   (uint64_t) std::max<int64_t>(0, o.max_context / qs.idx_block - strata::core::qsa_kv_elastic_init_cells() / qs.idx_block) * 256 * 4;
+                                   (strata::prefill::Prefill::sel_reach_on() ? (uint64_t) std::max<int64_t>(0, o.max_context / qs.idx_block - strata::core::qsa_kv_elastic_init_cells() / qs.idx_block) * 256 * 4 : 0);
             uint64_t got = 0;
             int64_t t = top;
             while (t > kvg.floor && got < stage) { --t; got += xcache.slot_offset(t + 1) - xcache.slot_offset(t); }
@@ -15733,37 +15739,41 @@ int main(int argc, char** argv) {
                     }
                     // streamed: each card's K/V chunks past the resident pages back to its cache; resident again: the indexer
                     // keys' and RoPE tables' past the K/V's cells (the growth below maps both to this context)
+                    // a TP read lends nothing (its paths keep their own buffers): streamed, each card's staging pool (one
+                    // layer's whole K/V) is VRAM of its own, taken once the K/V's chunks past its resident pages are freed and
+                    // before the prompt pool takes them back; resident again, it goes first (the growth below takes it)
+                    for (int i = 0; i < 2; ++i) {   // resident again: the pool's chunks go back to the card (spare)
+                        KvCard& c = kvc[i];
+                        const strata::core::OnDevice on(c.dev);
+                        ok = (i == 0 ? sp : stages[0]->sp).kv_stage_reserve(0, se) && ok;
+                        if (c.stage) {
+                            for (int64_t k = 0; k < c.stage->chunks(); ++k)
+                                if (const strata::core::VmmChunk h = c.stage->unmap(k)) c.spare.push_back(h);
+                            c.stage.reset();
+                        }
+                    }
                     kvg.cells = kvt_cells_now();
-                    for (KvCard& c : kvc) ok = kvt_card_trim(c, std::max(kvg.cells, g_q4ctx_kv_floor)) && ok;
-                    kvg.cells = kvt_cells_now();
-                    // the prompt paths are laid out again at the next loan (a streamed read's loan carves the staging pool
-                    // and its identity table: the slots under kvc[i].top); a read on their own buffers stages into a pool
-                    // of their own sized to its prompt (ensure_stage), given back here when the K/V is resident again
-                    if (!o.prefill_head_alias)
-                        for (PfPart& p : pf_parts) p.first_now = -2;
-                    // a TP read lends nothing (its paths keep their own buffers): each card's staging pool (one layer's whole
-                    // K/V) is VRAM of its own, out of free VRAM, else out of the card's prompt pool - before the growth below
-                    for (int i = 0; i < 2 && ok; ++i) {
+                    for (int i = 0; i < 2; ++i) {
                         KvCard& c = kvc[i];
                         strata::prefill::Prefill& pp = i == 0 ? sp : stages[0]->sp;
-                        const strata::core::OnDevice on(c.dev);
-                        ok = pp.kv_stage_reserve(0, se);
-                        if (!ok || streamed) continue;
                         const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-                        const int64_t need = (int64_t) ((uint64_t) q0.n_pages *
-                                             strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0))) + (64ll << 20);
-                        int64_t from_pool = 0;
-                        while ((int64_t) strata::core::device_free_bytes() - c.keep < need && c.pool && c.pool_live > 0) {
-                            const strata::core::VmmChunk h = c.pool->unmap(--c.pool_live);
-                            if (h == 0) break;
-                            strata::core::vmm_chunk_free(h);
-                            ++from_pool;
-                        }
-                        if (from_pool > 0) kvt_pool_publish(c);
-                        ok = pp.kv_stage_reserve(q0.n_pages, se);
-                        std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d K/V staging pool %.2f GiB (%lld prompt pool chunks for it)\n",
-                                     c.dev, (double) need / 1073741824.0, (long long) from_pool);
+                        const uint64_t bytes = (uint64_t) q0.n_pages *
+                                               strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0)) + (4ull << 20);
+                        auto take_stage = [&]() -> bool {   // mapped with the chunks the K/V just gave back, then new ones
+                            c.stage = std::make_unique<strata::core::VmmRange>();
+                            if (!c.stage->reserve(bytes)) { se = "the staging pool's addresses"; return false; }
+                            if (!c.stage->map_range(0, c.stage->chunks(), [&]() -> strata::core::VmmChunk {
+                                    if (c.spare.empty()) return 0;
+                                    const strata::core::VmmChunk h = c.spare.back();
+                                    c.spare.pop_back();
+                                    return h;
+                                })) { se = "the staging pool's memory"; return false; }
+                            return pp.kv_stage_attach(c.stage->base(), (uint64_t) c.stage->chunks() * strata::core::vmm_granularity(), se);
+                        };
+                        ok = kvt_card_trim(c, std::max(kvg.cells, g_q4ctx_kv_floor),
+                                           streamed ? std::function<bool()>() : std::function<bool()>(take_stage)) && ok;
                     }
+                    kvg.cells = kvt_cells_now();
                     if (!ok) std::fprintf(stderr, "strata serve: tensor parallel: K/V staging pool: %s\n", se.c_str());
                     tpv[0].drop_graphs();
                     ver.drop_graphs();

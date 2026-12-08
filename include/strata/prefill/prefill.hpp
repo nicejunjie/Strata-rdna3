@@ -365,9 +365,13 @@ public:
     /// [claude] q4ctx C3 TP: a staging pool of `pages` pages for a session switched to KV streaming after this path's
     /// buffers were carved (its own VRAM, taken before the K/V grows); 0 pages: the pool is given back
     bool kv_stage_reserve(int64_t pages, std::string& err);
+    /// [claude] q4ctx C3 TP: the staging pool (all pages) in caller-owned memory [base, base + bytes) - the K/V's own chunks,
+    /// mapped into a range of the caller's; kv_stage_reserve(0) lets it go
+    bool kv_stage_attach(uint8_t* base, uint64_t bytes, std::string& err);
     /// [claude] q4ctx C6: the cells this request's prompt reaches - the selection scores' rows (and so the loan) hold that
-    /// reach in one batch row (elastic K/V; below its start size nothing changes).  STRATA_Q4_SEL_REACH=0: off
+    /// reach in one batch row (elastic K/V; below its start size nothing changes).  Opt-in: STRATA_Q4_SEL_REACH=1
     static void set_sel_reach(int64_t cells);
+    static bool sel_reach_on();
 #endif
 
 private:
