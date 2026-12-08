@@ -12,6 +12,89 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 
 ## RDNA3 / RX 7900 XTX fork
 
+### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX - 2026-12-08
+
+<!-- Every number in this section comes from these files (localLLM production/results/):
+     qwen4-social-20261208/sweeps/{1gpu,tp}-{english,code}/n*-r*.json + meta.json (context sweep, protocol ctxsweep-v1, engine sha256 05c4a8251f497633),
+     qwen4-social-20261208/charts/summary.md + source-data.csv (the chart's medians),
+     qwen4-social-20261208/bench/bench-20261208a-main-{tp,1gpu}/*/results.json (strata_bench --long, stdbench-v1, nonce std1),
+     qwen4-social-20261208/sweeps-fmain/ + charts/before-after.csv (the claude-20261207f-main comparison),
+     rel8a-20261208/STATUS + ab-final.txt (46-prompt gates); printed by qwen4-social-20261208/tables.py. -->
+
+| Qwen4-35B-A3B UD-Q4_K_M, tokens/s | 1 GPU | 2 GPUs (tensor parallel) |
+|---|---|---|
+| Prefill 16K / 32K / ≈64K | 6,994 / 7,027 / 6,916 | 12,501 / 12,382 / 12,137 |
+| Time to first token, 1K / 2K prompt | 0.25 / 0.38 s | 0.19 / 0.32 s |
+| Decode, English prose, at 4K / 32K / ≈64K context | 239.5 / 223.6 / 227.5 | 296.7 / 287.9 / 299.1 |
+| Decode, Python code, at 4K / 32K / ≈64K context | 342.3 / 300.6 / 269.8 | 436.6 / 359.7 / 346.0 |
+| `strata_bench --long`: chat / agent-session decode | 236.0 / 227.5 | 282.3 / 288.2 |
+| `strata_bench --long`: prompt 4K / 16K / 32K | 6,084 / 6,935 / 6,986 | 7,058 / 12,183 / 12,203 |
+
+<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 64K input"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/before-after.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: this release against the previous one, same benchmark"></p>
+
+Against the previous release (`claude-20261207f-main`, run the same night with the same benchmark; second chart, dashed),
+the median change over the eight lengths is: decode +2.8 % (English) / +3.0 % (code) on one GPU and +6.0 % / +5.7 % on two;
+prefill +3.7 % on one GPU (short prompts much more: 1K / 2K +61 % / +57 %, time to first token 0.39 -> 0.25 s at 1K)
+and +0.2 % on two. `strata_bench` chat decode: 229.8 -> 236.0 (1 GPU), 269.6 -> 282.3 (2 GPUs). On two GPUs all 48
+replies are identical to the previous release's. On one GPU 30 of 48 are identical. In the 18 others (1K, 2K and ≈64K) a
+short prompt chunk now takes a different path and the text changes. Where the text is the same, every 1-GPU trial decodes
+1.6 % or more faster.
+
+**How it was measured.** 2026-12-08, release `claude-20261208a-main` = Strata-rdna3 `main` 05397852a (`strata-q4lite`
+sha256 05c4a8251f497633), served by `serve/` of `main` e53a43af3 (Python only; use `main` >= 105795b58). Both cards were
+reserved for every run, the 1-GPU runs included, so no other load ran beside them. Context sweep: the standard
+[`benchmarks/`](benchmarks/README.md) package (protocol `ctxsweep-v1`), English and code prompts at 1K - 65,024 tokens,
+3 trials per length (median shown, band = trial range), 256 output tokens, temperature 0, thinking off, **no prompt cache**,
+INT8 KV. All 96 requests had the exact input length and 256 output tokens; 91/96 returned all three hidden codes and the
+other 5 were refusals (the model declining to repeat the codes; no retrieval errors). `strata_bench`: `tools/strata_bench.py
+--long` through the package (`strata-bench`, nonce `std1`, frozen agent corpus), 3 runs per item, medians.
+
+**What makes it fast** (each change was measured on its own, A/B against the build before it):
+- **DFlash2 speculative decoding:** a 5-layer Q8_0 block drafter drafts 8 tokens from the target's block-input taps; the
+  block is cut where the draft confidence falls below 0.35, and one verify window checks it.
+- **Tensor parallel on two cards:** every layer runs on both cards (attention by head, routed experts by expert id); the
+  two all-reduces of a layer are done by the kernels that produce the data; prompts are read tensor parallel too, on
+  resident K/V.
+- **Fused decode kernels for the q4_lite shape:** a persistent routed-expert kernel (gate/up, SwiGLU and down in one
+  launch), fused GDN and QSA graph nodes, a fused drafter, top-k + expert plan in one launch, split-load Q8_0 GEMVs that
+  issue every weight load before the first dot product.
+- **Own-packet dispatch:** the verify window and the drafter round are replayed from AQL packets the engine writes into
+  the stream's own queue instead of `hipGraphLaunch`; the few kernels that need it take the memory acquire themselves.
+- **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
+  table for new prompts, a fixed HIP queue order, and on one card every prompt chunk streams (no CPU share).
+
+**Exactness.** Every decode optimization is bit-exact: each has an off switch, and greedy replies are identical with it
+on and off (46-prompt set, thinking on and off, long-context needles); against the previous release the 46 replies are
+identical on 1 and 2 GPUs. No expert is skipped and no weight or activation is quantized further than the model file
+and INT8 KV. One prompt-path change is not bit-identical to the path it replaced: on one card a short prompt chunk now
+reads through the FP16 prompt path instead of the int8-activation path (the finer of the two); 2 of 8 long-document
+replies changed wording (equivalent). Two cards add up partial results in a different order than one, so 1-GPU and
+2-GPU replies can differ in the last bits, as with any change of summation order.
+
+**Reproduce it.**
+- Build (`main`; ROCm and rocWMMA as in the manual build below), with the Qwen4 shape compiled in:
+  `cmake -S . -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON
+  -DSTRATA_PREFILL_MMQ=ON -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_NATIVE_EXPERTS=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 ...`
+  (the rest of the flags as below), then `cmake --build build-q4lite --target strata`.
+- Run configs: [`docs/qwen4/strata-qwen4-best-1gpu.json`](docs/qwen4/strata-qwen4-best-1gpu.json) (`--prefill 8192`) and
+  [`docs/qwen4/strata-qwen4-best-tp.json`](docs/qwen4/strata-qwen4-best-tp.json) (`--tensor-parallel 2`,
+  `--prefill 16384`, `GPU_MAX_HW_QUEUES=8`); both draft with DFlash2 (`--spec 8 --draft-conf 0.35`, block-input taps).
+  Paths are the maintainer's (models under `/models/qwen4-35b-a3b`): the trunk GGUF and expert pack made with upstream
+  Strata's Qwen4 steps (`qwen4_split_gguf.py`, `tools/iq_pack.py`, `tools/make_profile.py`), the drafter packed from the
+  Qwen4-35B-A3B DFlash2 checkpoint with `tools/dflash2_pack.py`, and `draft_vocab_full.bin` = the identity map of all
+  248,320 token ids (int32).
+- Benchmarks (from the repo root, `benchmarks/` on `PYTHONPATH`):
+
+```bash
+python -m strata_benchmarks context-sweep --family Qwen4 --text english --config docs/qwen4/strata-qwen4-best-tp.json \
+  --exe build-q4lite/strata --quant UD-Q4_K_M --model-label "Qwen4-35B-A3B UD-Q4_K_M" --out results/tp-english   # also --text code, and the 1gpu config
+python -m strata_benchmarks chart --dir results --out results/charts --release <name> --panel-label "Qwen4-35B-A3B UD-Q4_K_M"
+python -m strata_benchmarks strata-bench --config docs/qwen4/strata-qwen4-best-tp.json --long --out results/bench-tp
+```
+
+### Qwen3.8-Flash-Next (2026-12-01)
+
 Measured on **2026-12-01** on one or two **RX 7900 XTX** (24 GB each, PCIe 4.0 x8) with a Ryzen 9 9950X3D2 and 128 GB
 of RAM, on the maintainer's production engines of that day, with every expert computed (no expert skipping).
 

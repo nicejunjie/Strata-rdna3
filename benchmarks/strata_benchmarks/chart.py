@@ -119,8 +119,12 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
             for gk, g, color, _ in GPUS:
                 ax.fill_between(lengths, [cells[(key, gk)][n]['dmin'] for n in lengths], [cells[(key, gk)][n]['dmax'] for n in lengths], color=color, alpha=.18, lw=0)
             acc = [cells[(key, gk)][n]['acceptance'] for gk, *_ in GPUS for n in lengths]
-            fig.text((x0 + w) / W, y + h + .03, f'draft acceptance {min(acc):.0f}–{max(acc):.0f}% (mean {sum(acc) / len(acc):.0f}%)', size=12,
-                     color=MUTED, weight='bold', ha='right')
+            acc_text = f'draft acceptance {min(acc):.0f}–{max(acc):.0f}% (mean {sum(acc) / len(acc):.0f}%)'
+            if panel_label:   # a long panel label fills the label row: the acceptance line goes into the panel's top right corner
+                ax.text(.98, .97, acc_text, transform=ax.transAxes, size=12, color=MUTED, weight='bold', ha='right', va='top',
+                        bbox=dict(facecolor=BG, edgecolor='none', alpha=.8, pad=1), zorder=7)
+            else:
+                fig.text((x0 + w) / W, y + h + .03, acc_text, size=12, color=MUTED, weight='bold', ha='right')
         for gk, g, color, marker in GPUS:
             ax.plot(lengths, ser[g], color=color, lw=2.6, marker=marker, ms=5)
         for gk, g, color, marker in GPUS:
