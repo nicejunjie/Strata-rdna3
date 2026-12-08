@@ -105,6 +105,15 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
             {"STRATA_PF_FUSED_KQ", "1"}, {"STRATA_PREFILL_CPU_SHARE", "auto"},
         };
         t.insert(t.end(), b.begin(), b.end());
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] tpmin-20261208 (localLLM results/qwen4-social-20261208/tpmin): a selected geometry (q4_lite) reads prompts of
+        // 2,048 tokens and more tensor parallel.  TP_PREFILL_MIN is compared with the batched part, and the part ends where the
+        // prompt's last <= 64 tokens (--short-read) go to the windows: a 4,096-token prompt is a 4,091-token part, so the
+        // default 4096 sent it down the layer-split pipe.  2048 - 64 = 1984 takes every prompt of 2,048+ tokens.  Measured on
+        // the 7900 XTX pair (Qwen4 UD-Q4_K_M, 3 trials): 2,048 tokens 6,500 -> 7,700 tok/s (time to first token 0.32 -> 0.27 s),
+        // 4,096 7,230 -> 9,850 (0.57 -> 0.42 s); 1,024 stays on the pipe (TP is no faster there by the 2K / 4K line).
+        t.push_back({"STRATA_TP_PREFILL_MIN", "1984"});
+#endif
     } else if (!tensor_parallel && n_devices == 1) {   // tier C: one card
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude] q4work-20261207: a selected geometry (q4_lite: every expert in the card's cache, only the prompt's loan

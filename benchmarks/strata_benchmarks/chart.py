@@ -9,6 +9,7 @@ import csv
 import glob
 import json
 import statistics
+import textwrap
 from pathlib import Path
 from . import chart_style as st, prompts
 from .chart_style import BG, FG, MUTED, GRID, BLUE, GREEN, plt, Line2D
@@ -29,6 +30,12 @@ def retrieval_totals(cells):
     """(requests, retrieval ok, refusals, retrieval errors) over all cells."""
     cs = [c for v in cells.values() for c in v.values()]
     return tuple(sum(c[k] for c in cs) for k in ('trials', 'retrieval_ok', 'refusals', 'retrieval_errors'))
+
+
+def short_note(cells):
+    """', 1 reply ended early (233 of 256 tokens)' when the model stopped before the output length (the sweep keeps and flags it)."""
+    sh = [x for v in cells.values() for c in v.values() for x in c['short']]
+    return f', {len(sh)} repl{"y" if len(sh) == 1 else "ies"} ended early ({", ".join(sh)})' if sh else ''
 
 
 def footer_retrieval(cells):
@@ -59,13 +66,22 @@ def load(root):
                               tokens_per_window=med('tokens_per_window'), ms_per_window=med('ms_per_window'), trials=len(rs),
                               retrieval_ok=sum(x == 'pass' for x in st_), refusals=sum(x == 'refusal' for x in st_),
                               retrieval_errors=sum(x == 'retrieval_error' for x in st_),
+                              short=[f"{r['usage']['completion_tokens']} of {r['meta']['output_tokens']} tokens at {klabel(n)}" for r in rs if not r['output_length_pass']],
                               ok=all(x == 'pass' for x in st_) and all(r['exact_input_pass'] and r['output_length_pass'] for r in rs))
             cells[(text, key)] = out
     return cells, meta
 
 
 def klabel(n):
+    if n >= 1000 * 1024:   # a million-token prompt: 1M (exact 1,048,576) or ≈1M (a little under, to leave room for the answer)
+        return '1M' if n == 1024 * 1024 else f'≈{n / 1024 / 1024:.0f}M'
     return f'{n // 1024}K' if n % 1024 == 0 else f'≈{round(n / 1024)}K'
+
+
+def tick(n, lengths):
+    """x tick at 1K, 4K, 16K, ... (powers of 4 within 1 %) and at the longest length."""
+    q = n / 1024
+    return n == lengths[-1] or any(abs(q / 4 ** k - 1) < .01 for k in range(12))
 
 
 def axis(fig, W, x0, y, w, h, lengths, top, step, fmt):
@@ -74,7 +90,8 @@ def axis(fig, W, x0, y, w, h, lengths, top, step, fmt):
     ax.set_xlim(lengths[0] * .88, lengths[-1] * 1.45)
     ax.set_ylim(0, top)
     ax.yaxis.set_major_locator(st.MultipleLocator(step))
-    ax.set_xticks([n for n in lengths if n in (1024, 4096, 16384) or n == lengths[-1]], [klabel(n) for n in lengths if n in (1024, 4096, 16384) or n == lengths[-1]])
+    ts = [n for n in lengths if tick(n, lengths) and (n == lengths[-1] or n < lengths[-1] / 2.5)]   # no tick crowding the last one
+    ax.set_xticks(ts, [klabel(n) for n in ts])
     ax.xaxis.set_minor_locator(st.NullLocator())
     ax.tick_params(length=0, pad=6, labelsize=12.5)
     ax.yaxis.set_major_formatter(st.FuncFormatter(fmt))
@@ -88,7 +105,7 @@ def nice_top(v, step):
     return step * -(-v * 1.12 // step)
 
 
-def render(cells, meta, out, release, hardware, source_note, name, panel_label=None):
+def render(cells, meta, out, release, hardware, source_note, name, panel_label=None, note=None):
     lengths = sorted(cells[('english', '1gpu')])
     label, quant = meta['model'], meta.get('quant') or ''
     short = label.split()[-1] if quant else label
@@ -119,22 +136,32 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
             for gk, g, color, _ in GPUS:
                 ax.fill_between(lengths, [cells[(key, gk)][n]['dmin'] for n in lengths], [cells[(key, gk)][n]['dmax'] for n in lengths], color=color, alpha=.18, lw=0)
             acc = [cells[(key, gk)][n]['acceptance'] for gk, *_ in GPUS for n in lengths]
-            fig.text((x0 + w) / W, y + h + .03, f'draft acceptance {min(acc):.0f}–{max(acc):.0f}% (mean {sum(acc) / len(acc):.0f}%)', size=12,
-                     color=MUTED, weight='bold', ha='right')
+            acc_text = f'draft acceptance {min(acc):.0f}–{max(acc):.0f}% (mean {sum(acc) / len(acc):.0f}%)'
+            if panel_label:   # a long panel label fills the label row: the acceptance line goes into the panel's top right corner
+                ax.text(.98, .97, acc_text, transform=ax.transAxes, size=12, color=MUTED, weight='bold', ha='right', va='top',
+                        bbox=dict(facecolor=BG, edgecolor='none', alpha=.8, pad=1), zorder=7)
+            else:
+                fig.text((x0 + w) / W, y + h + .03, acc_text, size=12, color=MUTED, weight='bold', ha='right')
         for gk, g, color, marker in GPUS:
             ax.plot(lengths, ser[g], color=color, lw=2.6, marker=marker, ms=5)
         for gk, g, color, marker in GPUS:
             st.label_extremes(ax, lengths, ser[g], color, lambda v: f'{v:,.0f}', ser[3 - g])
-    fig.text(.5, .145, 'INPUT LENGTH · TOKENS', ha='center', size=13, color=MUTED)
     n_req = retrieval_totals(cells)[0]
-    notes = [f'Strata-rdna3 {release} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · medians of {meta["repeats"]} trials · band: trial range · '
+    tr = sorted({c['trials'] for v in cells.values() for c in v.values()}, reverse=True)
+    one = sorted({n for v in cells.values() for n, c in v.items() if c['trials'] < tr[0]})
+    trials = f'medians of {tr[0]} trials' + (f' ({", ".join(klabel(n) for n in one)}: {"/".join(map(str, tr[1:]))} trial{"s" if tr[-1] > 1 else ""})' if one else '')
+    notes = [f'Strata-rdna3 {release} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · {trials} · band: trial range · '
              f'{meta["output_tokens"]} output tokens · speculative drafting (DFlash2)',
-             f'{n_req} requests: all exact-length; {footer_retrieval(cells)}; a refusal is the model declining to repeat the codes, not an engine error',
+             f'{n_req} requests: all exact-length{short_note(cells)}; {footer_retrieval(cells)}; a refusal is the model declining to repeat the codes, not an engine error',
              'Prompts: N tokens of synthetic warehouse records + 3 hidden codes. Task: return the codes, then write an inventory-auditing guide (English prose) or a Python module (code).',
              'Prefill = mean of the two prompt types. Draft acceptance = accepted / proposed over 1 and 2 GPUs and all lengths; code is more predictable, so decode is faster · '
              + source_note]
-    for yy, t in zip((.095, .07, .045, .02), notes):
+    if note:   # a long note wraps; each line of it is one footer line
+        notes[2:2] = textwrap.wrap(note, 170)
+    ys = [.02 + .025 * k for k in range(len(notes))][::-1]
+    for yy, t in zip(ys, notes):
         fig.text(.052, yy, t, size=11.5, color=MUTED)
+    fig.text(.5, max(.145, ys[0] + .028), 'INPUT LENGTH · TOKENS', ha='center', size=13, color=MUTED)
     out.mkdir(parents=True, exist_ok=True)
     files = []
     for ext in ('png', 'svg'):
@@ -173,9 +200,10 @@ def main(rest):
     ap.add_argument('--hardware', default='2× / 1× RX 7900 XTX · 24 GiB/card · Ryzen 9 9950X3D2 · 128 GB DDR5-6000 · PCIe 4.0 x8')
     ap.add_argument('--source-note', default='github.com/nicejunjie/Strata-rdna3')
     ap.add_argument('--panel-label', help='text above every panel (default: the quant name, else the model label), e.g. "Qwen4-35B-A3B UD-Q4_K_M"')
+    ap.add_argument('--note', help='one more footer line (e.g. the run configs of the long cells)')
     a = ap.parse_args(rest)
     cells, meta = load(a.dir)
-    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name, a.panel_label)
+    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name, a.panel_label, a.note)
     write_tables(cells, meta, a.out, lengths)
     print('\n'.join(str(p) for p in files + [a.out / 'source-data.csv', a.out / 'summary.md']))
     return 0

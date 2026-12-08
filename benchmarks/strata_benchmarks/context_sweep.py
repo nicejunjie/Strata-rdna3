@@ -23,17 +23,20 @@ def summary(r):
 
 
 def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config=None, exe=None, port=None, url=None, key='', model='strata',
-        quant='', model_label='', python=None, server_src=None, extra_args=(), reasoning_effort_none=None, dry_run=False, log=print):
+        quant='', model_label='', python=None, server_src=None, extra_args=(), reasoning_effort_none=None, dry_run=False, rotate_repeats=False, log=print):
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     lengths = lengths or LENGTHS[family]
     if reasoning_effort_none is None:
         reasoning_effort_none = family != 'FlashNext'
-    texts = {(n, r): prompts.load_frozen(family, text, n, r) for n in lengths for r in range(repeats)}
+    # rotate_repeats: length i reads repeats (i + r) % 3, so two lengths in a row never send the same repeat - with one trial per
+    # length, r0 of one length followed by r0 of the next shares the records' prefix and the engine reuses it (no exact input)
+    rep_of = (lambda i, r: (i + r) % 3) if rotate_repeats else (lambda i, r: r)
+    texts = {(n, rep_of(i, r)): prompts.load_frozen(family, text, n, rep_of(i, r)) for i, n in enumerate(lengths) for r in range(repeats)}
     warm = prompts.load_frozen(family, text, lengths[0], 9)
     cfg = runner.resolve_config(config, exe, port, extra_args) if config else None
     meta = protocol.meta('context-sweep', PROTOCOL, family=family, engine=(cfg or {}).get('exe') or exe, config=cfg or dict(url=url),
                          inputs_sha256=protocol.texts_sha256(list(texts.values()) + [warm]), text=text, quant=quant, model=model_label or family,
-                         lengths=lengths, repeats=repeats, output_tokens=output_tokens, gpus=len((cfg or {}).get('gpu') or []) or None,
+                         lengths=lengths, repeats=repeats, rotate_repeats=rotate_repeats, output_tokens=output_tokens, gpus=len((cfg or {}).get('gpu') or []) or None,
                          endpoint_mode=cfg is None)
     protocol.validate(meta)
     (out / 'meta.json').write_text(json.dumps(meta, indent=1) + '\n')
@@ -56,8 +59,8 @@ def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config
         r = runner.stream_chat(base, body(warm, 32), key); t = r['timings']
         log(f"discarded n{lengths[0]}: prefill {t.get('prompt_per_second', 0):.0f} tok/s")
         rows = []
-        for n in lengths:
-            for rep in range(repeats):
+        for i, n in enumerate(lengths):
+            for rep in (rep_of(i, r) for r in range(repeats)):
                 r = runner.stream_chat(base, body(texts[(n, rep)], output_tokens), key); t = r['timings']; u = r['usage']
                 r.update(name=f'n{n}-r{rep}', target=n, text=text,
                          exact_input_pass=u.get('prompt_tokens') == n and t.get('prompt_n') == n and t.get('cache_n', 0) == 0,
@@ -68,8 +71,10 @@ def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config
                 s = r['summary']
                 log(f"n{n} r{rep}: prefill {s['prefill_tps']:.0f} decode {s['decode_tps']:.1f} ttft {s['ttft_s']:.2f} "
                     f"draft {s['draft_accepted']}/{s['draft_offered']} exact={r['exact_input_pass']} len={r['output_length_pass']} ret={r['retrieval_status']}")
-                if not r['exact_input_pass'] or not r['output_length_pass']:
+                if not r['exact_input_pass']:
                     raise RuntimeError('unequal work ' + r['name'])
+                if not r['output_length_pass']:   # the model ended its reply early (a refusal can): kept and flagged, the chart footer counts it
+                    log(f"n{n} r{rep}: reply ended at {u.get('completion_tokens')} of {output_tokens} tokens (kept, flagged)")
         (out / 'complete.json').write_text(json.dumps(dict(time=time.time(), measurements=len(rows))) + '\n')
         return meta
     finally:
