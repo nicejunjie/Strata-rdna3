@@ -552,7 +552,12 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4dec3: VB_ = cells whose V loads issue together in the value loop (4 = the loop below as it was)
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VB_ = 4>
+#else
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+#endif
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
@@ -679,6 +684,25 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         fold_cell<G>(acc, spt[c], v);
     };
     int c = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4dec3: VB_ cells' V loads in flight at once (a 64-cell chunk is 16 dependent load round trips at 4 cells,
+    // 4 at 16); every cell's value and its fold are the 4-cell loop's, in the same ascending order, so the sums are
+    // unchanged bit for bit.  A group holding a masked cell leaves to the loops below, as there.
+    if constexpr (VB_ > 4) {
+        for (; c + VB_ <= n_here; c += VB_) {
+            long long r[VB_];
+            long long any = 0;
+#pragma unroll
+            for (int j = 0; j < VB_; ++j) { r[j] = srow[c + j]; any |= r[j]; }
+            if (any < 0) break;
+            float v[VB_];
+#pragma unroll
+            for (int j = 0; j < VB_; ++j) v[j] = load_v1<KV_MODE>(p, r[j], t);
+#pragma unroll
+            for (int j = 0; j < VB_; ++j) fold(c + j, v[j]);
+        }
+    }
+#endif
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
     for (; c + 4 <= n_here; c += 4) {
@@ -904,7 +928,15 @@ bool pre75_attn() {
 #endif  // ready-made CUDA engine
 }
 // `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4dec3: the q4 build's PR #540 kernel with 16 cells' V loads in flight (VB_ 16, bitwise the 4-cell loop);
+// STRATA_Q4_ATTN_VB=0 keeps the 4-cell loop
+static bool q4_attn_vb() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_Q4_ATTN_VB"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+#define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? (q4_attn_vb() ? attn_chunk_kernel_pre75<M, 8, true, 16> : attn_chunk_kernel_pre75<M, 8, true, 4>) : attn_chunk_kernel<M>)
+#elif defined(__HIPCC__)
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>)
 #else
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
@@ -933,7 +965,13 @@ int attn_merge_v2() {
         const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4dec3: the q4 build merges with attn_merge_v2_kernel (bitwise attn_merge_kernel: qsa_merge_daily_parity)
+    // unless STRATA_ATTN_MERGE_V2=0
+    return env >= 0 ? env : 1;
+#else
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
+#endif
 }
 
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)

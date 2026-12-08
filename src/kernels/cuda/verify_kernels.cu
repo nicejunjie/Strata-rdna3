@@ -170,11 +170,79 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4dec3: gdn_ab_body for one token with the row length a template constant (N = n_embd): every weight and input
+// load of the lane is issued before the first fmaf (the runtime-bounded loop waited on each iteration's loads in turn:
+// 8 dependent round trips at n 2048).  The same fmaf sequence per accumulator and the same xor tree: bitwise.
+template <int N>
+__device__ __forceinline__ void gdn_ab_body_split1(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                   const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                                   const float* __restrict__ ssm_a, float* __restrict__ gate,
+                                                   float* __restrict__ beta, int h_v) {
+    static_assert(N % 256 == 0, "gdn_ab_body_split1: whole lane rounds");
+    constexpr int IT = N / 8 / 32;
+    const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= 2 * h_v) return;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? row - h_v : row;
+    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * N);
+    uint4 wv[IT];
+    float4 xa[IT], xb[IT];
+#pragma unroll
+    for (int i = 0; i < IT; ++i) wv[i] = __ldg(w4 + lane + 32 * i);
+#pragma unroll
+    for (int i = 0; i < IT; ++i) {
+        const int j = lane + 32 * i;
+        xa[i] = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+        xb[i] = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+    }
+    float a = 0.0f;
+#pragma unroll
+    for (int i = 0; i < IT; ++i) {
+        const uint4 w = wv[i];
+        const float w0 = __uint_as_float(w.x << 16), w1 = __uint_as_float(w.x & 0xffff0000u);
+        const float w2 = __uint_as_float(w.y << 16), w3 = __uint_as_float(w.y & 0xffff0000u);
+        const float w4f = __uint_as_float(w.z << 16), w5 = __uint_as_float(w.z & 0xffff0000u);
+        const float w6 = __uint_as_float(w.w << 16), w7 = __uint_as_float(w.w & 0xffff0000u);
+        a = fmaf(w0, xa[i].x, a); a = fmaf(w1, xa[i].y, a);
+        a = fmaf(w2, xa[i].z, a); a = fmaf(w3, xa[i].w, a);
+        a = fmaf(w4f, xb[i].x, a); a = fmaf(w5, xb[i].y, a);
+        a = fmaf(w6, xb[i].z, a); a = fmaf(w7, xb[i].w, a);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    if (lane != 0) return;
+    if (is_beta) {
+        beta[r] = 1.0f / (1.0f + __expf(-a));
+    } else {
+        const float v = a + dt[r];
+        const float sp = v > 20.0f ? v : log1pf(__expf(v));
+        gate[r] = sp * ssm_a[r];
+    }
+}
+// gdn_conv_ab_kernel<1, true> with the split a/b body (n_embd == N)
+template <int N>
+__global__ void __launch_bounds__(S) q4f_conv_ab1_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
+                                                         const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
+                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
+                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                         float* __restrict__ gate, float* __restrict__ beta, int h_v) { STRATA_KACQ();
+    const int ab_blocks = (2 * h_v + 1) / 2;
+    if ((int) blockIdx.x >= ab_blocks) {
+        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+    } else if (blockIdx.y == 0 && threadIdx.x < 64) {
+        gdn_ab_body_split1<N>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, h_v);
+    }
+}
+#endif
+
+#if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): gdn_conv_ab_kernel for 2+ tokens with the a/b
 // projections spread over the token rows too - the a/b blocks of grid row t compute token t alone (gdn_ab_body for one
 // token on row t's input, gate and beta), where the original's blockIdx.y == 0 blocks walked all T tokens one after
 // another (a 64-row GEMV whose chain grew with T).  A token's accumulator gets the same fmaf sequence and the same xor
 // tree either way, so every gate / beta is bitwise the original's; the conv blocks are unchanged.
+template <int SPLIT_N = 0>   // [claude] q4dec3: SPLIT_N = n_embd: gdn_ab_body_split1 (0: gdn_ab_body<1, true>)
 __global__ void __launch_bounds__(S) q4f_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
@@ -186,8 +254,12 @@ __global__ void __launch_bounds__(S) q4f_conv_ab_kernel(int conv_blocks, float* 
         gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
     } else if (threadIdx.x < 64) {
         const size_t t = blockIdx.y;
-        gdn_ab_body<1, true>((int) blockIdx.x, x + t * (size_t) n, wa, wb, dt, ssm_a, gate + t * (size_t) h_v,
-                             beta + t * (size_t) h_v, n, h_v, 1);
+        if constexpr (SPLIT_N > 0)
+            gdn_ab_body_split1<SPLIT_N>((int) blockIdx.x, x + t * (size_t) SPLIT_N, wa, wb, dt, ssm_a, gate + t * (size_t) h_v,
+                                        beta + t * (size_t) h_v, h_v);
+        else
+            gdn_ab_body<1, true>((int) blockIdx.x, x + t * (size_t) n, wa, wb, dt, ssm_a, gate + t * (size_t) h_v,
+                                 beta + t * (size_t) h_v, n, h_v, 1);
     }
 }
 #endif
@@ -1290,9 +1362,22 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     float* hist = const_cast<float*>(history);
 #if __has_include("strata/core/geometry_selected.hpp")
     static const bool q4_ab = [] { const char* v = std::getenv("STRATA_Q4_AB"); return v == nullptr || v[0] != '0'; }();
+    // [claude] q4dec3: the a/b rows' loads first (gdn_ab_body_split1) at n_embd 2048; STRATA_Q4_ABSPLIT=0 keeps the loop
+    static const bool q4_abs = [] { const char* v = std::getenv("STRATA_Q4_ABSPLIT"); return v == nullptr || v[0] != '0'; }();
+    const bool split = q4_abs && n_embd == 2048;
     if (q4_ab && n_tok >= 2) {
-        q4f_conv_ab_kernel<<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
-                                               w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+        if (split)
+            q4f_conv_ab_kernel<2048><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                                         w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+        else
+            q4f_conv_ab_kernel<0><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                                      w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+        check("gdn_conv_ab_multi");
+        return;
+    }
+    if (split && n_tok == 1) {
+        q4f_conv_ab1_kernel<2048><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                                      w_alpha, w_beta, dt, ssm_a, gate, beta, h_v);
         check("gdn_conv_ab_multi");
         return;
     }
