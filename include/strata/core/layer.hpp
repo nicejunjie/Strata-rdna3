@@ -319,6 +319,25 @@ uint64_t qsa_kv_elastic_full_bytes_dev(int dev);
 /// maps src states 2k and 2k+1 when it has twice their kv-heads (their pages interleaved chunk by chunk), src state k
 /// when it has as many.  nullptr: off.
 void qsa_kv_elastic_alias_next(const QsaState* src, int64_t n);
+/// [claude] q4ctx FIXED MAPPING (12-08 host-memory corruption; STRATA_Q4_KV_FIXED=0: off): every chunk a pool can use is
+/// mapped at load and never unmapped.  The pools' first cells map chunks of their own (session_init); the caller then maps
+/// every other position once on donor chunks (qsa_kv_elastic_unmapped_dev lists them in the order the K/V grows into
+/// them, qsa_kv_elastic_map_pos maps one) and closes the plan; from then on grow / shrink only change which of them hold
+/// cells (`live`), and the caller keeps any donor chunk's other owner (expert cache, prompt pool) away from those.
+struct KvPlanPos {
+    int32_t pool = -1, arr = -1;   // the pool (global index) and its array
+    int64_t chunk = 0;             // the chunk within the array
+    int64_t need = 0;              // the fewest cells at which the array reaches it
+    bool kv = false;               // a K/V array (capped while streamed), else an indexer-key / RoPE array
+};
+struct KvPlanLive { int32_t pool = -1, arr = -1; int64_t chunks = 0; };
+bool qsa_kv_elastic_fixed();
+std::vector<KvPlanPos> qsa_kv_elastic_unmapped_dev(int dev);
+bool qsa_kv_elastic_map_pos(const KvPlanPos& q, VmmChunk h);   // (the current device must be the pool's)
+/// per array of the device's pools: the chunks that hold cells at `cells` (the current streaming caps applied) / now
+void qsa_kv_elastic_live_at_dev(int dev, int64_t cells, std::vector<KvPlanLive>& out);
+void qsa_kv_elastic_live_now_dev(int dev, std::vector<KvPlanLive>& out);
+bool qsa_kv_elastic_plan_close();
 /// [claude] q4ctx-20261208 C3: an elastic state switched to KV STREAMING at run time and back.  `qsa_stream_begin`
 /// copies the cells its K/V holds in VRAM to a pinned host copy (made on first use, kept), keeps the first
 /// `resident_pages` pages resident in their own slots (the map: identity there, the rest streamed), and caps the

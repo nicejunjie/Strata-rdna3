@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -651,6 +652,10 @@ struct ElasticPool {
     strata::kernels::KvHostPools host;
     int32_t* map_mem = nullptr;
     int64_t map_cap = 0;
+    // [claude] q4ctx FIXED MAPPING (12-08 host-memory corruption): every chunk an array can ever use is mapped once, at
+    // load (its own chunks for the first cells, the rest on the card's donor chunks - prompt pool, expert cache - that
+    // the plan gave it), and never unmapped; `live` (per array) is how many of them hold this pool's cells now.
+    std::vector<int64_t> live;
     ElasticPool() = default;
     ElasticPool(const ElasticPool&) = delete;
     ~ElasticPool() {
@@ -660,6 +665,28 @@ struct ElasticPool {
 #endif
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
+#if STRATA_ELASTIC_IDX
+// [claude] q4ctx fixed mapping: on unless STRATA_Q4_KV_FIXED=0 (the run-time map / unmap of 0.1.40's --kv-grow, A/B only);
+// a chunk is mapped at most once (at load, or the first time the K/V reaches it past the plan) and never unmapped
+bool kv_fixed() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_Q4_KV_FIXED"); return !(e != nullptr && e[0] == '0'); }();
+    return on;
+}
+bool g_kv_plan_open = true;
+int64_t arr_end(const ElasticPool& p, size_t a) {
+    const uint64_t G = strata::core::vmm_granularity();
+    return a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
+}
+/// Chunks of array `a` that hold the pool's cells: the live count (fixed mapping), else the mapped ones from its start.
+int64_t live_chunks(const ElasticPool& p, size_t a) {
+    if (kv_fixed() && a < p.live.size()) return p.live[a];
+    const uint64_t G = strata::core::vmm_granularity();
+    const int64_t c0 = (int64_t) (p.off[a] / G), end = arr_end(p, a);
+    int64_t c = 0;
+    while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
+    return c;
+}
+#endif
 
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
     const uint64_t G = strata::core::vmm_granularity();
@@ -685,10 +712,14 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
 #if STRATA_ELASTIC_IDX
         if (kv_only ? a >= p.n_kv : (p.kv_cap >= 0 && a < p.n_kv)) continue;
 #endif
+#if STRATA_ELASTIC_IDX
+        const int64_t c = live_chunks(p, a);
+#else
         const int64_t c0 = (int64_t) (p.off[a] / G);
         const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
         int64_t c = 0;
         while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
+#endif
 #if STRATA_ELASTIC_IDX
         slots = std::min<int64_t>(slots, (int64_t) ((uint64_t) c * G / p.per_slot[a]) - (a < p.extra.size() ? p.extra[a] : 0));
 #else
@@ -700,20 +731,34 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
 #if STRATA_ELASTIC_IDX
 /// Bytes of array `a` mapped from its start (whole chunks).
 uint64_t pool_array_mapped_bytes(const ElasticPool& p, size_t a) {
-    const uint64_t G = strata::core::vmm_granularity();
-    const int64_t c0 = (int64_t) (p.off[a] / G);
-    const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
-    int64_t c = 0;
-    while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
-    return (uint64_t) c * G;
+    return (uint64_t) live_chunks(p, a) * strata::core::vmm_granularity();
 }
 #endif
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
+#if STRATA_ELASTIC_IDX
+    if (kv_fixed() && p.live.size() != p.off.size()) p.live.assign(p.off.size(), 0);
+#endif
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
+#if STRATA_ELASTIC_IDX
+        if (kv_fixed()) {   // the chunks past the live ones: mapped at load (the plan), only their content is new
+            for (int64_t c = c0 + p.live[a]; c < c1; ++c) {
+                if (!p.range.mapped(c)) {   // past the plan (new VRAM): mapped once, here, and never unmapped
+                    if (!p.range.map_range(c, c + 1, take)) {
+                        std::fprintf(stderr, "strata: the elastic K/V could not map its first chunks\n");
+                        return false;
+                    }
+                }
+                fresh.push_back(c);
+            }
+            if (fresh.empty()) continue;
+            p.live[a] = c1 - c0;
+        } else
+#endif
+        {
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.empty()) continue;
@@ -721,6 +766,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size());
             return false;
+        }
         }
 #if STRATA_ELASTIC_IDX
         if (a < p.fill.size() && p.fill[a] != nullptr) {   // a RoPE table: its rows for these chunks from the host copy
@@ -771,6 +817,9 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+#if STRATA_ELASTIC_IDX
+            if (kv_fixed()) { if (!p->alias) n += std::max<int64_t>(0, (c1 - c0) - live_chunks(*p, a)); continue; }
+#endif
             for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
         }
     }
@@ -784,6 +833,20 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChu
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
     const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
+#if STRATA_ELASTIC_IDX
+    if (kv_fixed()) {   // logical: the chunks stay mapped where the plan put them
+        for (auto& p : g_pools) {
+            if (p->alias) continue;
+            const int64_t slots = pool_slots(*p, cells);
+            for (size_t a = 0; a < p->off.size() && a < p->live.size(); ++a) {
+                const int64_t k1 = pool_chunks(*p, a, slots);
+                if (p->live[a] > k1) { n += p->live[a] - k1; p->live[a] = k1; }
+            }
+        }
+        (void) give;
+        return n;
+    }
+#endif
     for (auto& p : g_pools) {
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
@@ -797,6 +860,14 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
 }
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;
+#if STRATA_ELASTIC_IDX
+    if (kv_fixed()) {
+        for (const auto& p : g_pools)
+            if (!p->alias)
+                for (size_t a = 0; a < p->off.size(); ++a) n += (uint64_t) live_chunks(*p, a) * strata::core::vmm_granularity();
+        return n;
+    }
+#endif
     for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
     return n;
 }
@@ -818,7 +889,30 @@ int cur_dev() {
 bool alias_sync(ElasticPool& f) {
     const uint64_t G = strata::core::vmm_granularity();
     bool ok = true;
+    if (kv_fixed() && f.live.size() != f.off.size()) f.live.assign(f.off.size(), 0);
     for (size_t a = 0; a < f.off.size(); ++a) {
+        if (kv_fixed()) {   // every source chunk mapped (once, while the plan is open); live: the source's live prefix
+            const int64_t c0 = (int64_t) (f.off[a] / G), end = arr_end(f, a);
+            int64_t live = 0;
+            bool run = true;
+            for (int64_t c = c0; c < end; ++c) {
+                const int64_t k = c - c0;
+                const ElasticPool& sp = *g_pools[(size_t) (f.src[1] >= 0 ? f.src[k % 2] : f.src[0])];
+                const int64_t sk = f.src[1] >= 0 ? k / 2 : k;
+                const int64_t s0 = (int64_t) (sp.off[a] / G);
+                const strata::core::VmmChunk want = s0 + sk < arr_end(sp, a) ? sp.range.handle(s0 + sk) : 0;
+                if (f.range.handle(c) != want) {
+                    if (f.range.mapped(c)) {
+                        std::fprintf(stderr, "strata: the elastic K/V: an alias chunk would change its mapping after load\n");
+                        ok = false;
+                    } else if (want != 0 && !f.range.map_range(c, c + 1, [want]() { return want; })) ok = false;
+                }
+                run = run && want != 0 && sk < live_chunks(sp, a);
+                if (run) live = k + 1;
+            }
+            f.live[a] = live;
+            continue;
+        }
         const int64_t c0 = (int64_t) (f.off[a] / G);
         const int64_t end = a + 1 < f.off.size() ? (int64_t) (f.off[a + 1] / G) : f.range.chunks();
         for (int64_t c = c0; c < end; ++c) {
@@ -858,6 +952,7 @@ int64_t qsa_kv_elastic_need_dev(int64_t cells, int dev) {
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+            if (kv_fixed()) { n += std::max<int64_t>(0, (c1 - c0) - live_chunks(*p, a)); continue; }
             for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
         }
     }
@@ -873,6 +968,19 @@ int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(strata
     const uint64_t G = strata::core::vmm_granularity();
     // the aliases follow before any chunk is handed away
     int64_t n = 0;
+    if (kv_fixed()) {   // logical: the chunks stay mapped where the plan put them
+        for (auto& p : g_pools) {
+            if (p->dev != dev || p->alias) continue;
+            const int64_t slots = pool_slots(*p, cells);
+            for (size_t a = 0; a < p->off.size() && a < p->live.size(); ++a) {
+                const int64_t k1 = pool_chunks(*p, a, slots);
+                if (p->live[a] > k1) { n += p->live[a] - k1; p->live[a] = k1; }
+            }
+        }
+        (void) alias_sync_dev(dev);
+        (void) give;
+        return n;
+    }
     std::vector<strata::core::VmmChunk> out;
     for (auto& p : g_pools) {
         if (p->dev != dev || p->alias) continue;
@@ -891,7 +999,12 @@ int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(strata
 uint64_t qsa_kv_elastic_mapped_bytes_dev(int dev) {
     uint64_t n = 0;
     for (const auto& p : g_pools)
-        if (p->dev == dev && !p->alias) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+        if (p->dev == dev && !p->alias) {
+            if (kv_fixed())
+                for (size_t a = 0; a < p->off.size(); ++a) n += (uint64_t) live_chunks(*p, a) * strata::core::vmm_granularity();
+            else
+                n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+        }
     return n;
 }
 uint64_t qsa_kv_elastic_full_bytes_dev(int dev) {
@@ -899,6 +1012,72 @@ uint64_t qsa_kv_elastic_full_bytes_dev(int dev) {
     for (const auto& p : g_pools)
         if (p->dev == dev && !p->alias) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     return n;
+}
+bool qsa_kv_elastic_fixed() { return g_kv_elastic && kv_fixed(); }
+std::vector<KvPlanPos> qsa_kv_elastic_unmapped_dev(int dev) {
+    const uint64_t G = strata::core::vmm_granularity();
+    std::vector<KvPlanPos> out;
+    for (size_t pi = 0; pi < g_pools.size(); ++pi) {
+        const ElasticPool& p = *g_pools[pi];
+        if (p.dev != dev || p.alias) continue;
+        for (size_t a = 0; a < p.off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p.off[a] / G);
+            const int64_t extra = a < p.extra.size() ? p.extra[a] : 0;
+            auto chunks_at = [&](int64_t s) { return (int64_t) (((uint64_t) (s + extra) * p.per_slot[a] + G - 1) / G); };
+            const int64_t kmax = std::min<int64_t>(chunks_at(p.n_slots), arr_end(p, a) - c0);
+            for (int64_t k = 0; k < kmax; ++k) {
+                if (p.range.mapped(c0 + k)) continue;
+                int64_t lo = 1, hi = p.n_slots;   // the fewest page slots whose array reaches chunk k
+                while (lo < hi) { const int64_t mid = (lo + hi) / 2; if (chunks_at(mid) > k) hi = mid; else lo = mid + 1; }
+                KvPlanPos q;
+                q.pool = (int32_t) pi;
+                q.arr = (int32_t) a;
+                q.chunk = k;
+                q.need = (lo - 1) * p.page_size + 1;
+                q.kv = a < p.n_kv;
+                out.push_back(q);
+            }
+        }
+    }
+    std::stable_sort(out.begin(), out.end(), [](const KvPlanPos& x, const KvPlanPos& y) {
+        return x.need != y.need ? x.need < y.need : x.pool != y.pool ? x.pool < y.pool : x.arr != y.arr ? x.arr < y.arr : x.chunk < y.chunk;
+    });
+    return out;
+}
+bool qsa_kv_elastic_map_pos(const KvPlanPos& q, VmmChunk h) {
+    if (q.pool < 0 || (size_t) q.pool >= g_pools.size() || h == 0) return false;
+    ElasticPool& p = *g_pools[(size_t) q.pool];
+    const int64_t c = (int64_t) (p.off[(size_t) q.arr] / strata::core::vmm_granularity()) + q.chunk;
+    if (p.range.mapped(c)) return p.range.handle(c) == h;
+    const strata::core::OnDevice on(p.dev);   // (the access is granted from the chunk's card)
+    return p.range.map_range(c, c + 1, [h]() { return h; });
+}
+void qsa_kv_elastic_live_at_dev(int dev, int64_t cells, std::vector<KvPlanLive>& out) {
+    out.clear();
+    for (size_t pi = 0; pi < g_pools.size(); ++pi) {
+        const ElasticPool& p = *g_pools[pi];
+        if (p.dev != dev || p.alias) continue;
+        const int64_t slots = pool_slots(p, cells);
+        for (size_t a = 0; a < p.off.size(); ++a) out.push_back(KvPlanLive{(int32_t) pi, (int32_t) a, pool_chunks(p, a, slots)});
+    }
+}
+void qsa_kv_elastic_live_now_dev(int dev, std::vector<KvPlanLive>& out) {
+    out.clear();
+    for (size_t pi = 0; pi < g_pools.size(); ++pi) {
+        const ElasticPool& p = *g_pools[pi];
+        if (p.dev != dev || p.alias) continue;
+        for (size_t a = 0; a < p.off.size(); ++a) out.push_back(KvPlanLive{(int32_t) pi, (int32_t) a, live_chunks(p, a)});
+    }
+}
+bool qsa_kv_elastic_plan_close() {
+    bool ok = true;
+    for (auto& p : g_pools)
+        if (p->alias) {
+            const strata::core::OnDevice on(p->dev);
+            ok = alias_sync(*p) && ok;
+        }
+    g_kv_plan_open = false;
+    return ok;
 }
 #endif
 namespace {
