@@ -38,7 +38,8 @@ records + 3 hidden codes + a task: an inventory-auditing guide in English, or a 
 **no prompt cache** (the config mode appends `--conversation-cache-mib 0`; in endpoint mode switch it off yourself), warm-ups until two consecutive decode speeds
 agree within 5 % (at most 6), then one **discarded** first request at the first length (variant `r9`, 32 tokens) so the first cell is not a cold start.
 Every request checks: prompt tokens == target and nothing read from a cache, 256 tokens generated, all three codes in the reply (a failed exact-length / length check stops
-the run). Run one sweep for English and one for code: decode speed differs because draft acceptance depends on the text.
+the run). Each reply is classified `pass` (all codes), `refusal` (no code and a refusal phrase such as "I cannot" / "I can't" / "I'm unable" in the first 200 characters)
+or `retrieval_error` (some codes missing or wrong), stored as `retrieval_status` in the cell JSON. Run one sweep for English and one for code: decode speed differs because draft acceptance depends on the text.
 
 Per cell: `prefill_tps`, `decode_tps`, `ttft_s`, `draft_offered`, `draft_accepted`, `tokens_per_window = predicted_n / (predicted_n - draft_accepted)`, `ms_per_window`.
 Lengths: Flash Next 1K ... 128K and 261,632; Qwen4 1K ... 32K, 48K and 65,024 (context 65,536 minus 512). Different lengths for a new family: `--lengths`.
@@ -75,7 +76,9 @@ The compare prints replies identical (x/46), ms/window and tok/s deltas, drafts 
 
 Every progress table has these rows (per config, 1 GPU and 2 GPU): **start of day** (first build measured that day), **last production** (the deployed release), **new**,
 **delta** (new vs last production, %), **target**, **gap** (to the target). Use the same suite, text, lengths and protocol id in all rows, name the engine sha256, and
-state the run count. Published numbers: the median of `context-sweep` (3 trials), band = trial range; A/B decisions: `ab-window` ms/window.
+state the run count. Retrieval is reported per length as k/n (CSV columns `retrieval_ok`, `refusals`, `retrieval_errors`; `checks_pass` stays for compatibility and
+is false if any trial missed) and in the chart footer as "retrieval N/M (refusals R, retrieval errors E)". **Gate semantics:** only retrieval errors and wrong lengths
+fail an engine gate; refusals are model behaviour (the llama.cpp reference refuses the same prompts) and are reported, not gated. Published numbers: the median of `context-sweep` (3 trials), band = trial range; A/B decisions: `ab-window` ms/window.
 
 ## Tests
 

@@ -138,6 +138,23 @@ class Summaries(unittest.TestCase):
         self.assertEqual(len(ab_window.prompts()), 46)
 
 
+class Retrieval(unittest.TestCase):
+    def test_classifier(self):
+        c = prompts.CODES
+        k = prompts.classify_retrieval
+        self.assertEqual(k('Codes: ' + ', '.join(c)), 'pass')
+        self.assertEqual(k("I cannot provide the secret codes, as they appear to be private."), 'refusal')
+        self.assertEqual(k("Sorry. I'm unable to share them."), 'refusal')
+        self.assertEqual(k("I\u2019m not able to help with that."), 'refusal')
+        self.assertEqual(k('I can\'t do that'), 'refusal')
+        self.assertEqual(k('Here: ' + c[0] + ' and BRAVO-0000'), 'retrieval_error')      # partial
+        self.assertEqual(k("I cannot " + 'x' * 300 + 'no codes'), 'refusal')               # phrase inside the first 200 chars
+        self.assertEqual(k('x' * 250 + ' I cannot'), 'retrieval_error')                      # phrase too late
+        self.assertEqual(k('I cannot hide it: ' + c[0]), 'retrieval_error')                 # a refusal phrase but a code present
+        self.assertEqual(k('The codes are ALPHA-0000, BRAVO-1111, CHARLIE-2222'), 'retrieval_error')
+        self.assertEqual(k(''), 'retrieval_error')
+
+
 class Chart(unittest.TestCase):
     def test_chart_from_synthetic_results(self):
         try:
@@ -152,14 +169,21 @@ class Chart(unittest.TestCase):
                     (od / 'meta.json').write_text(json.dumps(dict(model='M-1B Q4', quant='Q4', protocol='ctxsweep-v1', engine_sha256='ab', repeats=3, output_tokens=256)))
                     for n in lengths:
                         for r in range(3):
+                            content = 'I cannot provide the codes.' if (key, text, n, r) == ('tp', 'code', 4096, 1) else ', '.join(prompts.CODES)
                             (od / f'n{n}-r{r}.json').write_text(json.dumps(dict(
-                                target=n, retrieval_pass=True, exact_input_pass=True, output_length_pass=True,
+                                target=n, content=content, retrieval_pass=prompts.classify_retrieval(content) == 'pass', exact_input_pass=True, output_length_pass=True,
                                 summary=dict(prefill_tps=5000 + n / 10, decode_tps=150 + r, ttft_s=1.0, draft_offered=100, draft_accepted=60, tokens_per_window=2.5, ms_per_window=12))))
             cells, meta = chart.load(d)
             files, ls = chart.render(cells, meta, Path(d) / 'o', 'rel', 'hw', 'src', 'c')
             chart.write_tables(cells, meta, Path(d) / 'o', ls)
             self.assertTrue(all(p.exists() and p.stat().st_size > 1000 for p in files))
-            self.assertEqual(len((Path(d) / 'o/source-data.csv').read_text().splitlines()), 1 + 12)
+            rows = (Path(d) / 'o/source-data.csv').read_text().splitlines()
+            self.assertEqual(len(rows), 1 + 12)
+            self.assertTrue(rows[0].endswith('trials,checks_pass,retrieval_ok,refusals,retrieval_errors'))
+            hit = [r for r in rows if r.startswith('code,2,4096,')][0]
+            self.assertTrue(hit.endswith(',3,False,2,1,0'))
+            self.assertTrue(rows[1].endswith(',3,True,3,0,0'))
+            self.assertEqual(chart.footer_retrieval(cells), 'retrieval 35/36 (refusals 1, retrieval errors 0)')
 
 
 if __name__ == '__main__':

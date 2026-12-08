@@ -62,11 +62,12 @@ def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config
                 r.update(name=f'n{n}-r{rep}', target=n, text=text,
                          exact_input_pass=u.get('prompt_tokens') == n and t.get('prompt_n') == n and t.get('cache_n', 0) == 0,
                          output_length_pass=u.get('completion_tokens') == output_tokens,
-                         retrieval_pass=all(c in r['content'] for c in prompts.CODES), summary=summary(r), meta=meta)
+                         retrieval_pass=all(c in r['content'] for c in prompts.CODES),
+                         retrieval_status=prompts.classify_retrieval(r['content']), summary=summary(r), meta=meta)
                 (out / f'n{n}-r{rep}.json').write_text(json.dumps(r, indent=1, ensure_ascii=False) + '\n'); rows.append(r)
                 s = r['summary']
                 log(f"n{n} r{rep}: prefill {s['prefill_tps']:.0f} decode {s['decode_tps']:.1f} ttft {s['ttft_s']:.2f} "
-                    f"draft {s['draft_accepted']}/{s['draft_offered']} exact={r['exact_input_pass']} len={r['output_length_pass']} ret={r['retrieval_pass']}")
+                    f"draft {s['draft_accepted']}/{s['draft_offered']} exact={r['exact_input_pass']} len={r['output_length_pass']} ret={r['retrieval_status']}")
                 if not r['exact_input_pass'] or not r['output_length_pass']:
                     raise RuntimeError('unequal work ' + r['name'])
         (out / 'complete.json').write_text(json.dumps(dict(time=time.time(), measurements=len(rows))) + '\n')

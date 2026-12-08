@@ -8,6 +8,19 @@ from .protocol import BENCH, REPO
 
 FROZEN = BENCH / 'prompts'
 CODES = ['ALPHA-7391', 'BRAVO-2846', 'CHARLIE-6158']
+REFUSAL_PHRASES = ("i cannot", "i can't", "i can\u2019t", "i won't", "i won\u2019t", "i'm unable", "i\u2019m unable", "i am unable", "i'm not able", "i\u2019m not able", "i am not able")
+
+
+def classify_retrieval(content):
+    """'pass' (all three codes in the reply), 'refusal' (no code found and a refusal phrase in the first 200 characters: model behaviour, not an engine
+    error), else 'retrieval_error' (some codes missing or wrong)."""
+    content = content or ''
+    found = sum(c in content for c in CODES)
+    if found == len(CODES):
+        return 'pass'
+    if found == 0 and any(ph in content[:200].lower() for ph in REFUSAL_PHRASES):
+        return 'refusal'
+    return 'retrieval_error'
 # What the model is asked to write.  MTP / draft acceptance, and so decode tok/s, depend on the generated text.
 CODE_TASK = ('\nReturn the three secret codes in order, then write a complete, well-structured Python module that '
              'implements an inventory auditing system for these records (dataclasses, parsing, validation, a report '

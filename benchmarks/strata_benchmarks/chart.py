@@ -10,10 +10,30 @@ import glob
 import json
 import statistics
 from pathlib import Path
-from . import chart_style as st
+from . import chart_style as st, prompts
 from .chart_style import BG, FG, MUTED, GRID, BLUE, GREEN, plt, Line2D
 
 GPUS = (('1gpu', 1, BLUE, 'o'), ('tp', 2, GREEN, 's'))
+
+
+def status(r):
+    """pass / refusal / retrieval_error of one request (older result files: from the saved reply, else from retrieval_pass)."""
+    if r.get('retrieval_status'):
+        return r['retrieval_status']
+    if 'content' in r:
+        return prompts.classify_retrieval(r['content'])
+    return 'pass' if r.get('retrieval_pass') else 'retrieval_error'
+
+
+def retrieval_totals(cells):
+    """(requests, retrieval ok, refusals, retrieval errors) over all cells."""
+    cs = [c for v in cells.values() for c in v.values()]
+    return tuple(sum(c[k] for c in cs) for k in ('trials', 'retrieval_ok', 'refusals', 'retrieval_errors'))
+
+
+def footer_retrieval(cells):
+    n, ok, ref, err = retrieval_totals(cells)
+    return f'retrieval {ok}/{n} (refusals {ref}, retrieval errors {err})'
 
 
 def load(root):
@@ -30,13 +50,16 @@ def load(root):
             meta = meta or json.loads((d / 'meta.json').read_text())
             out = {}
             for n, rs in sorted(rows.items()):
+                st_ = [status(r) for r in rs]
                 s = [r['summary'] for r in rs]; med = lambda k: statistics.median(x[k] for x in s)
                 off = sum(x['draft_offered'] or 0 for x in s); acc = sum(x['draft_accepted'] or 0 for x in s)
                 out[n] = dict(prefill=med('prefill_tps'), pmin=min(x['prefill_tps'] for x in s), pmax=max(x['prefill_tps'] for x in s),
                               decode=med('decode_tps'), dmin=min(x['decode_tps'] for x in s), dmax=max(x['decode_tps'] for x in s),
                               ttft=med('ttft_s'), offered=off, accepted=acc, acceptance=100 * acc / off if off else 0.0,
                               tokens_per_window=med('tokens_per_window'), ms_per_window=med('ms_per_window'), trials=len(rs),
-                              ok=all(r['retrieval_pass'] for r in rs) and all(r['exact_input_pass'] and r['output_length_pass'] for r in rs))
+                              retrieval_ok=sum(x == 'pass' for x in st_), refusals=sum(x == 'refusal' for x in st_),
+                              retrieval_errors=sum(x == 'retrieval_error' for x in st_),
+                              ok=all(x == 'pass' for x in st_) and all(r['exact_input_pass'] and r['output_length_pass'] for r in rs))
             cells[(text, key)] = out
     return cells, meta
 
@@ -103,10 +126,10 @@ def render(cells, meta, out, release, hardware, source_note, name):
         for gk, g, color, marker in GPUS:
             st.label_extremes(ax, lengths, ser[g], color, lambda v: f'{v:,.0f}', ser[3 - g])
     fig.text(.5, .145, 'INPUT LENGTH · TOKENS', ha='center', size=13, color=MUTED)
-    n_req = sum(c['trials'] for v in cells.values() for c in v.values()); bad = sum(c['trials'] for v in cells.values() for c in v.values() if not c['ok'])
+    n_req = retrieval_totals(cells)[0]
     notes = [f'Strata-rdna3 {release} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · medians of {meta["repeats"]} trials · band: trial range · '
              f'{meta["output_tokens"]} output tokens · speculative drafting (DFlash2)',
-             f'{n_req} requests: all exact-length; the three hidden codes were recalled in {n_req - bad} (the misses are long-context recall, not speed)',
+             f'{n_req} requests: all exact-length; {footer_retrieval(cells)}; a refusal is the model declining to repeat the codes, not an engine error',
              'Prompts: N tokens of synthetic warehouse records + 3 hidden codes. Task: return the codes, then write an inventory-auditing guide (English prose) or a Python module (code).',
              'Prefill = mean of the two prompt types. Draft acceptance = accepted / proposed over 1 and 2 GPUs and all lengths; code is more predictable, so decode is faster · '
              + source_note]
@@ -124,14 +147,14 @@ def write_tables(cells, meta, out, lengths):
     with (out / 'source-data.csv').open('w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['text', 'gpus', 'input_tokens', 'prefill_tps', 'prefill_min', 'prefill_max', 'decode_tps', 'decode_min', 'decode_max', 'ttft_s',
-                    'draft_offered', 'draft_accepted', 'acceptance_pct', 'tokens_per_window', 'ms_per_window', 'trials', 'checks_pass'])
+                    'draft_offered', 'draft_accepted', 'acceptance_pct', 'tokens_per_window', 'ms_per_window', 'trials', 'checks_pass', 'retrieval_ok', 'refusals', 'retrieval_errors'])
         for text in ('english', 'code'):
             for gk, g, *_ in GPUS:
                 for n in lengths:
                     c = cells[(text, gk)][n]
                     w.writerow([text, g, n, round(c['prefill'], 1), round(c['pmin'], 1), round(c['pmax'], 1), round(c['decode'], 1), round(c['dmin'], 1),
                                 round(c['dmax'], 1), round(c['ttft'], 3), c['offered'], c['accepted'], round(c['acceptance'], 1), round(c['tokens_per_window'], 2),
-                                round(c['ms_per_window'], 2), c['trials'], c['ok']])
+                                round(c['ms_per_window'], 2), c['trials'], c['ok'], c['retrieval_ok'], c['refusals'], c['retrieval_errors']])
     md = [f'# {meta["model"]} context sweep ({meta["protocol"]}, engine sha256 {(meta["engine_sha256"] or "?")[:16]})', '']
     for text in ('english', 'code'):
         md += [f'## {text}', '', '| input | ' + ' | '.join(f'{g} GPU {m}' for gk, g, *_ in GPUS for m in ('decode', 'prefill', 'TTFT s', 'tok/window')) + ' |',
