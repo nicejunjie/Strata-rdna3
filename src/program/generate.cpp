@@ -2660,10 +2660,21 @@ static void prime_hw_queues() {
         return;
 #else
         cudaDeviceProp prop{};
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4work-20261207: the q4_lite build primes "nn" on gfx1100 (7900 XTX) too.  Unprimed, its compute stream
+        // and the expert staging stream share a pipe in every start measured: 1 GPU Qwen4 16K prompt 6,224-6,349 ->
+        // 6,504-6,620 tok/s (+4 %), 32K +3.5-3.9 %, the same as GPU_MAX_HW_QUEUES=8 without its decode cost.
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+            !(strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName) || strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100"))) {
+            (void) cudaGetLastError();
+            return;
+        }
+#else
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
             (void) cudaGetLastError();
             return;
         }
+#endif
         // #3480: with the runtime capped to two hardware queues (GPU_MAX_HW_QUEUES=1 or 2, the user's own setting) the two
         // primed queues are all of them: the high-priority draft stream and the side stream share them and a 4K prompt
         // reads 39% slower (RX 9060 XT, 681-753 against 1188-1238 tok/s).  Not primed then; a spec in
