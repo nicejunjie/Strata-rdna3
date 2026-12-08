@@ -3162,10 +3162,15 @@ def engine_args(cfg: dict) -> list[str]:
         args = user_args.merge(args, cfg["user_args"])
     # "drafting": auto | mtp | dflash2 | off (strata_control/drafting.py; the Models screen and `strata launch --drafting` write it): which drafter
     # guesses ahead. A choice that cannot be applied starts the MTP and says why in the engine's /metrics ("drafting_note").
-    if cfg.get("drafting") is not None or drafting.suggest(drafting_card_class()) != "mtp":
+    named_pack = drafting.custom_pack(cfg) is not None                      # a config that names its own DFlash2 pack (Qwen4): the drafter is part of the run
+    if cfg.get("drafting") is not None or named_pack or drafting.suggest(drafting_card_class()) != "mtp":
         shaped = {**cfg, "args": args}
         decision = drafting.apply(shaped, klass=drafting_card_class(), data_dir=drafting.data_dir_of(args))
         args = shaped["args"]
+        if named_pack and drafting.normalize(cfg.get("drafting")) in ("dflash2", "auto") and decision.drafter != "dflash2":
+            # no silent drafter switch: a config that names its DFlash2 pack and asks for DFlash2 never starts on the MTP (half the speed) - it refuses
+            raise RuntimeError(f"the run config names a DFlash2 drafter pack ({drafting.custom_pack(cfg)}) but DFlash2 cannot start with it "
+                               f"({decision.note or 'no reason given'}); refusing to start on another drafter. Fix the pack path, or set \"drafting\": \"mtp\" to choose the MTP.")
         drafting.remember_note(decision.note)
         if decision.note:
             print(f"[strata] drafting: {decision.note}", flush=True)

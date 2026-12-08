@@ -1,0 +1,143 @@
+{
+  "exe": "@ROOT@/deps/optimizations/releases/claude-20261207e-main/strata",
+  "exe_sha256": "836af2e637c538c7cb10148b42418d8e3879693962cf2b7caaa356be121c264b",
+  "cwd": "@ROOT@/deps/sources/strata",
+  "tokenizer": "@ROOT@/models/strata/packs/huihui-v2-ud-q4_k_xl/tokenizer",
+  "model_name": "qwen-flash-huihui-q4",
+  "backend": "hip",
+  "gpu": [
+    1,
+    0
+  ],
+  "layer_split": "auto",
+  "host": "127.0.0.1",
+  "open_browser": false,
+  "engine_silence_s": 600,
+  "lib_dirs": [
+    "@ROOT@/deps/sources/strata/.venv/lib/python3.13/site-packages/_rocm_sdk_devel/lib",
+    "@ROOT@/deps/sources/strata/.venv/lib/python3.13/site-packages/_rocm_sdk_libraries_gfx110X_dgpu/lib"
+  ],
+  "args": [
+    "--pack",
+    "@ROOT@/models/strata/packs/huihui-v2-ud-q4_k_xl",
+    "--native",
+    "@ROOT@/models/huihui/flash-next/v2-UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--expert-profile",
+    "@ROOT@/deps/sources/strata/data/expert-profile.bin",
+    "--prefill",
+    "auto",
+    "--spec",
+    "4",
+    "--spec-min-p",
+    "0.5",
+    "--mtp",
+    "@ROOT@/models/strata/mtp/rt",
+    "--max-context",
+    "262144",
+    "--kv",
+    "int8",
+    "--ple-io",
+    "direct",
+    "--vram-reserve-mib",
+    "1536",
+    "--stats",
+    "--pool-workers",
+    "8",
+    "--expert-cache",
+    "auto",
+    "--pcie-frac",
+    "0",
+    "--vision",
+    "--ple-row-cache",
+    "1048576",
+    "--conversation-cache-mib",
+    "8192",
+    "--conversation-cache-slots",
+    "8",
+    "--mtp-draft-vocab",
+    "@ROOT@/config/strata/draft_vocab_zh60k.bin"
+  ],
+  "env": {
+    "STRATA_HIPBLASLT_TUNING": "@ROOT@/deps/sources/strata/tools/hip/gfx1100-hipblaslt-100200.txt",
+    "STRATA_RDNA_MMVQ_WAVE": "3",
+    "STRATA_PEER_TRANSPORT": "host",
+    "STRATA_HIP_WMMA": "1",
+    "STRATA_SELECT_WMMA": "1",
+    "STRATA_ENGINE_NICE": "0",
+    "STRATA_UNBUFFERED_LOAD": "1"
+  },
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "aibox_gpu_layout": "layer",
+  "aibox_layouts": {
+    "layer": {
+      "args": {
+        "--pipeline-windows": "2",
+        "--mtp-q4": "all",
+        "--mtp-window": "4096",
+        "--pcie-frac": "0",
+        "--vram-reserve-mib": "576",
+        "--tensor-parallel": "2",
+        "--adapt-every": "1",
+        "--adapt-swaps": "48",
+        "--vram-reserve-later-mib": "640"
+      },
+      "env": {
+        "STRATA_PREFILL_CPU_SHARE": "0.6",
+        "STRATA_PREFILL_AUTO_MAX": "40960",
+        "GPU_MAX_HW_QUEUES": "8",
+        "STRATA_DP_MIN": "18000",
+        "STRATA_DP_PIPE_CHUNK": "18432",
+        "STRATA_PF_FUSED_KQ": "1",
+        "STRATA_DP_EARLY_REFILL": "1",
+        "STRATA_REFILL_HEAD": "1344",
+        "STRATA_REFILL_HEAD_MIN": "49152",
+        "STRATA_REFILL_HEAD2": "2688",
+        "STRATA_REFILL_HEAD2_MIN": "245760",
+        "STRATA_TP_DEAL_BUDGET": "5200",
+        "STRATA_TP_PREFILL_MIN": "8192",
+        "STRATA_TP_PREFILL_MAX": "28672",
+        "STRATA_TP_PREFILL_CHUNK": "28672",
+        "STRATA_REFILL_HEAD_TP_KEEP": "1400",
+        "STRATA_REFILL_HEAD_BIG": "2688",
+        "STRATA_FUSED_ROUTED_MAX": "3072"
+      },
+      "exe": "@ROOT@/deps/optimizations/releases/claude-20261207e-main/strata",
+      "layer_split": "24",
+      "server_source": "@ROOT@/deps/optimizations/releases/server-20261207-main/source",
+      "exe_sha256": "836af2e637c538c7cb10148b42418d8e3879693962cf2b7caaa356be121c264b"
+    }
+  },
+  "aibox_single_gpu": {
+    "env": {
+      "GPU_MAX_HW_QUEUES": "6",
+      "STRATA_PREFILL_CPU_SHARE_MAX": "8705",
+      "STRATA_PF_FUSED_KQ": "1",
+      "STRATA_PREFILL_RING": "384"
+    },
+    "args": {
+      "--pcie-frac": "0",
+      "--vram-reserve-mib": "512",
+      "--pool-workers": "12",
+      "--mtp-q4": "all",
+      "--prefill": "auto",
+      "--mtp-window": "4096",
+      "--adapt-every": "1",
+      "--adapt-swaps": "32"
+    },
+    "exe": "@ROOT@/deps/optimizations/releases/claude-20261207e-main/strata",
+    "exe_sha256": "836af2e637c538c7cb10148b42418d8e3879693962cf2b7caaa356be121c264b",
+    "server_source": "@ROOT@/deps/optimizations/releases/server-20261207-main/source"
+  },
+  "vision": {
+    "exe": "@ROOT@/deps/sources/strata/engine/strata-vision",
+    "mmproj": "@ROOT@/models/strata/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+    "model": "@ROOT@/models/huihui/flash-next/v2-UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "gpu": false,
+    "max_tokens": 4096,
+    "threads": 16
+  }
+}

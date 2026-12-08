@@ -1,0 +1,49 @@
+{
+ "exe": "/home/junjie/localLLM/production/deps/optimizations/releases/claude-20261207b-main/strata-q4lite",
+ "args": [
+  "--pack",
+  "/models/qwen4-35b-a3b/pack-trunk40",
+  "--native",
+  "/models/qwen4-35b-a3b/qwen4-35b-a3b-trunk40.gguf",
+  "--native-dense-gguf",
+  "/models/qwen4-35b-a3b/qwen4-35b-a3b-trunk40.gguf",
+  "--ple-gguf",
+  "/models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+  "--expert-profile",
+  "/models/qwen4-35b-a3b/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "8192",
+  "--max-context",
+  "65536",
+  "--kv",
+  "int8",
+  "--vram-reserve-mib",
+  "512",
+  "--mtp-draft-vocab",
+  "/models/qwen4-35b-a3b/dflash2-pack/draft_vocab_full.bin"
+ ],
+ "gpu": [
+  0
+ ],
+ "port": 18431,
+ "env": {
+  "STRATA_NO_ARENA_THP": "1",
+  "LD_LIBRARY_PATH": "/home/junjie/localLLM/production/deps/sources/strata/.venv/lib/python3.13/site-packages/_rocm_sdk_libraries_gfx110X_dgpu/lib:/home/junjie/localLLM/production/deps/sources/strata/.venv/lib/python3.13/site-packages/_rocm_sdk_core/lib"
+ },
+ "tokenizer": "/models/qwen4-35b-a3b/pack-trunk40/tokenizer",
+ "user_args": [
+  "--spec",
+  "8",
+  "--draft-conf",
+  "0.35"
+ ],
+ "drafting": "dflash2",
+ "dflash2": {
+  "pack": "/models/qwen4-35b-a3b/dflash2-pack/qwen4-35b-a3b-dflash2-q8_0.pack",
+  "family": "qwen4",
+  "tap": "block-input"
+ },
+ "_note": "[claude] rel64-20261207: strata-qwen4-best-1gpu.json (results/qwen4-20261206) with exe = the release strata-q4lite (sha 63a7d4afaa7dacbb = the 464fa5afe q4_lite build, byte-equal to the scratch strata-q4lite-all11 the final benches used; the saved file named an earlier scratch build) and its scratch log path dropped"
+}
