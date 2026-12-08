@@ -233,6 +233,13 @@ int main() {
         CHECK(has(a2, "STRATA_REFILL_HEAD_TP_MIN", "8449"));                                     // 2 * kDpMinLast + 1
         CHECK(!has(a1, "STRATA_PF_FUSED_KQ", "1") && !has(a1, "STRATA_REFILL_HEAD_TP_MIN", "8449"));   // one card: no tier B
 #if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] tpmin-20261208: a selected geometry's TP pair reads prompts of 2,048+ tokens tensor parallel; one card: no key
+        CHECK(has(a2, "STRATA_TP_PREFILL_MIN", "1984"));
+        for (const auto& kv : a1) CHECK(kv.first != "STRATA_TP_PREFILL_MIN");
+#else
+        for (const auto& kv : a2) CHECK(kv.first != "STRATA_TP_PREFILL_MIN");   // flash_next: the 4096 default stays
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
         // [claude] q4work-20261207: a selected geometry's tier C streams every chunk and has no CPU share
         CHECK(has(a1, "STRATA_PREFILL_STREAM_MIN", "1") && !has(a1, "STRATA_PREFILL_CPU_SHARE", "0.6") &&
               !has(a1, "STRATA_PREFILL_CPU_SHARE", "auto"));
