@@ -2331,6 +2331,19 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.ple_emb = o.take<float>(Tw * N, ok);   // (the own rows from 0: a TP chunk's To rows)
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx C3: a session switched to streaming after init (qsa_stream_begin) - its staging pool's identity table
+    if (ok && !o.count_only && m.ident_table == nullptr && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+        const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+        std::vector<int32_t> ident((size_t) pages);
+        for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
+        if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess ||
+            cudaMemcpy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            m.ident_table = nullptr;
+            ok = false;
+        } else m.owned.push_back(m.ident_table);
+    }
+#endif
     m.T = (int64_t) T;
     return ok;
 }

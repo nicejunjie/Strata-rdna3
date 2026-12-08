@@ -319,6 +319,16 @@ uint64_t qsa_kv_elastic_full_bytes_dev(int dev);
 /// maps src states 2k and 2k+1 when it has twice their kv-heads (their pages interleaved chunk by chunk), src state k
 /// when it has as many.  nullptr: off.
 void qsa_kv_elastic_alias_next(const QsaState* src, int64_t n);
+/// [claude] q4ctx-20261208 C3: an elastic state switched to KV STREAMING at run time and back.  `qsa_stream_begin`
+/// copies the cells its K/V holds in VRAM to a pinned host copy (made on first use, kept), keeps the first
+/// `resident_pages` pages resident in their own slots (the map: identity there, the rest streamed), and caps the
+/// pool's K/V arrays there - the indexer keys and RoPE tables keep growing with the context.  `qsa_stream_end`
+/// lifts the cap and makes the state fully resident again (identity table); `qsa_stream_restore` then copies the
+/// host copy's first `cells` cells into the K/V (after the caller grew it).  Synchronous; nothing may be running on
+/// the device; the graphs that read the state must be captured again.
+bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err);
+void qsa_stream_end(QsaState& st);
+bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells);
 #endif
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells

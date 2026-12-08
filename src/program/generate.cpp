@@ -9314,6 +9314,19 @@ int main(int argc, char** argv) {
         kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
                  !host_res.empty() && srcp != nullptr && top > kvg.floor;
         if (!kvg.on) return;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx C3: a streamed request's prompt path also borrows the staging pool (one layer's whole K/V, as
+        // --kv-resident's): the K/V and the indexer keys take their slots below that larger loan, never inside it
+        if (const char* v = std::getenv("STRATA_Q4_STREAM_AT"); v != nullptr && std::atoll(v) > 0 && g.n_qsa_layers() > 0) {
+            const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+            const uint64_t stage = (uint64_t) q0.n_pages *
+                                   strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0));
+            uint64_t got = 0;
+            int64_t t = top;
+            while (t > kvg.floor && got < stage) { --t; got += xcache.slot_offset(t + 1) - xcache.slot_offset(t); }
+            top = std::max<int64_t>(kvg.floor + 1, t - 32);
+        }
+#endif
         kvg.top = kvg.lo = top;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
@@ -9328,6 +9341,15 @@ int main(int argc, char** argv) {
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx C3: a request whose context needs more than STRATA_Q4_STREAM_AT cells streams its K/V (the session
+    // switched at its start: qsa_stream_begin) instead of taking more expert slots; one that needs fewer switches back
+    bool kvg_force_trim = false, kvs_restore = false;
+    const int64_t kvs_at = [&]() -> int64_t {
+        const char* v = std::getenv("STRATA_Q4_STREAM_AT");
+        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 0;
+    }();
+#endif
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
         if (!kvg.on || cells <= kvg.cells) return true;
         const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
@@ -9482,7 +9504,7 @@ int main(int argc, char** argv) {
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
         const int64_t target_q = std::max(target, g_q4ctx_kv_floor);
-        if (kvg.cells < target_q + 2 * kvg.step || kvg.lo >= kvg.top) return true;
+        if ((!kvg_force_trim && kvg.cells < target_q + 2 * kvg.step) || kvg.lo >= kvg.top) return true;
         strata::core::qsa_kv_elastic_shrink(target_q, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
 #else
         if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
@@ -15580,6 +15602,47 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
             auto kv_quiesce = [&] { adapt_quiesce(); late_apply(true); };
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (kvg.on && !multi_gpu && kvs_at > 0 && g.n_qsa_layers() > 0) {   // [claude] q4ctx C3: the switch
+                const bool streamed = ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
+                const int64_t want = n + 256;
+                if (streamed != (want > kvs_at)) {
+                    const auto ts = Clock::now();
+                    kv_quiesce();
+                    (void) cudaDeviceSynchronize();
+                    std::string se;
+                    bool ok = true;
+                    const int64_t ps = strata::kernels::qsa_real_shapes().page_size;
+                    for (int64_t q = ss.qsa_ord0; q < ss.qsa_ord0 + ss.qsa_alloc; ++q) {
+                        strata::core::QsaState& st = ss.qsa_states[q];
+                        if (!streamed) ok = ok && strata::core::qsa_stream_begin(st, g, g_q4ctx_kv_floor / ps, se);
+                        else strata::core::qsa_stream_end(st);
+                    }
+                    if (!ok) {
+                        std::printf("ERR the K/V could not switch to streaming: %s\n", se.c_str());
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                    // streamed: the K/V's chunks past its resident pages go back to the expert cache; resident again: the
+                    // indexer keys' and RoPE tables' past the K/V's cells (the growth below maps both to this context)
+                    kvg.cells = strata::core::qsa_kv_elastic_cells();
+                    kvg_force_trim = true;
+                    ok = kvg_trim(kvg.cells, 0);
+                    kvg_force_trim = false;
+                    kvs_restore = streamed;   // its cells come back from the host copy once it has grown (below)
+                    kvg.cells = strata::core::qsa_kv_elastic_cells();
+                    ver.drop_graphs();
+                    std::fprintf(stderr, "strata serve: K/V %s for a context of %lld cells (STRATA_Q4_STREAM_AT %lld) in %.0f ms\n",
+                                 streamed ? "resident again" : "streamed from RAM", (long long) want, (long long) kvs_at,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - ts).count());
+                    if (!ok) {
+                        std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                }
+            }
+#endif
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
@@ -15588,6 +15651,17 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (kvs_restore) {   // [claude] q4ctx C3: resident again - the cells a resumed prefix may reuse, from the host copy
+                kvs_restore = false;
+                for (int64_t q = ss.qsa_ord0; q < ss.qsa_ord0 + ss.qsa_alloc; ++q)
+                    if (!strata::core::qsa_stream_restore(ss.qsa_states[q], g, n + 256)) {
+                        std::printf("ERR the K/V could not come back from the host copy\n");
+                        std::fflush(stdout);
+                        return 1;
+                    }
+            }
+#endif
             nf_hit = false;
             // #879: an earlier window met non-finite logits.  The poison sits in a conversation's K/V and recurrent
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked

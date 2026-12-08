@@ -4805,6 +4805,19 @@ bool Verifier::megakernel_stall_take() {
     return hit;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+void Verifier::drop_graphs() {
+    for (Verifier* v : {this, tp_ ? tp_peer_ : nullptr}) {
+        if (v == nullptr) continue;
+        const OnDevice on(v->device_);
+        if (v->cs_) (void) cudaStreamSynchronize(v->cs_);
+        for (auto* arr : {v->exec_, v->exec_nr_, v->exec_l_, v->exec_nr_l_})
+            for (int t = 0; t < 9; ++t)
+                if (arr[t] != nullptr) { v->graph_nodes_.erase(arr[t]); (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
+        v->hs_drop_alt();
+    }
+}
+#endif
 void Verifier::megakernel_off() {
     if (!g_mk_off.exchange(true))
         std::fprintf(stderr, "strata verify: STRATA_MEGAKERNEL is off for the rest of this process: the windows are captured "

@@ -219,6 +219,11 @@ public:
     /// [claude] issue #18: the persistent kernel off for the rest of the process; this verifier's and its TP peer's window
     /// graphs are dropped, so the next window is captured with the plain kernels
     void megakernel_off();
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4ctx C3: every captured window goes (this verifier and its TP peer); the next window of each size is
+    /// captured again - after the session's K/V changed how it is held (qsa_stream_begin / qsa_stream_end)
+    void drop_graphs();
+#endif
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
