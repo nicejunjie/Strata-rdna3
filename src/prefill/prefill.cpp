@@ -1570,7 +1570,9 @@ void Prefill::set_sel_reach(int64_t cells) {
 }
 bool Prefill::kv_stage_reserve(int64_t pages, std::string& err) {
     Impl& m = *impl_;
-    if (pages <= 0) {   // back to resident: the own pool goes (a carved one stays with its layout)
+    if (pages <= 0) {   // at a switch: the own pool goes, and a carved one is forgotten (the next loan carves again)
+        m.stage = strata::kernels::KvHostPools{};
+        m.own_stage_pages = 0;
         if (!m.own_stage.empty()) {
             if (cudaStreamSynchronize(m.cs) != cudaSuccess || (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
                 err = "prefill: a stream before the K/V staging pool is freed";

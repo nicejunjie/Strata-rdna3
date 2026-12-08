@@ -9338,10 +9338,13 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude] q4ctx C3: a streamed request's prompt path also borrows the staging pool (one layer's whole K/V, as
         // --kv-resident's): the K/V and the indexer keys take their slots below that larger loan, never inside it
-        if (kvs_at > 0 && !multi_gpu && g.n_qsa_layers() > 0) {
+        // C6: and the selection scores' rows of a long prompt (set_sel_reach: 256 queries x the context's blocks past the
+        // start size's), which the loan holds too
+        if (!multi_gpu && g.n_qsa_layers() > 0) {
             const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-            const uint64_t stage = (uint64_t) q0.n_pages *
-                                   strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0));
+            const strata::kernels::QsaShapes qs = strata::kernels::qsa_real_shapes();
+            const uint64_t stage = (kvs_at > 0 ? (uint64_t) q0.n_pages * strata::kernels::kv_block_bytes(qs, strata::core::qsa_kv_format(q0)) : 0) +
+                                   (uint64_t) std::max<int64_t>(0, o.max_context / qs.idx_block - strata::core::qsa_kv_elastic_init_cells() / qs.idx_block) * 256 * 4;
             uint64_t got = 0;
             int64_t t = top;
             while (t > kvg.floor && got < stage) { --t; got += xcache.slot_offset(t + 1) - xcache.slot_offset(t); }
@@ -15728,20 +15731,40 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         return 1;
                     }
-                    g_dp_resident = streamed;   // streamed: the DP read on the shared host copies is planned again
                     // streamed: each card's K/V chunks past the resident pages back to its cache; resident again: the indexer
                     // keys' and RoPE tables' past the K/V's cells (the growth below maps both to this context)
                     kvg.cells = kvt_cells_now();
                     for (KvCard& c : kvc) ok = kvt_card_trim(c, std::max(kvg.cells, g_q4ctx_kv_floor)) && ok;
                     kvg.cells = kvt_cells_now();
-                    // the prompt paths' staging pools (one layer's whole K/V each), their own VRAM, before the growth below
-                    // takes the free VRAM: their buffers were carved for the resident K/V
-                    {
-                        const int64_t sp_pages = streamed ? 0 : ss.qsa_states[ss.qsa_primary()].n_pages;
-                        { const strata::core::OnDevice on(kvc[0].dev); ok = ok && sp.kv_stage_reserve(sp_pages, se); }
-                        { const strata::core::OnDevice on(stages[0]->dev); ok = ok && stages[0]->sp.kv_stage_reserve(sp_pages, se); }
-                        if (!ok) std::fprintf(stderr, "strata serve: tensor parallel: K/V staging pool: %s\n", se.c_str());
+                    // the prompt paths are laid out again at the next loan (a streamed read's loan carves the staging pool
+                    // and its identity table: the slots under kvc[i].top); a read on their own buffers stages into a pool
+                    // of their own sized to its prompt (ensure_stage), given back here when the K/V is resident again
+                    if (!o.prefill_head_alias)
+                        for (PfPart& p : pf_parts) p.first_now = -2;
+                    // a TP read lends nothing (its paths keep their own buffers): each card's staging pool (one layer's whole
+                    // K/V) is VRAM of its own, out of free VRAM, else out of the card's prompt pool - before the growth below
+                    for (int i = 0; i < 2 && ok; ++i) {
+                        KvCard& c = kvc[i];
+                        strata::prefill::Prefill& pp = i == 0 ? sp : stages[0]->sp;
+                        const strata::core::OnDevice on(c.dev);
+                        ok = pp.kv_stage_reserve(0, se);
+                        if (!ok || streamed) continue;
+                        const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+                        const int64_t need = (int64_t) ((uint64_t) q0.n_pages *
+                                             strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0))) + (64ll << 20);
+                        int64_t from_pool = 0;
+                        while ((int64_t) strata::core::device_free_bytes() - c.keep < need && c.pool && c.pool_live > 0) {
+                            const strata::core::VmmChunk h = c.pool->unmap(--c.pool_live);
+                            if (h == 0) break;
+                            strata::core::vmm_chunk_free(h);
+                            ++from_pool;
+                        }
+                        if (from_pool > 0) kvt_pool_publish(c);
+                        ok = pp.kv_stage_reserve(q0.n_pages, se);
+                        std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d K/V staging pool %.2f GiB (%lld prompt pool chunks for it)\n",
+                                     c.dev, (double) need / 1073741824.0, (long long) from_pool);
                     }
+                    if (!ok) std::fprintf(stderr, "strata serve: tensor parallel: K/V staging pool: %s\n", se.c_str());
                     tpv[0].drop_graphs();
                     ver.drop_graphs();
                     live_ok = false;
@@ -15792,6 +15815,9 @@ int main(int argc, char** argv) {
                     kvs_restore = streamed;   // its cells come back from the host copy once it has grown (below)
                     kvg.cells = strata::core::qsa_kv_elastic_cells();
                     ver.drop_graphs();
+                    if (!o.prefill_head_alias)   // the next loan lays the prompt path out again (its staging pool, or none)
+                        for (PfPart& p : pf_parts) p.first_now = -2;
+                    ok = sp.kv_stage_reserve(0, se) && ok;
                     std::fprintf(stderr, "strata serve: K/V %s for a context of %lld cells (STRATA_Q4_STREAM_AT %lld) in %.0f ms\n",
                                  streamed ? "resident again" : "streamed from RAM", (long long) want, (long long) kvs_at,
                                  std::chrono::duration<double, std::milli>(Clock::now() - ts).count());
