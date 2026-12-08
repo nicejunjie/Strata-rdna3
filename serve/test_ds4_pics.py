@@ -113,11 +113,29 @@ class Dsi1(unittest.TestCase):
         pics = [{"start": 7, "width": 2, "height": 1, "rgb": bytes(range(6))},
                 {"start": 300, "width": 1, "height": 3, "rgb": bytes(range(9, 18))}]
         with tempfile.TemporaryDirectory() as d:
-            path = ds4_pics.write(Path(d), pics)
+            path = ds4_pics.path(Path(d), pics)           # picked before the write, as the server keeps it
+            ds4_pics.write(path, pics)
             got, rest = self.read_pics(path)
             self.assertEqual([(s, w, h) for s, w, h, _ in got], [(7, 2, 1), (300, 1, 3)])
             self.assertEqual([b for *_x, b in got], [bytes(range(6)), bytes(range(9, 18))])
             self.assertEqual(rest, b"")                   # nothing past the last picture
+
+    def test_temp_dir_is_one_directory_for_the_process(self):
+        # one mkdtemp per server start used to leave an empty directory behind for good
+        self.assertEqual(ds4_pics.temp_dir(), ds4_pics.temp_dir())
+
+    def test_a_picture_over_max_pixels_is_refused(self):
+        """prepare() refuses before it decodes: Pillow only warns above ~89 MP, so a huge client picture would
+        be decoded whole (hundreds of MB) only to be shrunk to the tower's span."""
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "big.png"
+            Image.new("RGB", (300, 300), (1, 2, 3)).save(p)
+            self.assertTrue(ds4_pics.prepare(str(p), G)["span"] > 0)     # the default cap lets this one through
+            g = dict(G, max_pixels=300 * 300 - 1)         # below this picture's pixels
+            with self.assertRaises(ValueError) as cm:
+                ds4_pics.prepare(str(p), g)
+            self.assertIn("too large", str(cm.exception))
 
     def test_the_engine_accepts_the_sizes(self):
         """VisionTower::encode: both sides a whole number of patches, and the span within max_image_tokens."""

@@ -4022,20 +4022,23 @@ class Service:
         """A family whose text differs from the Qwen form this server was written for (DeepSeek-V4.1: its own end
         token, DSML tool calls, reasoning-effort words).  The others keep the defaults."""
         self.family = family
+        if family != "deepseek41":
+            self.dsi = None
         if family == "deepseek41":
             from serve import dsml
             eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", 1)
             self.stop_ids = {int(eos)}
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
+            # Pictures: this engine reads them with a tower of its own (src/dsv41/ds4_vision.cu), so the server
+            # sends it the pixels in a DSI1 file instead of strata-vision's embeddings (serve/ds4_pics.py).  A pack
+            # without the tower's tensors has nothing to send to, and the engine says so itself ("this engine has
+            # no vision tower"); the pack says it too, in ds4.txt's vision.* and image_token_id.  Only this family
+            # looks at a ds4.txt, and the tests build a Service without an engine.
+            self.dsi = ds4_pics.geometry(getattr(getattr(self, "engine", None), "model_path", None))
+            self.dsi_dir = ds4_pics.temp_dir() if self.dsi else None
         if family == "qwen4":                             # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
-        # Pictures: this engine reads them with a tower of its own (src/dsv41/ds4_vision.cu), so the server
-        # sends it the pixels in a DSI1 file instead of strata-vision's embeddings (serve/ds4_pics.py).  A pack
-        # without the tower's tensors has nothing to send to, and the engine says so itself ("this engine has
-        # no vision tower"); the pack says it too, in ds4.txt's vision.* and image_token_id.
-        self.dsi = ds4_pics.geometry(getattr(self.engine, "model_path", None))
-        self.dsi_dir = ds4_pics.temp_dir() if self.dsi else None
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -4886,12 +4889,13 @@ class Service:
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
         the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
-        prompt's own encode below finds it."""
+        prompt's own encode below finds it.  -> (bytes fetched by URL, pictures prepared for the tower)."""
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
         # #21: this request's own pictures stay in the cache while the next one is encoded, as encode_all keeps them.
         # Without it, 64 cached pictures plus one new one evicted the oldest here, encode_all below then missed it,
         # evicted the next, ... - every picture of the conversation was encoded again on every request.
         held: list = []
+        prepared: dict = {}                  # a DeepSeek picture prepared here, so prepare() does not decode it twice
         keeps = hasattr(self.vision, "encode_all")   # the resident Vision; its encode takes keep
         for m in messages:
             content = m.get("content")
@@ -4913,10 +4917,9 @@ class Service:
                         if self.dsi is not None:
                             # the engine reads the pixels itself (prepare() below writes the DSI1 file); here the
                             # picture is only checked - a broken one still becomes the note instead of a 400 - and
-                            # its bytes kept, so prepare() does not read or download it a second time
+                            # the prepared picture is kept, so prepare() does not read or decode it a second time
                             data = src if isinstance(src, bytes) else Vision.load(src)
-                            ds4_pics.prepare(data, self.dsi)
-                            fetched[item["source"]] = data
+                            prepared[item["source"]] = ds4_pics.prepare(data, self.dsi)
                             continue
                         with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
                             self._vision_up()         # an elastic encoder is not running until a picture needs it
@@ -4929,7 +4932,7 @@ class Service:
                 if why is not None:
                     print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
-        return fetched
+        return fetched, prepared
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
@@ -4942,7 +4945,7 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
-        fetched = self._note_unreadable_tool_images(messages, cancel)
+        fetched, prepared = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and not thinking_enabled(kwargs):
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -4962,15 +4965,16 @@ class Service:
                     raise ClientGone()
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
-            images = [fetch(src) for src in images]
             pics = None
             if self.dsi is not None:
                 # DeepSeek-V4.1 reads the picture itself: its tower is inside the engine, so the pixels go to it in
                 # a DSI1 file (written below, where a request refused after this point is cleaned up like an encode)
                 # and the prompt carries the image token once per row of that picture's span.  The template writes
                 # one token per image block and raises when a text block holds that token, so every image token of
-                # the prompt is one of these pictures, in order.
-                pics = [ds4_pics.prepare(s, self.dsi) for s in images]
+                # the prompt is one of these pictures, in order.  A tool's picture decoded by the note check above
+                # is taken from there, not decoded a second time.
+                pics = [prepared[src] if src in prepared else ds4_pics.prepare(fetch(src), self.dsi)
+                        for src in images]
                 img, out, k = self.dsi["image_token"], [], 0
                 for t in ids:
                     if t == img and k < len(pics):
@@ -4983,6 +4987,7 @@ class Service:
                     raise ValueError("the prompt and its images do not match")
                 ids = out
             else:
+                images = [fetch(src) for src in images]      # a URL is fetched here, as its bytes are wanted now
                 pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
                 start = self.tok.encode(VISION_START, parse_special=True)[0]
                 # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
@@ -5052,8 +5057,10 @@ class Service:
             if self.dsi is not None:
                 # DeepSeek-V4.1: the pictures' pixels, one DSI1 file for the whole request (serve/ds4_pics.py).
                 # No img_keys: the engine hashes a DSI1 picture's own pixels, which is what #2228 wanted the cache
-                # to match on.
-                self.embeddings.path = ds4_pics.write(self.dsi_dir, pics)
+                # to match on.  The path is kept before the write, as the encoder's path does, so a file half
+                # written when the disk or /dev/shm filled up is found by the cleanup instead of staying forever.
+                self.embeddings.path = ds4_pics.path(self.dsi_dir, pics)
+                ds4_pics.write(self.embeddings.path, pics)
             else:
                 combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
                 self.embeddings.path = combined         # first, so a half-written one is found as well

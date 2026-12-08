@@ -14,11 +14,17 @@ image token of the prompt"), so both sides of that formula have to agree exactly
 """
 from __future__ import annotations
 
+import atexit
 import math
 import struct
 from pathlib import Path
 
 GREY = (127, 127, 127)          # (the checkpoint's own pad colour, ImageOps.pad in image_processor.py)
+
+# A picture is refused before it is decoded when it is bigger than this: Pillow's own guard only warns above
+# about 89 MP, and a 100 MP client picture would be decoded whole - hundreds of MB in RAM - only for plan() to
+# shrink it to the tower's span.  ds4.txt's vision.max_pixels overrides it (config.json can carry the key).
+MAX_PIXELS = 40_000_000
 
 # ds4.txt's keys this needs; vision_pack.py writes them from the checkpoint's vision_config
 NEED = ("patch_size", "downsample_ratio", "max_image_tokens")
@@ -99,6 +105,11 @@ def prepare(source, g: dict) -> dict:
         raise ValueError("DeepSeek's pictures need Pillow (python -m pip install pillow)") from None
     try:
         with Image.open(io.BytesIO(data)) as im:
+            limit = int(g.get("max_pixels") or MAX_PIXELS)
+            src_w, src_h = im.size
+            if src_w * src_h > limit:                   # before load(): a 100 MP picture must not reach RAM
+                raise ValueError(f"the image is too large: {src_w}x{src_h} = "
+                                 f"{src_w * src_h / 1_000_000:.0f} megapixels, over {limit // 1_000_000}")
             im.load()
             im = ImageOps.exif_transpose(im)              # the camera's orientation tag, applied (#1229)
             if im.mode != "RGB":
@@ -123,24 +134,44 @@ def _load(source) -> bytes:
     return Vision.load(source)
 
 
-def write(d: Path, pics: list) -> Path:
+def path(d: Path, pics: list) -> Path:
+    """Where this request's `DSI1` file will be written: picked and kept in `embeddings.path` before write(), so a
+    half-written file is found by the cleanup that deletes it (as the encoder's path does)."""
+    from serve.server import combined_embeddings_path
+
+    return combined_embeddings_path(d, sum(16 + len(p["rgb"]) for p in pics))
+
+
+def write(out: Path, pics: list) -> None:
     """The `DSI1` file a GENI line names: magic, the count, then per picture its prompt position (int64), its
     width and height (int32) and width*height*3 RGB bytes. The engine deletes it when the request ends (the
     caller keeps the path in `embeddings.path`, as the encoder's path does)."""
-    from serve.server import combined_embeddings_path
-
-    out = combined_embeddings_path(d, sum(16 + len(p["rgb"]) for p in pics))
     with open(out, "wb") as f:
         f.write(b"DSI1" + struct.pack("<i", len(pics)))
         for p in pics:
             f.write(struct.pack("<qii", p["start"], p["width"], p["height"]))
             f.write(p["rgb"])
-    return out
+
+
+_DIR: Path | None = None
 
 
 def temp_dir() -> Path:
     """Where the DSI1 files live: the same rule as the encoder's directory (no space in the path - the GENI line
-    is split at spaces)."""
-    from serve.server import Vision
+    is split at spaces).  One directory for the process, not one per server: the request's own files go with the
+    request, and the directory is removed at exit while it is empty."""
+    global _DIR
+    if _DIR is None:
+        from serve.server import Vision
 
-    return Vision.work_dir()
+        _DIR = Vision.work_dir()
+        atexit.register(_remove_dir)
+    return _DIR
+
+
+def _remove_dir() -> None:
+    if _DIR is not None:
+        try:
+            _DIR.rmdir()                                # only when empty; a live request's file keeps it
+        except OSError:
+            pass

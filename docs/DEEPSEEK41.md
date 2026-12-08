@@ -95,9 +95,11 @@ checkpoint (shard 1 of `model-00001-of-00048.safetensors` and `config.json`, abo
 `ds4.txt` then has `vision.*` and `image_token_id`. This engine reads a picture with a tower of its own - not
 through `strata-vision` - so the server sends it the pixels: one `DSI1` file per request, and the image token once
 per row of the tower's span (`serve/ds4_pics.py`; the pixel size is the checkpoint's own plan from
-`image_processor.py`). A quantised pack without the tower keeps saying "this engine has no vision tower" and stays
-text only; `--vision off` turns the tower off on any pack. The tower occupies one card (about 1 GB of weights plus
-its work buffers), so a little less of the expert cache stays in VRAM.
+`image_processor.py`). A picture bigger than 40 megapixels is refused before it is decoded, so a phone camera's
+raw output never reaches RAM (`ds4.txt`'s `vision.max_pixels` changes the limit). A quantised pack without the
+tower keeps saying "this engine has no vision tower" and stays text only; `--vision off` turns the tower off on
+any pack. The tower occupies one card (about 1 GB of weights plus its work buffers), so a little less of the
+expert cache stays in VRAM.
 
 ## Tuning
 
