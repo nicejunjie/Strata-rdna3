@@ -4,6 +4,9 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 namespace strata::core {
@@ -229,6 +232,36 @@ const Api& api() {
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
+#if STRATA_VMM_PER_DEVICE
+namespace {
+// [claude] q4ctx safety: STRATA_VMM_TRACE=1 logs every range reserve and the arena's use
+bool vmm_trace() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_VMM_TRACE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+// [claude] q4ctx safety (debug, STRATA_Q4_VMM_CHECK=1): every unmap / release waits for every card to go idle first and
+// says so when a card still had work queued - a chunk unmapped or released under a copy or kernel still using it is how a
+// GPU writes where it should not
+void vmm_check_idle(const char* what) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_Q4_VMM_CHECK"); return e != nullptr && e[0] == '1'; }();
+    if (!on) return;
+    int cur = 0, nd = 1;
+    if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = 0; }
+    if (hipGetDeviceCount(&nd) != hipSuccess) { (void) hipGetLastError(); nd = 1; }
+    for (int d = 0; d < nd; ++d) {
+        if (hipSetDevice(d) != hipSuccess) { (void) hipGetLastError(); continue; }
+        const auto t0 = std::chrono::steady_clock::now();
+        const hipError_t e = hipDeviceSynchronize();
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        if (e != hipSuccess || us > 2000.0)
+            std::fprintf(stderr, "strata vmm: CHECK %s on CUDA%d: the card was busy (%.0f us to idle%s%s)\n", what, d, us,
+                         e != hipSuccess ? ", " : "", e != hipSuccess ? hipGetErrorString(e) : "");
+    }
+    (void) hipSetDevice(cur);
+}
+}  // namespace
+#endif
+
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
     if (!a.ok) return 0;
@@ -245,6 +278,9 @@ VmmChunk vmm_chunk_new() {
 }
 
 void vmm_chunk_free(VmmChunk h) {
+#if STRATA_VMM_PER_DEVICE
+    if (h != 0) vmm_check_idle("release");
+#endif
     if (h != 0 && api().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
 }
 
@@ -291,6 +327,20 @@ bool VmmRange::reserve(uint64_t bytes) {
         if (v.base != 0 && v.next + n * a.gran <= v.size) {
             p = (void*) (uintptr_t) (v.base + v.next);
             v.next += n * a.gran;
+        }
+        if (vmm_trace())
+            std::fprintf(stderr, "strata vmm: reserve %.3f GiB %s (arena %.1f of %.1f GiB used)\n", (double) (n * a.gran) / 1073741824.0,
+                         p != nullptr ? "from the arena" : "OUTSIDE the arena", (double) v.next / 1073741824.0, (double) v.size / 1073741824.0);
+        // [claude] q4ctx safety (12-08 host-memory corruption): once the arena exists, a range reserved later outside it can
+        // land on the addresses of a freed pageable host buffer that was a copy source (vmm.hpp) - the GPU's stale view of
+        // that buffer and the new chunks share addresses.  Refused (the caller reports an allocation failure) unless
+        // STRATA_VMM_ARENA_FALLBACK=1.
+        if (p == nullptr && v.base != 0) {
+            static const bool fallback = [] { const char* e = std::getenv("STRATA_VMM_ARENA_FALLBACK"); return e != nullptr && e[0] == '1'; }();
+            std::fprintf(stderr, "strata vmm: ERROR the address arena is full (%.1f of %.1f GiB used, %.3f GiB asked): %s\n",
+                         (double) v.next / 1073741824.0, (double) v.size / 1073741824.0, (double) (n * a.gran) / 1073741824.0,
+                         fallback ? "reserved outside it (STRATA_VMM_ARENA_FALLBACK=1)" : "refused");
+            if (!fallback) return false;
         }
     }
     if (p == nullptr)
@@ -375,6 +425,9 @@ bool VmmRange::commit_run(int64_t lo, int64_t hi) {
 VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
+#if STRATA_VMM_PER_DEVICE
+    vmm_check_idle("unmap");
+#endif
     const VmmChunk h = h_[(size_t) i];
     if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) { (void) hipGetLastError(); return 0; }
     h_[(size_t) i] = 0;

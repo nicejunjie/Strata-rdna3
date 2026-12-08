@@ -9110,8 +9110,6 @@ int main(int argc, char** argv) {
         int64_t from_free = 0, from_pool = 0, from_cache = 0;
 #if __has_include("strata/core/geometry_selected.hpp")
         std::unique_ptr<strata::core::VmmRange> stage;   // [claude] q4ctx C3: a streamed TP read's staging pool (the K/V's chunks)
-        std::thread rel;   // [claude] q4ctx cycle: releases the chunks a trim let go (hipMemRelease ~0.1 ms a chunk)
-        ~KvCard() { if (rel.joinable()) rel.join(); }
 #endif
     };
     KvCard kvc[2];
@@ -9136,7 +9134,6 @@ int main(int argc, char** argv) {
     };
     auto kvt_card_ensure = [&](KvCard& c, int64_t target) -> bool {
         const strata::core::OnDevice on(c.dev);
-        if (c.rel.joinable()) c.rel.join();
         const int64_t need = strata::core::qsa_kv_elastic_need_dev(target, c.dev);
         if (need == 0) return true;
         const uint64_t G = strata::core::vmm_granularity();
@@ -9234,7 +9231,6 @@ int main(int argc, char** argv) {
     // prompt pool take any memory back
     auto kvt_card_trim = [&](KvCard& c, int64_t target, const std::function<bool()>& mid = {}) -> bool {
         const strata::core::OnDevice on(c.dev);
-        if (c.rel.joinable()) c.rel.join();
         const uint64_t G = strata::core::vmm_granularity();
         const auto tt0 = std::chrono::steady_clock::now();
         auto tms = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count(); };
@@ -9305,7 +9301,11 @@ int main(int argc, char** argv) {
                 const strata::kernels::cpu::ExpertLayout& play = strata::kernels::cpu::expert_layout();
                 for (const auto& [i, off] : c.pool_take) {
                     const uint64_t e = (uint64_t) off + play.blob_bytes(i / g.n_expert);
-                    if (e <= (uint64_t) live0 * G || (uint64_t) off >= (uint64_t) c.pool_live * G) continue;
+                    // [claude] q4ctx safety: only experts whose bytes are ALL mapped now - an expert past the last chunk
+                    // mapped (the map loop stopped short of pool_full: "2500 of 2516") was copied whole into unmapped
+                    // addresses: the SDMA1 write faults of 06:39 (h4-tp) and 06:46 (h6-tp-cyc-ref).  It is copied once
+                    // its last chunk maps (a later trim: e > live0 * G then)
+                    if (e <= (uint64_t) live0 * G || e > (uint64_t) c.pool_live * G) continue;
                     if (const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert))
                         cudaMemcpyAsync(c.pool->base() + off, b, (size_t) play.blob_bytes(i / g.n_expert), cudaMemcpyHostToDevice, nullptr);
                 }
@@ -9316,12 +9316,11 @@ int main(int argc, char** argv) {
                 kvt_pool_publish(c);
             }
         }
-        if (!c.spare.empty()) {   // released beside the work that follows (hipMemRelease: ~0.1 ms a chunk)
-            if (c.rel.joinable()) c.rel.join();
-            c.rel = std::thread([dev = c.dev, hs = std::move(c.spare)]() {
-                const strata::core::OnDevice on(dev);
-                for (const strata::core::VmmChunk h : hs) strata::core::vmm_chunk_free(h);
-            });
+        // [claude] q4ctx safety (12-08 host-memory corruption): released here, on this thread, after the card is idle - no
+        // release on a worker thread beside other VMM / GPU work (reverted)
+        if (!c.spare.empty()) {
+            (void) cudaDeviceSynchronize();
+            for (const strata::core::VmmChunk h : c.spare) strata::core::vmm_chunk_free(h);
             c.spare.clear();
         }
         std::fprintf(stderr, "strata: CUDA%d K/V trimmed to %lld cells; %lld slots back to the expert cache (%lld experts "
@@ -9553,14 +9552,9 @@ int main(int argc, char** argv) {
             // the K/V the decode does not miss either: the K/V keeps its cells (a later prompt read layer split, a growth or an
             // expert slot to give back trims it) - the trim's unmaps, pool maps and copies (~0.1 s) stay off this prompt
             if (kvt_trim_tp && kvc[0].lo >= kvc[0].top && kvc[1].lo >= kvc[1].top) return true;
-            // the two cards at once (each its own device's work)
-            bool ok0 = true, ok1 = true;
-            {
-                std::thread t1([&] { ok1 = kvt_card_trim(kvc[1], std::max(target, g_q4ctx_kv_floor)); });
-                ok0 = kvt_card_trim(kvc[0], std::max(target, g_q4ctx_kv_floor));
-                t1.join();
-            }
-            const bool ok = ok0 && ok1;
+            // card by card on this thread (the two-thread trim of the crash-time WIP is reverted: 12-08 host-memory corruption)
+            bool ok = true;
+            for (KvCard& c : kvc) ok = kvt_card_trim(c, std::max(target, g_q4ctx_kv_floor)) && ok;
             kvg.cells = kvt_cells_now();
             ++kvg.trims;
             return ok;
@@ -13955,6 +13949,42 @@ int main(int argc, char** argv) {
         // READY - injected into its own command queue (8 GEN lines: 64 tokens each, no checkpoint, the pack's forced limit, PLAN_PROBE),
         // their output to /dev/null - then derives, applies, and only then prints READY.  The server sees one READY, later.
 #if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx safety (debug, STRATA_Q4_HOST_CANARY=1; 12-08 host-memory corruption): a sampled checksum of the expert
+        // arena in RAM (the first and last 4 KiB of every expert, ~80 MiB read) taken at READY and checked at every request's
+        // start - the arena never changes after load, so a mismatch is a write into host memory nobody made on purpose.  The
+        // engine stops (exit 3) on a mismatch.
+        auto host_canary = [&, sum0 = (uint64_t) 0, have = false](const char* where) mutable {
+            static const bool on = [] { const char* e = std::getenv("STRATA_Q4_HOST_CANARY"); return e != nullptr && e[0] == '1'; }();
+            if (!on || srcp == nullptr) return;
+            const auto t0 = Clock::now();
+            const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+            uint64_t h = 1469598103934665603ull;
+            int64_t n_blobs = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const uint8_t* b = srcp->blob_stable(l, e);
+                    const uint64_t bb = lay.blob_bytes(l);
+                    if (b == nullptr || bb == 0) continue;
+                    const uint64_t w = std::min<uint64_t>(4096, bb);
+                    for (const uint64_t at : {(uint64_t) 0, bb - w}) {
+                        const uint64_t* q = (const uint64_t*) (b + at);
+                        for (uint64_t k = 0; k < w / 8; ++k) h = (h ^ q[k]) * 1099511628211ull;
+                    }
+                    ++n_blobs;
+                }
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (!have) {
+                sum0 = h;
+                have = true;
+                std::fprintf(stderr, "strata canary: host expert arena %016llx (%lld experts sampled, %.0f ms) at %s\n",
+                             (unsigned long long) h, (long long) n_blobs, ms, where);
+            } else if (h != sum0) {
+                std::fprintf(stderr, "strata canary: HOST MEMORY CORRUPTED - the expert arena's checksum changed (%016llx, was "
+                                     "%016llx) at %s; stopping\n", (unsigned long long) h, (unsigned long long) sum0, where);
+                std::fflush(stderr);
+                std::exit(3);
+            }
+        };
         // [claude] q4ctx C3: the K/V's host copies are pinned before READY - a first request beside the pinning paid ~150 ms
         // (the runtime's host-register calls hold launches back)
         if (kvs_pin.t.joinable()) {
@@ -13963,6 +13993,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the K/V's host copies for streaming pinned (waited %.0f ms at READY)\n",
                          std::chrono::duration<double, std::milli>(Clock::now() - tj).count());
         }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        host_canary("READY");
 #endif
         char ready_buf[64];
         std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP
@@ -15744,6 +15777,7 @@ int main(int argc, char** argv) {
             const Clock::time_point r0 = Clock::now();
 #if __has_include("strata/core/geometry_selected.hpp")
             tr("q4ctx r0", n);   // [claude] q4ctx cycle: STRATA_TRACE stamps from the request's start to its read
+            host_canary("request start");
 #endif
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
@@ -15821,10 +15855,10 @@ int main(int argc, char** argv) {
                         KvCard& c = kvc[i];
                         const strata::core::OnDevice on(c.dev);
                         ok = (i == 0 ? sp : stages[0]->sp).kv_stage_reserve(0, se) && ok;
-                        if (c.stage) {
+                        if (c.stage) {   // [claude] q4ctx safety: its chunks go, its addresses stay (the next switch maps them again:
+                            // the start-up address arena never takes a range back, so a new range per switch used it up)
                             for (int64_t k = 0; k < c.stage->chunks(); ++k)
                                 if (const strata::core::VmmChunk h = c.stage->unmap(k)) c.spare.push_back(h);
-                            c.stage.reset();
                         }
                     }
                     kvg.cells = kvt_cells_now();
@@ -15835,8 +15869,10 @@ int main(int argc, char** argv) {
                         const uint64_t bytes = (uint64_t) q0.n_pages *
                                                strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0)) + (4ull << 20);
                         auto take_stage = [&]() -> bool {   // mapped with the chunks the K/V just gave back, then new ones
-                            c.stage = std::make_unique<strata::core::VmmRange>();
-                            if (!c.stage->reserve(bytes)) { se = "the staging pool's addresses"; return false; }
+                            if (!c.stage || (uint64_t) c.stage->chunks() * strata::core::vmm_granularity() < bytes) {
+                                c.stage = std::make_unique<strata::core::VmmRange>();
+                                if (!c.stage->reserve(bytes)) { se = "the staging pool's addresses"; return false; }
+                            }
                             if (!c.stage->map_range(0, c.stage->chunks(), [&]() -> strata::core::VmmChunk {
                                     if (c.spare.empty()) return 0;
                                     const strata::core::VmmChunk h = c.spare.back();
