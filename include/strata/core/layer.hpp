@@ -288,6 +288,10 @@ void qsa_set_kv_resident(int64_t cells);
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx: the cells an elastic K/V starts with (0: not elastic) - the prompt path sizes its selection scores for them
+int64_t qsa_kv_elastic_init_cells();
+#endif
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.
@@ -300,6 +304,22 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx-20261208: the elastic K/V of a tensor-parallel pair, card by card.  Each pool belongs to the device
+/// current when its state was initialized; these act on one device's pools.  An ALIAS pool (below) owns no chunk: it
+/// maps its source pools' chunks and follows them on every grow and shrink.
+int64_t qsa_kv_elastic_cells_dev(int dev);
+int64_t qsa_kv_elastic_need_dev(int64_t cells, int dev);
+bool qsa_kv_elastic_grow_dev(int64_t cells, const std::function<VmmChunk()>& take, int dev);
+int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(VmmChunk)>& give, int dev);
+uint64_t qsa_kv_elastic_mapped_bytes_dev(int dev);
+uint64_t qsa_kv_elastic_full_bytes_dev(int dev);
+/// The next session_init's elastic states alias `src`'s (n states): a session that is live only while `src` is not
+/// (the DP prompt path's foreign session in the TP session's arena, STRATA_TP_SHARE_DP).  State k of the new session
+/// maps src states 2k and 2k+1 when it has twice their kv-heads (their pages interleaved chunk by chunk), src state k
+/// when it has as many.  nullptr: off.
+void qsa_kv_elastic_alias_next(const QsaState* src, int64_t n);
+#endif
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.

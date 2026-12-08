@@ -113,6 +113,11 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
         // the 7900 XTX pair (Qwen4 UD-Q4_K_M, 3 trials): 2,048 tokens 6,500 -> 7,700 tok/s (time to first token 0.32 -> 0.27 s),
         // 4,096 7,230 -> 9,850 (0.57 -> 0.42 s); 1,024 stays on the pipe (TP is no faster there by the 2K / 4K line).
         t.push_back({"STRATA_TP_PREFILL_MIN", "1984"});
+        // [claude] q4ctx-20261208: no CPU share of the prompt's streamed experts either (the decode misses' rule,
+        // generate.cpp q4ctx): the CPU rows quantize the activations to Q8_K where the GPU kernels read Q8_1, so a prompt
+        // whose experts the cards do not all hold answered differently (46-prompt set, TP 1M config: 33/46 identical).
+        for (auto& kv : t)
+            if (kv.first == "STRATA_PREFILL_CPU_SHARE") kv.second = "0";
 #endif
     } else if (!tensor_parallel && n_devices == 1) {   // tier C: one card
 #if __has_include("strata/core/geometry_selected.hpp")

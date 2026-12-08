@@ -659,10 +659,35 @@ bool copy2d(Stager& st, int ddev, void* dst, size_t dpitch, int sdev, const void
     if (height == 0 || width == 0) return true;
     if (st.direct) {
         const OnDevice on(ddev);
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx-20261208: the elastic K/V (--kv-grow, VMM ranges of 2 MiB chunks) - HIP refuses a 2D copy whose
+        // rows span more than one mapped chunk ("invalid argument", harness q4ctx/harness/vmm2d.cpp) while a 1D copy across
+        // chunks works: a refused block is halved until it fits in a chunk, a single row goes as a 1D copy.  The bytes
+        // copied are the same.
+        struct Split {
+            static bool run(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h) {
+                if (cudaMemcpy2DAsync(d, dp, s, sp, w, h, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                if (h == 1) {
+                    if (cudaMemcpyAsync(d, s, w, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                const size_t h0 = h / 2;
+                return run(d, dp, s, sp, w, h0) &&
+                       run((uint8_t*) d + h0 * dp, dp, (const uint8_t*) s + h0 * sp, sp, w, h - h0);
+            }
+        };
+        if (!Split::run(dst, dpitch, src, spitch, width, height)) {
+            err = "tp: a hand-over copy failed to start";
+            return false;
+        }
+#else
         if (cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDefault, 0) != cudaSuccess) {
             err = "tp: a hand-over copy failed to start";
             return false;
         }
+#endif
         if (ddev >= 0 && ddev < 2 && sdev >= 0 && sdev < 2) st.bytes[sdev][ddev] += (double) width * (double) height;
         if (ddev >= 0 && ddev < 64) st.used[ddev] = true;
         if (sdev >= 0 && sdev < 64) st.used[sdev] = true;

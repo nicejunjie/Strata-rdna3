@@ -4935,8 +4935,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx: pcie_frac 1 (the exact miss path: never the CPU's Q8_K rows) takes every miss the window has
+        // (up to 8 tokens x 10 experts); the kernel copy mode stages the first staging_cap, the rest are read in place
+        constexpr int kFetchMax = 128;
+        // (the copy engine mode stages the first staging_cap too, through the copy engine; the rest are read in place)
+        const int fetch_cap = d.pcie_num >= 256 ? kFetchMax : (P.staging_cap < 64 ? P.staging_cap : 64);
+        const uint8_t* dma_src[kFetchMax];
+        int64_t pcie_i0[kFetchMax];
+#else
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
+#endif
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -4963,7 +4973,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (miss_rank >= nmiss - m && fetches < fetch_cap) {
+#else
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
+#endif
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
@@ -4992,8 +5006,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const uint64_t bb = lay.blob_bytes(d.layers);
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
+#if __has_include("strata/core/geometry_selected.hpp")
+            P.ptr2[q] = P.pcie_mode != 0 || q >= P.staging_cap ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
+                                 : P.staging + (unsigned long long) q * (unsigned long long) bb;
+#else
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
+#endif
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
@@ -5011,7 +5030,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);
         pt("fetch", fetches);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : (fetches < P.staging_cap ? fetches : (int) P.staging_cap), (size_t) bb);
+#else
         if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+#endif
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];

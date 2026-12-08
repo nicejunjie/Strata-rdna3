@@ -79,6 +79,12 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
     int64_t blob = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4ctx: virtual slots n_slots + i (i = layer * n_expert + expert): host [n_virt] offsets from cache_base to the
+    /// expert's mapped host blob.  A residency table entry n_slots + i plans the expert like a hit, read over PCIe in place
+    const uint64_t* virt_off = nullptr;
+    int64_t n_virt = 0;
+#endif
 };
 
 class Verifier {
@@ -657,6 +663,9 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool virt_ = false;   // [claude] q4ctx: VerifyHits::virt_off is on the device: a table's -1 never stops the zero-doorbell graph
+#endif
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer
     bool df_branch_ = false;

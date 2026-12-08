@@ -1348,11 +1348,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         bool ok2 = true;
         if (device_plan_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {   // [claude] q4ctx: + the virtual slots' offsets
+            const int64_t nv = hits.virt_off != nullptr ? hits.n_virt : 0;
+            ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) (hits.n_slots + nv) * sizeof(unsigned long long)) == cudaSuccess &&
+                  cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
+                             cudaMemcpyHostToDevice) == cudaSuccess &&
+                  (nv == 0 || cudaMemcpy(slot_off_d_ + hits.n_slots, hits.virt_off, (size_t) nv * sizeof(unsigned long long),
+                                         cudaMemcpyHostToDevice) == cudaSuccess);
+            virt_ = ok2 && nv > 0;
+        }
+#else
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
+#endif
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; }
     }
     if (tp_) {   // the exchange epoch (host word, its device copy), the publish counter, the PLE flag
@@ -2904,8 +2916,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q4ctx: past the staging slots the groups read their mapped host blobs in place (the host gives
+                // the PCIe share more than `per` groups only at pcie_frac 1, where the CPU's rows are never used)
+                fetch_blobs_cap(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+                rebase_ptrs_cap((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+#else
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+#endif
             }
             }
             stamp(l, 21, grp);
@@ -3311,6 +3330,12 @@ std::string Verifier::profile_report() {
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (virt_) {   // [claude] q4ctx: an expert out of the cache is planned at its virtual slot (its host blob): no doorbell
+        if (ar_off_) ar_off_ = false;
+        return;
+    }
+#endif
 #if defined(STRATA_Q4TPX_UNION)
     if constexpr (!kFlashNextShape) {   // [claude] q4tpx: TP rank 0's union of both cards' tables (tp_r0_union)
         if (tp_dev_plan_ && tp_union_env() && tp_peer_ != nullptr && h_res_ != nullptr && tp_peer_->h_res_ != nullptr && g_ != nullptr) {

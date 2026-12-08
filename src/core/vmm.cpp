@@ -167,10 +167,21 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
 namespace strata::core {
 namespace {
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4ctx-20261208: the elastic K/V on a tensor-parallel pair - each card's chunks on that card (the device
+// current at the call, not the first one), and every range readable and writable from every card that can reach it
+// (the prompt path copies K/V pages card to card)
+#define STRATA_VMM_PER_DEVICE 1
+#else
+#define STRATA_VMM_PER_DEVICE 0
+#endif
 struct Api {
     bool ok = false;
     uint64_t gran = 0;
     int dev = -1;
+#if STRATA_VMM_PER_DEVICE
+    int n_dev = 1;
+#endif
 };
 void fail(const char* what, hipError_t e) {
     static int n = 0;
@@ -206,6 +217,9 @@ const Api& api() {
         // gfx1201 reports a 4 KiB minimum granularity; the elastic range works in 2 MiB chunks like CUDA's (any multiple of the minimum)
         const uint64_t want = 2ull << 20;
         a.gran = g >= want ? g : (want + g - 1) / g * g;
+#if STRATA_VMM_PER_DEVICE
+        if (hipGetDeviceCount(&a.n_dev) != hipSuccess || a.n_dev < 1) { (void) hipGetLastError(); a.n_dev = 1; }
+#endif
         a.ok = true;
     });
     return a;
@@ -218,7 +232,13 @@ uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
     if (!a.ok) return 0;
+#if STRATA_VMM_PER_DEVICE
+    int cur = a.dev;
+    if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = a.dev; }
+    const hipMemAllocationProp prop = alloc_prop(cur);
+#else
     const hipMemAllocationProp prop = alloc_prop(a.dev);
+#endif
     hipMemGenericAllocationHandle_t h = nullptr;
     if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess) { fail("hipMemCreate", e); return 0; }
     return (VmmChunk) (uintptr_t) h;
@@ -228,22 +248,67 @@ void vmm_chunk_free(VmmChunk h) {
     if (h != 0 && api().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
 }
 
+#if STRATA_VMM_PER_DEVICE
+namespace {
+struct VaArena {
+    std::mutex m;
+    uint64_t base = 0, size = 0, next = 0;
+};
+VaArena& va_arena() {
+    static VaArena& v = *new VaArena;   // never destroyed (the ranges release from static destructors)
+    return v;
+}
+bool in_arena(uint64_t p) {
+    const VaArena& v = va_arena();
+    return v.base != 0 && p >= v.base && p < v.base + v.size;
+}
+}  // namespace
+bool vmm_reserve_arena(uint64_t bytes) {
+    const Api& a = api();
+    VaArena& v = va_arena();
+    std::lock_guard<std::mutex> lk(v.m);
+    if (!a.ok || v.base != 0 || bytes == 0) return v.base != 0;
+    const uint64_t n = (bytes + a.gran - 1) / a.gran * a.gran;
+    void* p = nullptr;
+    if (hipMemAddressReserve(&p, (size_t) n, 0, nullptr, 0) != hipSuccess || p == nullptr) { (void) hipGetLastError(); return false; }
+    v.base = (uint64_t) (uintptr_t) p;
+    v.size = n;
+    v.next = 0;
+    return true;
+}
+#endif
+
 bool VmmRange::reserve(uint64_t bytes) {
     release();
     const Api& a = api();
     if (!a.ok || bytes == 0) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
     void* p = nullptr;
+#if STRATA_VMM_PER_DEVICE
+    {   // from the start-up arena while it lasts (vmm_reserve_arena)
+        VaArena& v = va_arena();
+        std::lock_guard<std::mutex> lk(v.m);
+        if (v.base != 0 && v.next + n * a.gran <= v.size) {
+            p = (void*) (uintptr_t) (v.base + v.next);
+            v.next += n * a.gran;
+        }
+    }
+    if (p == nullptr)
+#endif
     if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), 0, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
     base_ = (unsigned long long) (uintptr_t) p;
     h_.assign((size_t) n, 0);
     return true;
 }
 
+
 void VmmRange::release() {
     if (base_ == 0) return;
     const Api& a = api();
     for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
+#if STRATA_VMM_PER_DEVICE
+    if (!in_arena(base_))   // the arena's addresses are never handed back
+#endif
     (void) hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
     base_ = 0;
     h_.clear();
@@ -270,12 +335,32 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
 bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
+#if STRATA_VMM_PER_DEVICE
+    // the card the chunks are on, and every card that can reach it
+    int cur = a.dev;
+    if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = a.dev; }
+    hipMemAccessDesc dl[8];
+    int nd = 0;
+    for (int d = 0; d < a.n_dev && nd < 8; ++d) {
+        int can = d == cur ? 1 : 0;
+        if (d != cur && hipDeviceCanAccessPeer(&can, d, cur) != hipSuccess) { (void) hipGetLastError(); can = 0; }
+        if (!can) continue;
+        dl[nd] = hipMemAccessDesc{};
+        dl[nd].location.type = hipMemLocationTypeDevice;
+        dl[nd].location.id = d;
+        dl[nd].flags = hipMemAccessFlagsProtReadWrite;
+        ++nd;
+    }
+    const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
+                                         dl, (size_t) nd);
+#else
     hipMemAccessDesc d{};
     d.location.type = hipMemLocationTypeDevice;
     d.location.id = a.dev;
     d.flags = hipMemAccessFlagsProtReadWrite;
     const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
                                          &d, 1);
+#endif
     const bool ok = e == hipSuccess;
     if (!ok) fail("hipMemSetAccess", e);
     return ok;

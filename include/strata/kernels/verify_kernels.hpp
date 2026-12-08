@@ -149,6 +149,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx: fetch_blobs / rebase_ptrs for the first `cap` groups only; the groups past them keep their mapped host
+/// pointers (read over PCIe by the expert kernel in place)
+void fetch_blobs_cap(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+void rebase_ptrs_cap(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, int cap, void* stream);
+#endif
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).

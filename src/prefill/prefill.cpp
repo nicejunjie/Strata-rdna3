@@ -1578,6 +1578,21 @@ uint64_t gdn_set_bytes(size_t T, int gmode = 0) {   // [claude] loan-20261128 / 
 // [claude] loan-20261128: y at qkv, y_h right after it (256-aligned), both inside qkv's T x C floats
 inline size_t loan_yh_offset(size_t T) { return ((T * ZV * 4) + 255) & ~(size_t) 255; }
 inline bool loan_y_fits(size_t T) { return loan_yh_offset(T) + T * (ZV + (pf_pad() ? ZV_PAD : 0)) * 2 <= T * C * 4; }
+// [claude] q4ctx-20261208: the selection scores' row budget.  The rows were the whole capacity's blocks (max_cells / idx_block + 2):
+// at --max-context 1048576 a 256-query batch is 256 MiB, which grew the prompt path's loan by 128 cache slots and made a
+// 1K prompt's refill 18 ms longer.  With the elastic K/V the buffer is sized for the cells it starts with, and a batch
+// whose queries reach past that takes fewer queries with rows of its own reach (prefill_sel_batch): the same scores and
+// ids per query, more launches only past the start size.
+#if __has_include("strata/core/geometry_selected.hpp")
+int64_t sel_row_blocks(const core::SessionState& ss, const strata::kernels::QsaShapes& s) {
+    const int64_t full = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    if (const int64_t init = core::qsa_kv_elastic_init_cells(); init > 0) return std::min(full, init / s.idx_block + 2);
+    return full;
+}
+#define STRATA_SEL_ROWS(ss, s) sel_row_blocks(ss, s)
+#else
+#define STRATA_SEL_ROWS(ss, s) ((ss).qsa_states[(ss).qsa_primary()].max_cells / (s).idx_block + 2)
+#endif
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s, size_t qf_rows = SIZE_MAX, size_t qr_rows = SIZE_MAX) {   // [claude] loan-20261128: Qf rows; l2-20261129: own-row buffers' rows
     Alloc a; a.count_only = true; bool ok = true;
@@ -2116,7 +2131,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    m.max_blocks = STRATA_SEL_ROWS(ss, s);   // [claude] q4ctx: the scores' row budget (was the capacity's blocks)
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -3189,7 +3204,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    const int64_t max_blocks = STRATA_SEL_ROWS(ss, s);   // [claude] q4ctx: as init's
     {   // [claude] loan-20261128: carve's region (STRATA_TEST_LOAN_FULL=1: the earlier count, laid out compact inside it)
         const bool loan = !loan_full_count() && loan_layout(T, f16_io) && loan_y_fits(T);
         const LoanShape ls = loan_shape(loan, T, f16_io, g.n_expert);   // [claude] l2-20261129: carve's shape
@@ -5227,6 +5242,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                     pt.mark(kPfQsaSel, cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    for (int64_t t0 = o0, nb = 0; t0 < o0 + To; t0 += nb) {   // [claude] q4ctx: past the row budget, fewer queries per batch
+                        nb = std::min(m.sel_batch, o0 + To - t0);
+                        const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
+                        int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
+                                                                          strata::kernels::kStepNBid)] + 1;
+                        int64_t rows = m.max_blocks;   // the scores' row stride: the budget, or this batch's reach past it
+                        if (active + 1 > rows) {
+                            rows = active + 1;
+                            nb = std::min(nb, std::max<int64_t>(1, m.sel_batch * m.max_blocks / rows));
+                            active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
+                                                                      strata::kernels::kStepNBid)] + 1;
+                        }
+                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
+                        // STRATA_SELECT_OLD=1: the warp kernel
+                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
+                                                                             steps0, nb, rows, s, m.sel_scores,
+                                                                             m.cs, active))
+                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb,
+                                                              rows, s, m.sel_scores, m.cs, active);
+                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
+                                                        si_o + (t0 - o0) * m.cap, m.cs, active);
+                    }
+#else
                     for (int64_t t0 = o0; t0 < o0 + To; t0 += m.sel_batch) {   // [claude] TP: this GPU's queries
                         const int64_t nb = std::min(m.sel_batch, o0 + To - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -5244,6 +5284,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         si_o + (t0 - o0) * m.cap, m.cs, active);
                     }
+#endif
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
@@ -5368,6 +5409,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                     pt.mark(kPfQsaSel, cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    for (int64_t t0 = 0, nb = 0; t0 < T; t0 += nb) {   // [claude] q4ctx: past the row budget, fewer queries per batch
+                        nb = std::min(m.sel_batch, T - t0);
+                        const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
+                        int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
+                                                                          strata::kernels::kStepNBid)] + 1;
+                        int64_t rows = m.max_blocks;   // the scores' row stride: the budget, or this batch's reach past it
+                        if (active + 1 > rows) {
+                            rows = active + 1;
+                            nb = std::min(nb, std::max<int64_t>(1, m.sel_batch * m.max_blocks / rows));
+                            active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
+                                                                      strata::kernels::kStepNBid)] + 1;
+                        }
+                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
+                        // STRATA_SELECT_OLD=1: the warp kernel
+                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                             steps0, nb, rows, s, m.sel_scores,
+                                                                             m.cs, active))
+                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                                                              rows, s, m.sel_scores, m.cs, active);
+                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
+                                                        m.sel_ids + t0 * m.cap, m.cs, active);
+                    }
+#else
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -5385,6 +5451,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
                     }
+#endif
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
                     if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
@@ -8416,7 +8483,8 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             // chunk writes in full (both halves' rows: this card's and the exchanged ones).  The cells before pos0 are the
             // owner's: copied in [page][kv_head][PS][...] order (both page tables are the identity; a shared arena's
             // table was overwritten by the TP session, so it is written again first)
-            if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages && f.kv_elastic < 0 && o.kv_elastic < 0) {
+            // ([claude] q4ctx: an elastic pool is mapped past pos0 on both sides - kvt_ensure grows every pool before a prompt)
+            if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages) {
                 if (X.dp_foreign_shared_) strata::kernels::kv_ring_table(f.page_table, f.n_pages, f.n_slots, X.impl_->cs);
                 const uint64_t PS = (uint64_t) qs.page_size, HD = (uint64_t) g.head_dim;
                 const uint64_t np = std::min<uint64_t>((uint64_t) f.n_pages, ((uint64_t) pos0 + PS - 1) / PS);

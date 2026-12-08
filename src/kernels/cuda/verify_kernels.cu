@@ -725,6 +725,23 @@ __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, un
     const int k = threadIdx.x;
     if (k < *n) ptr[k] = base + (unsigned long long) k * (unsigned long long) bytes;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4ctx-20261208: a PCIe share past the staging slots (pcie_frac 1: never the CPU's rows) - the first `cap` groups are
+// staged, the rest keep their mapped host pointers and the expert kernel reads them over PCIe in place
+__global__ void fetch_blobs_cap_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                       uint4* __restrict__ dst, long long per, int cap) { STRATA_KACQ();
+    const long long total = (long long) (*n < cap ? *n : cap) * per;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long k = i / per, off = i - k * per;
+        dst[i] = ((const uint4*) src[k])[off];
+    }
+}
+__global__ void rebase_ptrs_cap_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes, int cap) { STRATA_KACQ();
+    const int k = threadIdx.x;
+    if (k < *n && k < cap) ptr[k] = base + (unsigned long long) k * (unsigned long long) bytes;
+}
+#endif
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
                                              float* __restrict__ R, int64_t n, int hc) {
@@ -826,6 +843,18 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
     rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes);
     check("rebase_ptrs");
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+void fetch_blobs_cap(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
+    if (cap <= 0) return;
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+    fetch_blobs_cap_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), cap);
+    check("fetch_blobs_cap");
+}
+void rebase_ptrs_cap(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, int cap, void* stream) {
+    rebase_ptrs_cap_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes, cap);
+    check("rebase_ptrs_cap");
+}
+#endif
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
     add_streams_broadcast_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
