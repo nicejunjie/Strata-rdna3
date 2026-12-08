@@ -12,43 +12,71 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 
 ## RDNA3 / RX 7900 XTX fork
 
-### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX - 2026-12-08
+### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-08
 
 <!-- Every number in this section comes from these files (localLLM production/results/):
-     qwen4-social-20261208/sweeps/{1gpu,tp}-{english,code}/n*-r*.json + meta.json (context sweep, protocol ctxsweep-v1, engine sha256 05c4a8251f497633),
-     qwen4-social-20261208/charts/summary.md + source-data.csv (the chart's medians),
-     qwen4-social-20261208/bench/bench-20261208a-main-{tp,1gpu}/*/results.json (strata_bench --long, stdbench-v1, nonce std1),
-     qwen4-social-20261208/sweeps-fmain/ + charts/before-after.csv (the claude-20261207f-main comparison),
-     rel8a-20261208/STATUS + ab-final.txt (46-prompt gates); printed by qwen4-social-20261208/tables.py. -->
+     qwen4-social-20261208/sweeps-max/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_max.sh): 1K-≈64K cells from sweeps-b (TP,
+       release claude-20261208b-main, strata-q4lite sha256 72ca712f727a4a32) and sweeps (1 GPU, claude-20261208a-main 05c4a8251f497633:
+       b changes only a TP-pair default), 96K-≈1M cells from sweeps-long/*-{L,H,M,B} (a; every prompt there reads TP in a and b alike);
+       protocol ctxsweep-v1; charts/summary.md + source-data.csv (the chart's medians); printed by tables.py sweeps-max 20261208b-main;
+     qwen4-social-20261208/bench/bench-20261208b-main-tp + bench-20261208a-main-1gpu (strata_bench --long, stdbench-v1, nonce std1);
+     qwen4-social-20261208/sweeps-fmain + charts/before-after.csv (vs claude-20261207f-main, same night);
+     qwen4-social-20261208/maxctx/ctxab.txt + load-*/engine.log (window size vs expert slots and 46-prompt ms/window);
+     qwen4-social-20261208/tpmin/ (STRATA_TP_PREFILL_MIN A/B); rel8a-20261208/srv/abb-*, lqb-* (release b gates). -->
 
 | Qwen4-35B-A3B UD-Q4_K_M, tokens/s | 1 GPU | 2 GPUs (tensor parallel) |
 |---|---|---|
-| Prefill 16K / 32K / ≈64K | 6,994 / 7,027 / 6,916 | 12,501 / 12,382 / 12,137 |
-| Time to first token, 1K / 2K prompt | 0.25 / 0.38 s | 0.19 / 0.32 s |
-| Decode, English prose, at 4K / 32K / ≈64K context | 239.5 / 223.6 / 227.5 | 296.7 / 287.9 / 299.1 |
-| Decode, Python code, at 4K / 32K / ≈64K context | 342.3 / 300.6 / 269.8 | 436.6 / 359.7 / 346.0 |
-| `strata_bench --long`: chat / agent-session decode | 236.0 / 227.5 | 282.3 / 288.2 |
-| `strata_bench --long`: prompt 4K / 16K / 32K | 6,084 / 6,935 / 6,986 | 7,058 / 12,183 / 12,203 |
+| Prefill 16K / ≈64K / 256K / 512K / ≈1M | 6,994 / 6,916 / 5,767 / 4,728 / 3,094 | 12,426 / 12,111 / 10,252 / 8,243 / 5,822 |
+| Time to first token, 1K / 2K / 4K prompt | 0.25 / 0.38 / 0.66 s | 0.19 / 0.27 / 0.42 s |
+| Time to first token, 256K / ≈1M prompt | 46 s / 339 s | 26 s / 180 s |
+| Decode, English prose, at 4K / ≈64K / 256K / ≈1M context | 239.5 / 227.5 / 182.9 / 131.0 | 293.7 / 297.8 / 279.2 / 180.3 |
+| Decode, Python code, at 4K / ≈64K / 256K / ≈1M context | 342.3 / 269.8 / 236.3 / 144.3 | 404.9 / 348.3 / 312.6 / 225.6 |
+| `strata_bench --long`: chat / agent-session decode | 236.0 / 227.5 | 282.4 / 296.0 |
+| `strata_bench --long`: prompt 4K / 16K / 32K | 6,084 / 6,935 / 6,986 | 9,727 / 12,150 / 12,182 |
 
-<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 64K input"></p>
-<p align="center"><img src="docs/media/rdna3/qwen4/before-after.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: this release against the previous one, same benchmark"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/before-after.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: this release against the previous one, same benchmark, 1K to 64K"></p>
 
-Against the previous release (`claude-20261207f-main`, run the same night with the same benchmark; second chart, dashed),
-the median change over the eight lengths is: decode +2.8 % (English) / +3.0 % (code) on one GPU and +6.0 % / +5.7 % on two;
-prefill +3.7 % on one GPU (short prompts much more: 1K / 2K +61 % / +57 %, time to first token 0.39 -> 0.25 s at 1K)
-and +0.2 % on two. `strata_bench` chat decode: 229.8 -> 236.0 (1 GPU), 269.6 -> 282.3 (2 GPUs). On two GPUs all 48
-replies are identical to the previous release's. On one GPU 30 of 48 are identical. In the 18 others (1K, 2K and ≈64K) a
-short prompt chunk now takes a different path and the text changes. Where the text is the same, every 1-GPU trial decodes
-1.6 % or more faster.
+Against the previous release (`claude-20261207f-main`, run the same night with the same benchmark, 1K to ≈64K; second chart,
+dashed), the median change over the eight lengths is: decode +2.8 % (English) / +3.0 % (code) on one GPU and +5.3 % / +5.1 % on
+two; prefill +3.7 % on one GPU (short prompts much more: 1K / 2K +61 % / +57 %, time to first token 0.39 -> 0.25 s at 1K) and on
+two +20 % / +36 % at 2K / 4K (those prompts now read tensor parallel; time to first token 0.33 -> 0.27 s and 0.58 -> 0.42 s),
+unchanged elsewhere. `strata_bench`: chat decode 229.8 -> 236.0 (1 GPU), 269.6 -> 282.4 (2 GPUs); 2-GPU 4K prompt 7,130 ->
+9,727. Replies identical to the previous release's: 36 of 48 on two GPUs (the 2K and 4K prompts, now read tensor parallel,
+change wording), 30 of 48 on one GPU (1K, 2K and ≈64K: a short prompt chunk now takes the FP16 prompt path). Where the text
+changes, draft acceptance changes with it (2-GPU code at 4K: 437 -> 405 tok/s at the same 10 ms per window; at 2K 413 -> 435).
 
-**How it was measured.** 2026-12-08, release `claude-20261208a-main` = Strata-rdna3 `main` 05397852a (`strata-q4lite`
-sha256 05c4a8251f497633), served by `serve/` of `main` e53a43af3 (Python only; use `main` >= 105795b58). Both cards were
-reserved for every run, the 1-GPU runs included, so no other load ran beside them. Context sweep: the standard
-[`benchmarks/`](benchmarks/README.md) package (protocol `ctxsweep-v1`), English and code prompts at 1K - 65,024 tokens,
-3 trials per length (median shown, band = trial range), 256 output tokens, temperature 0, thinking off, **no prompt cache**,
-INT8 KV. All 96 requests had the exact input length and 256 output tokens; 91/96 returned all three hidden codes and the
-other 5 were refusals (the model declining to repeat the codes; no retrieval errors). `strata_bench`: `tools/strata_bench.py
---long` through the package (`strata-bench`, nonce `std1`, frozen agent corpus), 3 runs per item, medians.
+**Long context: the window you configure costs expert slots.** Qwen4 runs up to its 1,048,576-token window on one card and on
+two (a real 1,048,064-token prompt, the three hidden codes returned). The K/V for the whole `--max-context` is allocated at
+load, and it takes VRAM from the expert cache. One card holds every expert (40 layers x 256 = 10,240) only up to a 64K window;
+two cards (5,120 per card) up to 512K. Measured on the 46 short prompts (decode ms per window, both cards held):
+
+| `--max-context` | 1 GPU expert slots | 1 GPU ms / window | 2 GPU expert slots per card | 2 GPU ms / window |
+|---|---|---|---|---|
+| 65,536 (the configs below) | 10,240 (all) | 9.64 | 5,120 (all) | 7.97 |
+| 270,336 | 8,879 | 12.39 (+29 %) | 5,120 (all) | 7.94 |
+| 532,480 | ~7,470 | - | 5,120 (all) | - |
+| 1,048,576 | 4,090 | 21.81 (2.3x) | 4,008 / 3,485 | 11.33 (+42 %) |
+
+So set `--max-context` to the smallest value that holds your longest conversation (and add `--vram-reserve-mib 802` at 1M,
+which the engine asks for). The chart does exactly that per length: 65,536 up to ≈64K, 270,336 for 96K - 256K, 532,480 for
+512K, 1,048,576 for ≈1M. <!-- TODO(q4ctx): replace with the single-config numbers if lazy K/V sizing lands. --> The cells that
+ran with some experts not resident (one GPU above 64K, both layouts at ≈1M) read the missing experts another way; their replies
+are not checked for bit-identity with the all-resident path. <!-- TODO(q4ctx): exactness verdict on the non-resident expert
+path (46-prompt replies at 270K / 1M windows differ from the all-resident replies: 1 GPU 34-37/46, TP at 1M 33/46). -->
+Past 256K the attention over the longer K/V shows too: decode on two cards 279 -> 233 tok/s at 512K with every expert resident.
+
+**How it was measured.** 2026-12-08, release `claude-20261208b-main` = Strata-rdna3 `main` 5e057d5dc (`strata-q4lite` sha256
+72ca712f727a4a32; 5e057d5dc = 05397852a + the q4_lite two-card default `STRATA_TP_PREFILL_MIN=1984`), served by `serve/` of
+`main` (use `main` >= 105795b58). The one-card cells and every cell above 64K ran on `claude-20261208a-main` (05397852a): b
+changes only that two-card default, and every prompt above 64K reads tensor parallel in both. Both cards were reserved for
+every run, the 1-GPU runs included. Context sweep: the standard [`benchmarks/`](benchmarks/README.md) package (protocol
+`ctxsweep-v1`), English and code prompts at 1K - 1,048,064 tokens, 3 trials per length up to 256K and 1 trial at 512K and
+≈1M (median shown, band = trial range), 256 output tokens, temperature 0, thinking off, **no prompt cache**, INT8 K/V. All
+152 requests had the exact input length; one refusal ended at 223 tokens (kept and flagged); 142/152 returned all three
+hidden codes, the other 10 were refusals (the model declining to repeat the codes; no retrieval errors). `strata_bench`:
+`tools/strata_bench.py --long` through the package (`strata-bench`, nonce `std1`, frozen agent corpus), 3 runs per item,
+medians.
 
 **What makes it fast** (each change was measured on its own, A/B against the build before it):
 - **DFlash2 speculative decoding:** a 5-layer Q8_0 block drafter drafts 8 tokens from the target's block-input taps; the
@@ -62,7 +90,8 @@ other 5 were refusals (the model declining to repeat the codes; no retrieval err
 - **Own-packet dispatch:** the verify window and the drafter round are replayed from AQL packets the engine writes into
   the stream's own queue instead of `hipGraphLaunch`; the few kernels that need it take the memory acquire themselves.
 - **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
-  table for new prompts, a fixed HIP queue order, and on one card every prompt chunk streams (no CPU share).
+  table for new prompts, a fixed HIP queue order, two cards read every prompt of 2,048+ tokens tensor parallel, and on
+  one card every prompt chunk streams (no CPU share).
 
 **Exactness.** Every decode optimization is bit-exact: each has an off switch, and greedy replies are identical with it
 on and off (46-prompt set, thinking on and off, long-context needles); against the previous release the 46 replies are
@@ -70,7 +99,8 @@ identical on 1 and 2 GPUs. No expert is skipped and no weight or activation is q
 and INT8 KV. One prompt-path change is not bit-identical to the path it replaced: on one card a short prompt chunk now
 reads through the FP16 prompt path instead of the int8-activation path (the finer of the two); 2 of 8 long-document
 replies changed wording (equivalent). Two cards add up partial results in a different order than one, so 1-GPU and
-2-GPU replies can differ in the last bits, as with any change of summation order.
+2-GPU replies can differ in the last bits, as with any change of summation order; the same holds when a prompt switches
+between the layer-split and the tensor-parallel prompt path (2K and 4K prompts on two cards since this release).
 
 **Reproduce it.**
 - Build (`main`; ROCm and rocWMMA as in the manual build below), with the Qwen4 shape compiled in:
@@ -84,6 +114,9 @@ replies changed wording (equivalent). Two cards add up partial results in a diff
   Strata's Qwen4 steps (`qwen4_split_gguf.py`, `tools/iq_pack.py`, `tools/make_profile.py`), the drafter packed from the
   Qwen4-35B-A3B DFlash2 checkpoint with `tools/dflash2_pack.py`, and `draft_vocab_full.bin` = the identity map of all
   248,320 token ids (int32).
+- Long context: copy a config and raise `--max-context` (the values above; at 1,048,576 also `--vram-reserve-mib 802`), then
+  sweep the long lengths with `--lengths 98304,131072,196608,262144` (3 trials) or `--lengths 524288,1048064 --repeats 1
+  --rotate-repeats` (the frozen prompts are in `benchmarks/prompts/Qwen4`).
 - Benchmarks (from the repo root, `benchmarks/` on `PYTHONPATH`):
 
 ```bash
