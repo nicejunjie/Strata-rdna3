@@ -1342,6 +1342,12 @@ struct Prefill::Impl {
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx C3 TP: a staging pool of this path's own (its buffers were carved before the K/V switched to streaming
+    // and no loan carved one since): the pages it holds, its allocations
+    int64_t own_stage_pages = 0;
+    std::vector<void*> own_stage;
+#endif
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
@@ -1480,6 +1486,72 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4ctx C3 TP: `m.stage` holds `pages` pages of `st`'s format (and the identity table exists) - a path whose
+// buffers were carved before the switch to streaming allocates its own, sized to the prompt (grown on demand)
+bool kv_stage_has(const strata::kernels::KvHostPools& h) { return h.k_q || h.k_q4 || h.k_pool; }
+template <class M>
+bool ensure_stage(M& m, const core::QsaState& st, const strata::kernels::QsaShapes& s, int64_t pages, std::string& err) {
+    if (st.kv_mode != 1) return true;
+    if (m.ident_table == nullptr) {
+        std::vector<int32_t> ident((size_t) st.n_pages);
+        for (int64_t i = 0; i < st.n_pages; ++i) ident[(size_t) i] = (int32_t) i;
+        if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess ||
+            cudaMemcpy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            m.ident_table = nullptr;
+            err = "prefill: the K/V staging pool's identity table";
+            return false;
+        }
+        m.owned.push_back(m.ident_table);
+    }
+    if (kv_stage_has(m.stage) && m.own_stage_pages >= pages) return true;   // carved (all pages), or big enough
+    // a new one: what used the old one is done first
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess || (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        err = "prefill: a stream before the K/V staging pool grows";
+        return false;
+    }
+    for (void* p : m.own_stage) cudaFree(p);
+    m.own_stage.clear();
+    m.stage = strata::kernels::KvHostPools{};
+    m.own_stage_pages = 0;
+    const int64_t want = std::min<int64_t>(st.n_pages, std::max<int64_t>(pages + pages / 4, 64));
+    const size_t rows = (size_t) want * s.n_head_kv * s.page_size;
+    bool ok = true;
+    auto take = [&](auto*& dst, size_t bytes) {
+        void* p = nullptr;
+        if (!ok || cudaMalloc(&p, bytes) != cudaSuccess) { ok = false; return; }
+        m.own_stage.push_back(p);
+        dst = (std::remove_reference_t<decltype(dst)>) p;
+    };
+    strata::kernels::KvHostPools& h = m.stage;
+    if (st.kv_hybrid) {
+        take(h.k_q, rows * s.head_dim);
+        take(h.k_scale, rows * (s.head_dim / 64) * 2);
+        take(h.v_q4, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+    } else if (st.kv_q4) {
+        take(h.k_q4, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+        take(h.v_q4, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+    } else if (st.kv_int8) {
+        take(h.k_q, rows * s.head_dim);
+        take(h.v_q, rows * s.head_dim);
+        take(h.k_scale, rows * (s.head_dim / 64) * 2);
+        take(h.v_scale, rows * (s.head_dim / 64) * 2);
+    } else {
+        take(h.k_pool, rows * s.head_dim * 2);
+        take(h.v_pool, rows * s.head_dim * 2);
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        for (void* p : m.own_stage) cudaFree(p);
+        m.own_stage.clear();
+        m.stage = strata::kernels::KvHostPools{};
+        err = "prefill: the K/V staging pool (" + std::to_string(want) + " pages) does not fit in free VRAM";
+        return false;
+    }
+    m.own_stage_pages = want;
+    return true;
+}
+#endif
 strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table) {
     strata::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
@@ -1488,6 +1560,26 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
     return p;
 }
 }  // namespace
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Prefill::kv_stage_reserve(int64_t pages, std::string& err) {
+    Impl& m = *impl_;
+    if (pages <= 0) {   // back to resident: the own pool goes (a carved one stays with its layout)
+        if (!m.own_stage.empty()) {
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess || (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+                err = "prefill: a stream before the K/V staging pool is freed";
+                return false;
+            }
+            for (void* p : m.own_stage) cudaFree(p);
+            m.own_stage.clear();
+            m.stage = strata::kernels::KvHostPools{};
+            m.own_stage_pages = 0;
+        }
+        return true;
+    }
+    if (m.ss == nullptr || m.ss->qsa_states == nullptr) return true;
+    return ensure_stage(m, m.ss->qsa_states[m.ss->qsa_primary()], strata::kernels::qsa_real_shapes(), pages, err);
+}
+#endif
 
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() {
@@ -1564,6 +1656,9 @@ void Prefill::release() {
     for (cudaEvent_t e : impl_->cpu_wall)
         if (e) cudaEventDestroy(e);
     for (void* p : impl_->owned) cudaFree(p);
+#if __has_include("strata/core/geometry_selected.hpp")
+    for (void* p : impl_->own_stage) cudaFree(p);
+#endif
 }
 
 namespace {
@@ -2330,7 +2425,16 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(Tw * N, ok);   // (the own rows from 0: a TP chunk's To rows)
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx C3 TP: an own staging pool (kv_stage_reserve) stays across carves; else the carve's (or none)
+    if (m.own_stage.empty()) {
+        if (!o.count_only) { m.stage = strata::kernels::KvHostPools{}; m.own_stage_pages = 0; }
+        take_stage(o, ss, s, m.stage, ok);
+        if (!o.count_only && kv_stage_has(m.stage)) m.own_stage_pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+    }
+#else
     take_stage(o, ss, s, m.stage, ok);
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4ctx C3: a session switched to streaming after init (qsa_stream_begin) - its staging pool's identity table
     if (ok && !o.count_only && m.ident_table == nullptr && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
@@ -4057,6 +4161,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::QsaState& state = ((dp || tp) && dp_foreign_ != nullptr && !owns_qsa(ss, ordinal))
                                                       ? dp_foreign_->qsa_states[ordinal] : ss.qsa_states[ordinal];
                 if (state.kv_mode != 1) { ++ordinal; continue; }
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (!ensure_stage(m, state, s, (p0 + T + s.page_size - 1) / s.page_size, err)) return false;
+#endif
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
@@ -5216,6 +5323,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (staged && !ensure_stage(m, st, s, (p0 + T + s.page_size - 1) / s.page_size, err)) return false;
+#endif
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -5378,6 +5488,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (staged && !ensure_stage(m, st, s, (p0 + T + s.page_size - 1) / s.page_size, err)) return false;
+#endif
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {

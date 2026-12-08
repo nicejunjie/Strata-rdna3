@@ -362,6 +362,9 @@ public:
     /// residency as the decode table it was given (init's host_res, read live at every prompt) plus these.
     void set_prompt_pool(std::vector<int32_t> map, std::vector<const uint8_t*> ptrs);
     int64_t prompt_pool_size() const;
+    /// [claude] q4ctx C3 TP: a staging pool of `pages` pages for a session switched to KV streaming after this path's
+    /// buffers were carved (its own VRAM, taken before the K/V grows); 0 pages: the pool is given back
+    bool kv_stage_reserve(int64_t pages, std::string& err);
 #endif
 
 private:

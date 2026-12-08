@@ -13659,15 +13659,6 @@ int main(int argc, char** argv) {
                 k.top = k.cache->slots();
                 for (const PfPart& p : pf_parts)
                     if (p.cache == k.cache && p.first >= 0) k.top = std::min<int64_t>(k.top, p.first);
-                if (kvs_at > 0 && g.n_qsa_layers() > 0) {   // [claude] q4ctx C3: a streamed read's staging pool is lent too
-                    const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-                    const uint64_t stage = (uint64_t) q0.n_pages *
-                                           strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0));
-                    uint64_t got = 0;
-                    int64_t t = k.top;
-                    while (t > 1 && got < stage) { --t; got += k.cache->slot_offset(t + 1) - k.cache->slot_offset(t); }
-                    k.top = std::max<int64_t>(1, t - 32);
-                }
                 k.lo = k.top;
                 k.cfree = (int64_t) (k.cache->slot_offset(k.top) / G);
                 k.keep = keep;
@@ -15733,6 +15724,14 @@ int main(int argc, char** argv) {
                     kvg.cells = kvt_cells_now();
                     for (KvCard& c : kvc) ok = kvt_card_trim(c, std::max(kvg.cells, g_q4ctx_kv_floor)) && ok;
                     kvg.cells = kvt_cells_now();
+                    // the prompt paths' staging pools (one layer's whole K/V each), their own VRAM, before the growth below
+                    // takes the free VRAM: their buffers were carved for the resident K/V
+                    {
+                        const int64_t sp_pages = streamed ? 0 : ss.qsa_states[ss.qsa_primary()].n_pages;
+                        { const strata::core::OnDevice on(kvc[0].dev); ok = ok && sp.kv_stage_reserve(sp_pages, se); }
+                        { const strata::core::OnDevice on(stages[0]->dev); ok = ok && stages[0]->sp.kv_stage_reserve(sp_pages, se); }
+                        if (!ok) std::fprintf(stderr, "strata serve: tensor parallel: K/V staging pool: %s\n", se.c_str());
+                    }
                     tpv[0].drop_graphs();
                     ver.drop_graphs();
                     live_ok = false;
