@@ -6012,7 +6012,14 @@ int main(int argc, char** argv) {
 #else
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            {   // [claude] q4ctx: STRATA_Q4_CACHE_VMM=0 (diagnostic): the expert cache in one cudaMalloc (the K/V then never takes its slots)
+                const char* cv = std::getenv("STRATA_Q4_CACHE_VMM");
+                strata::core::ExpertCache::set_vmm(on && !(cv != nullptr && cv[0] == '0'));
+            }
+#else
             strata::core::ExpertCache::set_vmm(on);
+#endif
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -9103,10 +9110,13 @@ int main(int argc, char** argv) {
         int64_t from_free = 0, from_pool = 0, from_cache = 0;
 #if __has_include("strata/core/geometry_selected.hpp")
         std::unique_ptr<strata::core::VmmRange> stage;   // [claude] q4ctx C3: a streamed TP read's staging pool (the K/V's chunks)
+        std::thread rel;   // [claude] q4ctx cycle: releases the chunks a trim let go (hipMemRelease ~0.1 ms a chunk)
+        ~KvCard() { if (rel.joinable()) rel.join(); }
 #endif
     };
     KvCard kvc[2];
     bool kvt_on = false;
+    bool kvt_trim_tp = false;   // [claude] q4ctx cycle: the trim is for a prompt read tensor parallel
     auto kvt_pool_publish = [&](KvCard& c) -> bool {   // the pool's experts whose bytes are all mapped
         if (!c.pool || c.pool_sp == nullptr) return true;
         const uint64_t G = strata::core::vmm_granularity();
@@ -9126,6 +9136,7 @@ int main(int argc, char** argv) {
     };
     auto kvt_card_ensure = [&](KvCard& c, int64_t target) -> bool {
         const strata::core::OnDevice on(c.dev);
+        if (c.rel.joinable()) c.rel.join();
         const int64_t need = strata::core::qsa_kv_elastic_need_dev(target, c.dev);
         if (need == 0) return true;
         const uint64_t G = strata::core::vmm_granularity();
@@ -9223,8 +9234,12 @@ int main(int argc, char** argv) {
     // prompt pool take any memory back
     auto kvt_card_trim = [&](KvCard& c, int64_t target, const std::function<bool()>& mid = {}) -> bool {
         const strata::core::OnDevice on(c.dev);
+        if (c.rel.joinable()) c.rel.join();
         const uint64_t G = strata::core::vmm_granularity();
+        const auto tt0 = std::chrono::steady_clock::now();
+        auto tms = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count(); };
         (void) strata::core::qsa_kv_elastic_shrink_dev(target, [&](strata::core::VmmChunk h) { c.spare.push_back(h); }, c.dev);
+        const double t_shrink = tms();
         if (mid && !mid()) return false;   // it may take chunks out of c.spare
         // the cache's slots first, then the pool: from the chunks the K/V gave back, else new ones while the card has room
         auto take = [&]() -> strata::core::VmmChunk {
@@ -9275,6 +9290,8 @@ int main(int argc, char** argv) {
             if (back > 0 && res_put_tbl(c.d_tbl, *c.tbl) != cudaSuccess) return false;
         }
         int64_t pool_back = 0;
+        const double t_cache = tms();
+        double t_map = t_cache;
         if (c.pool && c.pool_live < c.pool_full) {
             const int64_t live0 = c.pool_live;
             while (c.pool_live < c.pool_full) {
@@ -9282,6 +9299,7 @@ int main(int argc, char** argv) {
                 if (h == 0 || !c.pool->map_range(c.pool_live, c.pool_live + 1, [h]() { return h; })) break;
                 ++c.pool_live;
             }
+            t_map = tms();
             pool_back = c.pool_live - live0;
             if (pool_back > 0) {   // the experts with any byte in the chunks mapped again: copied again
                 const strata::kernels::cpu::ExpertLayout& play = strata::kernels::cpu::expert_layout();
@@ -9298,12 +9316,20 @@ int main(int argc, char** argv) {
                 kvt_pool_publish(c);
             }
         }
-        for (const strata::core::VmmChunk h : c.spare) strata::core::vmm_chunk_free(h);
-        c.spare.clear();
+        if (!c.spare.empty()) {   // released beside the work that follows (hipMemRelease: ~0.1 ms a chunk)
+            if (c.rel.joinable()) c.rel.join();
+            c.rel = std::thread([dev = c.dev, hs = std::move(c.spare)]() {
+                const strata::core::OnDevice on(dev);
+                for (const strata::core::VmmChunk h : hs) strata::core::vmm_chunk_free(h);
+            });
+            c.spare.clear();
+        }
         std::fprintf(stderr, "strata: CUDA%d K/V trimmed to %lld cells; %lld slots back to the expert cache (%lld experts "
-                             "copied back), %lld prompt pool chunks back (%lld of %lld)\n", c.dev,
+                             "copied back), %lld prompt pool chunks back (%lld of %lld) in %.1f ms (shrink %.1f, cache %.1f, pool map %.1f, "
+                             "pool copies %.1f)\n", c.dev,
                      (long long) strata::core::qsa_kv_elastic_cells_dev(c.dev), (long long) back, (long long) refilled,
-                     (long long) pool_back, (long long) c.pool_live, (long long) c.pool_full);
+                     (long long) pool_back, (long long) c.pool_live, (long long) c.pool_full, tms(), t_shrink, t_cache - t_shrink,
+                     t_map - t_cache, tms() - t_map);
         return true;
     };
     auto kvt_cells_now = [&]() -> int64_t {
@@ -9320,6 +9346,7 @@ int main(int argc, char** argv) {
     // [claude] q4ctx C3: a request whose context needs more than STRATA_Q4_STREAM_AT cells (default: the floor) streams its K/V (the session
     // switched at its start: qsa_stream_begin) instead of taking more expert slots; one that needs fewer switches back
     bool kvg_force_trim = false, kvs_restore = false;
+    unsigned kvs_precap = 0;   // [claude] q4ctx cycle: the short windows (bit T) to capture again after a K/V switch
     const int64_t kvs_at = [&]() -> int64_t {
         const char* v = std::getenv("STRATA_Q4_STREAM_AT");
         // default: past the floor (the cells the K/V holds without an expert slot) - streaming beat taking expert slots
@@ -9522,8 +9549,18 @@ int main(int argc, char** argv) {
         if (kvt_on) {   // [claude] q4ctx: card by card (the caller has quiesced)
             if (kvg.cells < std::max(target, g_q4ctx_kv_floor) + 2 * kvg.step) return true;
             kvt_sync_both();
-            bool ok = true;
-            for (KvCard& c : kvc) ok = kvt_card_trim(c, std::max(target, g_q4ctx_kv_floor)) && ok;
+            // cycle: a prompt read tensor parallel (each card its deal's experts) reads no pool, and while no expert slot is with
+            // the K/V the decode does not miss either: the K/V keeps its cells (a later prompt read layer split, a growth or an
+            // expert slot to give back trims it) - the trim's unmaps, pool maps and copies (~0.1 s) stay off this prompt
+            if (kvt_trim_tp && kvc[0].lo >= kvc[0].top && kvc[1].lo >= kvc[1].top) return true;
+            // the two cards at once (each its own device's work)
+            bool ok0 = true, ok1 = true;
+            {
+                std::thread t1([&] { ok1 = kvt_card_trim(kvc[1], std::max(target, g_q4ctx_kv_floor)); });
+                ok0 = kvt_card_trim(kvc[0], std::max(target, g_q4ctx_kv_floor));
+                t1.join();
+            }
+            const bool ok = ok0 && ok1;
             kvg.cells = kvt_cells_now();
             ++kvg.trims;
             return ok;
@@ -9532,7 +9569,9 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         const int64_t target_q = std::max(target, g_q4ctx_kv_floor);
         if ((!kvg_force_trim && kvg.cells < target_q + 2 * kvg.step) || kvg.lo >= kvg.top) return true;
+        const auto tq0 = Clock::now();   // [claude] q4ctx cycle: the trim's parts, timed (the log line)
         strata::core::qsa_kv_elastic_shrink(target_q, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+        const double tq_shrink = std::chrono::duration<double, std::milli>(Clock::now() - tq0).count();
 #else
         if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
         strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
@@ -9564,6 +9603,9 @@ int main(int argc, char** argv) {
             ++kvg.lo;
         }
         // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
+#if __has_include("strata/core/geometry_selected.hpp")
+        const double tq_map = std::chrono::duration<double, std::milli>(Clock::now() - tq0).count() - tq_shrink;
+#endif
         const auto& lay = strata::kernels::cpu::expert_layout();
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
         size_t pi = 0;
@@ -9593,8 +9635,15 @@ int main(int argc, char** argv) {
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
         ++kvg.trims;
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
+                             "the profile in %.1f ms (shrink %.1f, cache map %.1f, copies %.1f)\n", (long long) kvg.cells, (long long) (kvg.lo - lo0),
+                     std::chrono::duration<double, std::milli>(Clock::now() - tq0).count(), tq_shrink, tq_map,
+                     std::chrono::duration<double, std::milli>(Clock::now() - tq0).count() - tq_shrink - tq_map);
+#else
         std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
                              "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+#endif
         return true;
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
@@ -11082,19 +11131,27 @@ int main(int argc, char** argv) {
         strata::core::TpPages tp_pages;
         strata::core::Verifier tpv[2];
 #if __has_include("strata/core/geometry_selected.hpp")
-        int64_t kvs_reach = 0;
+        int64_t kvs_reach = 0, kvs_reach_hi = 0;
         kvs_on_cells = [&]() {
             if (!kvg.on || g.n_qsa_layers() == 0) return;
             const int64_t ib = strata::kernels::qsa_real_shapes().idx_block;
             const int64_t r = std::min<int64_t>(kvg.cells, o.max_context) / ib + 2;
             if (r == kvs_reach) return;
             const bool had = kvs_reach > 0;
+            const bool grew = r > kvs_reach_hi;
             kvs_reach = r;
             strata::kernels::qsa_topk_set_decode_reach(r);
-            if (had) {
+            // cycle: the short windows are captured for a fixed reach (below STRATA_TOPK_SPLIT_MIN) and stay; the long twins go
+            // only when the K/V grew past the reach they were captured for (a wider reach than needed is still exact)
+            static const int64_t split_min = [] { const char* v = std::getenv("STRATA_TOPK_SPLIT_MIN"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+            if (had && split_min <= 0) {
                 ver.drop_graphs();
                 if (tp_on) tpv[0].drop_graphs();
+            } else if (had && grew) {
+                ver.drop_long_graphs();
+                if (tp_on) tpv[0].drop_long_graphs();
             }
+            if (grew) kvs_reach_hi = r;
         };
         kvs_on_cells();
 #endif
@@ -15685,6 +15742,9 @@ int main(int argc, char** argv) {
             }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
+#if __has_include("strata/core/geometry_selected.hpp")
+            tr("q4ctx r0", n);   // [claude] q4ctx cycle: STRATA_TRACE stamps from the request's start to its read
+#endif
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
@@ -15790,6 +15850,7 @@ int main(int argc, char** argv) {
                     }
                     kvg.cells = kvt_cells_now();
                     if (!ok) std::fprintf(stderr, "strata serve: tensor parallel: K/V staging pool: %s\n", se.c_str());
+                    kvs_precap = tpv[0].base_mask() | 2u;   // cycle: captured again below, before this prompt is read
                     tpv[0].drop_graphs();
                     ver.drop_graphs();
                     live_ok = false;
@@ -15839,6 +15900,7 @@ int main(int argc, char** argv) {
                     kvg_force_trim = false;
                     kvs_restore = streamed;   // its cells come back from the host copy once it has grown (below)
                     kvg.cells = strata::core::qsa_kv_elastic_cells();
+                    kvs_precap = ver.base_mask() | 2u;   // cycle: captured again below, before this prompt is read
                     ver.drop_graphs();
                     if (!o.prefill_head_alias)   // the next loan lays the prompt path out again (its staging pool, or none)
                         for (PfPart& p : pf_parts) p.first_now = -2;
@@ -15866,15 +15928,41 @@ int main(int argc, char** argv) {
                 }
             }
 #if __has_include("strata/core/geometry_selected.hpp")
+            tr("q4ctx switch done", n);
             if (kvs_restore) {   // [claude] q4ctx C3: resident again - the cells a resumed prefix may reuse, from the host copy
                 kvs_restore = false;
+                // cycle: only the cells this prompt can resume - the live session's (or a checkpoint of it, a prefix of it)
+                // start it shares; parked conversations and batch slots bring their own.  A new conversation restores none
+                // (the 16K after a 131K: ~0.2 GiB of host copies off its first token)
+                int64_t kvs_lcp = 0;
+                if (live_ok) {
+                    const int64_t m = std::min<int64_t>((int64_t) live.size(), n);
+                    while (kvs_lcp < m && (int64_t) live[(size_t) kvs_lcp] == ids[(size_t) kvs_lcp]) ++kvs_lcp;
+                }
+                if (kvs_lcp > 0)
                 for (int64_t q = ss.qsa_ord0; q < ss.qsa_ord0 + ss.qsa_alloc; ++q)
-                    if (!strata::core::qsa_stream_restore(ss.qsa_states[q], g, n + 256)) {
+                    if (!strata::core::qsa_stream_restore(ss.qsa_states[q], g, std::min<int64_t>(n + 256, kvs_lcp + 256))) {
                         std::printf("ERR the K/V could not come back from the host copy\n");
                         std::fflush(stdout);
                         return 1;
                     }
             }
+            tr("q4ctx restore done", n);
+            if (kvs_precap != 0) {   // [claude] q4ctx cycle: the short windows the switch dropped, captured again now (this
+                // request's TTFT, a long prompt's) so the short requests after it capture nothing, as in a fresh engine
+                const unsigned m = kvs_precap;
+                kvs_precap = 0;
+                const auto tc = Clock::now();
+                std::string ce;
+                strata::core::Verifier& pv = tp_on ? tpv[0] : ver;
+                const strata::core::OnDevice on(pv.device());
+                if (!pv.precapture_base(m, ce))
+                    std::fprintf(stderr, "strata serve: WARNING: the short windows were not captured again (%s); their first use will\n", ce.c_str());
+                else
+                    std::fprintf(stderr, "strata serve: %d short windows captured again after the K/V switch in %.0f ms\n",
+                                 __builtin_popcount(m), std::chrono::duration<double, std::milli>(Clock::now() - tc).count());
+            }
+            tr("q4ctx precapture done", n);
 #endif
             nf_hit = false;
             // #879: an earlier window met non-finite logits.  The poison sits in a conversation's K/V and recurrent
@@ -16269,14 +16357,29 @@ int main(int argc, char** argv) {
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                tr("q4ctx trim start", n);
+#endif
                 kv_quiesce();
+#if __has_include("strata/core/geometry_selected.hpp")
+                tr("q4ctx quiesced", n);
+#endif
                 // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
                 static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q4ctx cycle: a prompt of STRATA_TP_PREFILL_MIN tokens and more is read tensor parallel (each card its
+                // deal's experts, no pool); a shorter one is read layer split from the pool - the pool's copies land first
+                static const int64_t tp_lo_c = [] { const char* e = std::getenv("STRATA_TP_PREFILL_MIN"); return e ? std::max<int64_t>(1024, std::atoll(e)) : (int64_t) 4096; }();
+                kvt_trim_tp = kvt_on && n - resume >= tp_lo_c;
+#endif
                 if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
                     std::fflush(stdout);
                     return 1;
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                kvt_trim_tp = false;
+#endif
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {

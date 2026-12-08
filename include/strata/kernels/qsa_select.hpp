@@ -90,6 +90,7 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude] q4ctx: > 0 - no uncounted call's query has more blocks than this (the elastic K/V's mapped indexer rows)
 void qsa_topk_set_decode_reach(int64_t blocks);
+void qsa_topk_set_capture_reach(int64_t cells);   // [claude] q4ctx cycle: a short-window capture's reach (0: off)
 #endif
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);

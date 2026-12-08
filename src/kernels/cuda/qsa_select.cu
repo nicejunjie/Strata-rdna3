@@ -2696,8 +2696,10 @@ void qsa_topk_split_capture(bool on) { g_split_capture = on; }
 // [claude] q4ctx item 4: the blocks an uncounted call (decode) can reach - the elastic K/V's mapped indexer rows - so a
 // --max-context 1048576 engine at 64K picks the 64K engine's kernel (the capacity rule took the wide kernel past
 // 270K: +1.1 % ms/window at 1M).  The same ids; read when a graph is captured (the engine captures again on a change)
-namespace { int64_t g_decode_reach = 0; }
+namespace { int64_t g_decode_reach = 0; thread_local int64_t g_capture_reach_cells = 0; }
 void qsa_topk_set_decode_reach(int64_t blocks) { g_decode_reach = blocks; }
+// [claude] q4ctx cycle: a verifier's short-window capture (positions below STRATA_TOPK_SPLIT_MIN): the cells it can reach
+void qsa_topk_set_capture_reach(int64_t cells) { g_capture_reach_cells = cells; }
 #endif
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -2742,7 +2744,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks
-                          : (g_decode_reach > 0 ? std::min<int64_t>(max_blocks, g_decode_reach) : max_blocks);
+                          : !counted && !g_split_capture && g_capture_reach_cells > 0
+                              ? std::min<int64_t>(max_blocks, g_capture_reach_cells / s.idx_block + 2)
+                              : (g_decode_reach > 0 ? std::min<int64_t>(max_blocks, g_decode_reach) : max_blocks);
 #else
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
 #endif

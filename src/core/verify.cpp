@@ -991,6 +991,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (const char* dc = std::getenv("STRATA_Q4_DIAG_SCORES_CELLS"); dc != nullptr && std::atoll(dc) > 0)   // [claude] q4ctx DIAGNOSTIC ONLY
+        max_blocks_ = std::min<int64_t>(max_blocks_, std::atoll(dc) / s.idx_block + 2);
+#endif
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -3387,6 +3391,16 @@ bool Verifier::capture(int T, std::string& err) {
     if (exec_t != nullptr) return true;
     strata::kernels::qsa_topk_split_capture(long_);   // the record below picks the top-k kernels by it
     struct SplitReset { ~SplitReset() { strata::kernels::qsa_topk_split_capture(false); } } split_reset;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx cycle: a short window (below STRATA_TOPK_SPLIT_MIN) never reaches past the threshold: its top-k is picked
+    // for that reach, not the K/V's - so a K/V that grows or shrinks leaves these graphs as they are (the same kernel as
+    // the 64K config's: 98,312 cells fit the 33-key register kernel; the same ids at any reach)
+    {
+        static const int64_t split_min_c = [] { const char* v = std::getenv("STRATA_TOPK_SPLIT_MIN"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+        strata::kernels::qsa_topk_set_capture_reach(!long_ && split_min_c > 0 ? split_min_c + 64 : 0);
+    }
+    struct ReachReset { ~ReachReset() { strata::kernels::qsa_topk_set_capture_reach(0); } } reach_reset;
+#endif
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -4806,6 +4820,39 @@ bool Verifier::megakernel_stall_take() {
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
+void Verifier::drop_long_graphs() {
+    for (Verifier* v : {this, tp_ ? tp_peer_ : nullptr}) {
+        if (v == nullptr) continue;
+        const OnDevice on(v->device_);
+        if (v->cs_) (void) cudaStreamSynchronize(v->cs_);
+        for (auto* arr : {v->exec_l_, v->exec_nr_l_})
+            for (int t = 0; t < 9; ++t)
+                if (arr[t] != nullptr) { v->graph_nodes_.erase(arr[t]); (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
+    }
+}
+unsigned Verifier::base_mask() const {
+    unsigned m = 0;
+    for (int t = 1; t < 9; ++t) if (exec_[t] != nullptr) m |= 1u << t;
+    return m;
+}
+bool Verifier::precapture_base(unsigned mask, std::string& err) {
+    for (Verifier* v : {this, tp_ ? tp_peer_ : nullptr}) {
+        if (v == nullptr) continue;
+        const OnDevice on(v->device_);
+        if (v->tp_) (void) tp_xtrace_buf(v->device_);   // (allocated outside a capture, as run_tp does)
+        const bool long_was = v->long_, ar_was = v->ar_off_;
+        v->long_ = false;
+        v->ar_off_ = false;
+        bool ok = true;
+        for (int t = 1; ok && t <= v->max_t_ && t < 9; ++t)
+            if (mask & (1u << t)) ok = v->capture(t, err);
+        ok = ok && v->capture_commit(err);
+        v->long_ = long_was;
+        v->ar_off_ = ar_was;
+        if (!ok) return false;
+    }
+    return true;
+}
 void Verifier::drop_graphs() {
     for (Verifier* v : {this, tp_ ? tp_peer_ : nullptr}) {
         if (v == nullptr) continue;

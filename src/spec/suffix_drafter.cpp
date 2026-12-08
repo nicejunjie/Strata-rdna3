@@ -26,7 +26,16 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::reset() {
     hist_.clear();
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx: the same empty table, clearing only the slots taken (a whole-table fill past a quarter of it)
+    if (used_.size() * 4 >= table_.size())
+        std::fill(table_.begin(), table_.end(), Slot{});
+    else
+        for (const uint32_t i : used_) table_[i] = Slot{};
+    used_.clear();
+#else
     std::fill(table_.begin(), table_.end(), Slot{});
+#endif
     last_match_ = 0;
 }
 
@@ -42,6 +51,9 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
         if (s.key == 0) {
             if (!insert) return nullptr;
             s.key = key;
+#if __has_include("strata/core/geometry_selected.hpp")
+            used_.push_back((uint32_t) i);
+#endif
             return &s;
         }
     }

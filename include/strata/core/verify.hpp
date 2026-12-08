@@ -223,6 +223,14 @@ public:
     /// [claude] q4ctx C3: every captured window goes (this verifier and its TP peer); the next window of each size is
     /// captured again - after the session's K/V changed how it is held (qsa_stream_begin / qsa_stream_end)
     void drop_graphs();
+    /// [claude] q4ctx cycle: only the long twins (STRATA_TOPK_SPLIT_MIN's windows) go - after the K/V grew past the reach they
+    /// were captured for; the short windows are captured with the fixed reach below the threshold and stay
+    void drop_long_graphs();
+    /// [claude] q4ctx cycle: the window sizes whose short (below the threshold) zero-doorbell graph is captured (bit T)
+    unsigned base_mask() const;
+    /// [claude] q4ctx cycle: capture those short windows now (this verifier and its TP peer), as their first use would at
+    /// position 0 - so the request after a K/V switch captures nothing.  Never with a window in flight.
+    bool precapture_base(unsigned mask, std::string& err);
 #endif
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
