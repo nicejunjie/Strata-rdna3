@@ -536,7 +536,11 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                 cudaError_t st = cudaSuccess;
                 if (!cols.empty()) {   // every row's blocks of the column ranges: strided copies from the mapped file
                     const uint64_t new_row = new_in / (uint64_t) be * (uint64_t) bb;
-#if defined(_WIN32)
+#if defined(_WIN32) || __has_include("strata/core/geometry_selected.hpp")
+                    // [claude] q4ctx 12-08 (q4_lite builds): Linux too - ROCclr pins the pageable source of a 2D copy in place
+                    // whatever GPU_PINNED_MIN_XFER_SIZE says (140 overlapping 8.5 MiB KFD SVM registrations of the mapped GGUF,
+                    // 4 KiB apart, per TP load; the IOMMU-strict trial's fault class).  The packed 1D copy below stages
+                    // through ROCclr's own pinned buffers instead.  Load time only; the bytes on the card are the same.
                     (void) new_row;
                     // [claude] issue #6: on Windows a strided hipMemcpy2D from the read-only file mapping (MapViewOfFile,
                     // FILE_MAP_READ) returned success and wrote wrong bytes (8.3 of 8.4 MB of a slice differed; a standalone

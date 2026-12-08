@@ -2816,6 +2816,14 @@ int main(int argc, char** argv) {
     // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
     if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx 12-08 (IOMMU-strict trial, results/qwen4-20261206/q4ctx/q4ctx-REPORT.md): a pageable copy of 1 MiB+ is
+    // pinned in place by ROCclr (KFD SVM ranges of 32 MiB, kept in its per-stream lock cache).  The KFD freed those ranges'
+    // DMA mappings (svm_range_deferred_list_work) while GPU 0 kept a PTE, and GPU 0 wrote there 2.5 s later: IOMMU faults
+    // under translation, a write into whatever page it was under identity (the 12-08 host-memory corruption class, release
+    // b included: a ~208 MiB pageable upload at load).  Every pageable copy now stages through ROCclr's own pinned buffers.
+    setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
+#endif
 #endif
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
