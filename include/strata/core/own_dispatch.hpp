@@ -6,9 +6,11 @@
 // What it does.  A verify window graph is instantiated once and replayed with fixed kernel arguments.  hipGraphLaunch
 // submits each kernel node as an AQL packet with barrier bit 1, acquire AGENT and release AGENT; the command processor's
 // agent acquire (L0 / GL1 / scalar-cache invalidation after the predecessor's end-of-pipe) costs ~0.8 us per kernel
-// boundary on gfx1100 (aqlreal-REPORT).  The kernels of the window carry an unconditional in-kernel agent acquire instead
-// (STRATA_KACQ(), strata/kernels/kacq.cuh: every wave invalidates its CU's L0, the GL1 and the scalar cache, ~0.3 us), so
-// the packets can drop theirs: net ~0.5 us per boundary, bitwise the same results.
+// boundary on gfx1100 (aqlreal-REPORT).  The kernels of the window carry an in-kernel agent acquire instead
+// (STRATA_KACQ(), strata/kernels/kacq.cuh: every wave invalidates its CU's L0, the GL1 and the scalar cache), so the
+// packets can drop theirs: bitwise the same results.  The kernel runs the invalidation only when its arguments carry
+// STRATA_KACQ_MAGIC at byte 24 of the hidden argument block, which only our own argument copies do (build()): prefill
+// and every hipGraphLaunch keep the packet acquire and skip the in-kernel one.
 //
 //   capture  the 2nd and 3rd launch of a window exec go through hipGraphLaunch inline; the packets HIP writes into the
 //            stream's own HSA queue are copied (write index before / after the call).  Both copies must agree packet for
@@ -21,7 +23,7 @@
 //              - barrier bit 1 everywhere (no chaining);
 //              - acquire NONE when the kernel's code begins with the in-kernel acquire (checked by reading the first
 //                instructions of its code: buffer_gl1_inv, buffer_gl0_inv, s_gl1_inv, s_dcache_inv), else AGENT as HIP
-//                had it (blit kernels, any kernel without the prologue);
+//                had it (blit kernels, any kernel without the prologue); the magic goes into such a kernel's arguments;
 //              - the first packet acquires SYSTEM (host-written inputs), the last releases SYSTEM and decrements our
 //                completion signal;
 //              - release AGENT elsewhere (as HIP).
@@ -32,7 +34,7 @@
 //            BAR writes, so no HDP flush is needed per window); peer-written TP inboxes are covered by the kernels'
 //            own system-scope acquires (tp_tail.cuh), as with HIP's agent-scope packets today.
 //
-// STRATA_OWN_DISPATCH=0: every window through hipGraphLaunch (the prologue stays compiled in).  STRATA_OWN_DISPATCH_LOG=1:
+// STRATA_OWN_DISPATCH=0: every window through hipGraphLaunch (the prologue stays compiled in; it reads one argument and skips).  STRATA_OWN_DISPATCH_LOG=1:
 // one line per captured exec, and the names of the kernels that keep the packet acquire.
 #pragma once
 
@@ -43,6 +45,7 @@
 #include <hsa/hsa_ext_amd.h>
 #include <hsa/amd_hsa_signal.h>
 #include <hsa/hsa_ven_amd_loader.h>
+#include "strata/kernels/kacq.cuh"   // STRATA_KACQ_MAGIC
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -233,7 +236,7 @@ private:
                 int m = 0;
                 for (int i = 0; i + 1 < 96 && m < 4; ++i)
                     if (code[i] == want[m][0] && code[i + 1] == want[m][1]) { ++m; ++i; }
-                k.pro = m == 4;
+                k.pro = m == 4 && ka >= 256 + 8;   // and its arguments carry the hidden block the magic goes in
             }
         }
         return kinfo_.emplace(kobj, k).first->second;
@@ -392,6 +395,13 @@ private:
         }
         std::vector<uint8_t> host(total ? total : kKargAlign, 0);
         for (size_t i = 0; i < n; ++i) if (!t.cap_args[i].empty()) std::memcpy(host.data() + off[i], t.cap_args[i].data(), t.cap_args[i].size());
+        // the in-kernel acquire runs only when it finds the magic in the hidden argument block (kacq.cuh); a prologue
+        // kernel's arguments end with that 256-byte block (kinfo checks the size), so its packet may drop the acquire
+        for (size_t i = 0; i < n; ++i)
+            if (kinfo(t.cap[i].kernel_object).pro) {
+                const uint64_t m = STRATA_KACQ_MAGIC;
+                std::memcpy(host.data() + off[i] + t.cap_args[i].size() - 256 + STRATA_KACQ_MAGIC_OFFSET, &m, sizeof m);
+            }
         if (cudaMalloc((void**) &t.karg, host.size()) != cudaSuccess) {
             t.karg = nullptr;
             (void) cudaGetLastError();
