@@ -2161,6 +2161,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // launches); q_chain / idx_query below are then skipped.  A one-token window or the batched rows only, no
                 // branch / side mixer / rotated KV / fused AMD norm-rope.  The indexer's key and query projections (both
                 // BF16 on mixed_) then also run as one launch (q4_bf16_mmvf_pair, bitwise the two).
+                // [claude] q4dec4: q4_qsa_append's applicability and arguments (shared with q4_nr_append below)
+                auto q4ap_want = [&]() {
+                    return !sidem && dec_batch && !g_no_batch_kv && !batch_rec_ && st.kv_int8 && !st.kv_hybrid && !st.kv_q4 &&
+                           st.max_cells <= INT32_MAX && strata::kernels::q4_qsa_append(strata::kernels::Q4QsaAppendArgs{}, s, rope_scaling(), cs);
+                };
+                auto q4ap_args = [&]() {
+                    strata::kernels::Q4QsaAppendArgs a;
+                    a.k_q = st.k_q; a.v_q = st.v_q; a.k_scale = st.k_scale; a.v_scale = st.v_scale; a.page_table = st.page_table;
+                    a.kv_step = step_ + tb * kStepCount; a.kv_step_stride = kStepCount;
+                    a.kcur = kcur_ + tb * NKV * HD; a.vcur = vcur_ + tb * NKV * HD; a.cur_stride = (int) (NKV * HD);
+                    a.kv_heads = (int) s.n_head_kv; a.head_dim = (int) s.head_dim; a.page_size = (int) s.page_size; a.host = st.host;
+                    a.raw = idx_raw + tb * ID; a.pos_dev = step_ + tb * kStepCount + kStepPos; a.pos_stride = kStepCount; a.n_steps = (int) n;
+                    a.gamma = (const float*) wikn->data; a.eps = EPS;
+                    a.ib = strata::kernels::QsaIndexerBuffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    a.max_cells = (int) st.max_cells;
+                    if (grp == 0) { a.snap = tail_snap_ + (size_t) qi * TS; a.snap_n = (int) TS; }
+                    return a;
+                };
+                bool nrap_done = false;
                 bool q4nr = !sidem && !side_proj && !qbr && !batch_rec_ && !fuse_nr && (qb || n == 1) && !st.kv_rot &&
                             !st.kv_hybrid && native_qsa_enabled() && native_rope_enabled() && wq->map_pitch == 0 &&
                             strata::kernels::q4_norm_rope3(nullptr, 0, (int) s.n_rot, EPS, rope_scaling(), cs);
@@ -2192,7 +2211,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          (int) HD, pos_ + tb * NH},
                         {qidx_ + tb * IQ * ID, (int) ID, (const float*) wiqn->data, qidx_ + tb * IQ * ID, (int) (n * IQ), (int) ID,
                          qb ? pos_i + tb * IQ : pos_ + tb * NH}};
-                    if (!strata::kernels::q4_norm_rope3(grp3, 3, (int) s.n_rot, EPS, rope_scaling(), cs)) {
+                    // [claude] q4dec4: with the append (q4_qsa_append's case) in the same launch where it applies
+                    if (q4ap_want() && strata::kernels::q4_nr_append(grp3, (int) s.n_rot, EPS, q4ap_args(), s, rope_scaling(), cs))
+                        nrap_done = true;
+                    else if (!strata::kernels::q4_norm_rope3(grp3, 3, (int) s.n_rot, EPS, rope_scaling(), cs)) {
                         err = "verify: q4_norm_rope3 refused its groups";   // (the shapes are checked by the query above)
                         return false;
                     }
@@ -2210,21 +2232,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude] q4fuse: the tail snapshot, the int8 K/V cells and the indexer keys' append in ONE launch
                 // (q4_qsa_append, bitwise the three); the batched int8 case without a side mixer only
-                bool q4ap = false;
-                if (!sidem && dec_batch && !g_no_batch_kv && !batch_rec_ && st.kv_int8 && !st.kv_hybrid && !st.kv_q4 &&
-                    st.max_cells <= INT32_MAX && strata::kernels::q4_qsa_append(strata::kernels::Q4QsaAppendArgs{}, s, rope_scaling(), cs)) {
-                    strata::kernels::Q4QsaAppendArgs a;
-                    a.k_q = st.k_q; a.v_q = st.v_q; a.k_scale = st.k_scale; a.v_scale = st.v_scale; a.page_table = st.page_table;
-                    a.kv_step = step_ + tb * kStepCount; a.kv_step_stride = kStepCount;
-                    a.kcur = kcur_ + tb * NKV * HD; a.vcur = vcur_ + tb * NKV * HD; a.cur_stride = (int) (NKV * HD);
-                    a.kv_heads = (int) s.n_head_kv; a.head_dim = (int) s.head_dim; a.page_size = (int) s.page_size; a.host = st.host;
-                    a.raw = idx_raw + tb * ID; a.pos_dev = step_ + tb * kStepCount + kStepPos; a.pos_stride = kStepCount; a.n_steps = (int) n;
-                    a.gamma = (const float*) wikn->data; a.eps = EPS;
-                    a.ib = strata::kernels::QsaIndexerBuffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                    a.max_cells = (int) st.max_cells;
-                    if (grp == 0) { a.snap = tail_snap_ + (size_t) qi * TS; a.snap_n = (int) TS; }
-                    q4ap = strata::kernels::q4_qsa_append(a, s, rope_scaling(), cs);
-                }
+                bool q4ap = nrap_done;   // [claude] q4dec4: q4_nr_append already appended
+                if (!q4ap && q4ap_want()) q4ap = strata::kernels::q4_qsa_append(q4ap_args(), s, rope_scaling(), cs);
                 if (q4ap) {
                 } else {
                 if (!sidem) idx_snap(cs);
@@ -2297,6 +2306,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
+                bool gq_merged = false;   // [claude] q4dec4: the merge applied the gate + quantization (qsa_decode_attn_batch_gq)
                 if (batch_rec_ && g_qsa_slots)
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // STRATA_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
@@ -2395,9 +2405,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
+                                                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs))) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q4dec4: the merge applies the gate and the out projection's quantization too (bitwise the
+                // merge + q4_gate_quantize_q8_1 below); not with a KV rotation (its inverse runs between the two)
+                if (!st.kv_rot && !st.kv_hybrid && (qb || (n == 1 && native_qsa_enabled())) &&
+                    strata::kernels::q4_gate_quantize_q8_1(nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr) &&
+                    strata::kernels::qsa_decode_attn_batch_gq(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                              step_ + tb * kStepCount, cap_, s,
+                                                              attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                              attn_ + tb * NH * HD, n, qfull_ + tb * NH * 2 * HD,
+                                                              attn32_ + tb * NH * HD, xq_, cs))
+                    gq_merged = true;
+                else
+#endif
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                }
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
@@ -2406,6 +2430,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool q4gq = (qb || (n == 1 && native_qsa_enabled())) &&
                                   strata::kernels::q4_gate_quantize_q8_1(nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr);
                 if (q4gq) {
+                    if (!gq_merged)   // [claude] q4dec4: else the merge did it
                     strata::kernels::q4_gate_quantize_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                                            xq_, (int) (n * NH), (int) HD, cs);
                     il_ready = false;
