@@ -1345,17 +1345,20 @@ bool qsa_stream_prepare(const QsaState& st, const ModelGeometry& g, std::string&
     }
     return true;
 }
-bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err) {
+bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err,
+                      const strata::kernels::KvHostPools* host_from, bool copy) {
     if (st.kv_elastic < 0 || st.kv_mode != 0) { err = "not an elastic resident state"; return false; }
     ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
-    if (p.alias) { err = "an alias pool"; return false; }
+    if (p.alias && host_from == nullptr) { err = "an alias pool without its owner's host copy"; return false; }
     const QsaShapes s = qsa_shapes(g);
     const int fmt = qsa_kv_format(st);
     const int64_t pages = st.n_pages;
     const int64_t mapped = pool_slots_mapped(p, true);
     const int64_t S = std::min(mapped, resident_pages);
     if (S < 1024) { err = "fewer than 1024 resident pages"; return false; }
-    if (!qsa_stream_prepare(st, g, err)) return false;
+    if (host_from == nullptr && !qsa_stream_prepare(st, g, err)) return false;
+    const strata::kernels::KvHostPools H = host_from != nullptr ? *host_from : p.host;
+    if (!H.present()) { err = "no host copy"; return false; }
     if (p.map_cap < S) {
         if (p.map_mem != nullptr) cudaFree(p.map_mem);
         p.map_mem = nullptr;
@@ -1367,9 +1370,11 @@ bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pag
         p.map_cap = S;
     }
     // the cells in VRAM (identity layout) to the host copy; blocks [0, S) stay resident in their own slots
-    strata::kernels::kv_unstage_to_host(qsa_attn_pools(st), p.host, fmt, 0, mapped, s, nullptr);
-    std::vector<int32_t> tab((size_t) pages, -1), sb((size_t) S), neg((size_t) S, -1), zero((size_t) S, 0);
-    for (int64_t b = 0; b < S; ++b) { tab[(size_t) b] = (int32_t) b; sb[(size_t) b] = (int32_t) b; }
+    // (copy false: the session is dropped - nothing resident, the host copy rewritten from token 0)
+    if (copy) strata::kernels::kv_unstage_to_host(qsa_attn_pools(st), H, fmt, 0, mapped, s, nullptr);
+    std::vector<int32_t> tab((size_t) pages, -1), sb((size_t) S, -1), neg((size_t) S, -1), zero((size_t) S, 0);
+    if (copy)
+        for (int64_t b = 0; b < S; ++b) { tab[(size_t) b] = (int32_t) b; sb[(size_t) b] = (int32_t) b; }
     strata::kernels::KvStreamMap m;
     m.page_table = st.page_table;
     m.slot_block = p.map_mem;
@@ -1392,14 +1397,14 @@ bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pag
     st.kv_mode = 1;
     st.n_slots = S;
     st.map = m;
-    st.host = p.host;
-    p.kv_cap = S;
+    st.host = H;
+    if (!p.alias) p.kv_cap = S;   // an alias follows its source pools' chunks
     return true;
 }
 void qsa_stream_end(QsaState& st) {
     if (st.kv_elastic < 0 || st.kv_mode != 1) return;
     ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
-    p.kv_cap = -1;
+    if (!p.alias) p.kv_cap = -1;
     st.kv_mode = 0;
     st.n_slots = p.n_slots;
     st.host = strata::kernels::KvHostPools{};

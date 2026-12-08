@@ -328,7 +328,10 @@ void qsa_kv_elastic_alias_next(const QsaState* src, int64_t n);
 /// the device; the graphs that read the state must be captured again.
 /// The pinned host copy alone, made ahead (a thread at load: pinning 10 GiB takes over a second).
 bool qsa_stream_prepare(const QsaState& st, const ModelGeometry& g, std::string& err);
-bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err);
+/// `host_from`: another state's host copy (a session that shares its owner's: the DP prompt path's foreign one, an alias
+/// pool); `copy` false: the session is being dropped - nothing is copied, nothing starts resident.
+bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err,
+                      const strata::kernels::KvHostPools* host_from = nullptr, bool copy = true);
 void qsa_stream_end(QsaState& st);
 bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells);
 #endif

@@ -87,6 +87,10 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
                             const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// STRATA_TOPK_OLD=1: the same ids.
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx: > 0 - no uncounted call's query has more blocks than this (the elastic K/V's mapped indexer rows)
+void qsa_topk_set_decode_reach(int64_t blocks);
+#endif
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 

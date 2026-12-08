@@ -2692,6 +2692,13 @@ bool topk_sample_on() {
 #endif
 
 void qsa_topk_split_capture(bool on) { g_split_capture = on; }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q4ctx item 4: the blocks an uncounted call (decode) can reach - the elastic K/V's mapped indexer rows - so a
+// --max-context 1048576 engine at 64K picks the 64K engine's kernel (the capacity rule took the wide kernel past
+// 270K: +1.1 % ms/window at 1M).  The same ids; read when a graph is captured (the engine captures again on a change)
+namespace { int64_t g_decode_reach = 0; }
+void qsa_topk_set_decode_reach(int64_t blocks) { g_decode_reach = blocks; }
+#endif
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
@@ -2733,7 +2740,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
                          (any_card || topk_active_turing_device());
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    const int64_t reach = counted && active_blocks < max_blocks ? active_blocks
+                          : (g_decode_reach > 0 ? std::min<int64_t>(max_blocks, g_decode_reach) : max_blocks);
+#else
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
+#endif
 #if defined(__HIPCC__)
     // AMD decode (no active count, capacity 262,144 cells = 65,537 blocks): the 66-key register kernel holds it - the
     // same ids as the reference kernel the capacity rule fell back to (STRATA_TOPK_DEC_REF=1: that fallback)

@@ -73,6 +73,9 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/qsa_select.hpp"   // [claude] q4ctx: qsa_topk_set_decode_reach
+#endif
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/tp.hpp"
@@ -9318,6 +9321,12 @@ int main(int argc, char** argv) {
         return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : g_q4ctx_kv_floor;
     }();
     struct JoinTh { std::thread t; ~JoinTh() { if (t.joinable()) t.join(); } } kvs_pin;   // the host copy, pinned at load
+    // a TP pair: past the cells its K/V can take from free VRAM and the prompt pools without an expert slot (kvt setup)
+    int64_t kvs_tp_at = kvs_at;
+    // item 4: the decode top-k's reach follows the mapped indexer rows (qsa_topk_set_decode_reach); set once the verifiers
+    // exist, called after every grow and trim (a change drops the captured windows)
+    std::function<void()> kvs_on_cells;
+    struct CellsHook { std::function<void()>& f; ~CellsHook() { if (f) f(); } };
 #endif
     auto kvg_start = [&](int64_t top) {
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -9354,6 +9363,9 @@ int main(int argc, char** argv) {
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+#if __has_include("strata/core/geometry_selected.hpp")
+        const CellsHook cells_hook{kvs_on_cells};
+#endif
         if (!kvg.on || cells <= kvg.cells) return true;
         const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -9488,6 +9500,9 @@ int main(int argc, char** argv) {
     // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
     auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
+#if __has_include("strata/core/geometry_selected.hpp")
+        const CellsHook cells_hook{kvs_on_cells};
+#endif
         if (!kvg.on) return true;
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
@@ -11057,6 +11072,23 @@ int main(int argc, char** argv) {
         // ---- TENSOR PARALLEL: the two cards' sliced weights, exchange pages and verifiers; the decode loop runs tpv[0]
         strata::core::TpPages tp_pages;
         strata::core::Verifier tpv[2];
+#if __has_include("strata/core/geometry_selected.hpp")
+        int64_t kvs_reach = 0;
+        kvs_on_cells = [&]() {
+            if (!kvg.on || g.n_qsa_layers() == 0) return;
+            const int64_t ib = strata::kernels::qsa_real_shapes().idx_block;
+            const int64_t r = std::min<int64_t>(kvg.cells, o.max_context) / ib + 2;
+            if (r == kvs_reach) return;
+            const bool had = kvs_reach > 0;
+            kvs_reach = r;
+            strata::kernels::qsa_topk_set_decode_reach(r);
+            if (had) {
+                ver.drop_graphs();
+                if (tp_on) tpv[0].drop_graphs();
+            }
+        };
+        kvs_on_cells();
+#endif
         SplitDrive tp_drive;
         if (tp_on) {
             GpuStage& gs = *stages[0];
@@ -13627,6 +13659,15 @@ int main(int argc, char** argv) {
                 k.top = k.cache->slots();
                 for (const PfPart& p : pf_parts)
                     if (p.cache == k.cache && p.first >= 0) k.top = std::min<int64_t>(k.top, p.first);
+                if (kvs_at > 0 && g.n_qsa_layers() > 0) {   // [claude] q4ctx C3: a streamed read's staging pool is lent too
+                    const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+                    const uint64_t stage = (uint64_t) q0.n_pages *
+                                           strata::kernels::kv_block_bytes(strata::kernels::qsa_real_shapes(), strata::core::qsa_kv_format(q0));
+                    uint64_t got = 0;
+                    int64_t t = k.top;
+                    while (t > 1 && got < stage) { --t; got += k.cache->slot_offset(t + 1) - k.cache->slot_offset(t); }
+                    k.top = std::max<int64_t>(1, t - 32);
+                }
                 k.lo = k.top;
                 k.cfree = (int64_t) (k.cache->slot_offset(k.top) / G);
                 k.keep = keep;
@@ -13634,6 +13675,36 @@ int main(int argc, char** argv) {
             kvt_on = true;
             kvg.on = true;
             kvg.cells = kvt_cells_now();
+            if (kvs_on_cells) kvs_on_cells();
+            if (kvs_at > 0 && std::getenv("STRATA_Q4_STREAM_AT") == nullptr) {   // [claude] q4ctx C3: the pair's threshold
+                const uint64_t G = strata::core::vmm_granularity();
+                int64_t at = o.max_context;
+                for (const KvCard& c : kvc) {
+                    const strata::core::OnDevice on(c.dev);
+                    const int64_t avail = std::max<int64_t>(0, (int64_t) strata::core::device_free_bytes() - c.keep) + c.pool_full * (int64_t) G;
+                    const double per_cell = (double) strata::core::qsa_kv_elastic_full_bytes_dev(c.dev) / (double) o.max_context;
+                    if (per_cell > 0) at = std::min<int64_t>(at, kvg.cells + (int64_t) ((double) avail / per_cell));
+                }
+                kvs_tp_at = std::max<int64_t>(kvs_at, at / 4096 * 4096);
+                std::fprintf(stderr, "strata serve: tensor parallel: a context past %lld cells streams its K/V from RAM (STRATA_Q4_STREAM_AT)\n",
+                             (long long) kvs_tp_at);
+            }
+            if (kvs_at > 0 && g.n_qsa_layers() > 0 && tp_on) {   // [claude] q4ctx C3: the host copies, pinned beside the start-up
+                kvs_pin.t = std::thread([&] {
+                    std::string pe;
+                    strata::core::SessionState* own[4] = {&ss, &stages[0]->ss, &tp_ss[0], &tp_ss[1]};
+                    const int dev[4] = {kvc[0].dev, stages[0]->dev, tp_dev[0], tp_dev[1]};
+                    const strata::core::ModelGeometry* gg[4] = {&g, &g, &tp_g[0], &tp_g[1]};
+                    for (int i = 0; i < 4; ++i) {
+                        (void) cudaSetDevice(dev[i]);
+                        for (int64_t q = own[i]->qsa_ord0; q < own[i]->qsa_ord0 + own[i]->qsa_alloc; ++q)
+                            if (!strata::core::qsa_stream_prepare(own[i]->qsa_states[q], *gg[i], pe)) {
+                                std::fprintf(stderr, "strata serve: tensor parallel: the K/V's host copy for streaming: %s\n", pe.c_str());
+                                return;
+                            }
+                    }
+                });
+            }
             if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
             std::fprintf(stderr, "strata serve: tensor parallel: elastic K/V: %lld of %lld cells in VRAM (CUDA%d %.2f of %.2f GiB, "
                                  "CUDA%d %.2f of %.2f GiB); each card's free VRAM above %lld MiB, then its prompt pool, then its "
@@ -15620,6 +15691,68 @@ int main(int argc, char** argv) {
             }
             auto kv_quiesce = [&] { adapt_quiesce(); late_apply(true); };
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (kvt_on && kvs_at > 0 && g.n_qsa_layers() > 0 && tp_on && stages.size() == 1) {   // [claude] q4ctx C3: the TP pair's switch
+                const bool streamed = tp_ss[0].qsa_states[tp_ss[0].qsa_primary()].kv_mode == 1;
+                const int64_t want = n + 256;
+                if (streamed != (want > kvs_tp_at)) {
+                    const auto ts = Clock::now();
+                    if (kvs_pin.t.joinable()) kvs_pin.t.join();
+                    kv_quiesce();
+                    tp_pre_join();
+                    kvt_sync_both();
+                    // the conversation is dropped (this prompt is read from token 0): the K/V of every session starts over
+                    // in its new form, nothing copied
+                    std::string se;
+                    bool ok = true;
+                    const int64_t ps = strata::kernels::qsa_real_shapes().page_size, rp = g_q4ctx_kv_floor / ps;
+                    struct Sess { strata::core::SessionState* s; int dev; strata::core::SessionState* owner; const strata::core::ModelGeometry* g; };
+                    std::vector<Sess> list = {{&ss, kvc[0].dev, nullptr, &g}, {&stages[0]->ss, stages[0]->dev, nullptr, &g},
+                                              {&tp_ss[0], tp_dev[0], nullptr, &tp_g[0]}, {&tp_ss[1], tp_dev[1], nullptr, &tp_g[1]}};
+                    for (int i = 0; i < 2; ++i)
+                        if (dp_on && dp_ss[i].qsa_states != nullptr)
+                            list.push_back({&dp_ss[i], i == 0 ? kvc[0].dev : stages[0]->dev, i == 0 ? &stages[0]->ss : &ss, &g});
+                    for (const Sess& x : list) {
+                        const strata::core::OnDevice on(x.dev);
+                        for (int64_t q = x.s->qsa_ord0; q < x.s->qsa_ord0 + x.s->qsa_alloc && ok; ++q) {
+                            strata::core::QsaState& st = x.s->qsa_states[q];
+                            if (streamed) { strata::core::qsa_stream_end(st); continue; }
+                            const strata::kernels::KvHostPools* hf = x.owner != nullptr ? &x.owner->qsa_states[q].host : nullptr;
+                            ok = strata::core::qsa_stream_begin(st, *x.g, rp, se, hf, false);
+                        }
+                        if (ok) strata::core::session_zero(*x.s, *x.g, nullptr, nullptr);
+                        (void) cudaDeviceSynchronize();
+                    }
+                    if (!ok) {
+                        std::printf("ERR the K/V could not switch to streaming: %s\n", se.c_str());
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                    g_dp_resident = streamed;   // streamed: the DP read on the shared host copies is planned again
+                    // streamed: each card's K/V chunks past the resident pages back to its cache; resident again: the indexer
+                    // keys' and RoPE tables' past the K/V's cells (the growth below maps both to this context)
+                    kvg.cells = kvt_cells_now();
+                    for (KvCard& c : kvc) ok = kvt_card_trim(c, std::max(kvg.cells, g_q4ctx_kv_floor)) && ok;
+                    kvg.cells = kvt_cells_now();
+                    tpv[0].drop_graphs();
+                    ver.drop_graphs();
+                    live_ok = false;
+                    checks.clear();
+                    tail_ckpt_len = -1;
+                    const size_t n_parked = conversations.clear();
+                    tp_state_tp = false;
+                    tp_moved_cells = -1;
+                    tp_clean_cells = -1;
+                    std::fprintf(stderr, "strata serve: tensor parallel: K/V %s for a context of %lld cells (STRATA_Q4_STREAM_AT %lld) "
+                                         "in %.0f ms; the live session and %zu parked conversations dropped (read from token 0)\n",
+                                 streamed ? "resident again" : "streamed from RAM", (long long) want, (long long) kvs_tp_at,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - ts).count(), n_parked);
+                    if (!ok) {
+                        std::printf("ERR the K/V could not give its VRAM back to the expert caches\n");
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                }
+            } else
             if (kvg.on && !multi_gpu && kvs_at > 0 && g.n_qsa_layers() > 0) {   // [claude] q4ctx C3: the switch
                 const bool streamed = ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
                 const int64_t want = n + 256;
