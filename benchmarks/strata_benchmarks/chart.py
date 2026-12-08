@@ -9,6 +9,7 @@ import csv
 import glob
 import json
 import statistics
+import textwrap
 from pathlib import Path
 from . import chart_style as st, prompts
 from .chart_style import BG, FG, MUTED, GRID, BLUE, GREEN, plt, Line2D
@@ -145,7 +146,6 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
             ax.plot(lengths, ser[g], color=color, lw=2.6, marker=marker, ms=5)
         for gk, g, color, marker in GPUS:
             st.label_extremes(ax, lengths, ser[g], color, lambda v: f'{v:,.0f}', ser[3 - g])
-    fig.text(.5, .145, 'INPUT LENGTH · TOKENS', ha='center', size=13, color=MUTED)
     n_req = retrieval_totals(cells)[0]
     tr = sorted({c['trials'] for v in cells.values() for c in v.values()}, reverse=True)
     one = sorted({n for v in cells.values() for n, c in v.items() if c['trials'] < tr[0]})
@@ -156,10 +156,12 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
              'Prompts: N tokens of synthetic warehouse records + 3 hidden codes. Task: return the codes, then write an inventory-auditing guide (English prose) or a Python module (code).',
              'Prefill = mean of the two prompt types. Draft acceptance = accepted / proposed over 1 and 2 GPUs and all lengths; code is more predictable, so decode is faster · '
              + source_note]
-    if note:
-        notes.insert(2, note)
-    for yy, t in zip((.12, .095, .07, .045, .02)[-len(notes):], notes):
+    if note:   # a long note wraps; each line of it is one footer line
+        notes[2:2] = textwrap.wrap(note, 170)
+    ys = [.02 + .025 * k for k in range(len(notes))][::-1]
+    for yy, t in zip(ys, notes):
         fig.text(.052, yy, t, size=11.5, color=MUTED)
+    fig.text(.5, max(.145, ys[0] + .028), 'INPUT LENGTH · TOKENS', ha='center', size=13, color=MUTED)
     out.mkdir(parents=True, exist_ok=True)
     files = []
     for ext in ('png', 'svg'):
