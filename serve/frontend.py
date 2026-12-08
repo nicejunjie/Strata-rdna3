@@ -26,12 +26,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
 
 
 # ------------------------------------------------------------------------------------------------ template
+class _GenerationExtension(jinja2.ext.Extension):
+    """No-op Jinja2 `{% generation %}...{% endgeneration %}` tag used by HuggingFace chat templates (Qwen4-35B-A3B's):
+    the body renders as normal text, as transformers does (it only marks the assistant span for the training mask)."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
@@ -47,10 +58,12 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
+        from serve import qwen4_dialect as _qwen4_dialect
+        self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)   # Qwen4-35B-A3B: `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -141,13 +154,19 @@ EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None,
                    "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 _EFFORT_QWEN = dict(EFFORT)
 _NUMERIC_EFFORT = False
+_FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
-    global _NUMERIC_EFFORT
+    global _NUMERIC_EFFORT, _FAMILY
+    _FAMILY = family
     EFFORT.clear()
-    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
+    if family == "qwen4":                                    # Qwen4-35B-A3B: high is high (not xhigh), medium is high, max is xhigh
+        from serve import qwen4_dialect
+        EFFORT.update(qwen4_dialect.EFFORT)
+    else:
+        EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
     _NUMERIC_EFFORT = family == "deepseek41"
 
 
@@ -157,6 +176,9 @@ def effort_kwargs(value) -> dict:
         return {}
     if value is False:
         return {"enable_thinking": False}
+    if _FAMILY == "qwen4":
+        from serve import qwen4_dialect
+        return qwen4_dialect.effort_kwargs(value)
     if _NUMERIC_EFFORT and isinstance(value, int) and not isinstance(value, bool):
         if not 1 <= value <= 100:
             raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high, max or 1..100")
@@ -167,6 +189,14 @@ def effort_kwargs(value) -> dict:
                          + (", max or 1..100" if _NUMERIC_EFFORT else ""))
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+
+
+def thinking_enabled(kwargs: dict) -> bool:
+    """Does the rendered generation prompt end inside the model's thinking (the parser then starts in reasoning)?"""
+    if _FAMILY == "qwen4":                                   # ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
+        from serve import qwen4_dialect
+        return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+    return kwargs.get("enable_thinking", True) is not False
 
 
 def budget_effort(tokens) -> dict:

@@ -89,4 +89,4 @@ results. No GPU. Set `STRATA_BENCH_TOKENIZER_<FAMILY>` (+ `STRATA_BENCH_SRC_<FAM
 
 * The Flash Next sets are the sweep prompts of the 2026-11 production sweeps, copied unchanged (identical text for IQ3 / IQ4 / Q4 and the Huihui variants); the
   1K discarded variant `r9` was generated with this repo's tokenizer code.
-* Qwen4 needs a Strata source whose chat-template support includes the `{% generation %}` tag when started from a config (`--server-src DIR`) until that lands in `serve/`.
+* Qwen4 runs on `serve/` of this repo like every other family (it handles the `{% generation %}` tag of Qwen4's chat template, its effort words and stop ids); `--server-src DIR` is only for running a config on another Strata checkout.
