@@ -2809,21 +2809,17 @@ int main(int argc, char** argv) {
         }
     }
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-    // AMD, a file-backed arena (STRATA_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its
-    // pages in place (a GPU userptr), and keeps them - so every expert the VRAM fill copied from the mapped
-    // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
-    // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
-    // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
-    if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
-        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
-#if __has_include("strata/core/geometry_selected.hpp")
-    // [claude] q4ctx 12-08 (IOMMU-strict trial, results/qwen4-20261206/q4ctx/q4ctx-REPORT.md): a pageable copy of 1 MiB+ is
-    // pinned in place by ROCclr (KFD SVM ranges of 32 MiB, kept in its per-stream lock cache).  The KFD freed those ranges'
-    // DMA mappings (svm_range_deferred_list_work) while GPU 0 kept a PTE, and GPU 0 wrote there 2.5 s later: IOMMU faults
-    // under translation, a write into whatever page it was under identity (the 12-08 host-memory corruption class, release
-    // b included: a ~208 MiB pageable upload at load).  Every pageable copy now stages through ROCclr's own pinned buffers.
+    // AMD: ROCclr copies a pageable source or destination of GPU_PINNED_MIN_XFER_SIZE (1 MiB) or more by locking its pages in place
+    // (KFD SVM ranges of 32 MiB, kept in its per-stream lock cache) instead of staging it.  Set huge: every pageable copy stages
+    // through ROCclr's own pinned buffers.  Two reasons:
+    //  - a file-backed arena (STRATA_ARENA_MMAP): the locks kept every expert the VRAM fill copied from the mapped experts.bin
+    //    resident; a 32 GB PC ran with ~0.3 GB free and swapped (decode unchanged: 49.06 vs 49.16 ms/window);
+    //  - [claude] q4ctx 12-08 (IOMMU-strict trial, results/qwen4-20261206/q4ctx/q4ctx-REPORT.md): the KFD freed such a range's DMA
+    //    mappings after the source was unmapped (svm_range_deferred_list_work) while ROCclr's lock cache / the GPU's page table
+    //    still held it; GPU 0 later wrote there - IOMMU faults under translation, a write into a freed page under identity (the
+    //    12-08 host-memory corruption class; the ~208 MiB output-head upload from the scoped GGUF mapping, release b).
+    //    Rule: no in-place lock of pageable memory at all (q4ctx/invcheck.py checks a run's KFD SVM trace).
     setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
-#endif
 #endif
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
