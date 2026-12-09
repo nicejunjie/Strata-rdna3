@@ -12,7 +12,13 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 
 ## RDNA3 / RX 7900 XTX fork
 
-### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-08
+### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-08 (work in progress)
+
+> [!WARNING]
+> **Qwen4-35B-A3B support is work in progress.** The engine runs the model end to end up to its 1,048,576-token
+> window on one and two cards, but the long-context path is being reworked (elastic K/V): above a 64K window some
+> experts are not resident, and the non-resident path's replies are not yet checked for bit-identity with the
+> all-resident path (the TODO notes below). Numbers and behavior below will move as that lands.
 
 <!-- Every number in this section comes from these files (localLLM production/results/):
      qwen4-social-20261208/sweeps-max/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_max.sh): 1K-≈64K cells from sweeps-b (TP,
@@ -20,7 +26,6 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
        b changes only a TP-pair default), 96K-≈1M cells from sweeps-long/*-{L,H,M,B} (a; every prompt there reads TP in a and b alike);
        protocol ctxsweep-v1; charts/summary.md + source-data.csv (the chart's medians); printed by tables.py sweeps-max 20261208b-main;
      qwen4-social-20261208/bench/bench-20261208b-main-tp + bench-20261208a-main-1gpu (strata_bench --long, stdbench-v1, nonce std1);
-     qwen4-social-20261208/sweeps-fmain + charts/before-after.csv (vs claude-20261207f-main, same night);
      qwen4-social-20261208/maxctx/ctxab.txt + load-*/engine.log (window size vs expert slots and 46-prompt ms/window);
      qwen4-social-20261208/tpmin/ (STRATA_TP_PREFILL_MIN A/B); rel8a-20261208/srv/abb-*, lqb-* (release b gates). -->
 
@@ -35,16 +40,6 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 | `strata_bench --long`: prompt 4K / 16K / 32K | 6,084 / 6,935 / 6,986 | 9,727 / 12,150 / 12,182 |
 
 <p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
-<p align="center"><img src="docs/media/rdna3/qwen4/before-after.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: this release against the previous one, same benchmark, 1K to 64K"></p>
-
-Against the previous release (`claude-20261207f-main`, run the same night with the same benchmark, 1K to ≈64K; second chart,
-dashed), the median change over the eight lengths is: decode +2.8 % (English) / +3.0 % (code) on one GPU and +5.3 % / +5.1 % on
-two; prefill +3.7 % on one GPU (short prompts much more: 1K / 2K +61 % / +57 %, time to first token 0.39 -> 0.25 s at 1K) and on
-two +20 % / +36 % at 2K / 4K (those prompts now read tensor parallel; time to first token 0.33 -> 0.27 s and 0.58 -> 0.42 s),
-unchanged elsewhere. `strata_bench`: chat decode 229.8 -> 236.0 (1 GPU), 269.6 -> 282.4 (2 GPUs); 2-GPU 4K prompt 7,130 ->
-9,727. Replies identical to the previous release's: 36 of 48 on two GPUs (the 2K and 4K prompts, now read tensor parallel,
-change wording), 30 of 48 on one GPU (1K, 2K and ≈64K: a short prompt chunk now takes the FP16 prompt path). Where the text
-changes, draft acceptance changes with it (2-GPU code at 4K: 437 -> 405 tok/s at the same 10 ms per window; at 2K 413 -> 435).
 
 **Long context: the window you configure costs expert slots.** Qwen4 runs up to its 1,048,576-token window on one card and on
 two (a real 1,048,064-token prompt, the three hidden codes returned). The K/V for the whole `--max-context` is allocated at
