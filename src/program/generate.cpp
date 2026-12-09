@@ -9140,6 +9140,13 @@ int main(int argc, char** argv) {
         std::unique_ptr<strata::core::VmmRange> stage;   // [claude] q4ctx C3: a streamed TP read's staging pool (the K/V's chunks)
         KvLedger L;                                       // [claude] q4ctx fixed mapping
         std::vector<uint8_t> pool_avail;                  // fixed mapping: the pool's chunks that hold its experts now
+        // [claude] q4ctx 12-08: fixed mapping - the staging pool maps donor chunks (kvf_plan) whose home ranges free them; it
+        // unmaps them only (freed here too, a TP run released them twice at exit: "double free or corruption" in ~KvCard)
+        ~KvCard() {
+            if (stage && !L.stage.empty())   // kvf_plan's (the run-time switch's own staging pool owns its chunks)
+                for (int64_t k = 0; k < stage->chunks(); ++k) (void) stage->unmap(k);
+        }
+        KvCard() = default;
 #endif
     };
     KvCard kvc[2];

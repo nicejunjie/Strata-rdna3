@@ -656,11 +656,15 @@ struct ElasticPool {
     // load (its own chunks for the first cells, the rest on the card's donor chunks - prompt pool, expert cache - that
     // the plan gave it), and never unmapped; `live` (per array) is how many of them hold this pool's cells now.
     std::vector<int64_t> live;
+    // [claude] q4ctx 12-08: the range's chunks mapped on a donor (qsa_kv_elastic_map_pos): the donor's home range (prompt
+    // pool, expert cache) owns and frees that chunk.  Freed here too, every run that reached the destructors released
+    // it twice ("double free or corruption (!prev)" in libamdhip64 at exit, VmmRange::release from ~KvCard).
+    std::vector<uint8_t> borrowed;
     ElasticPool() = default;
     ElasticPool(const ElasticPool&) = delete;
     ~ElasticPool() {
-        if (alias)
-            for (int64_t c = 0; c < range.chunks(); ++c) (void) range.unmap(c);   // not ours to free
+        for (int64_t c = 0; c < range.chunks(); ++c)
+            if (alias || ((size_t) c < borrowed.size() && borrowed[(size_t) c])) (void) range.unmap(c);   // not ours to free
     }
 #endif
 };
@@ -1050,7 +1054,10 @@ bool qsa_kv_elastic_map_pos(const KvPlanPos& q, VmmChunk h) {
     const int64_t c = (int64_t) (p.off[(size_t) q.arr] / strata::core::vmm_granularity()) + q.chunk;
     if (p.range.mapped(c)) return p.range.handle(c) == h;
     const strata::core::OnDevice on(p.dev);   // (the access is granted from the chunk's card)
-    return p.range.map_range(c, c + 1, [h]() { return h; });
+    if (!p.range.map_range(c, c + 1, [h]() { return h; })) return false;
+    if (p.borrowed.size() < (size_t) p.range.chunks()) p.borrowed.resize((size_t) p.range.chunks(), 0);
+    p.borrowed[(size_t) c] = 1;   // a donor's chunk: its home range frees it
+    return true;
 }
 void qsa_kv_elastic_live_at_dev(int dev, int64_t cells, std::vector<KvPlanLive>& out) {
     out.clear();
