@@ -13276,17 +13276,16 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-#else
-        const bool vtier = false;
-        auto vtier_fold = []() -> bool { return true; };
 #endif
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (!late.empty()) return true;      // a prompt's refill is still joining (STRATA_REFILL_OVERLAP)
+#if __has_include("strata/core/geometry_selected.hpp")
             if (vtier) {   // [claude q4reg] nothing lent: nothing to learn (and no copy of the counts)
                 if (std::none_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; })) return true;
                 if (!vtier_fold()) return false;
             }
+#endif
             if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; int card; };   // card: whose cache the victim's slot is (tp2)
             std::vector<Swap> swaps;
@@ -13363,6 +13362,7 @@ int main(int argc, char** argv) {
             // [claude q4reg] virtual slots: the zero-doorbell graph reads the DEVICE table, so each victim is made virtual there
             // (its own blob, read in place) before any copy can land in its slot; the swapped-in expert stays virtual until its
             // copy has landed (apply_pending).  Either way a window reads the right blob.
+#if __has_include("strata/core/geometry_selected.hpp")
             if (vtier && fenced_slots.empty() && !swaps.empty()) {
                 for (const Swap& s : swaps) {
                     const size_t out = (size_t) s.layer * g.n_expert + s.out;
@@ -13371,6 +13371,7 @@ int main(int argc, char** argv) {
                 }
                 if (res_upload() != cudaSuccess) return false;
             }
+#endif
             bool main_live = false;
             // STRATA_ADAPT_SDMA: this round's parts, one per (card, layer), before any copy (stable addresses for the handlers)
             bool sd_round = false;
