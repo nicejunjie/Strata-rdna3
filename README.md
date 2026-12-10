@@ -10,6 +10,17 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 >
 > **Benchmarks:** every number this fork publishes comes from the standard benchmark package in [`benchmarks/`](benchmarks/README.md) (English and code context sweep, the official `strata_bench` with a pinned workload, the 46-prompt A/B; frozen prompts, results carry the protocol id and engine hash).
 
+> [!IMPORTANT]
+> **Exact by design: no speed bought with answer quality (Qwen4-35B-A3B).** Every expert is computed (no expert
+> skipping or rerouting), weights run at the GGUF's own precision, the K/V cache stays int8 as in upstream, and no
+> step takes a lower-precision shortcut (no int8 attention, no 4-bit V cache, no CPU re-quantization of experts).
+> Before an engine change ships it must reproduce the reference replies token for token on a 46-prompt set plus
+> long-context needle tests. Several fast engines for these cards gain part of their speed from such shortcuts; this
+> fork does not. Two exceptions, being fixed: the 2026-12-08 one-card numbers above 64K came from a build whose
+> RAM-expert path re-quantized on the CPU (exact measurements replace them in the next release), and the Flash-Next
+> setups' optional int8 hyper-connection switches (`STRATA_GR_RDNA_Q8`, `STRATA_GR_RDNA_A8`) are approximations -
+> leave them off for exact output.
+
 > [!TIP]
 > **Install with an AI agent, not by hand.** This fork is built from source (ROCm, rocWMMA headers, gfx1100 build flags)
 > and its speed depends on per-setup environment switches, the model/quant, context window and one- vs two-card
