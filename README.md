@@ -10,6 +10,20 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 >
 > **Benchmarks:** every number this fork publishes comes from the standard benchmark package in [`benchmarks/`](benchmarks/README.md) (English and code context sweep, the official `strata_bench` with a pinned workload, the 46-prompt A/B; frozen prompts, results carry the protocol id and engine hash).
 
+> [!TIP]
+> **Install with an AI agent, not by hand.** This fork is built from source (ROCm, rocWMMA headers, gfx1100 build flags)
+> and its speed depends on per-setup environment switches, the model/quant, context window and one- vs two-card
+> layout. A coding agent (Claude Code, Codex, Cursor, ...) does this faster and more reliably than following the steps
+> manually, and it can measure and tune the result on your own PC. Paste this into it:
+>
+> ```text
+> Install and tune Strata-rdna3 on this PC: https://github.com/nicejunjie/Strata-rdna3 . Check my GPUs (RX 7900 XTX
+> count), RAM and disk; build the engine as in the README's Build section (gfx1100, rocWMMA); follow docs/AI_SETUP.md
+> for the model download and server; use the settings in docs/RDNA3_SETTINGS.md for my card count and model; then run
+> the benchmark in benchmarks/ and compare against the README numbers, and tune the context window and switches until
+> they match. Tell me what you changed and the final speeds.
+> ```
+
 ## RDNA3 / RX 7900 XTX fork
 
 ### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-08 (work in progress)
