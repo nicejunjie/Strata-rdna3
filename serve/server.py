@@ -3596,6 +3596,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     # compaction / reclaim invalidates (KFD evicts the queues and re-faults them; the "Bad page state" events came with
     # these).  Every engine; a value the user or the config set is kept.  (Harmless where no ROCm runtime reads it.)
     env.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "0")
+    env.setdefault("HSA_SVM_FOR_PAGED_MEM", "0")      # newer ROCr: else paged allocations may go SVM (HMM-tracked too)
     if (cfg.get("arch") or "") == "deepseek41":      # (only this engine reads these; Qwen's environment is untouched)
         deepseek_slot_env(env, cfg)
     # Strict offline reaches children through the environment, because a tool subprocess or a model

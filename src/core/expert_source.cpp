@@ -3814,6 +3814,11 @@ bool FileExpertSource::pin_cache_complement(
                                  "nothing placed\n");
         }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (pin && paced)   // [claude q4reg] the paced complement is registered ordinary memory: HMM-tracked, whatever the env
+            std::fprintf(stderr, "FileExpertSource: note: the paced complement is registered user memory (HMM-tracked: the kernel's "
+                                 "compaction can invalidate it and evict the GPU queues); free more RAM for a GTT complement\n");
+#endif
         if (pin && !paced) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);

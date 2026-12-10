@@ -2729,6 +2729,7 @@ int main(int argc, char** argv) {
     // reclaim invalidates (KFD then evicts the queues and re-faults them; the "Bad page state" events came with these):
     // before the HIP runtime starts.  A value the user set is kept.  (pinned.cu: the arena takes GTT too when it fits.)
     setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
+    setenv("HSA_SVM_FOR_PAGED_MEM", "0", 0);   // newer ROCr: else paged allocations may go SVM (HMM-tracked too)
 #endif
 #if !defined(_WIN32)
     {   // core dumps (moon, owner-approved 2026-11-15; docs/HOSTS.md): the host's systemd-coredump stores a core only for a
