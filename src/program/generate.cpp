@@ -13505,6 +13505,21 @@ int main(int argc, char** argv) {
                     agate.landed.store((int32_t) g.n_layers, std::memory_order_release);
                 }
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude q4reg] the zero-doorbell graph (virtual slots) waits for ALL of a round's copies (adapt_gate_wait(n_layers)
+            // before its launch): tell the gate when the last one has landed - the per-layer signals stop at the last swapped layer
+            if (vtier && aov && !swaps.empty() && !sd_round &&
+                (agate.hland != nullptr
+                     ? cudaMemcpyAsync((void*) agate.hland, agate.dvals + g.n_layers, 4, cudaMemcpyDeviceToHost, adapt_stream)
+                     : cudaLaunchHostFunc(adapt_stream, [](void* p) {
+                           auto* t = (strata::core::AdaptGate::Tick*) p;
+                           t->gate->landed.store(t->layer, std::memory_order_release);
+                       }, &agate.ticks[(size_t) g.n_layers])) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaStreamSynchronize(adapt_stream);
+                agate.landed.store((int32_t) g.n_layers, std::memory_order_release);
+            }
+#endif
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
                 for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
                 drive.d.res_dirty = true;
