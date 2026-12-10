@@ -3592,6 +3592,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    # [claude q4reg 12-10] ROCm: host buffers as kernel-owned GTT memory, not HMM-tracked user mappings that the kernel's
+    # compaction / reclaim invalidates (KFD evicts the queues and re-faults them; the "Bad page state" events came with
+    # these).  Every engine; a value the user or the config set is kept.  (Harmless where no ROCm runtime reads it.)
+    env.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "0")
     if (cfg.get("arch") or "") == "deepseek41":      # (only this engine reads these; Qwen's environment is untouched)
         deepseek_slot_env(env, cfg)
     # Strict offline reaches children through the environment, because a tool subprocess or a model

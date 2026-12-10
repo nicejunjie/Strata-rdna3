@@ -394,6 +394,73 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
 #endif
 }  // namespace
 
+#if __has_include("strata/core/geometry_selected.hpp")
+namespace {
+// [claude q4reg 12-10] the arena as kernel-owned GTT memory.  A registered (cudaHostRegister) or default hipHostMalloc
+// buffer is an HMM-tracked user mapping on ROCm: when the kernel compacts or reclaims memory it invalidates it, KFD evicts
+// the process's queues and the restore path re-faults it (forced compaction: 82 invalidations / 120 s at the engine's
+// buffer sizes; the 12-09/12-10 "Bad page state" events came with these invalidations).  With HSA_USERPTR_FOR_PAGED_MEM=0
+// (set by main) hipHostMalloc gives a GTT buffer object whose pages the kernel owns: no invalidation (0 in the same test).
+// GTT is limited by TTM's pages_limit, global to all processes (half the RAM by default); over it an allocation fails at
+// once (hipErrorOutOfMemory, no swap-out), so the arena takes GTT only when it fits with kGttMargin left for the K/V host
+// copies, staging and another engine; otherwise the registered arena, as before.  STRATA_ARENA_GTT=0: never.
+constexpr uint64_t kGttMargin = 16ull << 30;
+uint64_t read_u64(const char* path, bool& ok) {
+    unsigned long long v = 0;
+    ok = false;
+    if (std::FILE* f = std::fopen(path, "r")) {
+        ok = std::fscanf(f, "%llu", &v) == 1;
+        std::fclose(f);
+    }
+    return (uint64_t) v;
+}
+void* gtt_arena_alloc(uint64_t bytes, std::string& why) {
+#if defined(__linux__)
+    const char* off = std::getenv("STRATA_ARENA_GTT");
+    if (off != nullptr && off[0] == '0') { why = "GTT arena off (STRATA_ARENA_GTT=0)"; return nullptr; }
+    const char* up = std::getenv("HSA_USERPTR_FOR_PAGED_MEM");
+    if (up == nullptr || up[0] != '0') {
+        why = "registered arena (HSA_USERPTR_FOR_PAGED_MEM is not 0: host buffers stay HMM-tracked)";
+        return nullptr;
+    }
+    bool ok = false;
+    const uint64_t limit = read_u64("/sys/module/ttm/parameters/pages_limit", ok) * 4096ull;
+    if (!ok || limit == 0) { why = "registered arena (TTM pages_limit unreadable)"; return nullptr; }
+    uint64_t used = 0;
+    for (int c = 0; c < 64; ++c) {   // every amdgpu card's GTT in use (TTM's limit is global)
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/class/drm/card%d/device/mem_info_gtt_used", c);
+        bool cok = false;
+        const uint64_t u = read_u64(path, cok);
+        if (cok) used += u;
+    }
+    char num[200];
+    std::snprintf(num, sizeof num, "%.1f GiB arena, TTM limit %.1f GiB, %.1f GiB GTT in use, %.0f GiB kept free",
+                  bytes / 1073741824.0, limit / 1073741824.0, used / 1073741824.0, kGttMargin / 1073741824.0);
+    if (used + bytes + kGttMargin > limit) {
+        why = std::string("registered arena: GTT too small (") + num + ")";
+        return nullptr;
+    }
+    void* p = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (cudaHostAlloc(&p, (size_t) bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || p == nullptr) {
+        (void) cudaGetLastError();
+        why = std::string("registered arena: the GTT allocation was refused (") + num + ")";
+        return nullptr;
+    }
+    char ts[48];
+    std::snprintf(ts, sizeof ts, " in %.2f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    why = std::string("kernel-owned GTT memory (no HMM invalidation; ") + num + ")" + ts;
+    return p;
+#else
+    (void) bytes;
+    why.clear();
+    return nullptr;
+#endif
+}
+}  // namespace
+#endif
+
 namespace {
 std::vector<uint64_t> uniform_bounds(uint64_t bytes, uint64_t slice) {
     std::vector<uint64_t> b;
@@ -412,12 +479,31 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                          uint64_t max_pinned_bytes, const std::string& shared_file,
                          uint64_t shared_pack_hash) : capacity(bytes) {
     if (bytes == 0) return;
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::string gtt_why;
+    if (shared_file.empty() && max_pinned_bytes == 0 && !arena_no_register()) {
+        std::string why;
+        if (void* g = gtt_arena_alloc(bytes, why)) {
+            base = mapping_base = g;
+            mapping_bytes = bytes;
+            backing = PageBacking::NormalPages;
+            gtt = true;
+            registered_bytes = bytes;
+            note = why;
+            return;
+        }
+        gtt_why = why;
+    }
+#endif
     base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes);
     if (base != nullptr && mapping_base == nullptr) {
         mapping_base = base;
         mapping_bytes = bytes;
     }
     register_after_reserve(bytes, bounds, max_pinned_bytes);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!gtt_why.empty()) note = gtt_why + "; " + note;
+#endif
 }
 
 // [claude] STRATA_ARENA_SHM: a mapping made elsewhere (ArenaShm) becomes the arena, registered exactly as a reserved one
@@ -677,6 +763,14 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
 }
 
 PinnedArena::~PinnedArena() {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (base && gtt) {
+        (void) cudaFreeHost(base);
+        base = mapping_base = nullptr;
+        mapping_bytes = 0;
+        return;
+    }
+#endif
     if (base && by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) pin_unregister((uint8_t*) base + r.first);

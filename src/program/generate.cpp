@@ -2724,6 +2724,12 @@ static void prime_hw_queues() {
 #endif
 
 int main(int argc, char** argv) {
+#if __has_include("strata/core/geometry_selected.hpp") && defined(__linux__)
+    // [claude q4reg 12-10] host buffers as kernel-owned GTT memory, not HMM-tracked user mappings the kernel's compaction /
+    // reclaim invalidates (KFD then evicts the queues and re-faults them; the "Bad page state" events came with these):
+    // before the HIP runtime starts.  A value the user set is kept.  (pinned.cu: the arena takes GTT too when it fits.)
+    setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
+#endif
 #if !defined(_WIN32)
     {   // core dumps (moon, owner-approved 2026-11-15; docs/HOSTS.md): the host's systemd-coredump stores a core only for a
         // process whose soft RLIMIT_CORE is above 0 - the engine raises its own to 8 GiB (within the hard limit); the

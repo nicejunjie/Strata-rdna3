@@ -6233,6 +6233,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const uint64_t arena_left = want + (uint64_t) blob;
 #endif
     bool unbuffered = shm_attached ? false : experts_unbuffered(files, arena_left, why);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (unbuffered && a->gtt) {   // [claude q4reg] O_DIRECT cannot read into a driver (GTT) mapping: the buffered readers
+        unbuffered = false;
+        why = "buffered: the arena is GTT memory (" + why + ")";
+    }
+#endif
     const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
     LoadStats st;
     std::atomic<int> ready{0};
