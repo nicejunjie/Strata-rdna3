@@ -1361,6 +1361,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                   (nv == 0 || cudaMemcpy(slot_off_d_ + hits.n_slots, hits.virt_off, (size_t) nv * sizeof(unsigned long long),
                                          cudaMemcpyHostToDevice) == cudaSuccess);
             virt_ = ok2 && nv > 0;
+            if (virt_) {   // [claude q4reg] the routed counts the tier folds in (usage_counts)
+                const size_t nu = (size_t) g.n_layers * (size_t) g.n_expert;
+                if (cudaMalloc((void**) &usage_d_, nu * sizeof(uint32_t)) != cudaSuccess || cudaMemset(usage_d_, 0, nu * sizeof(uint32_t)) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (usage_d_ != nullptr) cudaFree(usage_d_);
+                    usage_d_ = nullptr;
+                }
+            }
         }
 #else
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
@@ -2581,7 +2589,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             q4pa = strata::kernels::RouterPlanArgs{ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
-                                                   nullptr, 0, q4p_tp ? nullptr : m_plan_err_, q4p_tp};
+                                                   nullptr, 0, q4p_tp ? nullptr : m_plan_err_, q4p_tp,
+                                                   usage_d_ != nullptr && !q4p_tp ? usage_d_ + (size_t) l * (size_t) g.n_expert : nullptr};
             strata::kernels::router_top10_attach_plan(&q4pa);
         }
         // [claude] q4topk: on 1 GPU the shared expert's tiles join that launch too (recorded here, before the routing: it

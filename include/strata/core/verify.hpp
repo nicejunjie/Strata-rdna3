@@ -678,6 +678,12 @@ private:
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
 #if __has_include("strata/core/geometry_selected.hpp")
     bool virt_ = false;   // [claude] q4ctx: VerifyHits::virt_off is on the device: a table's -1 never stops the zero-doorbell graph
+    // [claude q4reg] with virtual slots: every routed (layer, expert) entry of a window counted on the device (the fused top-k
+    // plan), so the adaptive tier - blind on the zero-doorbell graph - learns what the decode reads (usage_counts())
+    uint32_t* usage_d_ = nullptr;
+public:
+    const uint32_t* usage_counts() const { return usage_d_; }
+private:
 #endif
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer

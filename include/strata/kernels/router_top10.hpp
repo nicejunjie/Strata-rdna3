@@ -29,6 +29,7 @@ struct RouterPlanArgs {
     const int32_t* ids; int n; int k; const int32_t* res; int n_expert; const uint8_t* cache_base;
     const unsigned long long* slot_off; long long blob; int32_t* pl; long long capx; uint32_t* skip; uint32_t ring;
     uint32_t* plan_err; bool partial;
+    uint32_t* usage = nullptr;   // [claude q4reg] the layer's routed counts (one per token-expert entry), or none
 };
 void router_top10_attach_plan(const RouterPlanArgs* plan);
 bool router_top10_plan_taken();

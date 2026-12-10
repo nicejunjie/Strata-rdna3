@@ -187,6 +187,7 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
         s_ids[tid] = eid;
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
         if (slot < 0 && !(partial && eid >= 0 && eid < n_expert)) atomicOr(&s_bad, 1);
+        if (pa.usage != nullptr && eid >= 0 && eid < n_expert) atomicAdd(pa.usage + eid, 1u);   // [claude q4reg] the tier's usage
     }
     __syncthreads();
     if (s_bad) {
