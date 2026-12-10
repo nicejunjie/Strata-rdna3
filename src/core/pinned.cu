@@ -423,6 +423,12 @@ void* gtt_arena_alloc(uint64_t bytes, std::string& why) {
         why = "registered arena (HSA_USERPTR_FOR_PAGED_MEM is not 0: host buffers stay HMM-tracked)";
         return nullptr;
     }
+    int ndev = 0;   // two cards (tensor parallel / layer split): their K/V host copies take ~40-57 GiB of GTT at 1M
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess) { (void) cudaGetLastError(); ndev = 0; }
+    if (ndev != 1) {
+        why = "registered arena (" + std::to_string(ndev) + " GPUs visible: the GTT is left to the K/V host copies)";
+        return nullptr;
+    }
     bool ok = false;
     const uint64_t limit = read_u64("/sys/module/ttm/parameters/pages_limit", ok) * 4096ull;
     if (!ok || limit == 0) { why = "registered arena (TTM pages_limit unreadable)"; return nullptr; }
