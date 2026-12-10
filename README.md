@@ -17,11 +17,12 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 > manually, and it can measure and tune the result on your own PC. Paste this into it:
 >
 > ```text
-> Install and tune Strata-rdna3 on this PC: https://github.com/nicejunjie/Strata-rdna3 . Check my GPUs (RX 7900 XTX
-> count), RAM and disk; build the engine as in the README's Build section (gfx1100, rocWMMA); follow docs/AI_SETUP.md
-> for the model download and server; use the settings in docs/RDNA3_SETTINGS.md for my card count and model; then run
-> the benchmark in benchmarks/ and compare against the README numbers, and tune the context window and switches until
-> they match. Tell me what you changed and the final speeds.
+> Install and tune Strata-rdna3 on this PC: https://github.com/nicejunjie/Strata-rdna3 . Start with rdna3/README.md:
+> it goes from a clean Linux install to a working setup (pinned versions, engine build for gfx1100 with rocWMMA,
+> ready configs in rdna3/configs/ launched with rdna3/run.py). Check my GPUs (RX 7900 XTX count), RAM and disk and
+> pick the config that fits; the full command lines are in docs/RDNA3_SETTINGS.md, model download and server details
+> in docs/AI_SETUP.md. Then measure with rdna3/bench.py against rdna3/reference.json (or the suite in benchmarks/),
+> and tune the context window and switches until my numbers match. Tell me what you changed and the final speeds.
 > ```
 
 ## RDNA3 / RX 7900 XTX fork
