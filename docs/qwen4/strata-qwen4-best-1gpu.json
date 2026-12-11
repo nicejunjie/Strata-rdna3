@@ -16,13 +16,14 @@
   "--prefill",
   "8192",
   "--max-context",
-  "65536",
+  "1048576",
   "--kv",
   "int8",
   "--vram-reserve-mib",
   "512",
   "--mtp-draft-vocab",
-  "/models/qwen4-35b-a3b/dflash2-pack/draft_vocab_full.bin"
+  "/models/qwen4-35b-a3b/dflash2-pack/draft_vocab_full.bin",
+  "--kv-grow"
  ],
  "gpu": [
   0
@@ -45,5 +46,5 @@
   "family": "qwen4",
   "tap": "block-input"
  },
- "_note": "Qwen4-35B-A3B UD-Q4_K_M run config used for the 2026-12-08 numbers in README.md (maintainer paths: models under /models/qwen4-35b-a3b; exe = a -DSTRATA_GEOMETRY=q4_lite build; LD_LIBRARY_PATH = the ROCm libraries of ./setup.sh's .venv). Edit the paths for your machine."
+ "_note": "Qwen4-35B-A3B UD-Q4_K_M run config used for the 2026-12-10 numbers in README.md (maintainer paths: models under /models/qwen4-35b-a3b; exe = a -DSTRATA_GEOMETRY=q4_lite build (main 0bf43c34e); LD_LIBRARY_PATH = the ROCm libraries of ./setup.sh's .venv). Edit the paths for your machine. 2026-12-10: --max-context 1048576 --kv-grow = one config for every length 1K-1M (K/V grows on demand; was 65536 without --kv-grow)."
 }
