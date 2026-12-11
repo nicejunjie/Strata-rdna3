@@ -206,7 +206,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
-bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error, bool drain = true) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -216,9 +216,23 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
     }
     const auto status = cudaGetLastError();
-    if (status == cudaSuccess) return true;
-    error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
-    return false;
+    if (status != cudaSuccess) {
+        error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
+        return false;
+    }
+    // [claude fb 12-11, #24] the reset / ring refill above are queued on the NULL stream, and prefill, decode and the drafter
+    // run on non-blocking streams that are not ordered after it: drain it here, so no caller can start reading the
+    // residency map or ring slots while they are still being rewritten (the serve path's stage-0 restore and the
+    // borrowed-prefix restore did not synchronize before the next prompt's kernels).  Only when something was queued;
+    // not for a `queued` direct copy (STRATA_SLOT_COPY_BATCHSYNC), whose caller waits once per device after all its copies.
+    if (drain && (st.kv_mode == 1 || (st.kv_mode == 2 && upto > 0))) {
+        const cudaError_t drained = cudaStreamSynchronize(nullptr);
+        if (drained != cudaSuccess) {
+            error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(drained);
+            return false;
+        }
+    }
+    return true;
 }
 } // namespace
 
@@ -250,7 +264,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
-    return refresh_residency(to, g, upto, error);
+    return refresh_residency(to, g, upto, error, !queued);
 }
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
