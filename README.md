@@ -21,7 +21,7 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 > `A8` gives those products q8_1 int8 activations, as the decode's other quantized matrices get (off: FP32 activations). Off,
 > 11 of 46 replies differ in wording (`A8=0` alone: 9 of 46). For a
 > Flash-Next pack whose hyper-connection tensors are not Q8_0 they re-quantize - set both to `0` there. The Qwen4
-> charts below (2026-12-10) are exact on one and two cards at every length, including one card above 64K.
+> charts below (2026-12-11) are exact on one and two cards at every length, including one card above 64K.
 
 > [!TIP]
 > **Install with an AI agent, not by hand.** This fork is built from source (ROCm, rocWMMA headers, gfx1100 build flags)
@@ -44,7 +44,7 @@ Branch: `main` is the only branch and is what the numbers were measured on. Test
 wheels `7.10.0a20251120` in the `.venv`), gfx1100 (RX 7900 XTX), rocWMMA headers at `1ab208f4`, AVX2 or AVX-512 CPUs.
 Windows builds are community-maintained (issue #25); other RDNA3 cards and ROCm versions are untested here.
 
-### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-10
+### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-11
 
 > [!NOTE]
 > **The long-context path is exact on one and two cards (`main`, 2026-12-10).** Replies are identical to the all-resident
@@ -54,27 +54,23 @@ Windows builds are community-maintained (issue #25); other RDNA3 cards and ROCm 
 > it is closed.
 
 <!-- Every number in this section comes from these files (localLLM production/results/):
-     qwen4-social-20261210/sweeps-max/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_max.sh and NOTES.md: sources per cell in
-       q4reg-20261210/sweeps/new-* and the single-cell runs q4reg-20261210/p/*, vh/ab2-1gpu-gtt), ONE engine: main 0bf43c34e, build-q4lite
-       strata sha256 cdd0fd2b, configs q4ctx/cfg/{1gpu,tp}-1m-grow.json; protocol ctxsweep-v1; charts/summary.md + source-data.csv (the
-       chart's medians), numbers.md (per-length table), audit.txt (curve audit);
-     qwen4-social-20261208/ (the 2026-12-08 data, comparison baseline of charts/before-after.png).
-     2026-12-11 prefill 256K/512K/1M + long TTFT row: qsa-wmma-20261210/sweeps/rb-{1gpu,tp}-{code,english}-262144 (rebased build),
-       sweeps/sw-pf-{1gpu,tp}-{code,english}-{524288,1048064} (mean of code+english; the rebased gate rb-1gpu-code-524288 5,359 and
-       rb-tp-code-1048064 7,747 agree within 0.2 %); configs q4ctx/cfg/{1gpu,tp}-1m-grow-cc0.json. -->
+     perf-20261211/sweeps-final/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_final.sh and charts/NOTES.md): 1 GPU =
+       sweeps/sw-1gpu-* run with main c3869ba76 (build-q4lite md5 72f89eeb), 2 GPUs = sweeps/sw2-tp-* run with main be014fe3a
+       (md5 60c284fc: the decode-start TP hand-over counted as prompt time); configs q4ctx/cfg/{1gpu,tp}-1m-grow.json; protocol
+       ctxsweep-v1, runner of c3869ba76 (--conversation-cache-mib 0 --prompt-cache 0), 3 trials at every length;
+       tables-final.md (per-length medians with the 12-10 and 12-07 deltas), charts/summary.md + source-data.csv;
+     qwen4-social-20261210/sweeps-max (the 2026-12-10 data, baseline of charts/before-after.png). -->
 
 | Qwen4-35B-A3B UD-Q4_K_M, tokens/s | 1 GPU | 2 GPUs (tensor parallel) |
 |---|---|---|
-| Prefill 16K / ≈64K / 256K / 512K / ≈1M | 7,059 / 6,978 / 6,130 / 5,376 / 3,983 | 12,705 / 12,282 / 11,111 / 10,124 / 7,741 |
-| Time to first token, 1K / 2K / 4K prompt | 0.24 / 0.38 / 0.65 s | 0.19 / 0.26 / 0.41 s |
-| Time to first token, 256K / ≈1M prompt | 43 s / 263 s | 24 s / 135 s |
-| Decode, English prose, at 4K / ≈64K / 256K / ≈1M context | 243.4 / 227.2 / 200.6 / 165.6 | 303.2 / 300.2 / 263.2 / 214.7 |
-| Decode, Python code, at 4K / ≈64K / 256K / ≈1M context | 345.3 / 271.6 / 255.1 / 164.3 | 410.6 / 352.7 / 301.3 / 229.8 |
+| Prefill 16K / ≈64K / 256K / 512K / ≈1M | 7,107 / 7,017 / 6,269 / 5,421 / 4,015 | 12,791 / 12,320 / 11,128 / 10,153 / 7,718 |
+| Time to first token, 1K / 2K / 4K prompt | 0.23 / 0.36 / 0.64 s | 0.18 / 0.25 / 0.40 s |
+| Time to first token, 256K / ≈1M prompt | 42 s / 261 s | 24 s / 136 s |
+| Decode, English prose, at 4K / ≈64K / 256K / ≈1M context | 237.3 / 225.4 / 211.6 / 180.1 | 311.1 / 303.1 / 259.3 / 206.2 |
+| Decode, Python code, at 4K / ≈64K / 256K / ≈1M context | 320.8 / 267.5 / 241.1 / 198.8 | 400.8 / 357.1 / 309.5 / 251.8 |
 
-Medians; prefill and time to first token are the mean of the English and code prompts. Up to ≈196K every number is a median of
-3 trials; 256K and above is 1 trial (two cards, code at 256K: 3). 2026-12-10 `main`; charts: `docs/media/rdna3/qwen4/`.
-The prefill values at 256K / 512K / ≈1M and the long time-to-first-token row are newer than the charts (2026-12-11, `main` with the
-exact QSA pre-filter, 1 trial each; time to first token = prompt / prefill rate); the charts still show the 2026-12-10 build.
+Medians of 3 trials at every length (1K to ≈1M); prefill and time to first token are the mean of the English and code prompts
+(time to first token at 256K / ≈1M = prompt / prefill rate). 2026-12-11 `main`; charts: `docs/media/rdna3/qwen4/`.
 
 <p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
 
@@ -84,25 +80,32 @@ grows with the conversation instead of being allocated for the whole window at l
 resident and there is no per-length setting to tune. Once the K/V no longer fits in VRAM (above ≈64K on one card) the
 full K/V lives in host RAM and each layer's part is streamed to the GPU as it is needed; the replies are identical to the
 all-resident path. Host RAM measured on 2026-12-10 (the machine has 128 GB): about 12 GiB at the peak on one card, about 57 GiB
-with two cards at 1M (each card keeps its own K/V copy), so plan RAM for two cards at long windows. The cost is decode speed: on two cards 353 tok/s at 64K ->
-230 at 1M (code), 300 -> 215 (English); on one card 272 -> 164 and 227 -> 166.
+with two cards at 1M (each card keeps its own K/V copy), so plan RAM for two cards at long windows. The cost is decode speed: on two cards 357 tok/s at 64K ->
+252 at 1M (code), 303 -> 206 (English); on one card 268 -> 199 and 225 -> 180.
 
-**How it was measured.** 2026-12-10, one engine for every cell: Strata-rdna3 `main` 0bf43c34e (`build-q4lite/strata`,
-sha256 cdd0fd2bb626, built from engine commit 2acf84981), served by `serve/` of `main`, with the run configs
+**How it was measured.** 2026-12-11. 2 GPUs: Strata-rdna3 `main` be014fe3a (`build-q4lite/strata`); 1 GPU: `main`
+c3869ba76 (be014fe3a changes only how the two-card hand-over is timed, below). Served by `serve/` of `main`, with the run configs
 [`docs/qwen4/strata-qwen4-best-1gpu.json`](docs/qwen4/strata-qwen4-best-1gpu.json) and
 [`docs/qwen4/strata-qwen4-best-tp.json`](docs/qwen4/strata-qwen4-best-tp.json) (flags the same as the measured q4ctx configs
 `1gpu-1m-grow.json` / `tp-1m-grow.json`: `--max-context 1048576 --kv-grow`). Both cards were reserved for every run, the
 1-GPU runs included. Context sweep: the standard [`benchmarks/`](benchmarks/README.md) package (protocol `ctxsweep-v1`),
-English and code prompts at 1K - 1,048,064 tokens, 3 trials per length up to ≈196K (and 2-card code at 256K), 1 trial
-otherwise (median shown, band = trial range), 256 output tokens, temperature 0, thinking off, **no prompt cache**, INT8 K/V.
-All 146 requests had the exact input length; 4 replies ended early (three English refusals at 96K, 79 / 95 / 223 tokens, and
-one 1-GPU code reply at 1M, 239 tokens; kept and flagged); 135/146 returned all three hidden codes, the other 11 were
-refusals (the model declining to repeat the codes; no retrieval errors). The 96K English dip is those refusals (the
-2026-12-08 chart has the same dip). The 2-card/1-card decode ratio is 1.2-1.5x at every length. Compared with the
-2026-12-08 release (the `before-after.png` chart, median change over all lengths): prefill +0.9 % / +1.6 % (1 / 2 GPUs),
-English decode +0.2 / +2.1 %, code decode +0.7 / +1.3 %; 1 GPU above 64K is now exact (the 12-08 cells were not and are
-drawn dotted and left out of the median). Open item, left as is: two-card decode at 131K-262K reads 4-6 % below 2026-12-08
-(code 131K -4 %, 262K -4 %; English 262K -6 %).
+English and code prompts at 1K - 1,048,064 tokens, 3 trials at every length (median shown, band = trial range), 256 output
+tokens, temperature 0, thinking off, **no prompt cache of any kind** (`--conversation-cache-mib 0 --prompt-cache 0`), INT8 K/V.
+All 168 requests had the exact input length; one reply ended early (a 2-card English refusal at 96K, 194 tokens; kept);
+154/168 returned all three hidden codes, the other 14 were refusals (the model declining to repeat the codes; one of them,
+1-GPU English at 96K, is counted as a retrieval error by the classifier). The 96K English dip is those refusals.
+
+Compared with 2026-12-10 (the `before-after.png` chart, median change over all lengths): prefill +2.5 % / +2.5 % (1 / 2 GPUs,
++19 % at 512K and +33 % at ≈1M from the exact QSA pre-filter), English decode +0.4 / +0.3 %, code decode -0.8 / +1.2 %.
+The runner changed in between: the 2026-12-10 sweep left the prompt cache on, which reads every prompt in two parts (split
+at its last turn); now a prompt is read in one piece. The arithmetic order of the prompt read differs, so some greedy replies
+differ from the 12-10 ones (both exact), and with them the draft acceptance; decode tok/s at a single length moves by up to
+±10 % with the reply (e.g. 1 GPU code at 4K 345 -> 321, 2 GPUs code at 512K 280 -> 301), while the time per verify window stays
+within a few percent (it follows the window lengths the drafter proposes). A/B of the same build with both protocols: 1 GPU code 4K, prompt cache on: reply as on
+12-10, 338 tok/s; off: 301-311 tok/s, a different reply. With the prompt read in one piece, two cards moved the prompt's K/V
+to the tensor-parallel sessions at decode start and the engine counted it as decode (at ≈1M: 1.6 s, decode 98 instead of
+252 tok/s); since be014fe3a it counts as prompt time, as it always did with the prompt cache on (it comes before the first
+token either way).
 
 **What makes it fast** (each change was measured on its own, A/B against the build before it):
 - **DFlash2 speculative decoding:** a 5-layer Q8_0 block drafter drafts 8 tokens from the target's block-input taps; the
