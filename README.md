@@ -105,7 +105,9 @@ within a few percent (it follows the window lengths the drafter proposes). A/B o
 12-10, 338 tok/s; off: 301-311 tok/s, a different reply. With the prompt read in one piece, two cards moved the prompt's K/V
 to the tensor-parallel sessions at decode start and the engine counted it as decode (at ≈1M: 1.6 s, decode 98 instead of
 252 tok/s); since be014fe3a it counts as prompt time, as it always did with the prompt cache on (it comes before the first
-token either way).
+token either way): the time to the first token the client measures is unchanged (≈1M: 136.3 / 135.7 s
+before, 136.1 / 136.2 s after, English / code) and the prefill rate at 192K and above now includes the move (≈1M: about
+-1 %). This changes how the time is counted, not how fast anything runs.
 
 **What makes it fast** (each change was measured on its own, A/B against the build before it):
 - **DFlash2 speculative decoding:** a 5-layer Q8_0 block drafter drafts 8 tokens from the target's block-input taps; the
@@ -121,7 +123,7 @@ token either way).
 - **Exact pre-filter for QSA block selection (long prompts):** a cheap FP16 one-product WMMA score with a proven error
   bound discards blocks that cannot reach the top-k; only the remaining candidates are rescored with the production
   scorer's arithmetic and the same top-k rule, so the selected blocks are unchanged (verified bit-identical: recorded
-  batches, 46-prompt set, needles and 16 long-context replies on 1 and 2 cards). Prefill +4 % at 196K, +19 % at 512K,
+  batches, 46-prompt set, needles and 16 long-context replies on 1 and 2 cards). Prefill +4 % at 192K, +19 % at 512K,
   +33 % at 1M (calls of 20,480+ indexer blocks; `STRATA_QSA_PREFILTER=0` turns it off).
 - **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
   table for new prompts, a fixed HIP queue order, two cards read every prompt of 2,048+ tokens tensor parallel, and on
@@ -313,7 +315,7 @@ environment always wins). The table applies to gfx1100 only.
 - MTP speculative decoding (the draft head itself is upstream): draft depth and floor chosen by measurement
   (`--spec 4 --spec-min-p 0.5`), fused draft-step kernels and adaptive expert-cache swaps every window.
 - Decode kernels: RDNA hyper-connection reads (int8 / int8-activation, fused down+up with a grid barrier); multi-column
-  Q4_K/Q5_K/Q6_K/IQ4_XS GEMVs; fused router publish, fused waits and CPU-row combine; a register top-k for QSA at 262K
+  Q4_K/Q5_K/Q6_K/IQ4_XS GEMVs; fused router publish, fused waits and CPU-row combine; a register top-k for QSA at 256K
   capacity, split across many CTAs past 96K; `--pcie-frac 0`.
 - Prefill kernels: matrix-core (WMMA) prompt attention and QSA selection (imported from
   [xyzzing/Strata](https://github.com/xyzzing/Strata)); the chunked GDN recurrence on FP16 matrix cores; FP16 pair
@@ -325,7 +327,7 @@ environment always wins). The table applies to gfx1100 only.
   instead of 98 + 91 W.
 - CPU: IQ AVX-512 init stays safe on AVX2-only hosts (PR #1).
 - Fixes: MTP top-2 accounting, a one-token-window commit, a host deadlock in fused prefill batches, a graph-capture
-  failure on the first decode past 98K on the Q4 layer split, a GPU fault at engine exit.
+  failure on the first decode past 96K on the Q4 layer split, a GPU fault at engine exit.
 
 **Reproduce it:** [`rdna3/README.md`](rdna3/README.md) goes from a clean Linux install to the six setups: pinned
 toolchain (`./setup.sh --build` installs ROCm, rocWMMA and llama.cpp at fixed versions and compiles the engine with
