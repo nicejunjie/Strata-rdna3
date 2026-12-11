@@ -4435,6 +4435,26 @@ int main(int argc, char** argv) {
         }
     }
     strata::core::NativeEmbed native_embed;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude fb 12-11, P4] Qwen4: the published GGUFs are llama.cpp's layout (merged attn_qkv_gate / ssm_beta_alpha /
+    // hc_*_down_inject, the MTP block in the trunk).  Say what to do instead of failing later on a missing tensor.
+    {
+        std::vector<std::string> trunk = o.native_shards;
+        trunk.insert(trunk.end(), o.native_dense_gguf.begin(), o.native_dense_gguf.end());
+        for (const std::string& path : trunk) {
+            const strata::GgufFile f(path);
+            for (const auto& t : f.tensors())
+                if (t.name.ends_with(".attn_qkv_gate.weight") || t.name.ends_with("_down_inject.weight") ||
+                    t.name.ends_with(".ssm_beta_alpha.weight")) {
+                    std::fprintf(stderr, "strata generate: %s is llama.cpp's merged Qwen4 layout (%s). Make the trunk GGUF once with  "
+                                         "python tools/qwen4_split_gguf.py --gguf <shard 1> --out <name>-trunk40.gguf  (a byte-exact "
+                                         "split) and pass that as --native / --native-dense-gguf; keep --ple-gguf on the original "
+                                         "shard 2\n", path.c_str(), t.name.c_str());
+                    return 2;
+                }
+        }
+    }
+#endif
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
@@ -7601,6 +7621,20 @@ int main(int argc, char** argv) {
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude fb 12-11, P4 1M reproducibility] Qwen4 on one card: the measured numbers have every expert in the cache; with
+        // fewer slots the rest are computed from RAM each token (decode can drop to a fraction).  Say so at startup, with the knobs.
+        if (!multi_gpu && xcache.slots() < (int64_t) g.n_layers * g.n_expert)
+            std::fprintf(stderr, "strata generate: WARNING: the expert cache holds %lld of the model's %lld experts: the other %lld "
+                                 "are computed from RAM on every token that routes to them, and decode can fall far below the "
+                                 "published one-card numbers (measured with all %lld in VRAM, --vram-reserve-mib 512 on a card "
+                                 "with no display). This start: --vram-reserve-mib %d. To get them all: free VRAM on this card "
+                                 "(another process or a display on it), a smaller --vram-reserve-mib, or a smaller --max-context "
+                                 "without --kv-grow.\n",
+                         (long long) xcache.slots(), (long long) g.n_layers * g.n_expert,
+                         (long long) g.n_layers * g.n_expert - (long long) xcache.slots(), (long long) g.n_layers * g.n_expert,
+                         o.vram_reserve_mib);
+#endif
         mem_mark("opening the expert cache");
         xcache.set_per_layer_admission(o.expert_cache_per_layer);
         // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
