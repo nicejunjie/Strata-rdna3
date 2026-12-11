@@ -95,7 +95,7 @@ function checkIssue({ title, body, labels = [], mode = 'intake' }) {
   const text = stripComments(body);
   const sections = parseSections(text);
   const labelSet = new Set(labels.map((l) => String(l).toLowerCase()));
-  const needCurrent = mode === 'reopen';
+  const needCurrent = false;   // fork: any version or commit hash is fine (no 0.2.0-beta re-test demand)
 
   let formKey = null;
   for (const [key, f] of Object.entries(FORMS)) {
@@ -175,7 +175,7 @@ function checklist(missing) {
   return missing.map((m) => '- [ ] ' + m).join('\n');
 }
 
-const CONTRIB = 'https://github.com/Niko1221/Strata/blob/main/CONTRIBUTING.md';
+const CONTRIB = 'https://github.com/nicejunjie/Strata-rdna3/blob/main/CONTRIBUTING.md';
 
 function intakeComment(isPull, missing) {
   return [
@@ -183,7 +183,7 @@ function intakeComment(isPull, missing) {
     '',
     checklist(missing),
     '',
-    'Edit the ' + (isPull ? 'pull request' : 'issue') + ' (title and description) and this note goes away on its own. If it is still missing parts in 5 days it will be closed, which is not a rejection: fix it and comment `/reopen`.',
+    'Edit the ' + (isPull ? 'pull request' : 'issue') + ' (title and description) and this note goes away on its own. The item stays open either way; the details just help us reproduce it faster.',
     '',
     'Details: [CONTRIBUTING.md](' + CONTRIB + ')',
   ].join('\n');

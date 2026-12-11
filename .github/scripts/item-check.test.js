@@ -46,12 +46,10 @@ test('bug form: missing parts are named', () => {
   assert.ok(r.missing.some((m) => m.includes('Strata version')));
 });
 
-test('reopen needs a 0.2 version, intake does not', () => {
+test('any version or commit is accepted in both modes (fork)', () => {
   const body = bugForm({ 'Strata version': 'Strata 0.1.44' });
   assert.ok(c.checkIssue({ title: '[Engine] x y', body, mode: 'intake' }).ok);
-  const r = c.checkIssue({ title: '[Engine] x y', body, mode: 'reopen' });
-  assert.ok(!r.ok);
-  assert.ok(r.missing.some((m) => m.includes('0.2.0-beta')));
+  assert.ok(c.checkIssue({ title: '[Engine] x y', body, mode: 'reopen' }).ok);
 });
 
 test('html comments and placeholders do not count', () => {
@@ -73,7 +71,7 @@ test('free-form issue', () => {
   assert.ok(!c.checkIssue({ title: '[Engine] hang', body: 'it crashes', mode: 'intake' }).ok);
   const old = good.replace('0.2.0-beta', '0.1.40');
   assert.ok(c.checkIssue({ title: '[Engine] hang', body: old, mode: 'intake' }).ok);
-  assert.ok(!c.checkIssue({ title: '[Engine] hang', body: old, mode: 'reopen' }).ok);
+  assert.ok(c.checkIssue({ title: '[Engine] hang', body: old, mode: 'reopen' }).ok);
   assert.ok(c.checkIssue({ title: '[Other] idea', body: 'It would help if the app remembered my last model between runs, today I pick it again.', labels: ['enhancement'], mode: 'reopen' }).ok);
 });
 
@@ -118,7 +116,7 @@ test('free-form PR', () => {
 
 test('messages', () => {
   const m = c.intakeComment(false, ['a', 'b']);
-  assert.ok(m.includes('- [ ] a') && m.includes('/reopen') && m.includes('CONTRIBUTING.md'));
+  assert.ok(m.includes('- [ ] a') && m.includes('stays open') && m.includes('nicejunjie/Strata-rdna3') && !m.includes('closed'));
   assert.ok(c.staleComment(true).includes('/reopen'));
 });
 
@@ -181,12 +179,11 @@ test('reopen: ignores strangers, reopens the author when it passes', async () =>
   assert.ok(calls[0][1].includes('Not reopened'));
 });
 
-test('sweep closes only old flagged items', async () => {
+test('sweep never closes or comments, even on old flagged items', async () => {
   const calls = [];
-  const old = new Date(Date.now() - 6 * 86400000).toISOString();
-  const fresh = new Date(Date.now() - 1 * 86400000).toISOString();
+  const old = new Date(Date.now() - 60 * 86400000).toISOString();
   const mk = (n, created) => ({ number: n, title: 'bad', body: '', labels: [{ name: 'needs-format' }], created_at: created });
-  const gh = fake(calls, { items: [mk(1, old), mk(2, fresh)] });
+  const gh = fake(calls, { items: [mk(1, old)] });
   await bot.sweep({ github: gh, context: { repo }, core });
-  assert.deepStrictEqual(calls.map((c) => c[0]), ['comment', 'update']);
+  assert.deepStrictEqual(calls.map((c) => c[0]).filter((k) => k === 'comment' || k === 'update'), []);
 });
