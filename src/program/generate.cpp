@@ -19057,7 +19057,12 @@ int main(int argc, char** argv) {
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude perf-20261211] Qwen4: not const - the decode-start TP hand-over is added below (prompt work, see there)
+            double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+#else
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+#endif
             if (!read_failed) std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
@@ -19099,6 +19104,9 @@ int main(int argc, char** argv) {
             bool req_hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return req_hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
+#if __has_include("strata/core/geometry_selected.hpp")
+            double handover_ms = 0.0;   // [claude perf-20261211] the decode-start TP hand-over (moved to prompt_ms)
+#endif
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -19816,10 +19824,23 @@ int main(int argc, char** argv) {
             // [claude] review M3: the stages hold [0, n - 1) here (the first window reads token n - 1): moving n recorded cell
             // n - 1 as moved, and STRATA_TP_BACK_SKIP then skipped its page on the way back when n % page_size == 0 (stale K/V
             // for the next live-continued turn)
+#if __has_include("strata/core/geometry_selected.hpp")
+            const Clock::time_point ho0 = Clock::now();
+#endif
             if (tp_on && !pl_ran && !cancelled && produced_n < max_new && !tp_to(true, n - 1, err)) {   // TENSOR PARALLEL: the state to the cards
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude perf-20261211] Qwen4: this hand-over (the prompt's K/V from the stages' sessions to the TP sessions; at 1M
+            // ~10.5 GiB of host pages, ~1.6 s) comes before the first token, so it is prompt time: with the prompt cache on, the
+            // prompt's last few tokens are read by the windows and this same move runs inside the prompt part (counted there);
+            // with --prompt-cache 0 it ran here and was charged to decode (1M TP: 98 instead of ~230 tok/s for the same windows)
+            if (tp_on) {
+                handover_ms = std::chrono::duration<double, std::milli>(Clock::now() - ho0).count();
+                prompt_ms += handover_ms;
+            }
+#endif
             if (tp_on) tr("tp state moved", n);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -20306,7 +20327,11 @@ int main(int argc, char** argv) {
             // (review 2, P3, 2026-11-11: joining this after DONE measured no gain - 30K / 60K prompts, 8-token answers, IQ3 / Q4
             // 2-GPU, wall -0.3 .. +1.2% median of 8 - so it stays here)
             late_apply(true);
+#if __has_include("strata/core/geometry_selected.hpp")
+            const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count() - handover_ms;
+#else
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+#endif
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!dv.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
