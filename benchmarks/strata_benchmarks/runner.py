@@ -80,7 +80,10 @@ class Server:
 
 
 def resolve_config(path, exe=None, port=None, extra_args=(), no_conversation_cache=True):
-    """The run config as the sweep starts it: exe override, port, conversation cache off (the protocol is 'no prompt cache')."""
+    """The run config as the sweep starts it: exe override, port, no prompt reuse of any kind (the protocol is 'no prompt cache'):
+    the conversation cache off AND the live session's prompt checkpoints off (--prompt-cache 0).  --conversation-cache-mib 0
+    alone only drops parked conversations: a 1-GPU engine still resumed a longer prompt from its mid-prompt checkpoint of the
+    previous one (frozen prompts of different lengths share their first records), e.g. 196608 after 98304 = 32768 reused."""
     cfg = json.loads(Path(path).read_text())
     if exe:
         cfg['exe'] = str(exe)
@@ -88,6 +91,8 @@ def resolve_config(path, exe=None, port=None, extra_args=(), no_conversation_cac
         cfg['port'] = port
     if no_conversation_cache and '--conversation-cache-mib' not in cfg['args']:
         cfg['args'] = list(cfg['args']) + ['--conversation-cache-mib', '0']
+    if no_conversation_cache and '--prompt-cache' not in cfg['args']:
+        cfg['args'] = list(cfg['args']) + ['--prompt-cache', '0']
     for x in extra_args:
         cfg['args'] = list(cfg['args']) + x.split(None, 1)
     return cfg

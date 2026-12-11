@@ -35,7 +35,7 @@ python -m strata_benchmarks context-sweep --family FlashNext --text code --url h
 
 Protocol: per length 3 trials of an exact-length prompt from the frozen set `benchmarks/prompts/<family>/<english|code>/<tokens>-r<k>.json` (synthetic warehouse
 records + 3 hidden codes + a task: an inventory-auditing guide in English, or a Python module with tests), 256 output tokens, temperature 0, seed 42, thinking off,
-**no prompt cache** (the config mode appends `--conversation-cache-mib 0`; in endpoint mode switch it off yourself), warm-ups until two consecutive decode speeds
+**no prompt cache** (the config mode appends `--conversation-cache-mib 0 --prompt-cache 0`: the parked conversations AND the live session's prompt checkpoints, which a 1-GPU engine otherwise resumes a longer frozen prompt from; in endpoint mode switch both off yourself), warm-ups until two consecutive decode speeds
 agree within 5 % (at most 6), then one **discarded** first request at the first length (variant `r9`, 32 tokens) so the first cell is not a cold start.
 Every request checks: prompt tokens == target and nothing read from a cache, 256 tokens generated, all three codes in the reply (a failed exact-length / length check stops
 the run). Each reply is classified `pass` (all codes), `refusal` (no code and a refusal phrase such as "I cannot" / "I can't" / "I'm unable" in the first 200 characters)

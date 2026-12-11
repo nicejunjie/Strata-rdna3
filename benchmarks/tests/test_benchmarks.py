@@ -108,7 +108,7 @@ class Metadata(unittest.TestCase):
         self.assertEqual(on_disk['protocol'], 'ctxsweep-v1')
         self.assertEqual(on_disk['gpus'], 2)
         self.assertEqual(on_disk['engine_sha256'], hashlib.sha256(b'e').hexdigest())
-        self.assertEqual(on_disk['config']['args'][-2:], ['--conversation-cache-mib', '0'])   # protocol: no prompt cache
+        self.assertEqual(on_disk['config']['args'][-4:], ['--conversation-cache-mib', '0', '--prompt-cache', '0'])   # protocol: no prompt reuse
         self.assertEqual(on_disk['lengths'], context_sweep.LENGTHS['Qwen4'])
         self.assertEqual(m['inputs_sha256'], on_disk['inputs_sha256'])
 
