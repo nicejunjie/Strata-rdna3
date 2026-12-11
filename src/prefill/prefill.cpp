@@ -5485,6 +5485,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                        // [claude] qsa-wmma: long calls on gfx1100 - the exact pre-filter (the same ids, qsa_select.hpp)
+                        if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
+                                                                                    steps0, nb, rows, m.cap, s, m.sel_scores,
+                                                                                    si_o + (t0 - o0) * m.cap, m.cs, active)) {
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
                                                                              steps0, nb, rows, s, m.sel_scores,
                                                                              m.cs, active))
@@ -5492,6 +5496,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               rows, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
                                                         si_o + (t0 - o0) * m.cap, m.cs, active);
+                        }
+                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb, rows, m.cap,
+                                                    si_o + (t0 - o0) * m.cap, active, m.cs);   // [claude] qsa-wmma: env-gated
                     }
 #else
                     for (int64_t t0 = o0; t0 < o0 + To; t0 += m.sel_batch) {   // [claude] TP: this GPU's queries
@@ -5655,6 +5662,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                        // [claude] qsa-wmma: long calls on gfx1100 - the exact pre-filter (the same ids, qsa_select.hpp)
+                        if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                                    steps0, nb, rows, m.cap, s, m.sel_scores,
+                                                                                    m.sel_ids + t0 * m.cap, m.cs, active)) {
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                              steps0, nb, rows, s, m.sel_scores,
                                                                              m.cs, active))
@@ -5662,6 +5673,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               rows, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
+                        }
+                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb, rows, m.cap,
+                                                    m.sel_ids + t0 * m.cap, active, m.cs);   // [claude] qsa-wmma: env-gated
                     }
 #else
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
