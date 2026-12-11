@@ -6601,7 +6601,15 @@ int main(int argc, char** argv) {
             const char* why = df2_solo && o.spec < 2 ? "it needs --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)"
                               : o.mtp.empty() && !df2_solo ? "it needs --mtp (the fallback) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
+#if __has_include("strata/core/geometry_selected.hpp")
+                              // [claude fb 12-11, P2] Qwen4: --batch keeps DFlash2 for a request that runs alone (the solo GEN path; the
+                              // batch windows record no taps and never call the drafter, and begin_request keeps only the ring rows whose
+                              // tokens the next solo request shares).  Overlapping requests go on in batch slots (MTP slot drafts with
+                              // --batch-mtp, else none) as before.  Before: DFlash2 was off for the whole process whenever --batch was given.
+                              : o.pipeline_windows >= 2 ? "it drafts one request a window at a time (not --pipeline-windows)"
+#else
                               : o.batch > 0 || o.pipeline_windows >= 2 ? "it drafts one request a window at a time (not --batch or --pipeline-windows)"
+#endif
                               : multi_gpu && !(tp_on && o.serve) ? "on two cards it needs --serve with --tensor-parallel (not a layer split alone, not a CLI run)"
                               : o.tensor_parallel && !tp_on ? "tensor parallel is off here (see above)"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
