@@ -51,18 +51,23 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
        q4reg-20261210/sweeps/new-* and the single-cell runs q4reg-20261210/p/*, vh/ab2-1gpu-gtt), ONE engine: main 0bf43c34e, build-q4lite
        strata sha256 cdd0fd2b, configs q4ctx/cfg/{1gpu,tp}-1m-grow.json; protocol ctxsweep-v1; charts/summary.md + source-data.csv (the
        chart's medians), numbers.md (per-length table), audit.txt (curve audit);
-     qwen4-social-20261208/ (the 2026-12-08 data, comparison baseline of charts/before-after.png). -->
+     qwen4-social-20261208/ (the 2026-12-08 data, comparison baseline of charts/before-after.png).
+     2026-12-11 prefill 256K/512K/1M + long TTFT row: qsa-wmma-20261210/sweeps/rb-{1gpu,tp}-{code,english}-262144 (rebased build),
+       sweeps/sw-pf-{1gpu,tp}-{code,english}-{524288,1048064} (mean of code+english; the rebased gate rb-1gpu-code-524288 5,359 and
+       rb-tp-code-1048064 7,747 agree within 0.2 %); configs q4ctx/cfg/{1gpu,tp}-1m-grow-cc0.json. -->
 
 | Qwen4-35B-A3B UD-Q4_K_M, tokens/s | 1 GPU | 2 GPUs (tensor parallel) |
 |---|---|---|
-| Prefill 16K / ≈64K / 256K / 512K / ≈1M | 7,059 / 6,978 / 5,778 / 4,514 / 2,993 | 12,705 / 12,282 / 10,346 / 8,568 / 5,825 |
+| Prefill 16K / ≈64K / 256K / 512K / ≈1M | 7,059 / 6,978 / 6,130 / 5,376 / 3,983 | 12,705 / 12,282 / 11,111 / 10,124 / 7,741 |
 | Time to first token, 1K / 2K / 4K prompt | 0.24 / 0.38 / 0.65 s | 0.19 / 0.26 / 0.41 s |
-| Time to first token, 256K / ≈1M prompt | 45 s / 351 s | 25 s / 180 s |
+| Time to first token, 256K / ≈1M prompt | 43 s / 263 s | 24 s / 135 s |
 | Decode, English prose, at 4K / ≈64K / 256K / ≈1M context | 243.4 / 227.2 / 200.6 / 165.6 | 303.2 / 300.2 / 263.2 / 214.7 |
 | Decode, Python code, at 4K / ≈64K / 256K / ≈1M context | 345.3 / 271.6 / 255.1 / 164.3 | 410.6 / 352.7 / 301.3 / 229.8 |
 
 Medians; prefill and time to first token are the mean of the English and code prompts. Up to ≈196K every number is a median of
 3 trials; 256K and above is 1 trial (two cards, code at 256K: 3). 2026-12-10 `main`; charts: `docs/media/rdna3/qwen4/`.
+The prefill values at 256K / 512K / ≈1M and the long time-to-first-token row are newer than the charts (2026-12-11, `main` with the
+exact QSA pre-filter, 1 trial each; time to first token = prompt / prefill rate); the charts still show the 2026-12-10 build.
 
 <p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
 
@@ -103,6 +108,11 @@ drawn dotted and left out of the median). Open item, left as is: two-card decode
   issue every weight load before the first dot product.
 - **Own-packet dispatch:** the verify window and the drafter round are replayed from AQL packets the engine writes into
   the stream's own queue instead of `hipGraphLaunch`; the few kernels that need it take the memory acquire themselves.
+- **Exact pre-filter for QSA block selection (long prompts):** a cheap FP16 one-product WMMA score with a proven error
+  bound discards blocks that cannot reach the top-k; only the remaining candidates are rescored with the production
+  scorer's arithmetic and the same top-k rule, so the selected blocks are unchanged (verified bit-identical: recorded
+  batches, 46-prompt set, needles and 16 long-context replies on 1 and 2 cards). Prefill +4 % at 196K, +19 % at 512K,
+  +33 % at 1M (calls of 20,480+ indexer blocks; `STRATA_QSA_PREFILTER=0` turns it off).
 - **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
   table for new prompts, a fixed HIP queue order, two cards read every prompt of 2,048+ tokens tensor parallel, and on
   one card every prompt chunk streams (no CPU share).
