@@ -11637,7 +11637,11 @@ int main(int argc, char** argv) {
             if (had && split_min <= 0) {
                 ver.drop_graphs();
                 if (tp_on) tpv[0].drop_graphs();
-            } else if (had && grew) {
+            } else if (had && grew && strata::kernels::qsa_topk_split_used_reach()) {
+                // [claude q4reg 12-10] only when a long twin's top-k read the reach: the multi-CTA kernels they capture size by
+                // the capacity (max_blocks), not the reach, so the same graphs are exact at any K/V size.  Before: every grow
+                // past the high mark (each longer request) recaptured all 16 long twins (8 window sizes x 2 TP cards) inside
+                // its decode - TP code 196K / 262K decoded 3.6 / 4.1 % slower with --kv-grow than a fixed --max-context 270336
                 ver.drop_long_graphs();
                 if (tp_on) tpv[0].drop_long_graphs();
             }

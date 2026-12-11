@@ -32,7 +32,13 @@ def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config
     # length, r0 of one length followed by r0 of the next shares the records' prefix and the engine reuses it (no exact input)
     rep_of = (lambda i, r: (i + r) % 3) if rotate_repeats else (lambda i, r: r)
     texts = {(n, rep_of(i, r)): prompts.load_frozen(family, text, n, rep_of(i, r)) for i, n in enumerate(lengths) for r in range(repeats)}
-    warm = prompts.load_frozen(family, text, lengths[0], 9)
+    # the warm request: the first length's r9 prompt; a length without one (262,144) warms with the longest r9 below it
+    # (before: FileNotFoundError, rc=1 for a sweep that starts at 262,144)
+    warm_n = lengths[0]
+    if not prompts.frozen_path(family, text, warm_n, 9).exists():
+        have = sorted(int(p.name.split('-r9')[0]) for p in prompts.frozen_path(family, text, warm_n, 9).parent.glob('*-r9.json'))
+        warm_n = max([n for n in have if n <= warm_n] or have[:1] or [warm_n])
+    warm = prompts.load_frozen(family, text, warm_n, 9)
     cfg = runner.resolve_config(config, exe, port, extra_args) if config else None
     meta = protocol.meta('context-sweep', PROTOCOL, family=family, engine=(cfg or {}).get('exe') or exe, config=cfg or dict(url=url),
                          inputs_sha256=protocol.texts_sha256(list(texts.values()) + [warm]), text=text, quant=quant, model=model_label or family,
