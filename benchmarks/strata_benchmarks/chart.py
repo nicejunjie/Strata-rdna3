@@ -105,7 +105,7 @@ def nice_top(v, step):
     return step * -(-v * 1.12 // step)
 
 
-def render(cells, meta, out, release, hardware, source_note, name, panel_label=None, note=None):
+def render(cells, meta, out, release, hardware, source_note, name, panel_label=None, note=None, date=None):
     lengths = sorted(cells[('english', '1gpu')])
     label, quant = meta['model'], meta.get('quant') or ''
     short = label.split()[-1] if quant else label
@@ -115,6 +115,9 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
     fig.text(.052, .865, f'Engine Strata-rdna3 (release {release}) · prefill and decode, {klabel(lengths[0])} to {klabel(lengths[-1])} tokens of input · English prose vs Python code',
              size=16, color=MUTED)
     fig.text(.052, .825, hardware, size=13.5, color=MUTED)
+    if date:  # every published chart carries its measurement date
+        fig.text(.975, .955, f'Measured {date}', size=15, weight='bold', color=FG, ha='right', va='top',
+                 bbox=dict(boxstyle='round,pad=0.4', fc='#1e293b', ec='#5eead4', lw=1.5))
     fig.legend(handles=[Line2D([0], [0], color=GREEN, lw=3, marker='s', label='2 GPUs (tensor parallel)'),
                         Line2D([0], [0], color=BLUE, lw=3, marker='o', label='1 GPU')],
                loc='center', bbox_to_anchor=(.5, .78), ncol=2, frameon=False, fontsize=15, labelcolor=FG, handlelength=2.2)
@@ -200,10 +203,12 @@ def main(rest):
     ap.add_argument('--hardware', default='2× / 1× RX 7900 XTX · 24 GiB/card · Ryzen 9 9950X3D2 · 128 GB DDR5-6000 · PCIe 4.0 x8')
     ap.add_argument('--source-note', default='github.com/nicejunjie/Strata-rdna3')
     ap.add_argument('--panel-label', help='text above every panel (default: the quant name, else the model label), e.g. "Qwen4-35B-A3B UD-Q4_K_M"')
+    ap.add_argument('--date', default=__import__('datetime').date.today().isoformat(),
+                    help='measurement date stamped on the chart (default: today; pass the data date when re-rendering old data)')
     ap.add_argument('--note', help='one more footer line (e.g. the run configs of the long cells)')
     a = ap.parse_args(rest)
     cells, meta = load(a.dir)
-    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name, a.panel_label, a.note)
+    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name, a.panel_label, a.note, a.date)
     write_tables(cells, meta, a.out, lengths)
     print('\n'.join(str(p) for p in files + [a.out / 'source-data.csv', a.out / 'summary.md']))
     return 0
