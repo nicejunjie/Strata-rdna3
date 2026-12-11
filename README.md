@@ -16,8 +16,11 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 > step takes a lower-precision shortcut (no int8 attention, no 4-bit V cache, no CPU re-quantization of experts).
 > Before an engine change ships it must reproduce the reference replies token for token on a 46-prompt set plus
 > long-context needle tests. Several fast engines for these cards gain part of their speed from such shortcuts; this
-> fork does not. One exception, being fixed: the Flash-Next setups' optional int8 hyper-connection switches
-> (`STRATA_GR_RDNA_Q8`, `STRATA_GR_RDNA_A8`) are approximations - leave them off for exact output. The Qwen4
+> fork does not. The int8 hyper-connection switches `STRATA_GR_RDNA_Q8` / `STRATA_GR_RDNA_A8` are on by default on
+> gfx1100: on Qwen4 `Q8` reads the GGUF's own Q8_0 hyper-connection weights as stored (off: BF16 copies of them), and
+> `A8` gives those products q8_1 int8 activations, as the decode's other quantized matrices get (off: FP32 activations). Off,
+> 11 of 46 replies differ in wording (`A8=0` alone: 9 of 46). For a
+> Flash-Next pack whose hyper-connection tensors are not Q8_0 they re-quantize - set both to `0` there. The Qwen4
 > charts below (2026-12-10) are exact on one and two cards at every length, including one card above 64K.
 
 > [!TIP]
@@ -36,6 +39,10 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 > ```
 
 ## RDNA3 / RX 7900 XTX fork
+
+Branch: `main` is the only branch and is what the numbers were measured on. Tested build: Linux, ROCm 7.10 (TheRock
+wheels `7.10.0a20251120` in the `.venv`), gfx1100 (RX 7900 XTX), rocWMMA headers at `1ab208f4`, AVX2 or AVX-512 CPUs.
+Windows builds are community-maintained (issue #25); other RDNA3 cards and ROCm versions are untested here.
 
 ### Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-10
 
@@ -134,13 +141,20 @@ between the layer-split and the tensor-parallel prompt path (2K and 4K prompts o
 - Run configs: [`docs/qwen4/strata-qwen4-best-1gpu.json`](docs/qwen4/strata-qwen4-best-1gpu.json) (`--prefill 8192`, `--max-context 1048576 --kv-grow`) and
   [`docs/qwen4/strata-qwen4-best-tp.json`](docs/qwen4/strata-qwen4-best-tp.json) (`--tensor-parallel 2`,
   `--prefill 16384`, `--max-context 1048576 --kv-grow`, `GPU_MAX_HW_QUEUES=8`); both draft with DFlash2 (`--spec 8 --draft-conf 0.35`, block-input taps).
-  Paths are the maintainer's (models under `/models/qwen4-35b-a3b`): the trunk GGUF and expert pack made with upstream
-  Strata's Qwen4 steps (`qwen4_split_gguf.py`, `tools/iq_pack.py`, `tools/make_profile.py`), the drafter packed from the
+  Paths are the maintainer's (models under `/models/qwen4-35b-a3b`). The published GGUF is llama.cpp's layout (merged
+  `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject`, the MTP block in the trunk); make the trunk GGUF once with
+  `python tools/qwen4_split_gguf.py --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --out qwen4-35b-a3b-trunk40.gguf`
+  (byte-exact row slices, no re-quantization; `--ple-gguf` stays on the original shard), then the expert pack and
+  profile with `tools/iq_pack.py` and `tools/make_profile.py`; the drafter packed from the
   Qwen4-35B-A3B DFlash2 checkpoint with `tools/dflash2_pack.py`, and `draft_vocab_full.bin` = the identity map of all
   248,320 token ids (int32).
 - Long context: the same configs cover every length (`--max-context 1048576 --kv-grow`); sweep the long lengths with
   `--lengths 98304,131072,196608,262144` (3 trials) or `--lengths 524288,1048064 --repeats 1 --rotate-repeats` (the frozen
   prompts are in `benchmarks/prompts/Qwen4`).
+- Slower than the charts? `python3 rdna3/doctor.py --config <your config> --log <engine log>` checks the usual causes
+  (experts not all in VRAM, model files larger than RAM, a hipBLASLt table rejected for its version, PCIe link and probe,
+  the VRAM reserve) without starting anything. On one card the engine also warns at startup when the expert cache holds
+  fewer than all 10,240 experts.
 - Benchmarks (from the repo root, `benchmarks/` on `PYTHONPATH`):
 
 ```bash
