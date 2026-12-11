@@ -16,10 +16,10 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 > step takes a lower-precision shortcut (no int8 attention, no 4-bit V cache, no CPU re-quantization of experts).
 > Before an engine change ships it must reproduce the reference replies token for token on a 46-prompt set plus
 > long-context needle tests. Several fast engines for these cards gain part of their speed from such shortcuts; this
-> fork does not. Two exceptions, being fixed: the 2026-12-08 one-card numbers above 64K came from a build whose
-> RAM-expert path re-quantized on the CPU (exact measurements replace them in the next release), and the Flash-Next
-> setups' optional int8 hyper-connection switches (`STRATA_GR_RDNA_Q8`, `STRATA_GR_RDNA_A8`) are approximations -
-> leave them off for exact output.
+> fork does not. Two exceptions, being fixed: the 2026-12-08 one-card chart numbers above 64K came from a build whose
+> RAM-expert path re-quantized on the CPU (`main` since 2026-12-10 is exact there; the charts get re-measured), and the
+> Flash-Next setups' optional int8 hyper-connection switches (`STRATA_GR_RDNA_Q8`, `STRATA_GR_RDNA_A8`) are
+> approximations - leave them off for exact output.
 
 > [!TIP]
 > **Install with an AI agent, not by hand.** This fork is built from source (ROCm, rocWMMA headers, gfx1100 build flags)
@@ -45,6 +45,14 @@ Upstream documentation - what Strata is, install, models, the app, agents, troub
 > window on one and two cards, but the long-context path is being reworked (elastic K/V): above a 64K window some
 > experts are not resident, and the non-resident path's replies are not yet checked for bit-identity with the
 > all-resident path (the TODO notes below). Numbers and behavior below will move as that lands.
+>
+> **2026-12-10 update (`main`):** the long-context path is now exact on one and two cards - replies identical to the
+> all-resident path on the 46-prompt set (1 GPU, 2 GPUs, each also forced onto the streamed path), needles 4/4 and
+> long-document QA 8/8 - and faster above 64K (decode tok/s, same prompts, vs the previous `main`): one card code
+> 1M 178 (was 120), 512K 187 (146), 262K 250 (214); two cards code 1M 230 (148), English 1M 215 (135); 1K-64K
+> unchanged. Known open issue: on a few long one-card runs (>~500K prompts) the host kernel reported a corrupted
+> free page (`Bad page state`); not reproduced since and still under investigation - on one card, prefer prompts
+> under ~500K until it is closed. The charts below are still the 2026-12-08 measurements.
 
 <!-- Every number in this section comes from these files (localLLM production/results/):
      qwen4-social-20261208/sweeps-max/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_max.sh): 1K-≈64K cells from sweeps-b (TP,
