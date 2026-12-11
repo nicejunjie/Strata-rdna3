@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Why is my setup slower than the README? A read-only self-check of one run config, this host and (optionally) an engine log.
+
+    python3 rdna3/doctor.py --config docs/qwen4/strata-qwen4-best-1gpu.json
+    python3 rdna3/doctor.py --config my-config.json --log engine.log      # the engine's stderr of one start + a request
+
+It starts nothing and touches no GPU: it reads the config, /proc, the PCI tree in /sys and the log.  Each check prints
+OK / NOTE / WARN, and the end names the most likely cause.  The README's numbers were measured with: every Qwen4 expert
+in VRAM (the engine prints "expert cache 10240 slots" on one card), the model files in RAM's file cache, a hipBLASLt
+tuning table that matches the runtime, both cards at PCIe 4.0 x16, no display on the measured card.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+GIB = 1 << 30
+findings: list[tuple[int, str]] = []   # (severity 0 OK / 1 NOTE / 2 WARN, text)
+
+
+def say(sev: int, text: str) -> None:
+    findings.append((sev, text))
+    print(f"  {('OK  ', 'NOTE', 'WARN')[sev]}  {text}")
+
+
+def arg(args: list[str], name: str, default=None):
+    return args[args.index(name) + 1] if name in args[:-1] else default
+
+
+def meminfo() -> dict:
+    out = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        k, v = line.split(":", 1)
+        out[k] = int(v.split()[0]) * 1024
+    return out
+
+
+def model_files(args: list[str], cwd: Path) -> list[Path]:
+    files = []
+    for flag in ("--native", "--native-dense-gguf", "--ple-gguf"):
+        v = arg(args, flag)
+        if v:
+            p = Path(v) if Path(v).is_absolute() else cwd / v
+            files += sorted(p.parent.glob(re.sub(r"-0000\d-of-", "-*-of-", p.name))) if "-of-" in p.name else [p]
+    pack = arg(args, "--pack")
+    if pack:
+        p = Path(pack) if Path(pack).is_absolute() else cwd / pack
+        if p.is_dir():
+            files += [f for f in p.iterdir() if f.is_file()]
+    seen, out = set(), []
+    for f in files:
+        if f.exists() and f.resolve() not in seen:
+            seen.add(f.resolve())
+            out.append(f)
+    return out
+
+
+def amd_gpus() -> list[dict]:
+    gpus = []
+    for d in sorted(Path("/sys/bus/pci/devices").glob("*")):
+        try:
+            if (d / "vendor").read_text().strip() != "0x1002" or not (d / "class").read_text().startswith("0x03"):
+                continue
+            rd = lambda n: (d / n).read_text().strip() if (d / n).exists() else "?"
+            gpus.append(dict(bdf=d.name, speed=rd("current_link_speed"), width=rd("current_link_width"),
+                             max_speed=rd("max_link_speed"), max_width=rd("max_link_width")))
+        except OSError:
+            continue
+    return gpus
+
+
+def check_config(cfg: dict, cfg_path: Path) -> None:
+    args = [str(a) for a in cfg.get("args", [])]
+    env = {**{k: v for k, v in os.environ.items() if k.startswith(("STRATA_", "GPU_", "HSA_"))}, **cfg.get("env", {})}
+    cwd = Path(cfg.get("cwd") or ROOT)
+    print(f"config {cfg_path}")
+    files = model_files(args, cwd)
+    total = sum(f.stat().st_size for f in files)
+    mi = meminfo()
+    if files:
+        sev = 0 if mi["MemTotal"] > total * 1.15 else 2
+        say(sev, f"RAM {mi['MemTotal'] / GIB:.0f} GiB vs model files {total / GIB:.1f} GiB ({len(files)} files): "
+                 + ("they fit in the file cache" if sev == 0 else "they do NOT fit: experts are read from the SSD while decoding"))
+    else:
+        say(1, "no model files found from --native / --pack / --ple-gguf (paths relative to the config's cwd?)")
+    ple = arg(args, "--ple-io", "direct")
+    if arg(args, "--ple-gguf"):
+        say(0 if ple in ("direct", "ram") else 1, f"--ple-io {ple}" + ("" if ple != "mmap" else
+            ": mmap reads the n-gram table through the page cache; 'direct' (default) or 'ram' were measured"))
+    res = int(arg(args, "--vram-reserve-mib", "0") or 0)
+    if res:
+        say(0 if res <= 1024 else 2, f"--vram-reserve-mib {res}" + ("" if res <= 1024 else
+            ": every MiB reserved is taken from the expert cache; the Qwen4 numbers used 512"))
+    q = env.get("GPU_MAX_HW_QUEUES")
+    multi = len(cfg.get("gpu", [])) > 1 or "--tensor-parallel" in args
+    say(0 if (q == "8") == multi or q is None else 1,
+        f"GPU_MAX_HW_QUEUES {q or 'unset (ROCm default 4)'}" + (" (the 2-GPU configs set 8)" if multi else ""))
+    t = env.get("STRATA_HIPBLASLT_TUNING")
+    if t and t not in ("0", "off"):
+        p = Path(t.replace("@STRATA@", str(ROOT)))
+        say(0 if p.exists() else 2, f"STRATA_HIPBLASLT_TUNING {p}" + ("" if p.exists() else ": file missing"))
+
+
+def check_host() -> None:
+    print("host")
+    cpus = os.cpu_count() or 0
+    flags = ""
+    for line in Path("/proc/cpuinfo").read_text().splitlines():
+        if line.startswith("flags"):
+            flags = line
+            break
+    say(0 if cpus >= 16 else 1, f"{cpus} CPU threads, " + ("AVX-512" if " avx512f" in flags else "AVX2" if " avx2" in flags else "no AVX2"))
+    if " hypervisor" in flags:
+        say(2, "running in a virtual machine: tensor parallel over VFIO passthrough is unproven (issue #30)")
+    gpus = amd_gpus()
+    if not gpus:
+        say(1, "no AMD GPU found in /sys/bus/pci")
+    for g in gpus:
+        full = g["speed"] == g["max_speed"] and g["width"] == g["max_width"]
+        say(0 if full else 1, f"GPU {g['bdf']}: PCIe {g['speed']} x{g['width']} (max {g['max_speed']} x{g['max_width']})"
+            + ("" if full else " - an idle card may train down; check again under load"))
+
+
+def check_log(path: Path) -> None:
+    print(f"engine log {path}")
+    text = path.read_text(errors="replace")
+    m = re.search(r"expert cache (\d+) slots", text)
+    if m:
+        part = re.search(r"WARNING: the expert cache holds (\d+) of the model's (\d+) experts", text)
+        say(2 if part else 0, f"expert cache {m.group(1)} slots" + (f" of {part.group(2)}: the rest are computed from RAM" if part else ""))
+    if "hipBLASLt tuning enabled" in text:
+        say(0, re.search(r"hipBLASLt tuning enabled[^\n]*", text).group(0))
+    elif "using hipBLASEx" in text:
+        say(2, "hipBLASLt tuning table rejected: " + re.search(r"prefill gemm: [^\n]*using hipBLASEx", text).group(0)
+            + " (a table for another hipBLASLt version is skipped; prefill is slower)")
+    for pm in re.finditer(r"PCIe probe[^\n]*", text):
+        gb = re.search(r"([\d.]+) GB/s", pm.group(0))
+        if gb:
+            v = float(gb.group(1))   # the maintainer's 4.0 x16 cards probe 14-22 GB/s (kernel and IOMMU mode move it); a card far below is suspect
+            say(0 if v >= 12 else 2 if v < 8 else 1, pm.group(0) + ("" if v >= 12 else " (a PCIe 4.0 x16 card probes 14-22)"))
+    for w in sorted(set(re.findall(r"WARNING: [^\n]{0,160}", text)))[:8]:
+        say(1, w)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--log", type=Path)
+    a = ap.parse_args()
+    check_config(json.loads(a.config.read_text()), a.config)
+    check_host()
+    if a.log:
+        check_log(a.log)
+    warns = [t for s, t in findings if s == 2]
+    print("\nmost likely cause: " + (warns[0] if warns else "nothing found here; compare the engine log's startup lines with the README's"))
+    return 1 if warns else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
