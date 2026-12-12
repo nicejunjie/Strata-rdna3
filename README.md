@@ -131,6 +131,16 @@ before, 136.1 / 136.2 s after, English / code) and the prefill rate at 192K and 
   logits of a whole ≈1M run, 46-prompt set, needles and long-context replies on 1 and 2 cards). Scorer at ≈1M, 5 rows:
   457 -> 217 µs per layer; decode A/B: code at ≈1M +9 to +11 % on one and two cards, English at ≈1M +2 / +4 %, 256K +2 to
   +3 %, 32K and below unchanged (`STRATA_QSA_QUAD=0` turns it off). Added after the 2026-12-11 sweep above.
+- **QSA decode selection through an int8 copy of the indexer keys (long contexts):** past 96K cells each QSA layer also
+  keeps an int8 copy of its indexer keys (144 B per key block, ~36 MiB a layer at ≈1M, grown with the K/V). A window
+  bounds every block's score from that copy, with a proven error bound, against a lower bound of the top-k threshold
+  taken from the previous window's candidates; only the blocks that can still reach the top-k are scored again with the
+  scorer's own arithmetic, and the top-k rule runs on those. So the selected blocks are the same (harness: every window
+  identical on synthetic 1M contexts and on recorded keys; 46-prompt set, needles and long-context replies on 1 and 2
+  cards). Selection at ≈1M: 2.9 -> 1.9 ms per window (all QSA layers, profiled). Decode A/B at ≈1M, two cards: code
+  +9.5 %, English +10.4 % (3 pairs each); one card: code +2 %, English +5 % (the copy takes ~180 expert slots there);
+  256K: two cards +1.5 %, one card unchanged (`STRATA_QSA_DPF=0` turns it off and frees the copy). Added after the
+  2026-12-11 sweep above.
 - **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
   table for new prompts, a fixed HIP queue order, two cards read every prompt of 2,048+ tokens tensor parallel, and on
   one card every prompt chunk streams (no CPU share).
