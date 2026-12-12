@@ -1,5 +1,8 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/batch_rows.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/tp.hpp"
+#endif
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1548,13 +1551,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // (tp_k), the publishing ones separately (tp_pub: the counter's target) - the same sequence on both cards
     if (tp_) tp_window_begin(tp_epoch_d_, tp_cnt_, m_tp_epoch_, cs);
     uint32_t tp_k = 0, tp_pub = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] tpslot4 12-12: exchange k uses inbox slot k % kTpSlots.  A send (mode 1) does not wait, so after the last
+    // exchange that waited (all-reduce or receive) this card's writes can run ahead of the peer's reads by the sends in a
+    // row plus the next exchange's own write; that lead must stay below kTpSlots or a write lands in the slot the peer is
+    // still reading (the 2-slot race: rare greedy-reply flips at 1M).  Checked on every window build (host side, no GPU cost).
+    // STRATA_TP_SLOTS=2 (test only): the old two-slot rotation, to show the race; the check below is skipped then.
+    static const uint32_t tp_slots = [] {
+        const char* v = std::getenv("STRATA_TP_SLOTS");
+        return (v != nullptr && v[0] == '2') ? 2u : (uint32_t) strata::core::kTpSlots;
+    }();
+    uint32_t tp_sendrun = 0;
+    auto tp_slot = [&](int mode) -> int {
+        tp_sendrun = mode == 1 ? tp_sendrun + 1 : 0;
+        if (tp_slots == (uint32_t) strata::core::kTpSlots && tp_sendrun + 1 >= tp_slots) {
+            std::fprintf(stderr, "strata verify: FATAL: %u TP send-only exchanges in a row at exchange %u: the %d inbox slots "
+                                 "cannot keep them apart (raise kTpSlots in core/tp.hpp)\n", tp_sendrun, tp_k, strata::core::kTpSlots);
+            std::fflush(stderr);
+            std::abort();
+        }
+        return (int) (tp_k % tp_slots);
+    };
+#endif
     // STRATA_TP_NOXCHG=1 (timing only, the output is wrong): no exchange kernels - the upper bound of what fusing them saves
     static const bool noxchg = [] { const char* v = std::getenv("STRATA_TP_NOXCHG"); return v != nullptr && v[0] == '1'; }();
     auto tp_xchg = [&](float* buf, int64_t n, int mode) {   // 0: all-reduce, 1: send (the MoE owner), 2: receive
         if (noxchg) return;
         ++tp_k;
         if (mode != 2) tp_pub += (uint32_t) tp_exchange_blocks(n);   // the blocks this card's sends have published
-        const int par = (int) (tp_k & 1u);
+#if __has_include("strata/core/geometry_selected.hpp")
+        const int par = tp_slot(mode);
+#else
+        const int par = (int) (tp_k & 1u);   // flash_next: unchanged two-slot parity
+#endif
         tp_exchange(buf, tpl_.peer_inbox[par], tpl_.inbox[par], tpl_.peer_flag, tpl_.flag, tp_epoch_d_, tp_k, tp_pub,
                     tp_cnt_, n, tpl_.rank, mode, cs, tpl_.flag_h == nullptr && tpl_.flag_dev >= 0);
     };
@@ -1567,7 +1596,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         a.trace = tp_xtrace_buf(device_);
         ++tp_k;
         if (mode != 2) tp_pub += (uint32_t) blocks;
-        const int par = (int) (tp_k & 1u);
+#if __has_include("strata/core/geometry_selected.hpp")
+        const int par = tp_slot(mode);
+#else
+        const int par = (int) (tp_k & 1u);   // flash_next: unchanged two-slot parity
+#endif
         a.peer_inbox = tpl_.peer_inbox[par]; a.my_inbox = tpl_.inbox[par]; a.peer_flag = tpl_.peer_flag; a.my_flag = tpl_.flag;
         a.epoch_d = tp_epoch_d_; a.cnt = tp_cnt_; a.k = tp_k; a.pub = tp_pub; a.rank = tpl_.rank; a.mode = mode;
         a.vram = tpl_.flag_h == nullptr && tpl_.flag_dev >= 0;
@@ -4633,6 +4666,10 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
     for (Verifier* x : v) {
         x->tp_epoch_ = tp_epoch_;
         *(volatile uint32_t*) x->h_tp_epoch_ = tp_epoch_;
+#if defined(STRATA_TP_RACE_TEST)
+        static const uint32_t race_delay = [] { const char* v = std::getenv("STRATA_TP_RACE_DELAY"); return v ? (uint32_t) std::atoi(v) : 0u; }();
+        ((volatile uint32_t*) x->h_tp_epoch_)[1] = race_delay;
+#endif
         if (x->trace_h_ != nullptr) std::memset(x->trace_h_, 0, x->trace_n_ * 8);
         if (x->ar_on() && x->h_plan_err_ != nullptr) *(volatile uint32_t*) x->h_plan_err_ = 0;
     }

@@ -38,10 +38,20 @@ bool tp_geometry(const ModelGeometry& g, int rank, int nranks, ModelGeometry& ou
 
 /// The pinned pages two cards exchange through: two inboxes a card (by exchange parity) of `floats` each and one flag a
 /// card, coherent and portable, with each card's device addresses of all of them (Verifier::TpLink is filled from here).
+/// [claude] tpslot4 12-12: exchange k uses inbox slot k % kTpSlots.  With 2 slots a card that runs send-only exchanges
+/// (no wait) could reach exchange k+2 and overwrite the slot the peer was still reading for exchange k (a race that showed
+/// as rare greedy-reply flips at 1M under host-memory load).  A card's writes lead the peer's reads by at most
+/// (consecutive send-only exchanges + 1) slots; Verifier checks that this stays below kTpSlots when it builds a window.
+/// flash_next (no geometry_selected.hpp) keeps its two slots: its build stays byte-identical (its TP modes not audited here).
+#if __has_include("strata/core/geometry_selected.hpp")
+constexpr int kTpSlots = 4;
+#else
+constexpr int kTpSlots = 2;
+#endif
 struct TpPages {
     int dev[2] = {0, 1};
-    float* inbox_h[2][2] = {};        ///< [card][parity] host address
-    float* inbox_d[2][2][2] = {};     ///< [card][parity][as seen from device index 0/1]
+    float* inbox_h[2][kTpSlots] = {};        ///< [card][slot] host address
+    float* inbox_d[2][kTpSlots][2] = {};     ///< [card][slot][as seen from device index 0/1]
     uint32_t* flag_h[2] = {};
     uint32_t* flag_d[2][2] = {};      ///< [card][as seen from device index 0/1]
     int64_t floats = 0;
@@ -51,7 +61,7 @@ struct TpPages {
     /// a local word instead of pinned host memory over PCIe.  inbox_h / flag_h are then null (the host writes the flag with
     /// tp_flag_store), inbox_d[c][p][*] and flag_d[c][*] are card c's device addresses, valid from both devices.
     bool vram = false;
-    void* vram_owned[2][3] = {};
+    void* vram_owned[2][kTpSlots + 1] = {};   ///< [card][slot], then [card][kTpSlots] = the flag word
     ~TpPages();
     TpPages() = default;
     TpPages(const TpPages&) = delete;

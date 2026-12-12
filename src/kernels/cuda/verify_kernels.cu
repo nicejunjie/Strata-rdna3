@@ -2092,6 +2092,9 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 namespace {
 __global__ void tp_window_begin_kernel(uint32_t* epoch_d, unsigned* cnt, const volatile uint32_t* epoch_h) { STRATA_KACQ();
     *epoch_d = *epoch_h;
+#if defined(STRATA_TP_RACE_TEST)
+    epoch_d[1] = epoch_h[1];
+#endif
     *cnt = 0u;
 }
 constexpr int kTpThreads = 256;
@@ -2138,6 +2141,9 @@ __global__ void __launch_bounds__(kTpThreads) tp_exchange_kernel(float4* __restr
         __threadfence_system();
     }
     __syncthreads();
+#if defined(STRATA_TP_RACE_TEST)
+    if (rank == 1) for (uint32_t d = 0, nd = ((const volatile uint32_t*) epoch_d)[1]; d < nd; ++d) __builtin_amdgcn_s_sleep(127);
+#endif
     __threadfence_system();   // every wave's acquire (RDNA3: else stale lines of the reused inbox)
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
         const float4 b = const_cast<const float4*>(my_inbox)[i];

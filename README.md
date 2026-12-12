@@ -141,6 +141,13 @@ before, 136.1 / 136.2 s after, English / code) and the prefill rate at 192K and 
   +9.5 %, English +10.4 % (3 pairs each); one card: code +2 %, English +5 % (the copy takes ~180 expert slots there);
   256K: two cards +1.5 %, one card unchanged (`STRATA_QSA_DPF=0` turns it off and frees the copy). Added after the
   2026-12-11 sweep above.
+- **Fix, two cards: decode exchange inbox race (2026-12-12):** the cards exchanged partial sums through two inbox
+  slots used in turn. A send-only exchange does not wait for the peer, so after two of them a card could write the slot
+  the peer was still reading. It showed as rare greedy-reply changes on two cards when one card ran late (host memory
+  under load); with a delay injected before card 1's reads (test build), 2 slots changed every reply and 4 slots
+  changed none. The exchange now rotates through 4 slots, and building a decode window aborts if a run of send-only
+  exchanges could ever reach a slot still being read. No speed change; one-card runs and Qwen3.8-Flash-Next builds are
+  unchanged.
 - **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
   table for new prompts, a fixed HIP queue order, two cards read every prompt of 2,048+ tokens tensor parallel, and on
   one card every prompt chunk streams (no CPU share).

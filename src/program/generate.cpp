@@ -11702,7 +11702,8 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(tp_dev[r]);
                 strata::core::Verifier::TpLink link;
                 link.rank = r;
-                for (int par = 0; par < 2; ++par) {
+                static_assert(sizeof(link.inbox) / sizeof(link.inbox[0]) == strata::core::kTpSlots, "TpLink slots");
+                for (int par = 0; par < strata::core::kTpSlots; ++par) {
                     link.inbox[par] = tp_pages.inbox_d[r][par][r];
                     link.peer_inbox[par] = tp_pages.inbox_d[1 - r][par][r];
                 }

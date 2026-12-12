@@ -504,6 +504,7 @@ __global__ void combine_rows_xchg(const float* __restrict__ parts, const int32_t
         mine = sum;
     }
     tp_fused_wait_all(tx);
+    tp_race_delay(tx.epoch_d, tx.rank);
     if (col < n_embd) output[col] = tp_add(mine, tx.my_inbox[tk * n_embd + col], tx.rank);
     if (tx.trace && blockIdx.x == 0 && blockIdx.y == 0) { __syncthreads(); if (threadIdx.x == 0) tx.trace[tx.k * 4 + 3] = tp_now_ns(); }
     (void) out0;

@@ -13,6 +13,17 @@
 
 namespace strata::kernels {
 
+// [claude] tpslot4 12-12: STRATA_TP_RACE_TEST builds only (never a release): card 1 sleeps before it reads its inbox, by
+// epoch_d[1] x ~8 us (host: STRATA_TP_RACE_DELAY), which widens the inbox-reuse race window so a 2-slot rotation shows it.
+__device__ __forceinline__ void tp_race_delay(const uint32_t* epoch_d, int rank) {
+#if defined(STRATA_TP_RACE_TEST)
+    if (rank != 1) return;
+    const uint32_t n = ((const volatile uint32_t*) epoch_d)[1];
+    for (uint32_t i = 0; i < n; ++i) __builtin_amdgcn_s_sleep(127);
+#else
+    (void) epoch_d; (void) rank;
+#endif
+}
 __device__ __forceinline__ unsigned long long tp_now_ns() { return wall_clock64() * 10ull; }   // gfx11: 100 MHz
 __device__ __forceinline__ void tp_fused_tail(float* mine, int64_t n, const TpXArgs& x) {
     __shared__ int s_last;
@@ -45,6 +56,7 @@ __device__ __forceinline__ void tp_fused_tail(float* mine, int64_t n, const TpXA
     }
     __syncthreads();
     if (!s_last || x.mode != 0) return;
+    tp_race_delay(x.epoch_d, x.rank);
     __threadfence_system();   // every wave's acquire: the peer's inbox and the other blocks' outputs
     const int64_t n4 = n / 4;
     float4* m4 = (float4*) mine;

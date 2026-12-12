@@ -95,9 +95,9 @@ bool pinned_coherent(void** h, size_t bytes) {
 
 TpPages::~TpPages() {
     for (int c = 0; c < 2; ++c) {
-        for (int p = 0; p < 2; ++p) if (inbox_h[c][p]) cudaFreeHost(inbox_h[c][p]);
+        for (int p = 0; p < kTpSlots; ++p) if (inbox_h[c][p]) cudaFreeHost(inbox_h[c][p]);
         if (flag_h[c]) cudaFreeHost(flag_h[c]);
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < kTpSlots + 1; ++i)
             if (vram_owned[c][i] != nullptr) {
                 const OnDevice on(dev[c]);
                 cudaFree(vram_owned[c][i]);
@@ -149,7 +149,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
         }
         for (int c = 0; ok && c < 2; ++c) {
             const OnDevice on(dev[c]);
-            for (int p = 0; ok && p < 2; ++p) {
+            for (int p = 0; ok && p < kTpSlots; ++p) {
                 void* q = nullptr;
                 if (hipExtMallocWithFlags(&q, bytes, hipDeviceMallocUncached) != hipSuccess || hipMemset(q, 0, bytes) != hipSuccess) { ok = false; break; }
                 vram_owned[c][p] = q;
@@ -158,7 +158,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
             void* f = nullptr;
             if (ok && (hipExtMallocWithFlags(&f, 256, hipDeviceMallocUncached) != hipSuccess || hipMemset(f, 0, 256) != hipSuccess)) ok = false;
             if (ok) {
-                vram_owned[c][2] = f;
+                vram_owned[c][kTpSlots] = f;
                 for (int d = 0; d < 2; ++d) flag_d[c][d] = (uint32_t*) f;
             }
             if (ok && hipDeviceSynchronize() != hipSuccess) ok = false;
@@ -170,7 +170,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
         }
         (void) cudaGetLastError();
         for (int c = 0; c < 2; ++c)
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < kTpSlots + 1; ++i)
                 if (vram_owned[c][i] != nullptr) {
                     const OnDevice on(dev[c]);
                     cudaFree(vram_owned[c][i]);
@@ -183,7 +183,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
     }
 #endif
     for (int c = 0; c < 2; ++c) {
-        for (int p = 0; p < 2; ++p) {
+        for (int p = 0; p < kTpSlots; ++p) {
             if (!pinned_coherent((void**) &inbox_h[c][p], bytes)) { err = "tp: the exchange inbox allocation failed"; return false; }
             std::memset(inbox_h[c][p], 0, bytes);
         }
@@ -193,7 +193,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
     for (int d = 0; d < 2; ++d) {
         const OnDevice on(dev[d]);
         for (int c = 0; c < 2; ++c) {
-            for (int p = 0; p < 2; ++p)
+            for (int p = 0; p < kTpSlots; ++p)
                 if (cudaHostGetDevicePointer((void**) &inbox_d[c][p][d], inbox_h[c][p], 0) != cudaSuccess) {
                     err = "tp: the exchange inbox has no device address on CUDA" + std::to_string(dev[d]);
                     return false;

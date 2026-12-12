@@ -303,8 +303,13 @@ public:
     // `next_`, so the head-side accessors forward to it as a layer split's do).  Before init.
     struct TpLink {
         int rank = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        float* inbox[4] = {};        ///< this card's inboxes (device addresses), by exchange slot k % kTpSlots (tp.hpp)
+        float* peer_inbox[4] = {};   ///< the peer card's inboxes, as this device addresses them
+#else
         float* inbox[2] = {};        ///< this card's inboxes (device addresses of pinned pages), by exchange parity
         float* peer_inbox[2] = {};   ///< the peer card's inboxes, as this device addresses them
+#endif
         uint32_t* flag = nullptr;    ///< this card's flag: the peer raises it when its partial is in my inbox
         uint32_t* flag_h = nullptr;  ///< ... its host address (the watchdog releases it)
         uint32_t* peer_flag = nullptr;
