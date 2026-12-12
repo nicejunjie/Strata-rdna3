@@ -18637,6 +18637,14 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#if STRATA_QSA_DPF_LAYOUT
+            // [claude lctx-20261211] DPF: a request's prompt (or a restored conversation) rewrote the indexer keys: every verifier's
+            // next long window converts its shadow again
+            for (int st = 0; st < n_stages; ++st)
+                if (st == 0 || (size_t) st - 1 < stages.size())
+                    for (int par = 0; par < (pipe ? 2 : 1); ++par) stage_ver_p(st, par).dpf_invalidate();
+            if (tp_on) { tpv[0].dpf_invalidate(); tpv[1].dpf_invalidate(); }
+#endif
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (tp_on) tpv[0].set_sampling(req_sp);

@@ -206,6 +206,12 @@ bool layer_shared_early();
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
+// [claude lctx-20261211] DPF's members only in the geometry builds that run it (the other builds keep their layouts)
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_QSA_DPF_LAYOUT 1
+#else
+#define STRATA_QSA_DPF_LAYOUT 0
+#endif
 struct QsaState {
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
@@ -246,6 +252,11 @@ struct QsaState {
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+#if STRATA_QSA_DPF_LAYOUT
+    /// [claude lctx-20261211] DPF: the int8 shadow of `idx_pooled` (144 B rows, kernels/qsa_select.hpp), an elastic array after
+    /// the pooled keys' (q4_lite --kv-grow states with an indexer; null elsewhere: the decode scores every block as before)
+    uint8_t* idx_shadow = nullptr;
+#endif
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64

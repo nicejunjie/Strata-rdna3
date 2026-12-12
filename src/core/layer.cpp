@@ -630,6 +630,12 @@ int64_t g_kv_elastic_init = 16384;
 // the K/V too.  At --max-context 1048576 they are 1.25 GiB (10 QSA layers) and 256 MiB on one card, sized for the
 // whole context and never read past the live cells: in the range, a short context leaves them to the expert cache.
 #define STRATA_ELASTIC_IDX 1
+// [claude lctx-20261211] DPF (kernels/qsa_select.hpp qsa_decode_select_dpf): each indexer state's int8 shadow of its pooled keys,
+// 144 B a block row, an elastic array of its own (~36 MiB a QSA layer at 1M cells).  STRATA_QSA_DPF=0: none (and no DPF).
+static bool qsa_dpf_shadow_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_QSA_DPF"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
 #else
 #define STRATA_ELASTIC_IDX 0
 #endif
@@ -1182,6 +1188,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     float* idx_pooled_at = nullptr;
     float* rope_cos_at = nullptr;
     float* rope_sin_at = nullptr;
+#if STRATA_QSA_DPF_LAYOUT
+    uint8_t* shadow_at = nullptr;
+    size_t shadow_a = 0;
+#endif
 #endif
     if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
@@ -1213,6 +1223,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 per.push_back((uint64_t) s.page_size * (s.n_rot / 2) * 4);
                 pool->extra.push_back(0);
                 pool->extra.push_back(0);
+            }
+            if (qsa_dpf_shadow_on()) {   // [claude lctx-20261211] DPF: the shadow rows, one per pooled row (+2 as those)
+                shadow_a = per.size();
+                per.push_back(144);
+                pool->extra.push_back(2);
             }
             pool->fill.assign(per.size(), nullptr);
             pool->fill_bytes.assign(per.size(), 0);
@@ -1290,6 +1305,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 rope_cos_at = (float*) (b + o[n_kv + 1]);
                 rope_sin_at = (float*) (b + o[n_kv + 2]);
             }
+            if (shadow_a != 0) shadow_at = b + o[shadow_a];
         }
 #endif
         st.kv_elastic = (int32_t) g_pools.size();
@@ -1330,6 +1346,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_pooled_rows = p.pooled_rows;
 #if STRATA_ELASTIC_IDX
     st.idx_pooled = idx_elastic ? idx_pooled_at : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+#if STRATA_QSA_DPF_LAYOUT
+    st.idx_shadow = idx_elastic ? shadow_at : nullptr;
+#endif
 #else
     st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
 #endif

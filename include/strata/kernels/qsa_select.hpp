@@ -106,6 +106,18 @@ void qsa_selrec(const float* pooled, const float* dead, const float* q_idx, cons
 bool qsa_block_select_prefilter(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                                 int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids, void* stream,
                                 int64_t active_blocks);
+/// [claude lctx-20261211] DPF: the decode selection (scores of the candidates + ids) with an exact int8 pre-filter: a per-state
+/// shadow of the pooled keys (`shadow` [max_blocks][144 B]: 128 int8 codes, float scale, float sum |code|) bounds every block's
+/// score, and only the blocks that can reach a row's top-k (bounded with the exact scores of `list`, the previous window's
+/// candidates) are rescored with the decode scorer's arithmetic: the same ids as qsa_block_scores + qsa_block_topk.  `list`
+/// [max_blocks] and `ctl` [4] (W, count, epoch seen) persist per state; `epoch` (device, read by the kernels): a value other than
+/// the one `ctl` saw means the pooled keys may have changed elsewhere - every live shadow row is converted and the old list is
+/// dropped.  `bits` [(max_blocks + 31) / 32], `L` [8] scratch; `hist` [8 * 65536] int32 scratch, all zero on entry (left zero).
+/// nq <= 8.  false (nothing launched) with STRATA_QSA_DPF=0.
+bool qsa_decode_select_dpf(const float* pooled, const float* dead, uint8_t* shadow, const float* q_idx, const int32_t* steps,
+                           int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids,
+                           int32_t* list, int32_t* ctl, const int32_t* epoch, uint32_t* bits, float* L, int32_t* hist,
+                           void* stream);
 #endif
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
