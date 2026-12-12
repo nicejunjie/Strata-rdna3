@@ -18094,8 +18094,166 @@ int main(int argc, char** argv) {
                     if (head > 0 && !sp.run(ids.data() + a0, head, a0, e)) return false;
                     std::string te;
                     const int64_t tn = seg_cur.dp_n;
+#if STRATA_QSA_DPF_LAYOUT
+                    // [claude lctx-20261211] STRATA_TP_PRECOPY_TP (default on): the host K/V pages of the chunks the TP read
+                    // has finished on both GPUs are final - CPU threads copy them to the TP sessions beside the read (as
+                    // STRATA_TP_PRECOPY's DP precopy), so the decode-start hand-over copies only the last chunk's pages
+                    // (1M: 10.5 GiB, ~1.5 s of first-token time).  Pages [0, tp_pre_pages) are the TP sessions' (tp_pre_ok)
+                    static const bool tp_pre_tp_env = [] { const char* v = std::getenv("STRATA_TP_PRECOPY_TP"); return v == nullptr || v[0] != '0'; }();
+                    if (tp_on && tp_pre_tp_env && !tp_state_tp && o.batch == 0 && !tp_pre_th.joinable()) {
+                        tp_pre_ok = false;
+                        tp_pre_pages = 0;
+                        tp_pre_err.clear();
+                        sp.on_tp_final = [&](int64_t cells) {
+                            const int64_t PSc = strata::kernels::qsa_real_shapes().page_size;
+                            if (PSc <= 0 || !tp_pre_err.empty()) return;
+                            const int64_t p0 = tp_pre_ok ? tp_pre_pages : 0, p1 = cells / PSc;
+                            if (p1 <= p0) return;
+                            strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
+                            const int sdev[2] = {0, stages[0]->dev};
+                            const int64_t slb[2] = {0, split_at[0]};
+                            strata::core::SessionState* tst[2] = {&tp_ss[0], &tp_ss[1]};
+                            std::string pe;
+                            if (strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, true, pe, p0, p1)) {
+                                tp_pre_pages = p1;
+                                tp_pre_ok = true;
+                            } else {
+                                tp_pre_ok = false;
+                                tp_pre_pages = 0;
+                                tp_pre_err = pe.empty() ? "tp_state_move" : pe;
+                            }
+                        };
+                    }
+                    const bool tp_read_ok = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
+                                                                             seg_cur.read_chunk, kDpMinLast, te);
+                    sp.on_tp_final = nullptr;
+                    if (!tp_read_ok) tp_pre_join();   // (a read that failed or did not run: its precopy is not used)
+                    // [claude lctx-20261211] STRATA_PF_HASH=1 (debug, off by default; nothing runs without it): after a TP read, a
+                    // hash of every QSA layer's K/V per 16K-cell chunk (the host copy where streamed, else the VRAM pages
+                    // through the page table), of its indexer keys per chunk, and of every GDN state - to diff runs
+                    static const bool pf_hash = [] { const char* v = std::getenv("STRATA_PF_HASH"); return v != nullptr && v[0] == '1'; }();
+                    if (pf_hash && tp_read_ok) {
+                        const int64_t cells = a0 + head + tn, CH = 16384, nch = (cells + CH - 1) / CH;
+                        const int64_t PSh = strata::kernels::qsa_real_shapes().page_size;
+                        const uint64_t NKV = (uint64_t) g.n_head_kv, HD = (uint64_t) g.head_dim, ID = (uint64_t) g.idx_key_dim;
+                        const uint64_t scale_row = HD / 64 * 2, q4_row = strata::kernels::kv_q4_bytes_per_head((int) HD);   // (KV_Q8_GROUP 64)
+                        auto fnv = [](const void* p, size_t n, uint64_t h) {
+                            const uint8_t* b = (const uint8_t*) p;
+                            size_t i = 0;
+                            for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, b + i, 8); h = (h ^ w) * 0x100000001b3ULL; }
+                            for (; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ULL;
+                            return h;
+                        };
+                        strata::core::SessionState* hs[2] = {&ss, &stages[0]->ss};
+                        const int hdev[2] = {0, stages[0]->dev};
+                        std::vector<std::string> lines;
+                        std::mutex lmu;
+                        std::vector<std::thread> th;
+                        for (int si = 0; si < 2; ++si) {
+                            { const strata::core::OnDevice on(hdev[si]); cudaDeviceSynchronize(); }
+                            strata::core::SessionState& S = *hs[si];
+                            for (int64_t q = S.qsa_ord0; q < S.qsa_ord0 + S.qsa_alloc; ++q)
+                                th.emplace_back([&, si, q] {
+                                    const strata::core::OnDevice on(hdev[si]);
+                                    const strata::core::QsaState& st = S.qsa_states[q];
+                                    std::vector<int32_t> pt;
+                                    const bool host = st.kv_mode == 1 && st.host.present();
+                                    if (!host && st.page_table != nullptr && st.n_pages > 0) {
+                                        pt.resize((size_t) st.n_pages);
+                                        if (cudaMemcpy(pt.data(), st.page_table, pt.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) pt.clear();
+                                    }
+                                    std::vector<uint8_t> buf;
+                                    std::string out;
+                                    std::vector<uint64_t> hk((size_t) nch, 1469598103934665603ULL);
+                                    // per array: the host copy read in place, or the VRAM array copied once (every page)
+                                    // and read through the page table
+                                    auto arr = [&](const void* hp, const void* dp, uint64_t row) {
+                                        const uint64_t pb = NKV * (uint64_t) PSh * row;
+                                        const uint8_t* base = nullptr;
+                                        if (host) base = (const uint8_t*) hp;
+                                        else if (dp != nullptr && !pt.empty()) {
+                                            // only the physical pages the prompt's logical pages map (runs of them): an
+                                            // elastic array's unmapped addresses are never read
+                                            const int64_t used = std::min<int64_t>((int64_t) pt.size(), (cells + PSh - 1) / PSh);
+                                            std::vector<int32_t> ph;
+                                            for (int64_t pg = 0; pg < used; ++pg)
+                                                if (pt[(size_t) pg] >= 0 && pt[(size_t) pg] < st.n_pages) ph.push_back(pt[(size_t) pg]);
+                                            std::sort(ph.begin(), ph.end());
+                                            ph.erase(std::unique(ph.begin(), ph.end()), ph.end());
+                                            buf.assign(ph.empty() ? 0 : (size_t) ((uint64_t) (ph.back() + 1) * pb), 0);
+                                            bool ok = true;
+                                            for (size_t i = 0; i < ph.size() && ok;) {
+                                                size_t j = i + 1;
+                                                while (j < ph.size() && ph[j] == ph[j - 1] + 1) ++j;
+                                                const uint64_t off = (uint64_t) ph[i] * pb, n = (uint64_t) (j - i) * pb;
+                                                if (cudaMemcpy(buf.data() + off, (const uint8_t*) dp + off, n, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); ok = false; }
+                                                i = j;
+                                            }
+                                            if (ok) base = buf.data();
+                                        } else if (dp == nullptr) return;
+                                        for (int64_t c = 0; c < nch; ++c) {
+                                            const int64_t c0 = c * CH, c1 = std::min(cells, c0 + CH);
+                                            const int64_t p0 = c0 / PSh, p1 = (c1 + PSh - 1) / PSh;
+                                            uint64_t& h = hk[(size_t) c];
+                                            if (base == nullptr) { h = fnv("nobase", 6, h); continue; }
+                                            if (host) { h = fnv(base + (uint64_t) p0 * pb, (size_t) ((p1 - p0) * pb), h); continue; }
+                                            for (int64_t pg = p0; pg < p1 && pg < (int64_t) pt.size(); ++pg) {
+                                                const int32_t ph = pt[(size_t) pg];
+                                                if (ph < 0 || ph >= st.n_pages || (uint64_t) (ph + 1) * pb > buf.size()) { h = fnv("unmapped", 8, h); continue; }
+                                                h = fnv(base + (uint64_t) ph * pb, (size_t) pb, h);
+                                            }
+                                        }
+                                    };
+                                    if (!host || st.host.present()) {
+                                        arr(st.host.k_pool, st.k_pool, HD * 2); arr(st.host.v_pool, st.v_pool, HD * 2);
+                                        arr(st.host.k_q, st.k_q, HD); arr(st.host.v_q, st.v_q, HD);
+                                        arr(st.host.k_scale, st.k_scale, scale_row); arr(st.host.v_scale, st.v_scale, scale_row);
+                                        arr(st.host.k_q4, st.k_q4, q4_row); arr(st.host.v_q4, st.v_q4, q4_row);
+                                    }
+                                    buf.clear(); buf.shrink_to_fit();
+                                    for (int64_t c = 0; c < nch; ++c) {
+                                        const int64_t c0 = c * CH, c1 = std::min(cells, c0 + CH);
+                                        uint64_t hi = 1469598103934665603ULL;
+                                        const int64_t r0 = c0 / 4, r1 = c1 / 4;
+                                        if (st.idx_pooled != nullptr && r1 > r0) {
+                                            buf.resize((size_t) ((r1 - r0) * (int64_t) ID * 4));
+                                            if (cudaMemcpy(buf.data(), st.idx_pooled + r0 * (int64_t) ID, buf.size(), cudaMemcpyDeviceToHost) == cudaSuccess) hi = fnv(buf.data(), buf.size(), hi);
+                                            else { cudaGetLastError(); hi = 0; }
+                                        }
+                                        char ln[160];
+                                        std::snprintf(ln, sizeof ln, "strata pfhash: qsa %lld chunk %lld kv %016llx idx %016llx (%s)\n", (long long) q, (long long) c,
+                                                      (unsigned long long) hk[(size_t) c], (unsigned long long) hi, host ? "host" : "vram");
+                                        out += ln;
+                                    }
+                                    std::lock_guard<std::mutex> lk(lmu);
+                                    lines.push_back(out);
+                                });
+                            const uint64_t S_ = (uint64_t) g.ssm_state_size, HV = (uint64_t) g.ssm_v_heads;
+                            const uint64_t gfull = S_ * HV * S_ + (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1);
+                            const strata::core::OnDevice on(hdev[si]);
+                            std::vector<float> gb((size_t) gfull);
+                            for (int64_t gi = 0; gi < S.gdn_alloc; ++gi) {
+                                uint64_t h = 0;
+                                if (cudaMemcpy(gb.data(), S.gdn_state + (size_t) gi * gfull, gfull * 4, cudaMemcpyDeviceToHost) == cudaSuccess) h = fnv(gb.data(), gb.size() * 4, 1469598103934665603ULL);
+                                else cudaGetLastError();
+                                char ln[120];
+                                std::snprintf(ln, sizeof ln, "strata pfhash: gdn %lld %016llx\n", (long long) (S.gdn_ord0 + gi), (unsigned long long) h);
+                                std::lock_guard<std::mutex> lk(lmu);
+                                lines.push_back(ln);
+                            }
+                        }
+                        for (auto& x : th) x.join();
+                        std::sort(lines.begin(), lines.end());
+                        std::fprintf(stderr, "strata pfhash: begin (%lld cells, %lld chunks)\n", (long long) cells, (long long) nch);
+                        for (const std::string& x : lines) std::fputs(x.c_str(), stderr);
+                        std::fprintf(stderr, "strata pfhash: end\n");
+                        std::fflush(stderr);
+                    }
+                    if (tp_read_ok) {
+#else
                     if (strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
                                                          seg_cur.read_chunk, kDpMinLast, te)) {
+#endif
                         dp_read_req = true;
                         tpp_read_req = true;
                         return true;

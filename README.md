@@ -141,6 +141,11 @@ before, 136.1 / 136.2 s after, English / code) and the prefill rate at 192K and 
   +9.5 %, English +10.4 % (3 pairs each); one card: code +2 %, English +5 % (the copy takes ~180 expert slots there);
   256K: two cards +1.5 %, one card unchanged (`STRATA_QSA_DPF=0` turns it off and frees the copy). Added after the
   2026-12-11 sweep above.
+- **Two cards: K/V hand-over beside the prompt read (long prompts):** after a two-card prompt read, decode starts on
+  the tensor-parallel sessions, which first took over every page of the prompt's host K/V (≈10.5 GiB at ≈1M). Now the
+  read reports each chunk that is finished on both cards, and CPU threads copy those pages while the read goes on, so
+  decode start copies only the last chunk's pages. Time to first token at ≈1M: code 144.2 -> 142.3 s (3 pairs), English
+  143.6 -> 142.6 s (5 pairs); decode unchanged; replies identical (`STRATA_TP_PRECOPY_TP=0` turns it off).
 - **Fix, two cards: decode exchange inbox race (2026-12-12):** the cards exchanged partial sums through two inbox
   slots used in turn. A send-only exchange does not wait for the peer, so after two of them a card could write the slot
   the peer was still reading. It showed as rare greedy-reply changes on two cards when one card ran late (host memory

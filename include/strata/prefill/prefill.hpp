@@ -231,6 +231,13 @@ public:
     /// idle - the other path still reading.  Its prompt buffers are free from here (the hand-off pushes, the other
     /// path never reads them), so the caller can give their slots back while the other GPU finishes.
     std::function<bool(std::string& err)> on_dp_done;
+#if STRATA_QSA_DPF_LAYOUT
+    /// [claude lctx-20261211] TP prefill (run_tp, set on its first path): called on a helper thread while the prompt is
+    /// read, with the prompt cells whose K/V the read has finished on both GPUs (every chunk up to there written and its
+    /// streams past it) - the host K/V pages below are final, so the caller can copy them to the TP sessions beside
+    /// the read (the decode-start hand-over then copies only the pages from there).  Never after run_tp returns.
+    std::function<void(int64_t cells)> on_tp_final;
+#endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
@@ -416,6 +423,10 @@ private:
     bool tp_active_ = false;
     int64_t tp_chunk_ = 0;
     int64_t tp_report_from_ = 0;            // the first prompt position the drafter's path reports (n - min_last)
+#if STRATA_QSA_DPF_LAYOUT
+    struct TpFinal;                         // [claude lctx-20261211] run_tp's chunk-done events (on_tp_final)
+    TpFinal* tp_final_ = nullptr;
+#endif
     std::vector<uint8_t> tp_mine_;
 #if __has_include("strata/core/geometry_selected.hpp")
     std::vector<uint8_t> tp_deal_;          // [claude] q4ctx: set_tp_deal (empty: residency decides, as before)

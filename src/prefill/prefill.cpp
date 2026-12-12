@@ -1457,6 +1457,21 @@ struct Prefill::DpLink {
         }
     }
 };
+#if STRATA_QSA_DPF_LAYOUT
+// [claude lctx-20261211] run_tp's chunk-done events (Prefill::on_tp_final): each path records one on its compute stream
+// after a chunk's last layer (the host K/V copy is written on that stream, by the layer's owner), in a ring; the helper waits on
+// each path's newest - a slot recorded again only waits longer, for a later chunk of the same stream
+struct Prefill::TpFinal {
+    static constexpr int kRing = 4;
+    std::mutex mu;
+    std::condition_variable cv;
+    cudaEvent_t ev[2][kRing] = {};
+    int dev[2] = {0, 0};
+    int64_t k[2] = {-1, -1};          // path i's newest recorded chunk (its own count)
+    int64_t end[2][kRing] = {};       // that chunk's end cell
+    bool stop = false;
+};
+#endif
 
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
@@ -7829,6 +7844,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
         }
 #endif
+#if STRATA_QSA_DPF_LAYOUT
+        if (tp && tp_final_ != nullptr) {   // [claude lctx-20261211] on_tp_final: this chunk's K/V (host copy included) is enqueued
+            TpFinal& F = *tp_final_;
+            const int i = dp_index_;
+            const int64_t kk = F.k[i] + 1;   // (this thread is k[i]'s only writer)
+            if (cudaEventRecord(F.ev[i][kk % TpFinal::kRing], m.cs) == cudaSuccess) {
+                {
+                    std::lock_guard<std::mutex> lk(F.mu);
+                    F.end[i][kk % TpFinal::kRing] = p0 + T;
+                    F.k[i] = kk;
+                }
+                F.cv.notify_all();
+            }
+        }
+#endif
         // [claude] TP prefill: the drafter's GPU (the second path) reports its rows of the chunk, and the first path's rows
         // too where they are among the prompt's last `min_last` positions (sent here first)
         int64_t rep0 = 0;
@@ -8776,6 +8806,67 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         P[i]->impl_->ss->ple_prev[0] = prev0[0]; P[i]->impl_->ss->ple_prev[1] = prev0[1];
         P[i]->dp_foreign_->ple_prev[0] = prev0[0]; P[i]->dp_foreign_->ple_prev[1] = prev0[1];
     }
+#if STRATA_QSA_DPF_LAYOUT
+    // [claude lctx-20261211] on_tp_final: a helper waits for both paths' chunk-done events and reports the cells below
+    // which every chunk is done on both GPUs (the host copy's writers - the append, or STRATA_KV_HOST_DMA's
+    // kv_unstage_to_host - run on the compute stream, before the event); blocking-sync events: the helper sleeps (a spinning wait
+    // starves the read's pinned host threads, as the Stager's #1057)
+    std::unique_ptr<TpFinal> tpf;
+    std::thread tpf_th;
+    if (a.on_tp_final) {
+        tpf = std::make_unique<TpFinal>();
+        bool evs = true;
+        for (int i = 0; i < 2 && evs; ++i) {
+            tpf->dev[i] = P[i]->impl_->device;
+            const core::OnDevice on(tpf->dev[i]);
+            for (cudaEvent_t& e : tpf->ev[i])
+                if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) { e = nullptr; evs = false; break; }
+        }
+        if (evs) {
+            a.tp_final_ = b.tp_final_ = tpf.get();
+            tpf_th = std::thread([&a, F = tpf.get()] {
+                int64_t seen = -1, done = 0;
+                for (;;) {
+                    cudaEvent_t e[2];
+                    int64_t cells;
+                    {
+                        std::unique_lock<std::mutex> lk(F->mu);
+                        F->cv.wait(lk, [&] { return F->stop || std::min(F->k[0], F->k[1]) > seen; });
+                        if (F->stop) break;
+                        seen = std::min(F->k[0], F->k[1]);
+                        cells = std::min(F->end[0][F->k[0] % TpFinal::kRing], F->end[1][F->k[1] % TpFinal::kRing]);
+                        for (int i = 0; i < 2; ++i) e[i] = F->ev[i][F->k[i] % TpFinal::kRing];
+                    }
+                    bool ok = true;
+                    for (int i = 0; i < 2; ++i) {
+                        const core::OnDevice on(F->dev[i]);
+                        if (cudaEventSynchronize(e[i]) != cudaSuccess) ok = false;
+                    }
+                    if (!ok) break;
+                    if (cells > done) { a.on_tp_final(cells); done = cells; }
+                }
+            });
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                const core::OnDevice on(tpf->dev[i]);
+                for (cudaEvent_t& e : tpf->ev[i]) if (e) cudaEventDestroy(e);
+            }
+            tpf.reset();
+        }
+    }
+    auto tpf_end = [&] {   // after both paths: no report from here (the hand-over copies the rest)
+        if (!tpf) return;
+        { std::lock_guard<std::mutex> lk(tpf->mu); tpf->stop = true; }
+        tpf->cv.notify_all();
+        if (tpf_th.joinable()) tpf_th.join();
+        a.tp_final_ = b.tp_final_ = nullptr;
+        for (int i = 0; i < 2; ++i) {
+            const core::OnDevice on(tpf->dev[i]);
+            for (cudaEvent_t& e : tpf->ev[i]) if (e) cudaEventDestroy(e);
+        }
+        tpf.reset();
+    };
+#endif
     std::string err_a;
     std::future<bool> fa = std::async(std::launch::async, [&] {
         strata::aux_cpus::pin_current_thread();
@@ -8796,6 +8887,9 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         cudaStreamSynchronize(P[i]->impl_->cs);
         cudaStreamSynchronize(P[i]->impl_->tp_cs);
     }
+#if STRATA_QSA_DPF_LAYOUT
+    tpf_end();
+#endif
     bool ok_back = ok_a && ok_b;
     std::string err_back;
     if (ok_back) ok_back = a.tp_gdn_back(err_back) && b.tp_gdn_back(err_back);
