@@ -125,6 +125,12 @@ before, 136.1 / 136.2 s after, English / code) and the prefill rate at 192K and 
   scorer's arithmetic and the same top-k rule, so the selected blocks are unchanged (verified bit-identical: recorded
   batches, 46-prompt set, needles and 16 long-context replies on 1 and 2 cards). Prefill +4 % at 192K, +19 % at 512K,
   +33 % at 1M (calls of 20,480+ indexer blocks; `STRATA_QSA_PREFILTER=0` turns it off).
+- **QSA decode scorer, four lanes per key block (long contexts):** at decode every QSA layer scores all indexer blocks of
+  the context for each row of the verify window. A wave now scores 8 blocks with 4 lanes each, in the same reduction
+  order as the one-block-per-wave kernel it replaces, so the scores are bit-identical (1,776 harness cases, the window
+  logits of a whole ≈1M run, 46-prompt set, needles and long-context replies on 1 and 2 cards). Scorer at ≈1M, 5 rows:
+  457 -> 217 µs per layer; decode A/B: code at ≈1M +9 to +11 % on one and two cards, English at ≈1M +2 / +4 %, 256K +2 to
+  +3 %, 32K and below unchanged (`STRATA_QSA_QUAD=0` turns it off). Added after the 2026-12-11 sweep above.
 - **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
   table for new prompts, a fixed HIP queue order, two cards read every prompt of 2,048+ tokens tensor parallel, and on
   one card every prompt chunk streams (no CPU share).
