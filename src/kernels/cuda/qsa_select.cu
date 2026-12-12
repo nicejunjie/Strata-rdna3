@@ -1159,6 +1159,86 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude perf-20261211] QSAQUAD: the decode scorer with four lanes per key block instead of a warp.  block_scores_multi_kernel
+// reads a key block with all 32 lanes and reduces each (query, head) dot product with five shuffles: 20 shuffles and 4 LDS.128
+// query reads per (block, query), which bound it, not the key reads (gfx1100, 256K context, 5 queries: 104 us a call, about
+// 3x the time its 32 MiB of pooled keys need at full bandwidth).  Here a wave scores 8 key blocks at once: lane (slot, j) holds the j-th quarter of block 8g + slot (float4
+// slices j + {0, 16, 8, 24, 4, 20, 12, 28}: exactly the groups lane j of the xor-shuffle sum adds before its last two levels),
+// the call's queries sit in LDS, and per (block, query, head) the quarter's partials are added in that tree order, then
+// combined with two quad shuffles (xor 2, xor 1) - the same pairs at every level as the warp's xor 16, 8, 4, 2, 1 sum (float
+// add commutes), the same per-slice expression, the heads' relus summed 0..3 from 0.0f: the same score bits (the prompt
+// path's block_scores_thread_kernel uses the same tree).  The tail block n_bid (the dead key, +1e9 for a partial block) is
+// scored by CTA 0's first wave the same way.  Every block b < n_bid of a query and its tail are written, nothing else - the
+// multi kernel's set.  STRATA_QSA_QUAD=0: the multi kernel; STRATA_QSA_QUAD_GRID: the grid (default 384:
+// back-to-back on gfx1100 the best of 256/384/512/1024 at 256K-1M; 5 queries: 104 -> 50 us at 256K, 457 -> 217 us at 1M,
+// within 0.5 us of the multi kernel at 1K-4K).
+__device__ __forceinline__ float quad_part(const float4 k4, const float4 q4) {
+    return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;   // block_scores_kernel's per-lane expression
+}
+__device__ __forceinline__ float quad_score(const float4 (&kk)[8], const float4* __restrict__ qv) {
+    constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float4* qh = qv + h * (IDX_DIM / 4);
+        const float c = ((quad_part(kk[0], qh[QG[0]]) + quad_part(kk[1], qh[QG[1]])) +
+                         (quad_part(kk[2], qh[QG[2]]) + quad_part(kk[3], qh[QG[3]]))) +
+                        ((quad_part(kk[4], qh[QG[4]]) + quad_part(kk[5], qh[QG[5]])) +
+                         (quad_part(kk[6], qh[QG[6]]) + quad_part(kk[7], qh[QG[7]])));
+        const float d = c + __shfl_xor_sync(0xffffffffu, c, 2);    // lane j: c_j + c_(j^2)
+        const float e = d + __shfl_xor_sync(0xffffffffu, d, 1);    // (c0 + c2) + (c1 + c3)
+        score += e > 0.0f ? e : 0.0f;
+    }
+    return score;
+}
+__global__ void __launch_bounds__(256) block_scores_quad_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                                const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                                int nq, int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
+    __shared__ __align__(16) float4 qs[MQ * IDX_HEADS * (IDX_DIM / 4)];
+    __shared__ int64_t s_nbid[MQ], s_nkv[MQ];
+    constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int slot = lane >> 2, j4 = lane & 3;
+    if (t < MQ) {
+        s_nbid[t] = t < nq ? steps[t * kStepCount + kStepNBid] : -1;
+        s_nkv[t] = t < nq ? steps[t * kStepCount + kStepNKv] : 0;
+    }
+    __syncthreads();
+    int64_t top = -1;
+    for (int i = 0; i < MQ; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
+    const int64_t lim = top < max_blocks ? top : max_blocks;   // key blocks [0, lim); each query's own n_bid is its tail
+    const int64_t ngroups = lim > 0 ? (lim + 7) / 8 : 0;
+    if ((int64_t) blockIdx.x * 8 >= ngroups && blockIdx.x != 0) return;   // CTA-uniform: no group for this CTA
+    for (int i = t; i < nq * IDX_HEADS * (IDX_DIM / 4); i += blockDim.x) qs[i] = reinterpret_cast<const float4*>(q_idx)[i];
+    __syncthreads();
+    if (blockIdx.x == 0 && w == 7) {   // first, by CTA 0's last wave (beside the other waves' groups): the tail blocks: lane group `slot` scores query `slot`'s block n_bid with the dead key
+        float4 kk[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kk[m] = reinterpret_cast<const float4*>(dead)[j4 + QG[m]];
+        float score = quad_score(kk, qs + (slot < nq ? slot : 0) * IDX_HEADS * (IDX_DIM / 4) + j4);
+        const int64_t nbid = slot < nq ? s_nbid[slot] : -1;
+        if (j4 == 0 && nbid >= 0 && nbid < max_blocks) {
+            if (s_nkv[slot] % R != 0) score += 1e9f;
+            out[(int64_t) slot * max_blocks + nbid] = score;
+        }
+    }
+    const int64_t wstride = (int64_t) gridDim.x * 8;
+    for (int64_t g = (int64_t) blockIdx.x * 8 + w; g < ngroups; g += wstride) {
+        const int64_t b = g * 8 + slot;
+        const bool valid = b < lim;
+        const float4* kp = reinterpret_cast<const float4*>(pooled + (valid ? b : 0) * IDX_DIM);
+        float4 kk[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kk[m] = kp[j4 + QG[m]];
+        for (int qi = 0; qi < nq; ++qi) {   // wave-uniform: every lane takes the shuffles
+            const float score = quad_score(kk, qs + qi * IDX_HEADS * (IDX_DIM / 4) + j4);
+            if (j4 == 0 && valid && b < s_nbid[qi]) out[(int64_t) qi * max_blocks + b] = score;
+        }
+    }
+}
+#endif
+
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
 struct ScoreSlotKeys {
@@ -1858,6 +1938,17 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude perf-20261211] QSAQUAD (default on): the four-lanes-per-block decode scorer, the same score bits
+        static const bool quad = [] { const char* v = std::getenv("STRATA_QSA_QUAD"); return v == nullptr || std::atoi(v) != 0; }();
+        if (quad) {
+            static const unsigned qgrid = [] { const char* v = std::getenv("STRATA_QSA_QUAD_GRID"); const int g = v ? std::atoi(v) : 0; return g > 0 ? (unsigned) g : 384u; }();
+            block_scores_quad_kernel<<<qgrid, 256, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores quad: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+#endif
         // [claude] STRATA_SCORES_GRID=G (default 256): the decode scorer's grid (it strides over the blocks)
         static const unsigned sgrid = [] { const char* v = std::getenv("STRATA_SCORES_GRID"); const int g = v ? std::atoi(v) : 0; return g > 0 ? (unsigned) g : 256u; }();
         block_scores_multi_kernel<<<sgrid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
