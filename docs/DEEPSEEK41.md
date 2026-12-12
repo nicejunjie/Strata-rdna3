@@ -87,7 +87,19 @@ The server speaks to the engine as it does for the other models, so `/v1/chat/co
   (`STRATA_DS4_SLOT_GB`) and are removed after a week. `STRATA_DS4_AUTO_PIN=1` also keeps the system prompt and tools shared by an agent
   and its sub-agents as a checkpoint.
 
-Not in this version: several requests at once (`--parallel` is ignored with a warning) and pictures (`--vision` is ignored with a warning).
+Not in this version: several requests at once (`--parallel` is ignored with a warning).
+
+Pictures work when the pack carries the vision tower. `tools/dsv41/vision_pack.py` builds it from DeepSeek's own
+checkpoint (shard 1 of `model-00001-of-00048.safetensors` and `config.json`, about 1 GB, checked bit for bit), or
+`pack_gguf.py --mmproj` takes it from unsloth's `mmproj-*.gguf` (projector `deepseek41v`); either way the pack's
+`ds4.txt` then has `vision.*` and `image_token_id`. This engine reads a picture with a tower of its own - not
+through `strata-vision` - so the server sends it the pixels: one `DSI1` file per request, and the image token once
+per row of the tower's span (`serve/ds4_pics.py`; the pixel size is the checkpoint's own plan from
+`image_processor.py`). A picture bigger than 40 megapixels is refused before it is decoded, so a phone camera's
+raw output never reaches RAM (`ds4.txt`'s `vision.max_pixels` changes the limit). A quantised pack without the
+tower keeps saying "this engine has no vision tower" and stays text only; `--vision off` turns the tower off on
+any pack. The tower occupies one card (about 1 GB of weights plus its work buffers), so a little less of the
+expert cache stays in VRAM.
 
 ## Tuning
 
