@@ -48,6 +48,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <string>
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
@@ -2878,14 +2879,18 @@ __device__ __forceinline__ float ebound(const float* qn4, float knb) {
 __device__ __forceinline__ float okey_inv(uint32_t k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k); }
 
 // 1. s~: CTA = QT x 16 queries (fp16, fragment order [a][kk][h][q16][16] in LDS) x NW * ITER * 16 blocks; D[query][block]
+template <int QT_ = QT, bool SW = false>
 __global__ void __launch_bounds__(NW * 32) approx_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                                                          const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
                                                          int64_t reach, float* __restrict__ out, float* __restrict__ kn,
                                                          float* __restrict__ qn) {
 #if STRATA_SEL_GFX11
+    constexpr int QT = QT_;   // [claude 12-13] queries per CTA / 16 (STRATA_PFSEL_QT)
+    // [claude 12-13] SW: the query tile in blockIdx.x, so a key range's query tiles run back to back (the keys read once from DRAM)
+    const unsigned BX = SW ? blockIdx.y : blockIdx.x, BY = SW ? blockIdx.x : blockIdx.y, GY = SW ? gridDim.x : gridDim.y;
     __shared__ __align__(16) _Float16 sq[QT * 8 * IDX_HEADS * 16 * 16];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
-    const int64_t q0 = (int64_t) blockIdx.y * QT * 16;
+    const int64_t q0 = (int64_t) BY * QT * 16;
     for (int i = t; i < QT * 16 * IDX_HEADS * IDX_DIM / 4; i += NW * 32) {
         const int qr = i / (IDX_HEADS * IDX_DIM / 4), h = (i / (IDX_DIM / 4)) % IDX_HEADS, c = i % (IDX_DIM / 4);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -2893,7 +2898,7 @@ __global__ void __launch_bounds__(NW * 32) approx_kernel(const float* __restrict
         const int a = qr / 16, r = qr % 16, kk = c / 4, e = (c % 4) * 4;
         *reinterpret_cast<uint2*>(&sq[((((a * 8 + kk) * IDX_HEADS + h) * 16 + r) * 16) + e]) = make_uint2(pk_h2(v.x, v.y), pk_h2(v.z, v.w));
     }
-    if (blockIdx.x == 0 && t < QT * 16 * IDX_HEADS && q0 + t / IDX_HEADS < nq) {
+    if (BX == 0 && t < QT * 16 * IDX_HEADS && q0 + t / IDX_HEADS < nq) {
         const float* qp = q_idx + (q0 + t / IDX_HEADS) * IDX_HEADS * IDX_DIM + (t % IDX_HEADS) * IDX_DIM;
         float ss = 0.f;
         for (int i = 0; i < IDX_DIM; ++i) ss = fmaf(qp[i], qp[i], ss);
@@ -2911,7 +2916,7 @@ __global__ void __launch_bounds__(NW * 32) approx_kernel(const float* __restrict
         }
     __syncthreads();
     for (int it = 0; it < ITER; ++it) {
-        const int64_t b0 = (((int64_t) blockIdx.x * ITER + it) * NW + warp) * 16;
+        const int64_t b0 = (((int64_t) BX * ITER + it) * NW + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;
         const int64_t row = b0 + l16;
         const bool rv = row < hi_nbid && row < max_blocks;
@@ -2942,7 +2947,7 @@ __global__ void __launch_bounds__(NW * 32) approx_kernel(const float* __restrict
                     acc[a][h] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(Q, A, acc[a][h]);
                 }
         }
-        if (blockIdx.y == gridDim.y - 1 && g == 0 && rv) kn[row] = sqrtf(ss);   // the last query tile reaches every block
+        if (BY == GY - 1 && g == 0 && rv) kn[row] = sqrtf(ss);   // the last query tile reaches every block
         if (rv) {
 #pragma unroll
             for (int a = 0; a < QT; ++a)
@@ -3746,6 +3751,35 @@ __global__ void __launch_bounds__(KT) topk_kernel(const float* __restrict__ scor
 }  // namespace qsadpf
 }  // namespace
 
+namespace dpftim { struct Slots; template <int W> Slots* slots_for_device(); __global__ void stamp_kernel(Slots* sl, int k, const int32_t* cnt); }
+// [claude 12-13] the GPUs' last-level (Infinity) cache in bytes from the KFD topology (the smallest over the GPU nodes; 0: unknown).
+// The prefilter's grid swap pays only when a pass's keys do not fit in it (each key range is then read once from DRAM).
+static int64_t qsapf_llc_bytes() {
+    static const int64_t v = [] {
+        int64_t best = 0;
+        for (int n = 0; n < 64; ++n) {
+            const std::string base = "/sys/class/kfd/kfd/topology/nodes/" + std::to_string(n);
+            FILE* f = std::fopen((base + "/properties").c_str(), "r");
+            if (!f) { if (n > 0) break; continue; }
+            long long simd = 0; char key[128]; long long val = 0;
+            while (std::fscanf(f, "%127s %lld", key, &val) == 2) if (!std::strcmp(key, "simd_count")) simd = val;
+            std::fclose(f);
+            if (simd <= 0) continue;
+            int64_t l3 = 0;
+            for (int c = 0; c < 256; ++c) {
+                FILE* g = std::fopen((base + "/caches/" + std::to_string(c) + "/properties").c_str(), "r");
+                if (!g) break;
+                long long level = 0, size = 0;
+                while (std::fscanf(g, "%127s %lld", key, &val) == 2) { if (!std::strcmp(key, "level")) level = val; else if (!std::strcmp(key, "size")) size = val; }
+                std::fclose(g);
+                if (level == 3) l3 = std::max<int64_t>(l3, (int64_t) size * 1024);
+            }
+            if (l3 > 0) best = best == 0 ? l3 : std::min(best, l3);
+        }
+        return best;
+    }();
+    return v;
+}
 bool qsa_block_select_prefilter(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                                 int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids, void* stream,
                                 int64_t active_blocks) {
@@ -3797,7 +3831,12 @@ bool qsa_block_select_prefilter(const float* pooled, const float* dead, const fl
         std::fprintf(stderr, "strata select: prompt scorer = exact pre-filter (fp16 1-product WMMA + production rescoring of the "
                              "candidates, the same ids; STRATA_QSA_PREFILTER=0 turns it off) from %lld blocks\n", min_blocks);
     const cudaStream_t st = (cudaStream_t) stream;
+    static const bool ptim = [] { const char* v = std::getenv("STRATA_PFSEL_TIMING"); return v && std::atoi(v) != 0; }();
+    dpftim::Slots* const psl = ptim ? dpftim::slots_for_device<1>() : nullptr;
+    int pk = 0;
+    auto pm = [&] { if (psl) dpftim::stamp_kernel<<<1, 1, 0, st>>>(psl, pk++, x.cnt); };
     for (int64_t q0 = 0; q0 < nq; q0 += qsapf::SUB) {
+        pk = 0; pm();
         const int64_t n = std::min<int64_t>(qsapf::SUB, nq - q0);
         const int32_t* stp = steps + q0 * kStepCount;
         const float* q = q_idx + q0 * IDX_HEADS * IDX_DIM;
@@ -3809,17 +3848,38 @@ bool qsa_block_select_prefilter(const float* pooled, const float* dead, const fl
         // contract only as a bound: use the call's active count
         const int64_t reach = active_blocks;
         const int64_t words = (reach + 31) / 32;
+        static const int qt = [] { const char* v = std::getenv("STRATA_PFSEL_QT"); return v ? std::atoi(v) : qsapf::QT; }();
+        static const bool sw = [] { const char* v = std::getenv("STRATA_PFSEL_SWAP"); return v == nullptr || std::atoi(v) != 0; }();
+        // the swap when this pass's keys exceed the last-level cache (or that size is unknown); else the plain grid
+        const bool swp = sw && (qsapf_llc_bytes() == 0 || reach * IDX_DIM * (int64_t) sizeof(float) > qsapf_llc_bytes());
+        if (swp && qt == 2)
+            qsapf::approx_kernel<2, true><<<dim3((unsigned) ((n + 2 * 16 - 1) / (2 * 16)), (unsigned) ((reach + per - 1) / per)),
+                                            qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+        else if (qt == 4)
+            qsapf::approx_kernel<4><<<dim3((unsigned) ((reach + per - 1) / per), (unsigned) ((n + 4 * 16 - 1) / (4 * 16))),
+                                      qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+        else if (qt == 1)
+            qsapf::approx_kernel<1><<<dim3((unsigned) ((reach + per - 1) / per), (unsigned) ((n + 16 - 1) / 16)),
+                                      qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+        else
         qsapf::approx_kernel<<<dim3((unsigned) ((reach + per - 1) / per), (unsigned) ((n + qsapf::QT * 16 - 1) / (qsapf::QT * 16))),
                                qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+        pm();
         block_scores_tail_kernel<<<(unsigned) n, 32, 0, st>>>(dead, q, stp, max_blocks, scr);
+        pm();
         qsapf::thr_kernel<<<(unsigned) n, qsapf::TT, 0, st>>>(scr, x.kn, x.qn, stp, max_blocks, x.L);
+        pm();
         qsapf::mark_kernel<<<dim3((unsigned) ((reach + qsapf::CB - 1) / qsapf::CB), (unsigned) ng), qsapf::CB, 0, st>>>(
             scr, x.kn, x.qn, stp, x.L, n, max_blocks, x.bits, words);
+        pm();
         qsapf::list_kernel<<<(unsigned) ng, qsapf::TT, 0, st>>>(x.bits, words, x.list, x.cnt, max_blocks);
+        pm();
         const int64_t rper = (int64_t) 4 * WITER * 16;
         qsapf::rescore_kernel<<<dim3((unsigned) ((reach + rper - 1) / rper), (unsigned) ng), 128, 0, st>>>(
             pooled, q, stp, n, max_blocks, scr, x.list, x.cnt, max_blocks);
+        pm();
         qsapf::topk_kernel<<<(unsigned) n, qsapf::ST, 0, st>>>(scr, stp, max_blocks, cap, x.list, x.cnt, max_blocks, out);
+        pm();
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa prefilter: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -3835,7 +3895,8 @@ __global__ void stamp_kernel(Slots* sl, int k, const int32_t* cnt) {
     sl->last = t;
     if (k == 7) { sl->calls += 1; sl->cnt += (unsigned long long) *cnt; }
 }
-inline Slots* slots_for_device() {
+template <int W>
+Slots* slots_for_device() {
     static Slots* host[8] = {};
     static Slots* dev[8] = {};
     static std::once_flag printer;
@@ -3860,8 +3921,9 @@ inline Slots* slots_for_device() {
                     const Slots* h = host[i];
                     if (h == nullptr || h->calls == 0) continue;
                     const double c = (double) h->calls, us = 0.01;   // wall_clock64: 100 MHz on gfx11
-                    std::fprintf(stderr, "dpf timing dev%d: %llu calls | us/call convert %.1f rescore1 %.1f thr %.1f mark %.1f list %.1f "
-                                 "rescore2 %.1f topk %.1f | list %.0f blocks\n", i, h->calls, h->acc[0] / c * us, h->acc[1] / c * us,
+                    std::fprintf(stderr, W == 0 ? "dpf timing dev%d: %llu calls | us/call convert %.1f rescore1 %.1f thr %.1f mark %.1f list %.1f "
+                                 "rescore2 %.1f topk %.1f | list %.0f blocks\n" : "pfsel timing dev%d: %llu calls | us/call approx %.1f tail %.1f thr %.1f "
+                                 "mark %.1f list %.1f rescore %.1f topk %.1f | list0 %.0f blocks\n", i, h->calls, h->acc[0] / c * us, h->acc[1] / c * us,
                                  h->acc[2] / c * us, h->acc[3] / c * us, h->acc[4] / c * us, h->acc[5] / c * us, h->acc[6] / c * us,
                                  (double) h->cnt / c);
                 }
@@ -3885,7 +3947,7 @@ bool qsa_decode_select_dpf(const float* pooled, const float* dead, uint8_t* shad
     const int64_t words = (max_blocks + 31) / 32;
     int32_t* const cnt = ctl + qsadpf::kCtlCnt;
     static const bool tim = [] { const char* v = std::getenv("STRATA_DPF_TIMING"); return v && std::atoi(v) != 0; }();
-    dpftim::Slots* const sl = tim ? dpftim::slots_for_device() : nullptr;
+    dpftim::Slots* const sl = tim ? dpftim::slots_for_device<0>() : nullptr;
     int ki = 0;
     auto mark = [&] { if (sl) dpftim::stamp_kernel<<<1, 1, 0, st>>>(sl, ki++, cnt); };
     mark();

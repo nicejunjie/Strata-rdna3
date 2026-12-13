@@ -59,6 +59,49 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&ids, (size_t) (nq * cap) * 4), "m");
     cudaStream_t st;
     ck(cudaStreamCreate(&st), "stream");
+    if (std::getenv("PFSEL")) {   // [claude 12-13] the prompt selection: the pre-filter against scores_tc + topk (active count), timed
+        const int64_t active = (ctx) / 4 + 1;
+        int32_t* ids2; ck(cudaMalloc(&ids2, (size_t) (nq * cap) * 4), "m");
+        auto ref = [&] {
+            if (!k::qsa_block_scores_tc(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc, st, active))
+                k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc, st, active);
+            k::qsa_block_topk(sc, d_steps, nq, max_blocks, cap, s, ids, st, active);
+        };
+        // PFPREV=1: before each timed call, the previous 256 positions' call (this layer's previous batch, for STRATA_PFSEL_SUBSET);
+        // PFPREV=2: the same with unrelated queries (a poor subset: still the same ids)
+        const int prevm = std::getenv("PFPREV") ? std::atoi(std::getenv("PFPREV")) : 0;
+        std::vector<int32_t> sp(steps);
+        for (int64_t i = 0; i < nq; ++i) {
+            int32_t* x = sp.data() + i * k::kStepCount;
+            const int64_t pos = ctx - 2 * nq + i;
+            x[k::kStepPos] = (int32_t) pos; x[k::kStepNKv] = (int32_t) (pos + 1); x[k::kStepNBid] = (int32_t) ((pos + 1) / s.idx_block);
+            x[k::kStepWidth] = (int32_t) k::qsa_selection_width(pos + 1, s);
+        }
+        std::vector<float> q2(q.size());
+        for (auto& v : q2) v = nd(rng);
+        int32_t* d_sp; float* d_q2; int32_t* ids3; float* sc3;
+        ck(cudaMalloc(&d_sp, sp.size() * 4), "m"); ck(cudaMemcpy(d_sp, sp.data(), sp.size() * 4, cudaMemcpyHostToDevice), "u");
+        ck(cudaMalloc(&d_q2, q2.size() * 4), "m"); ck(cudaMemcpy(d_q2, q2.data(), q2.size() * 4, cudaMemcpyHostToDevice), "u");
+        ck(cudaMalloc(&ids3, (size_t) (nq * cap) * 4), "m"); ck(cudaMalloc(&sc3, (size_t) (nq * max_blocks) * 4), "m");
+        auto prev = [&] { if (prevm) k::qsa_block_select_prefilter(d_pooled, d_dead, prevm == 2 ? d_q2 : d_q, d_sp, nq, max_blocks, cap, s, sc3, ids3, st,
+                                                                    (ctx - nq) / 4 + 1); };
+        auto pf = [&] { return k::qsa_block_select_prefilter(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, cap, s, sc, ids2, st, active); };
+        ref(); prev(); if (!pf()) { std::printf("prefilter: declined\n"); return 0; }
+        ck(cudaStreamSynchronize(st), "sync");
+        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        auto timeit = [&](auto f) { float tot = 0; for (int r = 0; r < reps; ++r) { prev(); cudaEventRecord(e0, st); f(); cudaEventRecord(e1, st);
+                                      cudaEventSynchronize(e1); float y = 0; cudaEventElapsedTime(&y, e0, e1); tot += y; } return 1e3f * tot / reps; };
+        const float tr = timeit(ref);
+        std::vector<int32_t> h1((size_t) (nq * cap)), h2((size_t) (nq * cap));
+        ck(cudaMemcpy(h1.data(), ids, h1.size() * 4, cudaMemcpyDeviceToHost), "d");
+        const float tp = timeit(pf);
+        ck(cudaMemcpy(h2.data(), ids2, h2.size() * 4, cudaMemcpyDeviceToHost), "d");
+        int64_t diff = 0; for (size_t i = 0; i < h1.size(); ++i) diff += h1[i] != h2[i];
+        std::printf("pfsel ctx %lld q %lld: ref %.1f us, prefilter %.1f us, ids %s (%lld differ)\n", (long long) ctx, (long long) nq, tr, tp,
+                    diff == 0 ? "IDENTICAL" : "DIFFER", (long long) diff);
+        if (std::getenv("STRATA_PFSEL_TIMING")) { std::fflush(stdout); std::this_thread::sleep_for(std::chrono::seconds(21)); }
+        return diff == 0 ? 0 : 1;
+    }
     auto scores = [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc, st); };
     auto topk = [&] { k::qsa_block_topk(sc, d_steps, nq, max_blocks, cap, s, ids, st); };
     for (int w = 0; w < 3; ++w) { scores(); topk(); }

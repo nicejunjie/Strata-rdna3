@@ -13,6 +13,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <algorithm>
+#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -926,6 +929,22 @@ void Dflash2Drafter::hs_free() {
     hs_dev_ = -1;
 }
 
+// [claude 12-13 DIAG] a GPU memory access fault aborts the process (HIP's handler): copy /proc/self/maps to stderr first, so
+// the faulting address (dmesg) can be mapped to its allocation.  Async-signal-safe (open/read/write only).
+namespace {
+void diag_maps_on_abort(int sig) {
+    const int fd = ::open("/proc/self/maps", O_RDONLY);
+    if (fd >= 0) {
+        static const char h[] = "strata diag: /proc/self/maps at abort\n";
+        (void) !::write(2, h, sizeof(h) - 1);
+        char b[4096];
+        for (ssize_t n; (n = ::read(fd, b, sizeof(b))) > 0;) (void) !::write(2, b, (size_t) n);
+        ::close(fd);
+    }
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+}  // namespace
 bool Dflash2Drafter::set_head_peer(int dev, int type, const void* const w[2], std::string& err) {
     using namespace kernels;
     static_assert(kDf2HeadBlocks == kDf2TopBlocks, "the head split's block count is df2_topk's");
@@ -987,6 +1006,12 @@ bool Dflash2Drafter::set_head_peer(int dev, int type, const void* const w[2], st
         return false;
     }
     hs_on_ = true;
+    {   // [claude 12-13 DIAG] the head split's mapped flags/hand-off page (both cards read it): its address, and the maps dump on abort
+        static std::atomic<bool> inst{false};
+        if (!inst.exchange(true)) ::signal(SIGABRT, diag_maps_on_abort);
+        std::fprintf(stderr, "strata dflash2: head split host block %p (%zu bytes), CUDA%d %p, CUDA%d %p\n", hs_host_, host_bytes, device_,
+                     (void*) hs_hd1_, dev, (void*) hs_hd0_);
+    }
     // the round graphs again (both sets), now with this card's part of the head
     const OnDevice on(device_);
     for (cudaGraphExec_t& e : exec_)

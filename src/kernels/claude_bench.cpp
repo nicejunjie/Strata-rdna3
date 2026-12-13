@@ -1,4 +1,5 @@
 // claude_bench: isolated decode-kernel timings at Flash-Next production shapes (gfx1100 tuning work).
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -48,7 +49,9 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&st), "stream");
     const size_t WS = 384ull << 20;   // rotating working set > 96 MiB infinity cache
     if (which == "all" || which == "gr" || which == "grq8") {
-        constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+        // [claude 12-13] the compiled geometry's widths (q4_lite: N 2048, LR 256; Flash-Next 2560 / 320)
+        constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC,
+                      LR = (int) strata::core::kCompiledGeometry.hc_lr;
         K::rdna_r8_scratch_init((long long) D * LR);   // the STRATA_GR_FUSED grid-barrier words (as the engine at load)
         const size_t wb = D * 4 + 2 * (size_t) D * LR * 2 + (size_t) HC * D * 2;
         const int reps = (int) (WS / wb) + 1;
