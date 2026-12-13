@@ -4712,13 +4712,14 @@ bool q4f_launch_v(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t 
 #endif
     return true;
 }
-// [claude] q4exp: STRATA_Q4F_PF = the tile bodies (V above; default 2), STRATA_Q4F_WPE = waves_per_eu (default 8 for
+// [claude] q4exp: STRATA_Q4F_PF = the tile bodies (V above; default 2; [claude 12-13] q8port: 0 for Q8_0 experts - the q4lat
+// bodies are bitwise the generic Q8_0 kernels (TP replies 4/4), the q4x bodies change the sum order (4/4 replies differ)), STRATA_Q4F_WPE = waves_per_eu (default 8 for
 // the Q5_K / Q6_K layer - bench: it helps only there - else 0)
 template<int TG, int TD>
 bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                 const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
-    static const int v = q4e_env("STRATA_Q4F_PF", 2), wpe = q4e_env("STRATA_Q4F_WPE", TG == 13 && TD == 14 ? 8 : 0);
+    static const int v = q4e_env("STRATA_Q4F_PF", TG == 8 ? 0 : 2), wpe = q4e_env("STRATA_Q4F_WPE", TG == 13 && TD == 14 ? 8 : 0);
 #define Q4F_V(V, W) q4f_launch_v<TG, TD, V, W>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
     if (v == 0) return Q4F_V(0, 0);
     if (v == 1) return wpe == 8 ? Q4F_V(1, 8) : Q4F_V(1, 0);
@@ -4731,13 +4732,16 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
     static const int on = q4e_env("STRATA_Q4E", 1), rg = q4e_env("STRATA_Q4E_RG", 4), rd_env = q4e_env("STRATA_Q4E_RD", -1),
                      lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
     static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
-                     q4f_max = q4e_env("STRATA_Q4F_MAX", 64), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1);
+                     q4f_max = q4e_env("STRATA_Q4F_MAX", 64), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
+                     q4f_q8 = q4e_env("STRATA_Q4F_Q8", 1);   // [claude 12-13] q8port: 0 = Q8_0 experts on the generic kernels
     // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
     // (several entries a group) keep the three launches
     if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
-        (L.gu_type == 12 || L.gu_type == 13 || (L.gu_type == 23 && q4f_iq)) && (L.d_type == 13 || L.d_type == 14)) {
+        (((L.gu_type == 12 || L.gu_type == 13 || (L.gu_type == 23 && q4f_iq)) && (L.d_type == 13 || L.d_type == 14)) ||
+         (L.gu_type == 8 && L.d_type == 8 && q4f_q8))) {
         bool ok;
-        if (L.gu_type == 23) ok = L.d_type == 13 ? q4f_launch<23, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+        if (L.gu_type == 8) ok = q4f_launch<8, 8>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);   // [claude 12-13] q8port: Qwen4 Q8_0 experts
+        else if (L.gu_type == 23) ok = L.d_type == 13 ? q4f_launch<23, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
                                                  : q4f_launch<23, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
         else if (L.gu_type == 12) ok = L.d_type == 13 ? q4f_launch<12, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
                                                  : q4f_launch<12, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
