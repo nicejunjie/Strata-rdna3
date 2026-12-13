@@ -65,7 +65,7 @@ There are later gains not yet in these charts. For example, on two GPUs the time
 
 ### Qwen3.8-Flash-Next (2026-12-01)
 
-<p align="center"><img src="docs/media/rdna3/prefill.png" width="49%" alt="Flash-Next prefill speed, 1 and 2 RX 7900 XTX"> <img src="docs/media/rdna3/decode-acceptance-code.png" width="49%" alt="Python code: decode speed and MTP acceptance"></p>
+<p align="center"><img src="docs/media/rdna3/flash-next-combined.png" width="100%" alt="Qwen3.8 Flash-Next on 1 and 2 RX 7900 XTX: prefill, English decode and code decode for IQ3_S, UD-IQ4_XS and UD-Q4_K_XL, 1K to 256K input"></p>
 
 | tokens/s at 32K | prefill, 1 / 2 GPUs | decode code, 1 / 2 GPUs | decode English, 1 / 2 GPUs |
 |---|---|---|---|
