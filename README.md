@@ -1,6 +1,6 @@
 # Strata-rdna3
 
-**[Strata](https://github.com/Niko1221/Strata) tuned for AMD RDNA3 (RX 7900 XTX, gfx1100), one or two cards.**
+**Goal: [Strata](https://github.com/Niko1221/Strata) tuned to run as fast as possible on AMD RDNA3 (RX 7900 XTX, gfx1100), on one or two cards and from short chats up to a 1M-token context, with answer quality kept exact.**
 
 This page describes only what the fork adds and how fast it runs. To learn what Strata is and how to install, use the app or use agents, see **[UPSTREAM_README.md](UPSTREAM_README.md)**. That file is the upstream README, unchanged.
 
@@ -23,19 +23,6 @@ This page describes only what the fork adds and how fast it runs. To learn what 
 
 > [!WARNING]
 > **Known issue.** On a few long one-card runs (prompts over about 500K), the host kernel reported a corrupted free page. It has not been reproduced since and is still being investigated. On one card, prefer prompts under about 500K ([details](docs/rdna3/QWEN4.md)).
-
-> [!IMPORTANT]
-> **Goal: the fastest exact inference on one or two RX 7900 XTX.**
-> - Run large mixture-of-experts models **as fast as possible on one or two RX 7900 XTX**, from short chats up to a 1M-token context.
-> - **Keep answer quality exact.**
->   - Every expert is computed: no expert is skipped or rerouted.
->   - Weights run at the model file's own precision.
->   - The K/V cache is int8, as in upstream.
->   - No step uses a lower-precision shortcut.
-> - **Every change must pass before it ships.**
->   - Greedy replies must match the reference token for token on a 46-prompt set.
->   - Long-context needle tests must still pass.
->   - Details are in [Exactness](docs/rdna3/QWEN4.md#exactness).
 
 ## Supported and optimized
 
