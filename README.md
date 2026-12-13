@@ -4,35 +4,51 @@
 
 This page describes only what the fork adds and how fast it runs. To learn what Strata is and how to install, use the app or use agents, see **[UPSTREAM_README.md](UPSTREAM_README.md)**. That file is the upstream README, unchanged.
 
-## Thanks, and giving back
+> [!TIP]
+> **Install with an AI agent, not by hand.** A coding agent (Claude Code, Codex, Cursor, ...) builds this fork for your PC, picks the config that fits it, and measures and tunes the result. Paste this into it:
+>
+> ```text
+> Install and tune Strata-rdna3 on this PC: https://github.com/nicejunjie/Strata-rdna3 . Start with rdna3/README.md:
+> it goes from a clean Linux install to a working setup (pinned versions, engine build for gfx1100 with rocWMMA,
+> ready configs in rdna3/configs/ launched with rdna3/run.py). Check my GPUs (RX 7900 XTX count), RAM and disk and
+> pick the config that fits; the full command lines are in docs/RDNA3_SETTINGS.md, model download and server details
+> in docs/AI_SETUP.md. Then measure with rdna3/bench.py against rdna3/reference.json (or the suite in benchmarks/),
+> and tune the context window and switches until my numbers match. Tell me what you changed and the final speeds.
+> ```
+>
+> To build by hand, see [`rdna3/README.md`](rdna3/README.md). The Qwen4 build and run configs are in [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md#qwen4-35b-a3b-ud-q4_k_m-on-one-or-two-rx-7900-xtx-1k-to-1m-tokens---2026-12-11).
 
-This fork stands on **[Niko1221/Strata](https://github.com/Niko1221/Strata)**. The engine, the model support, the server, the app and most of the ideas are upstream's work, and we are grateful for it.
+> [!NOTE]
+> **Thanks, and giving back.** This fork stands on **[Niko1221/Strata](https://github.com/Niko1221/Strata)**. The engine, the model support, the server, the app and most of the ideas are upstream's work, and we are grateful for it.
+>
+> We also use:
+> - matrix-core prompt kernels from [xyzzing/Strata](https://github.com/xyzzing/Strata);
+> - llama.cpp's GGUF tools;
+> - the DFlash2 drafter.
+>
+> **We will send our work upstream as much as we can:**
+> - fixes;
+> - the RDNA3 kernels;
+> - the two-card tensor-parallel path;
+> - the exact long-context speedups.
+>
+> Each one goes upstream as a focused pull request that follows upstream's rules (opt-in, measured, default path unchanged).
 
-We also use:
-- matrix-core prompt kernels from [xyzzing/Strata](https://github.com/xyzzing/Strata);
-- llama.cpp's GGUF tools;
-- the DFlash2 drafter.
+> [!WARNING]
+> **Known issue.** On a few long one-card runs (prompts over about 500K), the host kernel reported a corrupted free page. It has not been reproduced since and is still being investigated. On one card, prefer prompts under about 500K ([details](docs/rdna3/QWEN4.md)).
 
-**We will send our work upstream as much as we can:**
-- fixes;
-- the RDNA3 kernels;
-- the two-card tensor-parallel path;
-- the exact long-context speedups.
-
-Each one goes upstream as a focused pull request that follows upstream's rules (opt-in, measured, default path unchanged).
-
-## Goal
-
-- Run large mixture-of-experts models **as fast as possible on one or two RX 7900 XTX**, from short chats up to a 1M-token context.
-- **Keep answer quality exact.**
-  - Every expert is computed: no expert is skipped or rerouted.
-  - Weights run at the model file's own precision.
-  - The K/V cache is int8, as in upstream.
-  - No step uses a lower-precision shortcut.
-- **Every change must pass before it ships.**
-  - Greedy replies must match the reference token for token on a 46-prompt set.
-  - Long-context needle tests must still pass.
-  - Details are in [Exactness](docs/rdna3/QWEN4.md#exactness).
+> [!IMPORTANT]
+> **Goal: the fastest exact inference on one or two RX 7900 XTX.**
+> - Run large mixture-of-experts models **as fast as possible on one or two RX 7900 XTX**, from short chats up to a 1M-token context.
+> - **Keep answer quality exact.**
+>   - Every expert is computed: no expert is skipped or rerouted.
+>   - Weights run at the model file's own precision.
+>   - The K/V cache is int8, as in upstream.
+>   - No step uses a lower-precision shortcut.
+> - **Every change must pass before it ships.**
+>   - Greedy replies must match the reference token for token on a 46-prompt set.
+>   - Long-context needle tests must still pass.
+>   - Details are in [Exactness](docs/rdna3/QWEN4.md#exactness).
 
 ## Supported and optimized
 
@@ -97,23 +113,6 @@ There are later gains not yet in these charts. For example, on two GPUs the time
   - Two idle cards draw about 18 W instead of about 190 W.
 - **Exact long-prompt attention selection.** A cheap filter with a proven error bound skips blocks that cannot win, and the selected blocks stay bit-identical. Prefill at ≈1M is +33% from this.
 - **Against an RTX 4090.** On Flash-Next IQ3_S at 32K decode, one XTX is within 16% of a 24 GB RTX 4090 (replayed public requests, estimated for its newer runtime), and two XTX are 8% ahead ([details](docs/rdna3/FLASH_NEXT.md)).
-
-**Known issue.** On a few long one-card runs (prompts over about 500K), the host kernel reported a corrupted free page. It has not been reproduced since and is still being investigated. On one card, prefer prompts under about 500K ([details](docs/rdna3/QWEN4.md)).
-
-## Install
-
-The easiest way is with a coding agent (Claude Code, Codex, Cursor, ...). Paste this into it:
-
-```text
-Install and tune Strata-rdna3 on this PC: https://github.com/nicejunjie/Strata-rdna3 . Start with rdna3/README.md:
-it goes from a clean Linux install to a working setup (pinned versions, engine build for gfx1100 with rocWMMA,
-ready configs in rdna3/configs/ launched with rdna3/run.py). Check my GPUs (RX 7900 XTX count), RAM and disk and
-pick the config that fits; the full command lines are in docs/RDNA3_SETTINGS.md, model download and server details
-in docs/AI_SETUP.md. Then measure with rdna3/bench.py against rdna3/reference.json (or the suite in benchmarks/),
-and tune the context window and switches until my numbers match. Tell me what you changed and the final speeds.
-```
-
-To build by hand, see [`rdna3/README.md`](rdna3/README.md). The Qwen4 build and run configs are in [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md#qwen4-35b-a3b-ud-q4_k_m-on-one-or-two-rx-7900-xtx-1k-to-1m-tokens---2026-12-11).
 
 ## Details
 
