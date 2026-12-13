@@ -4,6 +4,9 @@
 
 This page describes only what the fork adds and how fast it runs. To learn what Strata is and how to install, use the app or use agents, see **[UPSTREAM_README.md](UPSTREAM_README.md)**. That file is the upstream README, unchanged.
 
+> [!NOTE]
+> **Thank you, [Niko1221/Strata](https://github.com/Niko1221/Strata).** This fork is built on upstream Strata's work. We will give back by sending our improvements upstream as much as we can.
+
 > [!TIP]
 > **Install with an AI agent, not by hand.** A coding agent (Claude Code, Codex, Cursor, ...) builds this fork for your PC, picks the config that fits it, and measures and tunes the result. Paste this into it:
 >
@@ -17,22 +20,6 @@ This page describes only what the fork adds and how fast it runs. To learn what 
 > ```
 >
 > To build by hand, see [`rdna3/README.md`](rdna3/README.md). The Qwen4 build and run configs are in [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md#qwen4-35b-a3b-ud-q4_k_m-on-one-or-two-rx-7900-xtx-1k-to-1m-tokens---2026-12-11).
-
-> [!NOTE]
-> **Thanks, and giving back.** This fork stands on **[Niko1221/Strata](https://github.com/Niko1221/Strata)**. The engine, the model support, the server, the app and most of the ideas are upstream's work, and we are grateful for it.
->
-> We also use:
-> - matrix-core prompt kernels from [xyzzing/Strata](https://github.com/xyzzing/Strata);
-> - llama.cpp's GGUF tools;
-> - the DFlash2 drafter.
->
-> **We will send our work upstream as much as we can:**
-> - fixes;
-> - the RDNA3 kernels;
-> - the two-card tensor-parallel path;
-> - the exact long-context speedups.
->
-> Each one goes upstream as a focused pull request that follows upstream's rules (opt-in, measured, default path unchanged).
 
 > [!WARNING]
 > **Known issue.** On a few long one-card runs (prompts over about 500K), the host kernel reported a corrupted free page. It has not been reproduced since and is still being investigated. On one card, prefer prompts under about 500K ([details](docs/rdna3/QWEN4.md)).
