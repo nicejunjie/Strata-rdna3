@@ -1194,7 +1194,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #if STRATA_QSA_DPF_LAYOUT
         if (dpf_want) {   // [claude lctx-20261211] DPF: each QSA layer's list + control ints, one bit row, the bounds
             dpf_list_ = b.take<int32_t>(nQ * (uint64_t) max_blocks_); dpf_ctl_ = b.take<int32_t>(nQ * 4);
-            dpf_bits_ = b.take<uint32_t>(((uint64_t) max_blocks_ + 31) / 32); dpf_L_ = b.take<float>(8);
+            dpf_bits_ = b.take<uint32_t>((uint64_t) strata::kernels::qsa_dpf_bits_words(max_blocks_)); dpf_L_ = b.take<float>(strata::kernels::kQsaDpfLFloats);
             dpf_hist_ = b.take<int32_t>((uint64_t) 8 * 65536);
         }
 #endif

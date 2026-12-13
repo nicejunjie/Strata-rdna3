@@ -114,6 +114,10 @@ bool qsa_block_select_prefilter(const float* pooled, const float* dead, const fl
 /// the one `ctl` saw means the pooled keys may have changed elsewhere - every live shadow row is converted and the old list is
 /// dropped.  `bits` [(max_blocks + 31) / 32], `L` [8] scratch; `hist` [8 * 65536] int32 scratch, all zero on entry (left zero).
 /// nq <= 8.  false (nothing launched) with STRATA_QSA_DPF=0.
+/// [claude qsasplit] `L` holds kQsaDpfLFloats floats: L[8] plus the queries' int8 quantization (thr_kernel -> mark_kernel).
+constexpr int64_t kQsaDpfLFloats = 1200;
+/// [claude qsasplit] `bits` words: the candidate bits, then one int per mark CTA (256 blocks) - its candidate count.
+inline int64_t qsa_dpf_bits_words(int64_t max_blocks) { return (max_blocks + 31) / 32 + (max_blocks + 255) / 256; }
 bool qsa_decode_select_dpf(const float* pooled, const float* dead, uint8_t* shadow, const float* q_idx, const int32_t* steps,
                            int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids,
                            int32_t* list, int32_t* ctl, const int32_t* epoch, uint32_t* bits, float* L, int32_t* hist,
