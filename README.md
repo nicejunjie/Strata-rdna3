@@ -4,6 +4,23 @@
 
 This page describes only what the fork adds and how fast it runs. To learn what Strata is and how to install, use the app or use agents, see **[UPSTREAM_README.md](UPSTREAM_README.md)**. That file is the upstream README, unchanged.
 
+## Thanks, and giving back
+
+This fork stands on **[Niko1221/Strata](https://github.com/Niko1221/Strata)**. The engine, the model support, the server, the app and most of the ideas are upstream's work, and we are grateful for it.
+
+We also use:
+- matrix-core prompt kernels from [xyzzing/Strata](https://github.com/xyzzing/Strata);
+- llama.cpp's GGUF tools;
+- the DFlash2 drafter.
+
+**We will send our work upstream as much as we can:**
+- fixes;
+- the RDNA3 kernels;
+- the two-card tensor-parallel path;
+- the exact long-context speedups.
+
+Each one goes upstream as a focused pull request that follows upstream's rules (opt-in, measured, default path unchanged).
+
 ## Goal
 
 - Run large mixture-of-experts models **as fast as possible on one or two RX 7900 XTX**, from short chats up to a 1M-token context.
