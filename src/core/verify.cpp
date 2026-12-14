@@ -1409,6 +1409,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                   (nv == 0 || cudaMemcpy(slot_off_d_ + hits.n_slots, hits.virt_off, (size_t) nv * sizeof(unsigned long long),
                                          cudaMemcpyHostToDevice) == cudaSuccess);
             virt_ = ok2 && nv > 0;
+            virt_rings_ = hits.virt_rings;
             if (virt_) {   // [claude q4reg] the routed counts the tier folds in (usage_counts)
                 const size_t nu = (size_t) g.n_layers * (size_t) g.n_expert;
                 if (cudaMalloc((void**) &usage_d_, nu * sizeof(uint32_t)) != cudaSuccess || cudaMemset(usage_d_, 0, nu * sizeof(uint32_t)) != cudaSuccess) {
@@ -3431,7 +3432,8 @@ std::string Verifier::profile_report() {
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
 #if __has_include("strata/core/geometry_selected.hpp")
-    if (virt_) {   // [claude] q4ctx: an expert out of the cache is planned at its virtual slot (its host blob): no doorbell
+    // [claude 12-13] unless the owner left this card's lost experts -1 (virt_rings_): then the checks below, as without virtual slots
+    if (virt_ && (virt_rings_ == nullptr || !virt_rings_->load(std::memory_order_acquire))) {   // [claude] q4ctx: an expert out of the cache is planned at its virtual slot (its host blob): no doorbell
         if (ar_off_) ar_off_ = false;
         return;
     }

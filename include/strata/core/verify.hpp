@@ -84,6 +84,9 @@ struct VerifyHits {
     /// expert's mapped host blob.  A residency table entry n_slots + i plans the expert like a hit, read over PCIe in place
     const uint64_t* virt_off = nullptr;
     int64_t n_virt = 0;
+    /// [claude 12-13] set by the owner while this card's table leaves its lost experts -1 (the host rings, a Q8_0 TP pair past
+    /// STRATA_Q8_VIRT_MAX): the doorbell graph must then run although the virtual slots exist
+    const std::atomic<bool>* virt_rings = nullptr;
 #endif
 };
 
@@ -688,6 +691,7 @@ private:
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
 #if __has_include("strata/core/geometry_selected.hpp")
     bool virt_ = false;   // [claude] q4ctx: VerifyHits::virt_off is on the device: a table's -1 never stops the zero-doorbell graph
+    const std::atomic<bool>* virt_rings_ = nullptr;   // [claude 12-13] VerifyHits::virt_rings
     // [claude q4reg] with virtual slots: every routed (layer, expert) entry of a window counted on the device (the fused top-k
     // plan), so the adaptive tier - blind on the zero-doorbell graph - learns what the decode reads (usage_counts())
     uint32_t* usage_d_ = nullptr;

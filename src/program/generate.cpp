@@ -8662,15 +8662,26 @@ int main(int argc, char** argv) {
     // points at its mapped host blob - the window plans it like a hit and the same expert kernel reads it over PCIe, so the
     // zero-doorbell graph stays and the miss is computed exactly as a hit (on the card that owns it: on a pair the rows'
     // summation order stays the deal's).  The host tables keep -1 (the prompt path streams those experts).
-    struct VirtTbl { int32_t* dst; int64_t n_slots; const std::vector<char>* own; };
+    struct VirtTbl { int32_t* dst; int64_t n_slots; const std::vector<char>* own; std::atomic<bool>* rings; };
+    std::atomic<bool> virt_rings0{false}, virt_rings1{false};
     std::vector<VirtTbl> virt_tbls;
+    // [claude 12-13] a card that lost more than virt_max of its experts leaves them -1 (the host rings) - see the Q8_0 pair below
+    int64_t virt_max = INT64_MAX;
     std::vector<char> virt_own0, virt_own1;
     std::vector<uint64_t> virt_off0, virt_off1;
     auto res_put_tbl = [&](int32_t* dst, const std::vector<int32_t>& tbl) -> cudaError_t {
         const VirtTbl* vt = nullptr;
         for (const VirtTbl& v : virt_tbls) if (v.dst == dst) vt = &v;
         cudaError_t e;
-        if (vt != nullptr && vt->own->size() == tbl.size()) {
+        int64_t lost = 0;
+        if (vt != nullptr && vt->own->size() == tbl.size() && virt_max != INT64_MAX)
+            for (size_t i = 0; i < tbl.size(); ++i) lost += tbl[i] < 0 && (*vt->own)[i];
+        if (vt != nullptr && vt->rings != nullptr && lost > virt_max != vt->rings->load()) {
+            vt->rings->store(lost > virt_max, std::memory_order_release);
+            std::fprintf(stderr, "strata serve: a card lost %lld experts to the K/V: they are read %s\n", (long long) lost,
+                         lost > virt_max ? "through the host rings (the doorbell graph)" : "at their virtual slots");
+        }
+        if (vt != nullptr && vt->own->size() == tbl.size() && lost <= virt_max) {
             std::vector<int32_t> m(tbl);
             for (size_t i = 0; i < m.size(); ++i)
                 if (m[i] < 0 && (*vt->own)[i]) m[i] = (int32_t) (vt->n_slots + (int64_t) i);
@@ -11361,7 +11372,29 @@ int main(int argc, char** argv) {
             // [claude q4reg 12-10] kept on: =0 costs ~1 ms/window of doorbells (1 GPU English 262K 11.6 -> 12.6) and on two cards
             // changes the 1M replies; the slowness it showed (1 GPU 262K code 37.0 vs 21.1 ms/window) was the adaptive tier
             // never running with it - fixed below (the device counts its reads: Verifier::usage_counts -> adapt)
-            static const bool virt_env = [] { const char* v = std::getenv("STRATA_Q4_VIRT_MISS"); return v == nullptr || std::atoi(v) != 0; }();
+            // [claude 12-13] a Q8_0 TP pair: a per-card limit (virt_max).  Its experts fill both cards, so at 1M the streamed K/V's staging pool and
+            // indexer / RoPE tables take 480 / 684 expert slots; read at their virtual slots (the TP by-id path) the expert stage
+            // went 1.25 -> 13.8 / 16.9 ms/window (code 1M decode 82 tok/s), with the host rings 186.8.  The rings run the general
+            // combine (the same FP32 values, another order of the sums), so a reply that loses slots can differ from the virtual
+            // read's; with every expert resident (<= 225K cells) nothing changes.  STRATA_Q4_VIRT_MISS=1 restores the virtual read.
+            const bool q8_pair = [&] {
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                if (lay.fmt.empty() || !tp2) return false;
+                for (const auto& f : lay.fmt)
+                    if (f.gu_type != 8 || f.d_type != 8) return false;
+                return true;
+            }();
+            // Few lost (256K: 0 / 42 a card) the virtual read wins (English 256K 10.69 vs 11.17 ms/window: the rings' doorbells),
+            // so a card keeps its virtual slots up to STRATA_Q8_VIRT_MAX lost experts (default 64) and rings past that.
+            const char* virt_v = std::getenv("STRATA_Q4_VIRT_MISS");
+            const bool virt_env = virt_v == nullptr || std::atoi(virt_v) != 0;
+            if (q8_pair && virt_v == nullptr) {
+                const char* m = std::getenv("STRATA_Q8_VIRT_MAX");
+                virt_max = m != nullptr ? std::max<int64_t>(0, std::atoll(m)) : 64;
+                std::fprintf(stderr, "strata serve: Q8_0 tensor parallel: a card that lost more than %lld experts to the K/V's growth "
+                                     "reads them through the host rings, up to that at their virtual slots (STRATA_Q8_VIRT_MAX; "
+                                     "STRATA_Q4_VIRT_MISS=1: always virtual)\n", (long long) virt_max);
+            }
             const size_t N = host_res.size();
             auto build = [&](const std::vector<int32_t>& tbl, const strata::core::ExpertCache& c, std::vector<char>& own,
                              std::vector<uint64_t>& off) -> bool {
@@ -11389,8 +11422,9 @@ int main(int argc, char** argv) {
             if (on) {
                 vh.virt_off = virt_off0.data();
                 vh.n_virt = (int64_t) N;
-                virt_tbls.push_back({d_res, xcache.slots(), &virt_own0});
-                if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1});
+                virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0});
+                if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1});
+                vh.virt_rings = &virt_rings0;
                 std::fprintf(stderr, "strata serve: an expert the K/V's growth takes out of %s cache is read over PCIe by the "
                                      "expert kernel at its virtual slot, as a hit (STRATA_Q4_VIRT_MISS=0: the host rings)\n",
                              tp2 ? "a card's" : "the");
@@ -11753,7 +11787,7 @@ int main(int argc, char** argv) {
                     hits_r.slot_off = gs.cache.slot_offsets();
                     hits_r.n_slots = gs.cache.slots();
 #if __has_include("strata/core/geometry_selected.hpp")
-                    if (vh.n_virt > 0) { hits_r.virt_off = virt_off1.empty() ? nullptr : virt_off1.data(); hits_r.n_virt = virt_off1.empty() ? 0 : vh.n_virt; }
+                    if (vh.n_virt > 0) { hits_r.virt_off = virt_off1.empty() ? nullptr : virt_off1.data(); hits_r.n_virt = virt_off1.empty() ? 0 : vh.n_virt; hits_r.virt_rings = &virt_rings1; }
 #endif
                 }
                 if (!tpv[r].init(tp_w[r].table(), tp_g[r], tp_ss[r], hits_r,
