@@ -187,4 +187,5 @@ engine. On one XTX about 6,000 of the 10,240 experts fit in VRAM, so 1-GPU decod
 |---|---|
 | Decode experts on the fused q4f kernel (`STRATA_Q4F_Q8`, default on; the q4lat tile bodies) | bitwise the generic Q8_0 kernels (replies identical 4K - 512K); TP ms/window -2.5 .. -7.6 % at 4K - 128K; 1 GPU unchanged |
 | Prompt experts on the FP16 pair kernels (`STRATA_PF_Q8_PAIRS`, default on; was dequant + GEMM) | TP prefill 32K 4.6K -> 10.3K tok/s, 128K 5.5K -> 10.4K, 512K 4.7K -> 8.1K; 1 GPU 32K 3.6K -> 5.8K, 128K 3.55K -> 4.92K. FP16 activations (no int8 step); `tests/hip/pf_q8_parity.cpp` rel err 1.2e-3 against FP64 |
+| One card: decode-time cache misses computed by the CPU pool (`STRATA_Q8_CPU_MISS`, default on for an all-Q8_0 pack; the CPU gets Q8_0 activation rows, the GPU kernel's rounding) | 1 GPU decode 86.7 -> ~125 tok/s (6 cells 4K - 128K, +40 - 47 %, every cell faster); 2 GPUs unchanged |
 
