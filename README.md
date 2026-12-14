@@ -29,12 +29,15 @@ This page describes only what the fork adds and how fast it runs. To learn what 
 | Model | Quantization | 1 GPU | 2 GPUs (tensor parallel) | Context | Status |
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** | **UD-Q4_K_M** | optimized | optimized | 1K - 1M | current focus; [details](docs/rdna3/QWEN4.md) |
-| Qwen4-35B-A3B | Q8_0 | decode + prefill experts tuned | decode + prefill experts tuned | 1K - 512K tested | in progress; [details](docs/rdna3/QWEN4.md#q8_0) |
+| Qwen4-35B-A3B | Q8_0 | decode + prefill experts tuned | decode + prefill experts tuned | 1K - 1M | in progress; [details](docs/rdna3/QWEN4.md#q8_0) |
 | **Qwen3.8-Flash-Next** | **IQ3_S** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
 | Qwen3.8-Flash-Next | **UD-IQ4_XS** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
 | Qwen3.8-Flash-Next | **UD-Q4_K_XL** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
 
 Other upstream models and quantizations still run, but with upstream's untuned kernels.
+
+> **Qwen4 serves one stream at a time.** Support for several streams at once (parallel requests) is work in
+> progress and may take some time. Until then, requests are answered one after another.
 
 **Tested setup:**
 - Linux with ROCm 7.10 (the TheRock wheels).
