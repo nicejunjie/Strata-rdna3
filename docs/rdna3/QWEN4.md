@@ -177,3 +177,14 @@ python -m strata_benchmarks context-sweep --family Qwen4 --text english --config
 python -m strata_benchmarks chart --dir results --out results/charts --release <name> --panel-label "Qwen4-35B-A3B UD-Q4_K_M"
 python -m strata_benchmarks strata-bench --config docs/qwen4/strata-qwen4-best-tp.json --long --out results/bench-tp
 ```
+
+## Q8_0
+
+The `Q8_0` GGUF (unsloth, experts Q8_0 gate/up and down; 34 GB of experts against 20 GB for UD-Q4_K_M) runs on the same
+engine. On one XTX about 6,000 of the 10,240 experts fit in VRAM, so 1-GPU decode is bound by PCIe misses.
+
+| Change (12-13) | Result |
+|---|---|
+| Decode experts on the fused q4f kernel (`STRATA_Q4F_Q8`, default on; the q4lat tile bodies) | bitwise the generic Q8_0 kernels (replies identical 4K - 512K); TP ms/window -2.5 .. -7.6 % at 4K - 128K; 1 GPU unchanged |
+| Prompt experts on the FP16 pair kernels (`STRATA_PF_Q8_PAIRS`, default on; was dequant + GEMM) | TP prefill 32K 4.6K -> 10.3K tok/s, 128K 5.5K -> 10.4K, 512K 4.7K -> 8.1K; 1 GPU 32K 3.6K -> 5.8K, 128K 3.55K -> 4.92K. FP16 activations (no int8 step); `tests/hip/pf_q8_parity.cpp` rel err 1.2e-3 against FP64 |
+
