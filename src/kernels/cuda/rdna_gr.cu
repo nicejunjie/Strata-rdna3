@@ -1285,6 +1285,20 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
     static const int only = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();   // bench: 1 down, 2 up
     static const int rw = [] { const char* v = std::getenv("STRATA_GR_RDNA_RW"); return v ? std::atoi(v) : 2; }();
     if (sb) gpu_stamp(sb, si, st);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q8xl-20261214: int8 down (a Q8_0 GGUF matrix, its own bytes) with a BF16 up (unsloth UD-Q8_K_XL keeps
+    // hc_*_up in BF16, read as stored - no int8 copy of it): the down kernel of the Q8 path, the BF16 up kernel
+    if (m.a[0].r8_down != nullptr && m.a[0].r8_up == nullptr && m.a[0].w_up != nullptr) {
+        static const bool a8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
+        if (only != 2) {
+            if (a8) rdna_gr_down_a8<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+            else rdna_gr_down_q8<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+        }
+        if (sb) gpu_stamp(sb, si + 1, st);
+        if (only != 1) rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
+        return;
+    }
+#endif
     if (m.a[0].r8_down != nullptr && m.a[0].r8_up != nullptr) {   // STRATA_GR_RDNA_Q8
         static const bool a8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
         if (a8) {

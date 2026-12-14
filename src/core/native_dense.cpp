@@ -164,6 +164,9 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     for (auto& th : pool) th.join();
     return out;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+bool g_bf16_served = false;   // [claude] q8xl: some projection has native_type 30 (BF16 from the arena)
+#endif
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -286,6 +289,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
         std::vector<Pending> pending;
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::vector<WeightRef*> bf16_alias;   // [claude] q8xl: BF16 projections served from the arena (type 30)
+#endif
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0;
@@ -388,6 +394,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude] q8xl-20261214: a BF16 projection (unsloth UD-Q8_K_XL keeps attention / GDN / shared-expert
+                // matrices in BF16) is served from the arena's own BF16 copy, read by the FP32-activation BF16 GEMV
+                // (bf16_gemv_fp32_mmvf; llama.cpp's mmvf) - no q8_1 activations, no second copy, exact
+                if (tensor.type == 30 && ref.kind == WeightKind::Bf16InF32 && ref.data != nullptr && tensor.shape.size() == 2 &&
+                    tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1 && ref.ne0 % 2 == 0 &&
+                    tensor.name != "blk.1.ple_key.weight") {
+                    bf16_alias.push_back(&ref);
+                    continue;
+                }
+#endif
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
@@ -467,6 +484,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         if ((tensor.type != 8 && tensor.type != 30 && !other) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2 ||
                             tensor.name.ends_with("_inject.weight"))
                             continue;
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude] q8xl-20261214: a BF16 up projection stays BF16 (the int8 copy below would round it);
+                        // rdna_gr pairs the int8 down with the BF16 up.  A BF16 down keeps the old copy (no such GGUF).
+                        if (tensor.type == 30 && tensor.name.ends_with("_up.weight")) continue;
+#endif
                         auto found = table.table_.find(tensor.name);
                         if (found == table.table_.end() || found->second.hc_r8 != nullptr) continue;
                         auto& ref = found->second;
@@ -578,7 +600,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (pending.empty() && bf16_alias.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        if (max_in == 0) max_in = 32;   // (only BF16 projections: the q8_1 scratch is not read by them)
+#else
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+#endif
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
@@ -601,6 +628,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             weights_.push_back(item.data.release());
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        for (WeightRef* r : bf16_alias) {   // [claude] q8xl
+            r->native_data = r->data;
+            r->native_type = 30;
+            r->native_q8_1 = scratch.get();
+        }
+        if (!bf16_alias.empty()) {
+            g_bf16_served = true;
+            std::fprintf(stderr, "native dense: %zu BF16 projections served from the arena (FP32-activation BF16 GEMV)\n",
+                         bf16_alias.size());
+        }
+#endif
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
@@ -617,6 +656,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     }
 }
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
+#if __has_include("strata/core/geometry_selected.hpp")
+bool NativeDense::bf16_served() { return g_bf16_served; }
+#endif
 
 bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip) {
     std::FILE* f = std::fopen((pack_dir + "/index.txt").c_str(), "rb");

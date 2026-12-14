@@ -43,6 +43,9 @@ public:
     /// STRATA_HC_Q8=1: the hyper-connection down / up projections of the layers live only as Q8_0 (the bf16 copy is not
     /// loaded: `add_hc_skip` puts their rows in the arena's skip set, `load` quantizes them from the pack file).
     static bool hc_q8_requested();
+    /// [claude] q8xl-20261214: a loaded projection is BF16 (native_type 30, native_data = the arena's BF16 rows): its
+    /// readers take the FP32-activation BF16 GEMV (q4_lite geometry builds only; false elsewhere)
+    static bool bf16_served();
     static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the
     /// resident copy, or - when the row was skipped - the Q8_0 copy dequantized into a per-stream scratch (`slot` 0 / 1:

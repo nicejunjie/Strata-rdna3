@@ -4554,6 +4554,9 @@ int main(int argc, char** argv) {
                             if (t.name.rfind("blk.", 0) != 0 || (t.type != 8 && t.type != 30 && !other) || t.shape.size() != 2 ||
                                 t.shape[0] % 32 != 0)
                                 continue;
+#if __has_include("strata/core/geometry_selected.hpp")
+                            if (t.type == 30 && t.name.ends_with("_up.weight")) continue;   // [claude] q8xl: read as BF16 (native_dense)
+#endif
                             for (const char* nm : {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight"})
                                 if (t.name.ends_with(nm)) skip.insert(t.name);
                         }

@@ -71,6 +71,11 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 /// [claude] q4fuse: bf16_gemv_fp32_mmvf_multi(x, ldx, w -> y, ldy, n_out) and the same for (w2 -> y2, ldy2, n_out2), n_tok rows
 /// (1..8; 1 = the bf16_gemv_fp32_mmvf call), in ONE launch, bitwise those calls.  False: not applicable, nothing launched
 /// (STRATA_Q4_BFPAIR=0, STRATA_MMVF_ROWS=1, shapes).  Not compiled into the Flash-Next shape.
+/// [claude] q8xl-20261214: BF16 weight x FP32 rows for 1..8 contiguous rows (x[c * n_in], y[c * n_out]), the weight read
+/// once for all rows (16-byte loads, the rows staged in LDS), FP32 products and sums (exact: no activation rounding; the sum
+/// order differs from bf16_gemv_fp32_mmvf at rounding level).  False (nothing launched) when the shape does not fit
+/// (n_in % 512, n_out % 4, alignment): the caller keeps bf16_gemv_fp32_mmvf_cols.  STRATA_Q8XL_MMV=0 turns it off.
+bool q8xl_bf16_mmv(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols, void* stream);
 bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
                        const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok, void* stream);
 #endif

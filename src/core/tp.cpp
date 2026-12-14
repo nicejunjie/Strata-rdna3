@@ -360,7 +360,11 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                     if (!mine || (it0 != table_.table_.end() && it0->second.native_data != nullptr)) continue;
                     kind = 5;
                 }
-                if (!strata::kernels::native_mmvq_supported(t.type)) { err = "tp: " + t.name + ": format not native"; return false; }
+                if (!strata::kernels::native_mmvq_supported(t.type)
+#if __has_include("strata/core/geometry_selected.hpp")
+                    && t.type != 30   // [claude] q8xl: BF16 slices (the verifier's BF16 GEMV)
+#endif
+                ) { err = "tp: " + t.name + ": format not native"; return false; }
                 if (!done.insert(t.name).second) { err = "tp: duplicate tensor " + t.name; return false; }
                 auto it = table_.table_.find(t.name);
                 if (it == table_.table_.end()) { err = "tp: " + t.name + " is not in the table"; return false; }

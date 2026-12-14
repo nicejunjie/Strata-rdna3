@@ -30,6 +30,12 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/core/native_dense.hpp"   // [claude] q8xl: NativeDense::bf16_served
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_Q8XL(...) __VA_ARGS__   // [claude] q8xl: the BF16-projection bookkeeping, q4_lite builds only
+#else
+#define STRATA_Q8XL(...)
+#endif
 #include "strata/kernels/native_router.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/router_top10.hpp"   // [claude] q4topk: router_top10_attach_plan
@@ -1484,7 +1490,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return m;
     }();
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q8xl-20261214: BF16 projections take the FP32-activation BF16 GEMV through mm() on `cs` only (the side
+    // branches call the q8_1 GEMV directly)
+    const bool bf16_dense = NativeDense::bf16_served();
+    const int side_mixer_mode = bf16_dense ? 0 : g_side_mixer();
+#else
     const int side_mixer_mode = g_side_mixer();
+#endif
     const bool side_mixer = side_mixer_mode >= 1;
     const bool side_proj = side_mixer_mode >= 2 && !batch_rec_;   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
@@ -1529,7 +1542,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
     // nor under the stage profiler (whose stamps are on `cs`).
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // STRATA_SIDE_MIXER wins
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer   // STRATA_SIDE_MIXER wins
+#if __has_include("strata/core/geometry_selected.hpp")
+                    && !bf16_dense
+#endif
+        ;
     auto fork = [&](int i) {
         cudaEventRecord(df_fork_, cs);
         cudaStreamWaitEvent(df_side_[i], df_fork_, 0);
@@ -1831,10 +1848,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+        STRATA_Q8XL(const float* xf_cur = nullptr;)   // [claude] q8xl: the f32 rows xq_ was made from (the BF16 GEMV's input)
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
         auto quant_in = [&](const float* x, int n_in) {
+            STRATA_Q8XL(xf_cur = x;)
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
@@ -1847,7 +1866,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_quantize_q8_1(x, xq_, n_in, n, cs);
             il_ready = false;
         };
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q8xl: two BF16 projections of the same f32 rows in ONE launch (q4_bf16_mmvf_pair, bitwise the two
+        // mmvf calls) for windows of 3-6 rows (the rows q8xl_bf16_mmv leaves to the mmvf kernels); false: not taken
+        auto mm2 = [&](const WeightRef* w1, float* o1, int n1, const WeightRef* w2, float* o2, int n2, int n_in) {
+            return w1->native_type == 30 && w2->native_type == 30 && n >= 3 && n <= 6 && xf_cur != nullptr &&
+                   strata::kernels::q4_bf16_mmvf_pair(xf_cur, n_in, (const uint16_t*) w1->native_data, o1, n1, n1,
+                                                      (const uint16_t*) w2->native_data, o2, n2, n2, n_in, n, cs);
+        };
+#endif
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (w->native_type == 30) {   // [claude] q8xl: BF16 weight x FP32 rows (llama.cpp's mmvf), exact
+                if (xf_cur == nullptr) throw std::runtime_error("a BF16 projection without its f32 input");
+                if (!strata::kernels::q8xl_bf16_mmv(xf_cur, (const uint16_t*) w->native_data, out, n_in, n_out, n, cs))
+                    strata::kernels::bf16_gemv_fp32_mmvf_cols(xf_cur, (const uint16_t*) w->native_data, out, n_in, n_out, n, cs);
+                return;
+            }
+#endif
             if (w->map_pitch > 0) {   // [claude] a TP alias with a map (STRATA_TP_ALIAS_MAP): the mapped Q8_0 GEMV
                 strata::kernels::q80_mmvq_mapped(w->native_data, mkmat_of(w), xq_, out, n_in, n_out, n, cs);
                 return;
@@ -1939,6 +1975,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                     }
                     if (!q8_attn) quant_in(xm, (int) N);
+                    STRATA_Q8XL(xf_cur = xm;)
                     if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                         // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                         // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -1980,6 +2017,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             !il_path(wqkv, (int) C) && !il_path(wg, (int) ZV) &&
                             strata::kernels::q4_q80_wave_pair(wqkv->native_data, wg->native_data, xq_, qkv + (size_t) tb * C,
                                                               z_ + (size_t) tb * ZV, (int) N, (int) C, (int) ZV, n, cs))
+                        || (!mapped && !br && !side_proj &&   // [claude] q8xl: BF16 qkv and z in one launch
+                            mm2(wqkv, qkv + (size_t) tb * C, (int) C, wg, z_ + (size_t) tb * ZV, (int) ZV, (int) N))
 #endif
                         ;
                     if (!side_proj && !z_paired) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
@@ -2064,6 +2103,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
                     if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                     else il_ready = false;
+                    STRATA_Q8XL(xf_cur = y_ + (size_t) tb * ZV;)
 #if __has_include("strata/core/geometry_selected.hpp")
                     if (xfuse_on && wout->map_pitch > 0) {   // [claude] q4tp2: the all-reduce fused into the mapped GEMV
                         const strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
@@ -2123,6 +2163,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
+                STRATA_Q8XL(xf_cur = xm;)
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb;
@@ -2305,8 +2346,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sidem) idx_key(cs);
 #endif
                 stamp(l, 7, grp);
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (!mm2(wk, kcur_ + tb * NKV * HD, (int) (NKV * HD), wv, vcur_ + tb * NKV * HD, (int) (NKV * HD), (int) N))
+#endif
+                {
                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (q4nr) {
                     mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
@@ -2564,6 +2610,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
 #if __has_include("strata/core/geometry_selected.hpp")
+                xf_cur = attn32_ + tb * NH * HD;   // [claude] q8xl: q4_gate_quantize_q8_1 / the merge wrote these rows too
                 if (xfuse_on && wo->map_pitch > 0) {   // [claude] q4tp2: the all-reduce fused into the mapped GEMV
                     const strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
                     strata::kernels::q80_mmvq_mapped_xchg(wo->native_data, mkmat_of(wo), xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, xa, cs);
