@@ -1135,6 +1135,9 @@ struct Options {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = 64;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool short_read_set = false;   // [claude 12-14] --short-read given (the Q8_0 default below keeps it)
+#endif
     /// [claude] planner step 2b: --calibration-plans: honour a request's PLAN_* switches (the calibration tool's engines only)
     bool calibration_plans = false;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
@@ -3222,7 +3225,11 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
+#if __has_include("strata/core/geometry_selected.hpp")
+        else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
+#else
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
+#endif
         else if (a == "--calibration-plans") o.calibration_plans = true;   // [claude] planner: the tool's engines only
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
@@ -4264,6 +4271,25 @@ int main(int argc, char** argv) {
             if (f.gu_type != 8 || f.d_type != 8) return false;
         return true;
     }();
+    // [claude 12-14] q8append: a short new part of a prompt (a chat turn: the tool result, the assistant header) is read through
+    // the verify windows up to --short-read tokens.  With Q8_0 experts the batched path is slow for such parts: one card holds
+    // ~6K of the 10K experts and streams the rest for any chunk (~14 GB over PCIe, 1.16 s for 100 tokens as for 860), and on
+    // the TP pair a part below STRATA_PREFILL_STREAM_MIN (480) is staged (97 tokens 0.6 s, 407 0.93 s).  The windows cost
+    // ~2.5 ms a token on one card (the misses on the CPU pool) and ~1.6 on the pair.  Qwen4 Q8_0 measured (results/lctx-20261211
+    // app-*): 1 GPU 97 / 207 / 407 tokens 1160 / 1155 / 1165 -> 245 / 706-780 / 1061-1199 ms; 2 GPUs 97 / 207 / 407 tokens
+    // 590-637 / 760-770 / 920-930 -> 175 / 344 / 650 ms.  So 384 on one card, 479 on the pair.  UD-Q4_K_M keeps 64 (its
+    // batched short read is 124-200 ms; the windows lose at every size).  --short-read N sets it.
+    {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        bool all_q8 = !lay.fmt.empty();
+        for (const auto& f : lay.fmt)
+            if (f.gu_type != 8 || f.d_type != 8) all_q8 = false;
+        if (all_q8 && !o.short_read_set && o.short_read == 64) {
+            o.short_read = o.tensor_parallel != 0 ? 479 : 384;
+            std::fprintf(stderr, "strata generate: short read %lld: Q8_0 experts - a new part of a prompt up to this many tokens "
+                                 "goes through the verify windows (--short-read sets it)\n", (long long) o.short_read);
+        }
+    }
     if (q4_pcie_exact && q8_cpu_miss) {
         o.pcie_frac = 0.0;
         o.pcie_frac_auto = false;
