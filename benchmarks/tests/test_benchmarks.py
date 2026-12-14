@@ -50,6 +50,20 @@ class FrozenPrompts(unittest.TestCase):
                 pad = t.split('\nPadding:')[1].split('\n')[0].count(' x')
                 self.assertEqual(prompts.build(count, 1, text, pad), t)
 
+    def test_v2_set_matches_v1_but_the_wording(self):
+        # v2 (12-13): the v1 framing with "secret codes" renamed (Qwen4 refused v1 at 64K-192K English); same lengths, exact token counts
+        v1 = {p.name for p in (prompts.FROZEN / 'Qwen4' / 'english').glob('*.json')} - {'524288-r9.json'}
+        for text in ('english', 'code'):
+            d = prompts.FROZEN / 'Qwen4-v2' / text
+            self.assertEqual({p.name for p in d.glob('*.json')}, v1)
+            for p in d.glob('*.json'):
+                j = json.loads(p.read_text())
+                self.assertEqual(j['prompt_set'], 'v2')
+                self.assertEqual(j['input_tokens'], int(p.name.split('-r')[0]))
+                self.assertNotIn('secret', j['text'].lower())
+                self.assertEqual(sum(c in j['text'] for c in prompts.CODES), 3)
+                self.assertTrue(j['text'].endswith(prompts.tasks('v2')[1 if text == 'english' else 0]))
+
     def test_generator_deterministic(self):
         a = prompts.generate(lambda p: list(range(len(p.split()))), 300, 0, 'code')
         b = prompts.generate(lambda p: list(range(len(p.split()))), 300, 0, 'code')

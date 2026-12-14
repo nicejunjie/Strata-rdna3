@@ -45,6 +45,10 @@ Per cell: `prefill_tps`, `decode_tps`, `ttft_s`, `draft_offered`, `draft_accepte
 Lengths: Flash Next 1K ... 128K and 261,632; Qwen4 1K ... 32K, 48K and 65,024 (context 65,536 minus 512). Different lengths for a new family: `--lengths`.
 Frozen sets are named by family because the text is identical for every quant of it; a new family: `python -m strata_benchmarks freeze-prompts --family X --tokenizer DIR --lengths ...`
 (the new set is part of the protocol: commit it and do not edit it).
+Prompt sets: `v1` (default; `prompts/<family>/`) plants each code as "Secret code: ..." and asks for "the three secret codes"; Qwen4 refuses some of those
+(7 of 12 Q4 2-GPU English requests at 64K-192K, 12-11 sweep), and a refusal's text drafts worse, so decode dips at those lengths. `v2`
+(`--prompt-set v2`, `prompts/<family>-v2/`, Qwen4 since 2026-12-13) is the same records and task with the codes called "audit reference numbers": 0 of 12 refused.
+Each result's meta records `prompt_set`; compare only sweeps of the same set.
 
 Run the GPU ones under your GPU lock, 1 GPU and 2 GPU config each (Qwen4: `strata-qwen4-best-1gpu.json`, `strata-qwen4-best-tp.json`). Expected time: 5-10 min per sweep.
 

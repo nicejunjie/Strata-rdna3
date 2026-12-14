@@ -23,7 +23,7 @@ def summary(r):
 
 
 def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config=None, exe=None, port=None, url=None, key='', model='strata',
-        quant='', model_label='', python=None, server_src=None, extra_args=(), reasoning_effort_none=None, dry_run=False, rotate_repeats=False, log=print):
+        quant='', model_label='', python=None, server_src=None, extra_args=(), reasoning_effort_none=None, dry_run=False, rotate_repeats=False, prompt_set='v1', log=print):
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     lengths = lengths or LENGTHS[family]
     if reasoning_effort_none is None:
@@ -31,18 +31,18 @@ def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config
     # rotate_repeats: length i reads repeats (i + r) % 3, so two lengths in a row never send the same repeat - with one trial per
     # length, r0 of one length followed by r0 of the next shares the records' prefix and the engine reuses it (no exact input)
     rep_of = (lambda i, r: (i + r) % 3) if rotate_repeats else (lambda i, r: r)
-    texts = {(n, rep_of(i, r)): prompts.load_frozen(family, text, n, rep_of(i, r)) for i, n in enumerate(lengths) for r in range(repeats)}
+    texts = {(n, rep_of(i, r)): prompts.load_frozen(family, text, n, rep_of(i, r), prompt_set) for i, n in enumerate(lengths) for r in range(repeats)}
     # the warm request: the first length's r9 prompt; a length without one (262,144) warms with the longest r9 below it
     # (before: FileNotFoundError, rc=1 for a sweep that starts at 262,144)
     warm_n = lengths[0]
-    if not prompts.frozen_path(family, text, warm_n, 9).exists():
-        have = sorted(int(p.name.split('-r9')[0]) for p in prompts.frozen_path(family, text, warm_n, 9).parent.glob('*-r9.json'))
+    if not prompts.frozen_path(family, text, warm_n, 9, prompt_set).exists():
+        have = sorted(int(p.name.split('-r9')[0]) for p in prompts.frozen_path(family, text, warm_n, 9, prompt_set).parent.glob('*-r9.json'))
         warm_n = max([n for n in have if n <= warm_n] or have[:1] or [warm_n])
-    warm = prompts.load_frozen(family, text, warm_n, 9)
+    warm = prompts.load_frozen(family, text, warm_n, 9, prompt_set)
     cfg = runner.resolve_config(config, exe, port, extra_args) if config else None
     meta = protocol.meta('context-sweep', PROTOCOL, family=family, engine=(cfg or {}).get('exe') or exe, config=cfg or dict(url=url),
                          inputs_sha256=protocol.texts_sha256(list(texts.values()) + [warm]), text=text, quant=quant, model=model_label or family,
-                         lengths=lengths, repeats=repeats, rotate_repeats=rotate_repeats, output_tokens=output_tokens, gpus=len((cfg or {}).get('gpu') or []) or None,
+                         lengths=lengths, prompt_set=prompt_set, repeats=repeats, rotate_repeats=rotate_repeats, output_tokens=output_tokens, gpus=len((cfg or {}).get('gpu') or []) or None,
                          endpoint_mode=cfg is None)
     protocol.validate(meta)
     (out / 'meta.json').write_text(json.dumps(meta, indent=1) + '\n')
