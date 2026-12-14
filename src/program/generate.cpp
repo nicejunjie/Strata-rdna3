@@ -4250,7 +4250,26 @@ int main(int argc, char** argv) {
         }
     }
 #if __has_include("strata/core/geometry_selected.hpp")
-    if (q4_pcie_exact) {   // [claude] q4ctx: every miss on the GPU's kernel (see above)
+    // [claude 12-13] q8cpu: a pack whose experts are all Q8_0 (gate/up and down) gives the CPU ggml's Q8_0 activation rows
+    // (32-element blocks, the same rounding as the GPU kernel's Q8_1), not Q8_K, so the reason above does not hold there:
+    // one card computes every miss on the CPU pool (--pcie-frac 0).  Qwen4 Q8_0, 1 GPU, 4K - 128K: decode 86.7 -> 127.3
+    // tok/s (6-cell mean; 0.2 / 0.39 / 0.6 / 1: 117.9 / 117.8 / - / 86.7), every cell faster, retrieval passes.
+    // STRATA_Q8_CPU_MISS=0 keeps the GPU-only rule.
+    const bool q8_cpu_miss = [&] {
+        const char* v = std::getenv("STRATA_Q8_CPU_MISS");
+        if (v != nullptr && v[0] == '0') return false;
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        if (lay.fmt.empty() || o.tensor_parallel != 0) return false;
+        for (const auto& f : lay.fmt)
+            if (f.gu_type != 8 || f.d_type != 8) return false;
+        return true;
+    }();
+    if (q4_pcie_exact && q8_cpu_miss) {
+        o.pcie_frac = 0.0;
+        o.pcie_frac_auto = false;
+        std::fprintf(stderr, "strata generate: pcie_frac 0: Q8_0 experts - a decode-time cache miss is computed by the CPU pool "
+                             "(Q8_0 activation rows, the GPU kernel's rounding); --pcie-frac / STRATA_Q8_CPU_MISS=0 set it\n");
+    } else if (q4_pcie_exact) {   // [claude] q4ctx: every miss on the GPU's kernel (see above)
         o.pcie_frac = 1.0;
         o.pcie_frac_auto = false;
         std::fprintf(stderr, "strata generate: pcie_frac 1: a decode-time cache miss is read over PCIe and computed by the "
