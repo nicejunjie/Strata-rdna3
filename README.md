@@ -41,7 +41,10 @@ Other upstream models and quantizations still run, but with upstream's untuned k
 - gfx1100 (RX 7900 XTX).
 - rocWMMA headers at `1ab208f4`.
 
-Windows builds are community-maintained (issue #25). Other RDNA3 cards are untested.
+> [!CAUTION]
+> **Windows is untested.** I don't have a Windows machine (and honestly, I hate Windows), so nothing here is built or
+> measured on it. Windows builds are community-maintained (issue #25); reports and fixes are welcome.
+> Other RDNA3 cards are untested too.
 
 ## Speed
 
