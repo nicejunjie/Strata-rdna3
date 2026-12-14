@@ -4272,22 +4272,21 @@ int main(int argc, char** argv) {
         return true;
     }();
     // [claude 12-14] q8append: a short new part of a prompt (a chat turn: the tool result, the assistant header) is read through
-    // the verify windows up to --short-read tokens.  With Q8_0 experts the batched path is slow for such parts: one card holds
-    // ~6K of the 10K experts and streams the rest for any chunk (~14 GB over PCIe, 1.16 s for 100 tokens as for 860), and on
-    // the TP pair a part below STRATA_PREFILL_STREAM_MIN (480) is staged (97 tokens 0.6 s, 407 0.93 s).  The windows cost
-    // ~2.5 ms a token on one card (the misses on the CPU pool) and ~1.6 on the pair.  Qwen4 Q8_0 measured (results/lctx-20261211
-    // app-*): 1 GPU 97 / 207 / 407 tokens 1160 / 1155 / 1165 -> 245 / 706-780 / 1061-1199 ms; 2 GPUs 97 / 207 / 407 tokens
-    // 590-637 / 760-770 / 920-930 -> 175 / 344 / 650 ms.  So 384 on one card, 479 on the pair.  UD-Q4_K_M keeps 64 (its
-    // batched short read is 124-200 ms; the windows lose at every size).  --short-read N sets it.
+    // the verify windows up to --short-read tokens.  With Q8_0 experts on one card the batched path streams every expert the
+    // card does not hold (~6K of the 10K fit: ~14 GB, 1.16 s for 100 tokens as for 860); the windows compute the misses on the
+    // CPU pool.  Claude Code turns on one 7900 XTX (results/realuse-20261214): ~100 new tokens 495-950 ms in the windows,
+    // 150-210 tokens 670-1,650 ms, 260-335 tokens 1,550-3,050 ms, the batched read 1,150-1,190 ms: 160 on one card.  (A probe of
+    // repeated short lines cost the windows only ~2.5 ms a token - few experts - so real text sets the limit.)  The TP pair
+    // keeps 64: its parts from 64 tokens stream on the routed walk (arch_defaults.cpp, 89-174 ms).  --short-read N sets it.
     {
         const auto& lay = strata::kernels::cpu::expert_layout();
         bool all_q8 = !lay.fmt.empty();
         for (const auto& f : lay.fmt)
             if (f.gu_type != 8 || f.d_type != 8) all_q8 = false;
-        if (all_q8 && !o.short_read_set && o.short_read == 64) {
-            o.short_read = o.tensor_parallel != 0 ? 479 : 384;
-            std::fprintf(stderr, "strata generate: short read %lld: Q8_0 experts - a new part of a prompt up to this many tokens "
-                                 "goes through the verify windows (--short-read sets it)\n", (long long) o.short_read);
+        if (all_q8 && o.tensor_parallel == 0 && !o.short_read_set && o.short_read == 64) {
+            o.short_read = 160;
+            std::fprintf(stderr, "strata generate: short read 160: Q8_0 experts on one card - a new part of a prompt up to this "
+                                 "many tokens goes through the verify windows (--short-read sets it)\n");
         }
     }
     if (q4_pcie_exact && q8_cpu_miss) {
