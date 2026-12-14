@@ -48,23 +48,29 @@ Other upstream models and quantizations still run, but with upstream's untuned k
 
 ## Speed
 
-### Qwen4-35B-A3B UD-Q4_K_M (2026-12-11)
+### Qwen4-35B-A3B UD-Q4_K_M and Q8_0 (2026-12-14)
 
-<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-q4-q8.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M and Q8_0: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
 
-| tokens/s | 1 GPU | 2 GPUs |
-|---|---|---|
-| Prefill 16K / 256K / ≈1M | 7,107 / 6,269 / 4,015 | 12,791 / 11,128 / 7,718 |
-| Decode, Python code, at 4K / 256K / ≈1M | 321 / 241 / 199 | 401 / 310 / 252 |
-| Decode, English, at 4K / 256K / ≈1M | 237 / 212 / 180 | 311 / 259 / 206 |
-| Time to first token, 4K / ≈1M prompt | 0.64 s / 261 s | 0.40 s / 136 s |
+| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | Q8_0 1 GPU | Q8_0 2 GPUs |
+|---|---|---|---|---|
+| Prefill 16K / 256K / ≈1M | 7,146 / 6,239 / 4,092 | 12,766 / 11,160 / 7,898 | 5,766 / 4,596 / 3,147 | 9,624 / 9,288 / 6,750 |
+| Decode, Python code, at 4K / 256K / ≈1M | 321 / 256 / 245 | 417 / 339 / 331 | 236 / 195 / 199 | 378 / 267 / 258 |
+| Decode, English, at 4K / 256K / ≈1M | 234 / 197 / 187 | 289 / 256 / 242 | 187 / 160 / 161 | 263 / 200 / 198 |
+| Time to first token, 4K / ≈1M prompt | 0.64 s / 256 s | 0.41 s / 133 s | 1.29 s / 333 s | 0.60 s / 156 s |
 
 How these were measured:
 - Median of 3 trials at every length.
 - 256 output tokens, temperature 0, no prompt cache.
-- The standard [`benchmarks/`](benchmarks/README.md) context sweep.
+- The standard [`benchmarks/`](benchmarks/README.md) context sweep, prompt set v2.
 
-There are later gains not yet in these charts. For example, on two GPUs the time to first token at ≈1M is down about 5% (2026-12-13).
+Prompt set v2 asks for "audit reference numbers" instead of "secret codes". With v1 the model refused some English prompts, and the
+refusal text drafts worse, which put dips in the decode curves. With v2, all 336 trials pass with no refusals. Decode speed depends
+on the text, so some points differ from the 2026-12-11 (v1) chart in either direction. Where they are lower, the engine's time per
+decode step is the same or shorter: for example, 2 GPUs at 256K takes 8.54 ms vs 9.18 ms before.
+
+Q8_0 on one GPU fits only about 6K of its 10K experts, so the expert cache warms up over the first requests. The first-request
+numbers are included in the medians.
 
 ### Qwen3.8-Flash-Next (2026-12-01)
 

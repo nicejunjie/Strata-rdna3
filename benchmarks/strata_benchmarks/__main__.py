@@ -43,6 +43,9 @@ def main(argv=None):
     f.add_argument('--lengths', required=True); f.add_argument('--repeats', type=int, default=3)
     f.add_argument('--prompt-set', default='v1', choices=['v1', 'v2'])
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['chart-multi']:   # its options start with '--', which argparse.REMAINDER does not take
+        from . import chart_multi
+        return chart_multi.main(argv[1:])
     if argv[:1] == ['chart']:        # pass-through suites keep their own options
         from . import chart
         return chart.main(argv[1:])
