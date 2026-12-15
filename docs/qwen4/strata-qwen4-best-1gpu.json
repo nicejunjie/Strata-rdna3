@@ -25,6 +25,7 @@
   "/models/qwen4-35b-a3b/dflash2-pack/draft_vocab_full.bin",
   "--kv-grow"
  ],
+ "backend": "hip",
  "gpu": [
   0
  ],
