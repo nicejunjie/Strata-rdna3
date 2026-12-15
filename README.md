@@ -81,14 +81,16 @@ same sweep, measured 2026-12-14 on release claude-20261214c-main. Between 96K an
 expert-cache slots: 96K / 128K prefill +11%, code decode +14% to +21%.
 
 UD-Q6_K_XL (unsloth, 30 GB) keeps Q6_K experts and Q8_0 dense layers. Its quality is close to Q8_0's at 18% less size.
-Measured 2026-12-15 on release claude-20261214d-main, same sweep:
+Measured 2026-12-15, same sweep: 1 GPU on release claude-20261215a-main, 2 GPUs on claude-20261214d-main.
+Since 15a, one card computes its expert-cache misses exactly on the CPU (Q6_K weights x the same Q8_0 activation rows the GPU
+rounds to) instead of reading them over PCIe: 1-GPU decode +9% to +17% (`STRATA_Q6_CPU_Q80=0` restores the GPU-only path).
 
 | tokens/s | UD-Q6_K_XL 1 GPU | UD-Q6_K_XL 2 GPUs |
 |---|---|---|
-| Prefill 16K / 256K / ≈1M | 6,905 / 5,598 / 3,823 | 12,612 / 11,040 / 7,478 |
-| Decode, Python code, at 4K / 256K / ≈1M | 230 / 179 / 190 | 351 / 312 / 250 |
-| Decode, English, at 4K / 256K / ≈1M | 177 / 147 / 153 | 281 / 248 / 188 |
-| Time to first token, 4K / ≈1M prompt | 0.71 s / 275 s | 0.41 s / 141 s |
+| Prefill 16K / 256K / ≈1M | 6,904 / 5,556 / 3,847 | 12,612 / 11,040 / 7,478 |
+| Decode, Python code, at 4K / 256K / ≈1M | 261 / 206 / 218 | 351 / 312 / 250 |
+| Decode, English, at 4K / 256K / ≈1M | 193 / 168 / 160 | 281 / 248 / 188 |
+| Time to first token, 4K / ≈1M prompt | 0.71 s / 273 s | 0.41 s / 141 s |
 
 Q8_0 on one GPU fits only about 6K of its 10K experts, so the expert cache warms up over the first requests. The first-request
 numbers are included in the medians.
