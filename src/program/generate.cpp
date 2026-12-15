@@ -11405,12 +11405,12 @@ int main(int argc, char** argv) {
             // went 1.25 -> 13.8 / 16.9 ms/window (code 1M decode 82 tok/s), with the host rings 186.8.  The rings run the general
             // combine (the same FP32 values, another order of the sums), so a reply that loses slots can differ from the virtual
             // read's; with every expert resident (<= 225K cells) nothing changes.  STRATA_Q4_VIRT_MISS=1 restores the virtual read.
+            // [claude 12-14] memory policy: the limit is per lost-expert count, not per format - any TP pair (was: Q8_0 experts
+            // only).  UD-Q6_K_XL TP at 1M kept the virtual read for every lost slot: code decode 129 tok/s vs 190 on ONE card.
+            // A pair that loses <= virt_max a card (every expert resident, or few lost) reads exactly as before.
             const bool q8_pair = [&] {
                 const auto& lay = strata::kernels::cpu::expert_layout();
-                if (lay.fmt.empty() || !tp2) return false;
-                for (const auto& f : lay.fmt)
-                    if (f.gu_type != 8 || f.d_type != 8) return false;
-                return true;
+                return !lay.fmt.empty() && tp2;
             }();
             // Few lost (256K: 0 / 42 a card) the virtual read wins (English 256K 10.69 vs 11.17 ms/window: the rings' doorbells),
             // so a card keeps its virtual slots up to STRATA_Q8_VIRT_MAX lost experts (default 64) and rings past that.
@@ -11419,7 +11419,7 @@ int main(int argc, char** argv) {
             if (q8_pair && virt_v == nullptr) {
                 const char* m = std::getenv("STRATA_Q8_VIRT_MAX");
                 virt_max = m != nullptr ? std::max<int64_t>(0, std::atoll(m)) : 64;
-                std::fprintf(stderr, "strata serve: Q8_0 tensor parallel: a card that lost more than %lld experts to the K/V's growth "
+                std::fprintf(stderr, "strata serve: tensor parallel: a card that lost more than %lld experts to the K/V's growth "
                                      "reads them through the host rings, up to that at their virtual slots (STRATA_Q8_VIRT_MAX; "
                                      "STRATA_Q4_VIRT_MISS=1: always virtual)\n", (long long) virt_max);
             }
