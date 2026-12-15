@@ -4267,9 +4267,16 @@ int main(int argc, char** argv) {
         if (v != nullptr && v[0] == '0') return false;
         const auto& lay = strata::kernels::cpu::expert_layout();
         if (lay.fmt.empty() || o.tensor_parallel != 0) return false;
-        for (const auto& f : lay.fmt)
-            if (f.gu_type != 8 || f.d_type != 8) return false;
-        return true;
+        // [claude 12-15] q6cpu: all-Q6_K experts too - native_expert's q6k_q80_rows takes the same Q8_0 activation rows
+        // (STRATA_Q6_CPU_Q80=0 turns that off, and with it this)
+        const char* q6v = std::getenv("STRATA_Q6_CPU_Q80");
+        const bool q6_ok = q6v == nullptr || q6v[0] != '0';
+        bool all8 = true, all14 = true;
+        for (const auto& f : lay.fmt) {
+            if (f.gu_type != 8 || f.d_type != 8) all8 = false;
+            if (f.gu_type != 14 || f.d_type != 14) all14 = false;
+        }
+        return all8 || (all14 && q6_ok);
     }();
     // [claude 12-14] q8append: a short new part of a prompt (a chat turn: the tool result, the assistant header) is read through
     // the verify windows up to --short-read tokens.  With Q8_0 experts on one card the batched path streams every expert the
@@ -4292,7 +4299,7 @@ int main(int argc, char** argv) {
     if (q4_pcie_exact && q8_cpu_miss) {
         o.pcie_frac = 0.0;
         o.pcie_frac_auto = false;
-        std::fprintf(stderr, "strata generate: pcie_frac 0: Q8_0 experts - a decode-time cache miss is computed by the CPU pool "
+        std::fprintf(stderr, "strata generate: pcie_frac 0: Q8_0 / Q6_K experts - a decode-time cache miss is computed by the CPU pool "
                              "(Q8_0 activation rows, the GPU kernel's rounding); --pcie-frac / STRATA_Q8_CPU_MISS=0 set it\n");
     } else if (q4_pcie_exact) {   // [claude] q4ctx: every miss on the GPU's kernel (see above)
         o.pcie_frac = 1.0;

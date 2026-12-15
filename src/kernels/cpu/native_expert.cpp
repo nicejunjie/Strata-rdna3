@@ -60,6 +60,59 @@ bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool q6_cpu_q80() noexcept {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q6_CPU_Q80"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
+namespace {
+// [claude 12-15] q6cpu: one Q6_K row (n values, whole 256-blocks) . Q8_0 activation row.  Per 32-element activation block
+// the two 16-value halves' integer dots times their int8 scales (exact), times d_q6 * d_q8 in float.
+static inline void q6k_decode(const uint8_t* b, int8_t* q, int8_t* sc, float& d) {   // block_q6_K: ql[128] qh[64] sc[16] d
+    const uint8_t* ql = b; const uint8_t* qh = b + 128; const int8_t* s = (const int8_t*) (b + 192);
+    uint16_t h; std::memcpy(&h, b + 208, 2); d = ggml_fp16_to_fp32(h);
+    for (int i = 0; i < 16; ++i) sc[i] = s[i];
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* L = ql + 64 * half; const uint8_t* H = qh + 32 * half; int8_t* y = q + 128 * half;
+        for (int l = 0; l < 32; ++l) {
+            y[l + 0]  = (int8_t) (((L[l + 0] & 0xF) | (((H[l] >> 0) & 3) << 4)) - 32);
+            y[l + 32] = (int8_t) (((L[l + 32] & 0xF) | (((H[l] >> 2) & 3) << 4)) - 32);
+            y[l + 64] = (int8_t) (((L[l + 0] >> 4) | (((H[l] >> 4) & 3) << 4)) - 32);
+            y[l + 96] = (int8_t) (((L[l + 32] >> 4) | (((H[l] >> 6) & 3) << 4)) - 32);
+        }
+    }
+}
+// value j of a 256-block uses scale sc[j / 16] (ggml's dequantize_row_q6_K: is = l/16, sc[is + 2k] for the k-th 32-run)
+static void q6k_q80_rows(const uint8_t* rows, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                         int r0, int r1, float mul, int off = 0) {   // writes out[t][r - off]
+    const int nb = n / 256;
+    alignas(64) int8_t q[256]; int8_t sc[16];
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = rows + (size_t) r * row_bytes;
+        float acc[16] = {0};
+        for (int b = 0; b < nb; ++b) {
+            float d;
+            q6k_decode(row + (size_t) b * 210, q, sc, d);
+            for (int t = 0; t < nt; ++t) {
+                const uint8_t* a = (const uint8_t*) act[t] + (size_t) b * 8 * 34;   // block_q8_0: d (fp16) + 32 int8
+                float s = 0.f;
+                for (int k = 0; k < 8; ++k) {
+                    uint16_t h; std::memcpy(&h, a + 34 * k, 2);
+                    const int8_t* x = (const int8_t*) (a + 34 * k + 2); const int8_t* w = q + 32 * k;
+                    int32_t lo = 0, hi = 0;
+                    for (int j = 0; j < 16; ++j) lo += (int32_t) w[j] * x[j];
+                    for (int j = 16; j < 32; ++j) hi += (int32_t) w[j] * x[j];
+                    s += ggml_fp16_to_fp32(h) * (float) (lo * sc[2 * k] + hi * sc[2 * k + 1]);
+                }
+                acc[t] += d * s;
+            }
+        }
+        for (int t = 0; t < nt; ++t) out[t][r - off] = acc[t] * mul;
+    }
+}
+}  // namespace
+#endif
+
 bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
@@ -75,8 +128,14 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
               std::to_string(!tq_g && !(tg && tg->vec_dot) ? gu_type : d_type);
         return false;
     }
-    const ggml_type vdt_g = tq_g ? GGML_TYPE_Q8_0 : tg->vec_dot_type;
-    const ggml_type vdt_d = tq_d ? GGML_TYPE_Q8_0 : td->vec_dot_type;
+    ggml_type vdt_g = tq_g ? GGML_TYPE_Q8_0 : tg->vec_dot_type;
+    ggml_type vdt_d = tq_d ? GGML_TYPE_Q8_0 : td->vec_dot_type;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-15] q6cpu: an all-Q6_K expert (unsloth UD-Q6_K_XL) takes Q8_0 activation rows - 32-element blocks, the
+    // GPU kernel's Q8_1 rounding - and q6k_q80_rows below, so a miss the CPU computes matches the GPU's integer sums
+    // (only the float order of the per-block terms differs, as for the Q8_0 path).  STRATA_Q6_CPU_Q80=0: ggml's Q8_K.
+    if (gu_type == 14 && d_type == 14 && q6_cpu_q80()) vdt_g = vdt_d = GGML_TYPE_Q8_0;
+#endif
     const ggml_type_traits_cpu* ag = traits(vdt_g);
     const ggml_type_traits_cpu* ad = traits(vdt_d);
     if (ag == nullptr || ag->from_float == nullptr || ad == nullptr || ad->from_float == nullptr) {
@@ -369,6 +428,22 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (f.gu_type == 14 && f.gu_act == (int) GGML_TYPE_Q8_0 && nt <= 16) {   // [claude 12-15] q6cpu (see native_fmt)
+        const int R = r1 - r0;
+        std::vector<float> g((size_t) nt * R), u((size_t) nt * R);
+        float* gp[16]; float* up[16];
+        for (int t = 0; t < nt; ++t) { gp[t] = g.data() + (size_t) t * R; up[t] = u.data() + (size_t) t * R; }
+        q6k_q80_rows(blob, f.gu_row, n, act, nt, gp, r0, r1, sg, r0);
+        q6k_q80_rows(blob + f.up_off, f.gu_row, n, act, nt, up, r0, r1, su, r0);
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; ++r) {
+                const float gv = gp[t][r - r0];
+                ff[t][r] = (gv / (1.f + std::exp(-gv))) * up[t][r - r0];
+            }
+        return;
+    }
+#endif
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
@@ -425,6 +500,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (f.d_type == 14 && f.d_act == (int) GGML_TYPE_Q8_0 && nt <= 16) {   // [claude 12-15] q6cpu (see native_fmt)
+        q6k_q80_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        return;
+    }
+#endif
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
