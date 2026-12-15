@@ -14439,6 +14439,22 @@ int main(int argc, char** argv) {
                     if (per_cell > 0) at = std::min<int64_t>(at, kvg.cells + (int64_t) ((double) avail / per_cell));
                 }
                 kvs_tp_at = std::max<int64_t>(kvs_at, at / 4096 * 4096);
+                // [claude 12-14] memory policy: a TP pair keeps its K/V resident through 128K (+ a reply), borrowing expert-cache
+                // slots when free VRAM does not reach that far; the lost experts are read through the host rings.  UD-Q8_K_XL
+                // (BF16 dense: free VRAM reached only 86016 cells) decode 96K / 128K 217 / 270 -> 270 / 274 tok/s, prefill +2-7 %
+                // (lctx-20261211 mp2 / mp4: 192K decode -3 %, within noise, so the line stops at 128K); a pair whose free VRAM already reaches it (Q8_0 225280, UD-Q4_K_M
+                // 528384) is unchanged.  Past it the K/V streams as before.  STRATA_Q4_TP_RESIDENT=<cells> sets it, 0 turns it off.
+                static const int64_t tp_res_min = [] {
+                    const char* v = std::getenv("STRATA_Q4_TP_RESIDENT");
+                    return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) (131072 + 8192);
+                }();
+                if (kvs_tp_at < tp_res_min) {
+                    const int64_t was = kvs_tp_at;
+                    kvs_tp_at = std::min<int64_t>(o.max_context, tp_res_min);
+                    std::fprintf(stderr, "strata serve: tensor parallel: free VRAM holds the K/V to %lld cells; it stays resident to "
+                                         "%lld, borrowing expert-cache slots (STRATA_Q4_TP_RESIDENT)\n", (long long) was,
+                                 (long long) kvs_tp_at);
+                }
                 std::fprintf(stderr, "strata serve: tensor parallel: a context past %lld cells streams its K/V from RAM (STRATA_Q4_STREAM_AT)\n",
                              (long long) kvs_tp_at);
             }
