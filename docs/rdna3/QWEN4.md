@@ -190,3 +190,31 @@ engine. On one XTX about 6,000 of the 10,240 experts fit in VRAM, so 1-GPU decod
 | One card: decode-time cache misses computed by the CPU pool (`STRATA_Q8_CPU_MISS`, default on for an all-Q8_0 pack; the CPU gets Q8_0 activation rows, the GPU kernel's rounding) | 1 GPU decode 86.7 -> ~125 tok/s (6 cells 4K - 128K, +40 - 47 %, every cell faster); 2 GPUs unchanged |
 | Two cards, past 225K: the streamed K/V's tables take expert slots (480 / 684 a card at 1M); a card that lost more than 64 (`STRATA_Q8_VIRT_MAX`) reads them through the host rings instead of over PCIe at their virtual slots | 2 GPU decode 512K code 155 -> 242, English 133 -> 190; 1M code 82 -> 236, English 84 -> 190 tok/s; 256K and below the same replies and speed |
 
+
+## UD-Q8_K_XL (2026-12-14)
+
+unsloth's `UD-Q8_K_XL` (Q8_0 experts, BF16 dense and attention weights) replaced `Q8_0` as the 8-bit build here. The BF16 dense
+weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers are in the README table.
+
+| Change | Result |
+|---|---|
+| Two cards: the K/V stays resident through 128K (`STRATA_Q4_TP_RESIDENT`, default 139264 cells), borrowing expert-cache slots; before, UD-Q8 streamed it from RAM past 84K | 96K / 128K prefill +11 %, code decode +14 % to +21 %; `Q8_0` and UD-Q4_K_M were already resident there (unchanged) |
+| The lost-expert ring limit (`STRATA_Q8_VIRT_MAX`) applies to every tensor-parallel pair, not only all-Q8_0 packs | Q4 TP 1M the same replies and speed; Q6 TP 1M code 129 -> 238, English 102 -> 191 tok/s |
+
+## UD-Q6_K_XL (2026-12-15)
+
+unsloth's `UD-Q6_K_XL` (Q6_K experts, Q8_0 dense, 30 GB). KL divergence against BF16: 0.032 (wiki) / 0.022 (code), about
+`Q8_0`'s (0.030 / 0.021) at 18 % less size.
+
+| Change | Result |
+|---|---|
+| Q6_K on the gate/up side of the fused FP16 prompt pair kernels (before: Q6 prefill fell back to the pipe path) | TP prefill 4K 3.6K -> 10.0K, 16K 6.4K -> 12.7K, 64K 8.1K -> 12.3K tok/s; 1 GPU 4K 4.2K -> 5.7K, 16K 5.1K -> 6.9K |
+| One card: decode-time cache misses computed by the CPU pool (`STRATA_Q6_CPU_Q80`, default on for an all-Q6_K pack). The CPU kernel multiplies the Q6_K weights by the same Q8_0 activation rows the GPU kernel rounds to (rel. err 5.8e-6 against ggml's dequantized dot) | 1 GPU decode code 230 / 179 / 190 -> 261 / 206 / 218, English 177 / 147 / 153 -> 193 / 168 / 160 at 4K / 256K / 1M; prefill unchanged |
+
+As with `Q8_0` on one card, which expert runs on the CPU depends on the cache's history, so replies are exact but not
+bit-identical from run to run; `STRATA_Q6_CPU_Q80=0` gives the GPU-only path.
+
+## Vision (2026-12-14)
+
+Image input uses upstream's own vision tower (`strata-vision` with the model's mmproj, resident on the CPU), on every Qwen4
+quant. Real-use tests read bar-chart values and error screenshots on 1 and 2 GPUs.
