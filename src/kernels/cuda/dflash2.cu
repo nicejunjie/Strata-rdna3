@@ -9,6 +9,9 @@
 #include <cuda_runtime.h>
 
 #include <cfloat>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <cstring>   // [claude 12-15] gemm_wide_gfx11
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -473,7 +476,9 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
     const int qq0 = qb * QB;
     const int b = kvh * QG + qq0 / 32, qi0 = qq0 % 32;
     const int s = *anchor_pos;
-    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    // [claude 12-15] window <= 0: the round's window from anchor_pos[1] (meta[18]) - the batched round's one graph covers eager rounds too
+    const int win = window > 0 ? window : anchor_pos[1];
+    const int lo = s - (win - 1) > 0 ? s - (win - 1) : 0;
     const int nctx = s - lo;
     const int nkeys = nctx + kDf2Rows;
     const int k_begin = chunk * CH;
@@ -518,7 +523,7 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
             for (int i = 0; i < QBS; ++i) {
                 const int row = (qq0 + qs0 + i) >> GS;
                 bool ok = live;
-                if (ok && k < nctx) ok = (lo + k) > (s + row - window);
+                if (ok && k < nctx) ok = (lo + k) > (s + row - win);
                 Ps[kt * PSS + qs0 + i] = ok ? acc[i] : -INFINITY;
             }
         }
@@ -895,7 +900,11 @@ __global__ void conv_quant_kernel(const float* __restrict__ x, const float* __re
     float acc = 0.0f;
 #pragma unroll
     for (int o = 0; o < 2; ++o) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        if ((b % kDf2Rows) - o < 0) continue;   // [claude 12-15] a slot's first row: no predecessor (several slots' rows in one launch)
+#else
         if (b - o < 0) continue;
+#endif
         const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
         acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
     }
@@ -921,7 +930,11 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __res
             float acc = 0.0f;
 #pragma unroll
             for (int o = 0; o < 2; ++o) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if ((b % kDf2Rows) - o < 0) continue;   // [claude 12-15] a slot's first row: no predecessor (several slots' rows in one launch)
+#else
                 if (b - o < 0) continue;
+#endif
                 const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
                 acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
             }
@@ -1656,6 +1669,379 @@ void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const
     gemm_kv_ring_kernel<<<2 * k.n_out / 4, 128, 0, (cudaStream_t) stream>>>(segs, static_cast<const int8_t*>(xq_in), xd_in, n_in, ncols, gk, pos, table, kring, vring,
                                                                             slots, heads, eps, cnt);
     check("gemm_kv_ring");
+}
+#endif
+
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-15] multi-stream G4b: the draft head for every batch slot's rows in ONE pass over its Q8_0 weights (S slots x 7 rows,
+// up to 32 columns) instead of one native_mmvq per slot (each reading the whole 415 MiB head).  A lane owns one head row; the
+// columns' q8_1 blocks are wave-uniform (scalar loads).  Per 32-block: sumi (dp4a) * d_w * d_x, native_mmvq's Q8_0 x q8_1 terms;
+// the sum order differs from native_mmvq's, so logits can differ in the last bits - drafts only steer speed, the target verifies.
+namespace {
+struct Df2Q80 { half d; int8_t qs[32]; };
+struct Df2Q81 { half2 ds; int8_t qs[32]; };
+template <int NC>
+__global__ void __launch_bounds__(128) df2_head_wide_kernel(const Df2Q80* __restrict__ w, const uint8_t* __restrict__ x0,
+                                                            int64_t xgs, uint8_t* __restrict__ y0, int64_t ygs, int64_t ld_y,
+                                                            int rows, int nb, int ncols, int cpg) {
+    const int r = int(blockIdx.x) * 128 + int(threadIdx.x);
+    if (r >= rows) return;
+    // two 34-byte blocks are 68 bytes = 17 aligned dwords (a row is nb * 34 bytes, nb even): dword loads, not byte loads
+    const uint32_t* wr = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(w) + (int64_t) r * nb * 34);
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int bp = 0; bp < nb; bp += 2) {
+        uint32_t u[17];
+#pragma unroll
+        for (int i = 0; i < 17; ++i) u[i] = wr[(bp / 2) * 17 + i];
+        int wq0[8], wq1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { wq0[i] = (int) ((u[i] >> 16) | (u[i + 1] << 16)); wq1[i] = (int) u[9 + i]; }
+        const float d0 = __half2float(__ushort_as_half((unsigned short) (u[0] & 0xffffu)));
+        const float d1 = __half2float(__ushort_as_half((unsigned short) (u[8] >> 16)));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= ncols) break;
+            const Df2Q81* xc = reinterpret_cast<const Df2Q81*>(x0 + (int64_t) (c / cpg) * xgs) + (int64_t) (c % cpg) * nb;
+            const Df2Q81& xa = xc[bp];
+            const Df2Q81& xb = xc[bp + 1];
+            const int* xq0 = reinterpret_cast<const int*>(xa.qs);
+            const int* xq1 = reinterpret_cast<const int*>(xb.qs);
+            int s0 = 0, s1 = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { s0 = STRATA_DP4A(wq0[i], xq0[i], s0); s1 = STRATA_DP4A(wq1[i], xq1[i], s1); }
+            acc[c] += (float) s0 * d0 * __low2float(xa.ds);
+            acc[c] += (float) s1 * d1 * __low2float(xb.ds);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c < ncols) reinterpret_cast<float*>(y0 + (int64_t) (c / cpg) * ygs)[(int64_t) (c % cpg) * ld_y + r] = acc[c];
+}
+}  // namespace
+
+namespace {
+// [claude 12-15] the wide drafter head on gfx11 matrix cores (v_wmma_i32_16x16x16_iu8): a wave = 16 head rows x CT tiles of 16 columns,
+// the weights read once for every column (the dp4a kernel above made passes of at most 32 columns).  Harness headw (200000 x 2048 Q8_0):
+// 7 cols 0.74 -> 0.67 ms, 28 cols 1.03 -> 0.75, 56 cols 2.07 -> 1.27; argmax the same, max abs diff 4e-5 of 85 (drafts only steer)
+typedef int df2h_i4 __attribute__((ext_vector_type(4)));
+typedef int df2h_i8 __attribute__((ext_vector_type(8)));
+// a wave = 16 head rows x CT tiles of 16 columns; 4 Q8_0 blocks (136 bytes, 8-byte aligned when the block index is a multiple of 4) a step
+// CH column halves: CH waves of a workgroup share the same 16 rows (the second read of the weights comes from the cache), each CT tiles
+template <int CT, int CH>
+__global__ void __launch_bounds__(128) head_wmma_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ x0, int64_t xgs,
+                                                        uint8_t* __restrict__ y0, int64_t ygs, int64_t ld_y, int rows, int nb, int ncols, int cpg,
+                                                        unsigned full_mask, int64_t ld_full, int rows_part) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    const int l = threadIdx.x & 31, r16 = l & 15, hi = l >> 4;
+    const int wv = threadIdx.x >> 5, c0 = (wv % CH) * CT * 16;
+    const int row0 = (blockIdx.x * (4 / CH) + wv / CH) * 16;
+    if (row0 >= rows) return;
+    const int row = row0 + r16 < rows ? row0 + r16 : rows - 1;
+    const uint2* wr = reinterpret_cast<const uint2*>(w + (size_t) row * nb * 34);
+    const uint8_t* xc[CT];
+    bool cv[CT];
+#pragma unroll
+    for (int t = 0; t < CT; ++t) {
+        const int c = c0 + t * 16 + r16;
+        cv[t] = c < ncols;
+        const int cc = cv[t] ? c : 0;
+        xc[t] = x0 + (int64_t) (cc / cpg) * xgs + (int64_t) (cc % cpg) * nb * 36;
+    }
+    float acc[CT][8];
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+    for (int b4 = 0; b4 < nb; b4 += 4) {
+        uint32_t u[35];
+#pragma unroll
+        for (int k = 0; k < 17; ++k) { const uint2 v = wr[b4 / 4 * 17 + k]; u[2 * k] = v.x; u[2 * k + 1] = v.y; }
+        u[34] = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __builtin_amdgcn_sched_barrier(0);
+            // block j: d at byte 34j, qs at 34j+2 .. 34j+33
+            const int o = 34 * j + 2, wo = o / 4, sh = o % 4;   // sh is 2 (j even) or 0 (j odd)
+            int q[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) q[k] = sh == 0 ? (int) u[wo + k] : (int) __builtin_amdgcn_alignbyte(u[wo + k + 1], u[wo + k], 2);
+            const uint32_t dword = u[(34 * j) / 4];
+            const uint16_t dbits = (uint16_t) (((34 * j) % 4) == 0 ? dword & 0xffff : dword >> 16);
+            __half_raw hr; hr.x = dbits;
+            const float dme = __half2float(__half(hr));
+            const df2h_i4 A0 = df2h_i4{q[0], q[1], q[2], q[3]}, A1 = df2h_i4{q[4], q[5], q[6], q[7]};
+            float dw[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dw[i] = __shfl(dme, 2 * i + hi, 32);
+            const int blk = b4 + j;
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const int* xp = reinterpret_cast<const int*>(xc[t] + (size_t) blk * 36);
+                const df2h_i4 B0 = df2h_i4{xp[1], xp[2], xp[3], xp[4]}, B1 = df2h_i4{xp[5], xp[6], xp[7], xp[8]};
+                const float dx = cv[t] ? __low2float(*reinterpret_cast<const __half2*>(xp)) : 0.0f;
+                df2h_i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0, true, B0, df2h_i8{0, 0, 0, 0, 0, 0, 0, 0}, false);
+                D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B1, D, false);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(dw[i] * dx, (float) D[i], acc[t][i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < CT; ++t) {
+        if (!cv[t]) continue;
+        const int c = c0 + t * 16 + r16;
+        const bool full = (full_mask >> (c / cpg)) & 1u;   // a whole-head group: every row, its own pitch
+        const int lim = full ? rows : rows_part;
+        float* yc = reinterpret_cast<float*>(y0 + (int64_t) (c / cpg) * ygs) + (int64_t) (c % cpg) * (full ? ld_full : ld_y);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const int r = row0 + 2 * i + hi; if (r < lim) yc[r] = acc[t][i]; }
+    }
+#endif
+}
+template <int CT, int CH>
+__global__ void __launch_bounds__(128) head_w2_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ x0, int64_t xgs,
+                                                        uint8_t* __restrict__ y0, int64_t ygs, int64_t ld_y, int rows, int nb, int ncols, int cpg,
+                                                        unsigned full_mask, int64_t ld_full, int rows_part) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    const int l = threadIdx.x & 31, r16 = l & 15, hi = l >> 4;
+    const int wv = threadIdx.x >> 5, c0 = (wv % CH) * CT * 16;
+    const int row0 = (blockIdx.x * (4 / CH) + wv / CH) * 16;
+    if (row0 >= rows) return;
+    const int row = row0 + r16 < rows ? row0 + r16 : rows - 1;
+    const uint32_t* wr = reinterpret_cast<const uint32_t*>(w + (size_t) row * nb * 34);
+    const uint8_t* xc[CT];
+    bool cv[CT];
+#pragma unroll
+    for (int t = 0; t < CT; ++t) {
+        const int c = c0 + t * 16 + r16;
+        cv[t] = c < ncols;
+        const int cc = cv[t] ? c : 0;
+        xc[t] = x0 + (int64_t) (cc / cpg) * xgs + (int64_t) (cc % cpg) * nb * 36;
+    }
+    float acc[CT][8];
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+#pragma unroll 2
+    for (int b4 = 0; b4 < nb; b4 += 2) {
+        uint32_t u[18];
+#pragma unroll
+        for (int k = 0; k < 17; ++k) u[k] = wr[b4 / 2 * 17 + k];
+        u[17] = 0;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            // block j: d at byte 34j, qs at 34j+2 .. 34j+33
+            const int o = 34 * j + 2, wo = o / 4, sh = o % 4;   // sh is 2 (j even) or 0 (j odd)
+            int q[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) q[k] = sh == 0 ? (int) u[wo + k] : (int) __builtin_amdgcn_alignbyte(u[wo + k + 1], u[wo + k], 2);
+            const uint32_t dword = u[(34 * j) / 4];
+            const uint16_t dbits = (uint16_t) (((34 * j) % 4) == 0 ? dword & 0xffff : dword >> 16);
+            __half_raw hr; hr.x = dbits;
+            const float dme = __half2float(__half(hr));
+            const df2h_i4 A0 = df2h_i4{q[0], q[1], q[2], q[3]}, A1 = df2h_i4{q[4], q[5], q[6], q[7]};
+            float dw[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dw[i] = __shfl(dme, 2 * i + hi, 32);
+            const int blk = b4 + j;
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const int* xp = reinterpret_cast<const int*>(xc[t] + (size_t) blk * 36);
+                const df2h_i4 B0 = df2h_i4{xp[1], xp[2], xp[3], xp[4]}, B1 = df2h_i4{xp[5], xp[6], xp[7], xp[8]};
+                const float dx = cv[t] ? __low2float(*reinterpret_cast<const __half2*>(xp)) : 0.0f;
+                df2h_i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0, true, B0, df2h_i8{0, 0, 0, 0, 0, 0, 0, 0}, false);
+                D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B1, D, false);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(dw[i] * dx, (float) D[i], acc[t][i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < CT; ++t) {
+        if (!cv[t]) continue;
+        const int c = c0 + t * 16 + r16;
+        const bool full = (full_mask >> (c / cpg)) & 1u;   // a whole-head group: every row, its own pitch
+        const int lim = full ? rows : rows_part;
+        float* yc = reinterpret_cast<float*>(y0 + (int64_t) (c / cpg) * ygs) + (int64_t) (c % cpg) * (full ? ld_full : ld_y);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const int r = row0 + 2 * i + hi; if (r < lim) yc[r] = acc[t][i]; }
+    }
+#endif
+}
+bool head_wmma_gfx11() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_HEAD_WMMA");
+        if (e != nullptr && e[0] == '0') return false;
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        return std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on;
+}
+}  // namespace
+
+bool df2_head_wide_mixed(const void* w_q80, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_part, int rows,
+                         int n_in, int groups, int cols_per_group, unsigned full_mask, int64_t ld_full, int rows_part, void* stream) {
+    const int ncols = groups * cols_per_group;
+    if (!head_wmma_gfx11() || ncols < 1 || ncols > 64 || groups > 32 || rows <= 0 || n_in % 128 != 0 || cols_per_group < 1 || rows_part > rows) return false;
+    const int nb = n_in / 32;
+    const auto* w = static_cast<const uint8_t*>(w_q80);
+    const auto* x = static_cast<const uint8_t*>(x0);
+    auto* y = reinterpret_cast<uint8_t*>(y0);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const unsigned g = (unsigned) ((rows + 63) / 64);
+    if (ncols <= 16) head_wmma_kernel<1, 1><<<g, 128, 0, cs>>>(w, x, x_group_bytes, y, y_group_bytes, ld_part, rows, nb, ncols, cols_per_group, full_mask, ld_full, rows_part);
+    else if (ncols <= 32) head_wmma_kernel<2, 1><<<g, 128, 0, cs>>>(w, x, x_group_bytes, y, y_group_bytes, ld_part, rows, nb, ncols, cols_per_group, full_mask, ld_full, rows_part);
+    else head_w2_kernel<4, 1><<<g, 128, 0, cs>>>(w, x, x_group_bytes, y, y_group_bytes, ld_part, rows, nb, ncols, cols_per_group, full_mask, ld_full, rows_part);
+    check("df2_head_wmma");
+    return true;
+}
+
+void df2_head_wide(const void* w_q80, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_y, int rows,
+                   int n_in, int groups, int cols_per_group, void* stream) {
+    const int ncols = groups * cols_per_group;
+    if (head_wmma_gfx11() && ncols >= 1 && ncols <= 64 && rows > 0 && n_in % 128 == 0 && cols_per_group >= 1) {
+        if (df2_head_wide_mixed(w_q80, x0, x_group_bytes, y0, y_group_bytes, ld_y, rows, n_in, groups, cols_per_group, 0u, 0, rows, stream)) return;
+    }
+    // [claude 12-15] more than 32 columns (5+ slots of 7 drafts): passes over at most 32 columns' worth of whole groups (each
+    // column its own dot products: the same values)
+    if (ncols > 32 && cols_per_group >= 1 && cols_per_group <= 32) {
+        const int per = 32 / cols_per_group;
+        for (int g0 = 0; g0 < groups; g0 += per)
+            df2_head_wide(w_q80, static_cast<const uint8_t*>(x0) + (size_t) g0 * (size_t) x_group_bytes, x_group_bytes,
+                          reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(y0) + (size_t) g0 * (size_t) y_group_bytes), y_group_bytes, ld_y,
+                          rows, n_in, groups - g0 < per ? groups - g0 : per, cols_per_group, stream);
+        return;
+    }
+    if (rows <= 0 || n_in <= 0 || n_in % 64 != 0 || cols_per_group < 1 || ncols < 1 || ncols > 32 || ld_y < rows)
+        throw std::invalid_argument("df2_head_wide: bad shape");
+    const dim3 g((unsigned) ((rows + 127) / 128)), b(128);
+    const auto* w = static_cast<const Df2Q80*>(w_q80);
+    const auto* x = static_cast<const uint8_t*>(x0);
+    auto* y = reinterpret_cast<uint8_t*>(y0);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int nb = n_in / 32;
+    if (ncols <= 8) df2_head_wide_kernel<8><<<g, b, 0, cs>>>(w, x, x_group_bytes, y, y_group_bytes, ld_y, rows, nb, ncols, cols_per_group);
+    else if (ncols <= 16) df2_head_wide_kernel<16><<<g, b, 0, cs>>>(w, x, x_group_bytes, y, y_group_bytes, ld_y, rows, nb, ncols, cols_per_group);
+    else df2_head_wide_kernel<32><<<g, b, 0, cs>>>(w, x, x_group_bytes, y, y_group_bytes, ld_y, rows, nb, ncols, cols_per_group);
+    check("df2_head_wide");
+}
+#endif
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-15] multi-stream: the batched drafter round's GEMM - every slot's block rows (8 a slot, up to 64 columns) through the tiled Q8
+// weights ONCE, on gfx11 matrix cores (v_wmma_i32_16x16x16_iu8: a 32-value block = two k-steps into one int32 tile; acc += dw * dx * dot).
+// A block = 16 weight rows (two of the tiled 8-row groups) x up to 4 tiles of 16 columns, KS waves splitting the K blocks (LDS reduce).
+// Drafts only steer the verification (exact either way), so the order is free. Harness df2wmma: 64 columns gate+up 330 -> 68 us (8 launches
+// of 8 columns -> one), down 203 -> 41, qkv 141 -> 25.
+namespace {
+typedef int df2w_i4 __attribute__((ext_vector_type(4)));
+typedef int df2w_i8 __attribute__((ext_vector_type(8)));
+template <int CT, int KS>
+__global__ void __launch_bounds__(32 * KS) gemm_wide_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    __shared__ float red[KS > 1 ? KS : 1][CT][8][32];
+    const int l = threadIdx.x & 31, ks = threadIdx.x >> 5, r16 = l & 15, hi = l >> 4;
+    int rg = blockIdx.x * 16, si = 0;
+    while (si + 1 < segs.n && rg >= segs.s[si + 1].row0) ++si;
+    const Df2Seg sg = segs.s[si];
+    const int row0 = rg - sg.row0, nb = n_in / 32;
+    const int row = row0 + r16, g = row / 8, r = row % 8;
+    float acc[CT][8];
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+    for (int blk = ks; blk < nb; blk += KS) {
+        const int st = blk / 16, bi = blk % 16;
+        const int8_t* wp = sg.q + (size_t) g * 8 * n_in + st * 4096 + r * 512 + bi * 32;
+        const int4 w0 = *reinterpret_cast<const int4*>(wp), w1 = *reinterpret_cast<const int4*>(wp + 16);
+        const float dme = __half2float(sg.d[(size_t) g * 8 * nb + st * 128 + r * 16 + bi]);
+        const df2w_i4 A0 = df2w_i4{w0.x, w0.y, w0.z, w0.w}, A1 = df2w_i4{w1.x, w1.y, w1.z, w1.w};
+        float dw[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dw[i] = __shfl(dme, 2 * i + hi, 32);
+#pragma unroll
+        for (int t = 0; t < CT; ++t) {
+            const int c = t * 16 + r16;
+            df2w_i4 B0 = df2w_i4{0, 0, 0, 0}, B1 = df2w_i4{0, 0, 0, 0};
+            float dx = 0.0f;
+            if (c < ncols) {
+                const int4 x0 = *reinterpret_cast<const int4*>(xq + (size_t) c * n_in + blk * 32);
+                const int4 x1 = *reinterpret_cast<const int4*>(xq + (size_t) c * n_in + blk * 32 + 16);
+                B0 = df2w_i4{x0.x, x0.y, x0.z, x0.w}; B1 = df2w_i4{x1.x, x1.y, x1.z, x1.w};
+                dx = xd[(size_t) c * nb + blk];
+            }
+            df2w_i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0, true, B0, df2w_i8{0, 0, 0, 0, 0, 0, 0, 0}, false);
+            D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B1, D, false);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(dw[i] * dx, (float) D[i], acc[t][i]);
+        }
+    }
+    if (KS > 1) {
+#pragma unroll
+        for (int t = 0; t < CT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) red[ks][t][i][l] = acc[t][i];
+        __syncthreads();
+        if (ks != 0) return;
+#pragma unroll
+        for (int t = 0; t < CT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float v = acc[t][i];
+                for (int k = 1; k < KS; ++k) v += red[k][t][i][l];
+                acc[t][i] = v;
+            }
+    }
+#pragma unroll
+    for (int t = 0; t < CT; ++t) {
+        const int c = t * 16 + r16;
+        if (c >= ncols) continue;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sg.y[(size_t) c * sg.n_out + row0 + 2 * i + hi] = acc[t][i];
+    }
+#endif
+}
+template <int CT>
+void gemm_wide_launch(const Df2Segs& segs, int rows, const int8_t* xq, const float* xd, int n_in, int ncols, cudaStream_t st) {
+    if (n_in >= 4096) gemm_wide_kernel<CT, 8><<<rows / 16, 256, 0, st>>>(segs, xq, xd, n_in, ncols);
+    else gemm_wide_kernel<CT, 4><<<rows / 16, 128, 0, st>>>(segs, xq, xd, n_in, ncols);
+}
+bool gemm_wide_gfx11() {
+    static const bool on = [] {
+        int dev = 0;
+        hipDeviceProp_t p;
+        return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&p, dev) == hipSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on;
+}
+}  // namespace
+
+bool df2_gemm_wide(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
+    if (!gemm_wide_gfx11() || n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > 64) return false;
+    Df2Segs segs;
+    int rows = 0;
+    for (int i = 0; i < n; ++i) {
+        if (mats[i].n_out % 16 != 0) return false;
+        const int8_t* q = static_cast<const int8_t*>(mats[i].w);
+        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) mats[i].n_out * n_in), mats[i].y, mats[i].n_out, rows};
+        rows += mats[i].n_out;
+    }
+    segs.n = n;
+    const int8_t* x = static_cast<const int8_t*>(xq);
+    cudaStream_t st = (cudaStream_t) stream;
+    const int ct = (ncols + 15) / 16;
+    if (ct == 1) gemm_wide_launch<1>(segs, rows, x, xd, n_in, ncols, st);
+    else if (ct == 2) gemm_wide_launch<2>(segs, rows, x, xd, n_in, ncols, st);
+    else gemm_wide_launch<4>(segs, rows, x, xd, n_in, ncols, st);
+    check("gemm_wide");
+    return true;
 }
 #endif
 

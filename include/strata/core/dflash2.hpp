@@ -101,6 +101,31 @@ public:
     static constexpr int kDf2HeadBlocks = 64;   ///< df2_topk's blocks a row (kDf2TopBlocks)
     bool head_peer_on() const { return hs_on_; }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude ms-20261214] G4b, after upstream f70368b99 (Niko1221/Strata, "per-slot drafters sharing the pack and head ... solo<->slot
+    /// ring handoff"; adapted to this drafter's ring_pos_ / seq_ / floor_ / prefix head): a batch slot's drafter shares this one's pack,
+    /// embedding, draft head AND its round scratch (every round of a clone runs on draft_many's one stream, never beside the parent's)
+    /// and owns only its ring (at `ring_mem`, ring_bytes(): the caller's memory - the batch slots' cache slots), its round staging,
+    /// RoPE tables, streams and graphs.  After the parent's bind; then prepare(taps) on the clone's own taps buffer.
+    bool clone_from(const Dflash2Drafter& parent, uint8_t* ring_mem, std::string& err);
+    uint64_t ring_bytes() const { return (uint64_t) L_ * 2 * kRing * NKV_ * HD_ * 4; }
+    /// The other drafter's context exactly (ring rows, ring_pos_, seq_, floor_, the prefix head's last high position): a request that
+    /// moves between the solo session and a batch slot.  Same card and shape; both streams finish first.
+    bool copy_state_from(Dflash2Drafter& src, std::string& err);
+    /// [claude ms-20261214] G4b's one draft pass: the rounds of several drafters on ONE stream (each its round graph, the first drafter's
+    /// stream), one wait for all.  Per drafter as its draft(); n == 1: draft() itself.  Each drafter's graph was captured on its own
+    /// taps buffer (taps[i]).
+    static bool draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
+                           const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err);
+    /// [claude 12-15] the wide head (STRATA_BATCH_DF2_WIDE, default on): a clone's head input rows and logits live after its ring in
+    /// its slot's memory (wide_bytes()), and its round graph stops before the head (its selector projection done); draft_many runs ONE
+    /// df2_head_wide over every slot's rows (slot idx's area at idx * stride from slot 0's), then each clone's post graph (top-k +
+    /// selector).  A round that reads the whole head (use_full_) keeps its whole graph.  After clone_from, before prepare.
+    static bool wide_on();
+    /// `max_rows`: an upper bound of the head's rows known before bind (the target's vocabulary); set_wide checks the bound head fits
+    uint64_t wide_bytes(int64_t max_rows) const;
+    bool set_wide(int idx, uint64_t stride, int64_t max_rows, std::string& err);
+#endif
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
@@ -188,6 +213,10 @@ private:
     int64_t last_high_ = -1;        ///< the last session position whose token is >= n_dvocab_
     bool use_full_ = false;         ///< recording / running the whole-head round
     cudaGraphExec_t exec_full_[kRows + 1] = {};
+    bool wide_ = false;                     ///< [claude 12-15] set_wide
+    int wide_idx_ = 0;
+    uint64_t wide_stride_ = 0;
+    cudaGraphExec_t exec_post_ = nullptr;   ///< top-k + selector over this clone's logits (wide rounds)
 public:
     int64_t full_rounds = 0;        ///< rounds that read the whole head
 private:
@@ -222,8 +251,20 @@ private:
     // [claude] q4dfuse: the fused GEMM + elementwise launches (kernels/dflash2.hpp df2_gemm_*; STRATA_DF2_FUSE=0 turns them off)
     bool fused_ = false;
     int fmask_ = 0;
+    bool shared_ = false;                   ///< [claude ms-20261214] a clone: blob_, dvocab_, dhead_ are the parent's
+    /// draft() split for draft_many: stage the round (pre: graph, staging; false + err on failure), launch it on `cs`, read it back
+    bool round_stage(const float* taps, int n_new, int64_t pos0, int32_t anchor, bool& eager, std::string& err);
+    bool round_launch(cudaStream_t cs, int n_new, std::string& err);
+    void round_finish(int n_new, int64_t pos0, int32_t* drafts, float* probs);
     kernels::Df2Mat mat(const std::string& name, float* out) const;
     uint8_t* xqp2_ = nullptr;               ///< the second planar activation buffer (a fused launch reads one and writes the other)
+    // [claude 12-15] the batched round (draft_many, STRATA_DF2_BATCH): every wide slot's block rows through each GEMM once
+    struct Batch;
+    static Batch* batch_of(int device, bool create);
+    cudaGraphExec_t ctx_exec_[kRows + 1] = {};   ///< the round's context part alone (meta copy + record_context), per n_new
+    bool capture_ctx(int n, std::string& err);
+    bool full_head_tail(cudaStream_t cs, std::string& err, bool do_head);
+    static bool record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err);
     float* xdp2_ = nullptr;
     uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
 #endif

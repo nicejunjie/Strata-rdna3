@@ -4726,13 +4726,20 @@ bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
     return wpe == 8 ? Q4F_V(2, 8) : Q4F_V(2, 0);
 #undef Q4F_V
 }
+#ifndef STRATA_Q4F_MAX_DEFAULT
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_Q4F_MAX_DEFAULT 128   // [claude 12-15] 16-row multi-stream windows (cap 128) on the one-launch kernel
+#else
+#define STRATA_Q4F_MAX_DEFAULT 64
+#endif
+#endif
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
     static const int on = q4e_env("STRATA_Q4E", 1), rg = q4e_env("STRATA_Q4E_RG", 4), rd_env = q4e_env("STRATA_Q4E_RD", -1),
                      lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
     static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
-                     q4f_max = q4e_env("STRATA_Q4F_MAX", 64), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
+                     q4f_max = q4e_env("STRATA_Q4F_MAX", STRATA_Q4F_MAX_DEFAULT), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
                      q4f_q8 = q4e_env("STRATA_Q4F_Q8", 1);   // [claude 12-13] q8port: 0 = Q8_0 experts on the generic kernels
     // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
     // (several entries a group) keep the three launches

@@ -2210,6 +2210,19 @@ void fused_gr_set_fast(int on) { g_gr_fast = on; }
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-15] W16: a 9..16-row window reads in slices of kFusedGrMaxT tokens (each token's read is its own: exact);
+    // the fused q8_1 image is not written then (false: the caller quantizes the rows itself)
+    if (n_tok > kFusedGrMaxT && n_tok <= 2 * kFusedGrMaxT && xn_scratch != nullptr) {
+        FusedGrArgs b[2 * kFusedGrMaxT];
+        for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = nullptr; b[t].q8_cnt = nullptr; }
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
+            const int nt = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;
+            fused_gr_read_multi(b + t0, nt, xn_scratch + (size_t) t0 * (size_t) D, stream, t0 == 0 ? stamp_buf : nullptr, stamp_i0);
+        }
+        return false;
+    }
+#endif
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
