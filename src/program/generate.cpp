@@ -21727,6 +21727,12 @@ int main(int argc, char** argv) {
                                          "q8g h elems %llu, checked blocks %llu, table lookups %llu\n",
                                  (pool.ms_multi_gu - p_gu) / w, (pool.ms_multi_q - p_q) / w, (pool.ms_multi_down - p_dn) / w,
                                  (unsigned long long) (e - q_e), (unsigned long long) (c - q_c), (unsigned long long) (lk - q_l));
+                    static uint64_t q_cy = 0, q_cr = 0, q_nr = 0;
+                    uint64_t cy = 0, cr = 0, nr = 0;
+                    strata::kernels::cpu::q8g_prof(cy, cr, nr);
+                    std::fprintf(stderr, "strata decode timing: q8g_quant_h Mcycles/window %.3f (resolve path %.3f, %.1f blocks/window)\n",
+                                 (cy - q_cy) / w / 1e6, (cr - q_cr) / w / 1e6, (nr - q_nr) / w);
+                    q_cy = cy; q_cr = cr; q_nr = nr;
                     p_gu = pool.ms_multi_gu; p_q = pool.ms_multi_q; p_dn = pool.ms_multi_down; q_e = e; q_c = c; q_l = lk;
                 }
 #endif

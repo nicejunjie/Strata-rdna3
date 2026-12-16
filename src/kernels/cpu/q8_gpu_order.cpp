@@ -109,16 +109,21 @@ inline __m256 exp2_ref8(__m256 xf) {
 }
 
 // ---- the exp2 exception table: the file mapped read-only, (u32 x, i8 delta) records ascending by x ----
+// idx: 2^20 + 1 u32 bucket starts by key >> 12 (~30 records a bucket), mapped from <table>.idx (built and written when the table
+// is first checked) or built in memory: a lookup reads the bucket bounds and searches ~150 bytes
+constexpr int kIdxShift = 12;
+constexpr size_t kIdxN = (size_t(1) << (32 - kIdxShift)) + 1;
 struct Table {
     const uint8_t* rec = nullptr; size_t n = 0; size_t bytes = 0;
+    const uint32_t* idx = nullptr; bool idx_mapped = false;
     bool ready = false;
 } g_tab;
-std::atomic<uint64_t> g_elems{0}, g_checks{0}, g_lookups{0};
+std::atomic<uint64_t> g_elems{0}, g_checks{0}, g_lookups{0}, g_cyc{0}, g_cyc_res{0}, g_nres{0};
 
 inline uint32_t rec_key(size_t i) { uint32_t k; std::memcpy(&k, g_tab.rec + 5 * i, 4); return k; }
 inline int8_t table_delta(float t) {   // rare (a block where an int8 or the scale would move): a plain binary search
     const uint32_t tb = fbits(t);
-    size_t lo = 0, hi = g_tab.n;
+    size_t lo = g_tab.idx[tb >> kIdxShift], hi = g_tab.idx[(tb >> kIdxShift) + 1];
     while (lo < hi) { const size_t m = lo + (hi - lo) / 2; if (rec_key(m) < tb) lo = m + 1; else hi = m; }
     return (lo < g_tab.n && rec_key(lo) == tb) ? (int8_t) g_tab.rec[5 * lo + 4] : 0;
 }
@@ -205,11 +210,16 @@ void q8g_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
     }
 }
 
-void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int n) {
+void q8g_quant_h_blocks(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int b_begin, int b_end,
+                        const uint8_t* skip) {
+    const uint64_t c0 = __rdtsc(); uint64_t cres = 0, nres = 0;
     uint8_t* o = (uint8_t*) dst;
     uint64_t checks = 0, lookups = 0;
     const __m512 lim = _mm512_set1_ps(127.0f), nlim = _mm512_set1_ps(-127.0f);
-    for (int b = 0; b < n / 32; ++b) {
+    int nq = 0;
+    for (int b = b_begin; b < b_end; ++b) {
+        if (skip != nullptr && skip[b] != 0) continue;
+        ++nq;
         const int j0 = b * 32;
         const __m512 h0 = _mm512_loadu_ps(h + j0), h1 = _mm512_loadu_ps(h + j0 + 16);
         const __m512 l0 = _mm512_loadu_ps(hl + j0), l1 = _mm512_loadu_ps(hl + j0 + 16);
@@ -238,39 +248,41 @@ void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* 
         // (1) the values that can be the block's amax (some candidate >= amin: the amax is one of them, as the value that
         // sets amin is among them and every other value stays below amin) -> d; (2) any other ambiguous value only if its
         // int8 under that d differs between its candidates.
-        float x[32];
-        float amax = 0.0f;
+        const uint64_t r0c = __rdtsc(); ++nres;
+        // vector form (same arithmetic as quant_block: IEEE divide, roundf, clamp); max_ps(NaN-candidate, x) keeps x, as fmax
+        alignas(64) float x[32];
+        _mm512_store_ps(x, h0); _mm512_store_ps(x + 16, h1);
         auto pick = [&](int j) {
-            const int8_t dl = table_delta(tt[j0 + j]);
             ++lookups;
-            return dl == 0 ? h[j0 + j] : dl > 0 ? hh[j0 + j] : hl[j0 + j];
+            const int8_t dl = table_delta(tt[j0 + j]);
+            x[j] = dl == 0 ? h[j0 + j] : dl > 0 ? hh[j0 + j] : hl[j0 + j];
         };
-        uint32_t done = 0;
-        for (int j = 0; j < 32; ++j) {
-            const float vh = h[j0 + j], vl = hl[j0 + j], vu = hh[j0 + j];
-            x[j] = vh;
-            const bool amb = fbits(vl) != fbits(vh) || fbits(vu) != fbits(vh);
-            const float top = std::fmax(std::fabs(vh), std::fmax(std::fabs(vl), std::fabs(vu)));
-            if (top >= amin) {
-                if (amb) x[j] = pick(j);
-                done |= 1u << j;
-                amax = std::fmax(amax, std::fabs(x[j]));
-            }
+        const __m512 top0 = _mm512_max_ps(au0, _mm512_max_ps(al0, ah0)), top1 = _mm512_max_ps(au1, _mm512_max_ps(al1, ah1));
+        const __m512 vamin = _mm512_set1_ps(amin);
+        const __mmask16 A0 = _mm512_cmp_ps_mask(top0, vamin, _CMP_GE_OQ), A1 = _mm512_cmp_ps_mask(top1, vamin, _CMP_GE_OQ);
+        const uint32_t amb = (uint32_t) a0 | ((uint32_t) a1 << 16), Am = (uint32_t) A0 | ((uint32_t) A1 << 16);
+        for (uint32_t m = amb & Am; m != 0; m &= m - 1) pick(__builtin_ctz(m));
+        const __m512 x0 = _mm512_load_ps(x), x1 = _mm512_load_ps(x + 16);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_maskz_mov_ps(A0, _mm512_abs_ps(x0)),
+                                                               _mm512_maskz_mov_ps(A1, _mm512_abs_ps(x1))));
+        if (amax != 0.0f) {
+            const __m512 dv = _mm512_set1_ps(dof(amax));
+            auto q = [&](__m512 v) { return _mm512_min_ps(lim, _mm512_max_ps(nlim, roundf16(_mm512_div_ps(v, dv)))); };
+            const __m512 qh0 = q(h0), qh1 = q(h1);
+            const uint32_t fl = (uint32_t) (ne(qh0, q(l0)) | ne(qh0, q(u0))) | ((uint32_t) (ne(qh1, q(l1)) | ne(qh1, q(u1))) << 16);
+            for (uint32_t m = fl & amb & ~Am; m != 0; m &= m - 1) pick(__builtin_ctz(m));
         }
-        const float d = dof(amax);
-        for (int j = 0; j < 32; ++j) {
-            if (done >> j & 1u) continue;
-            const float vh = h[j0 + j], vl = hl[j0 + j], vu = hh[j0 + j];
-            if (fbits(vl) == fbits(vh) && fbits(vu) == fbits(vh)) continue;
-            auto q = [&](float v) { return amax == 0.0f ? 0.0f : std::fmin(127.0f, std::fmax(-127.0f, std::round(v / d))); };
-            const float qh = q(vh);
-            if (fbits(q(vl)) != fbits(qh) || fbits(q(vu)) != fbits(qh)) x[j] = pick(j);
-        }
+        cres += __rdtsc() - r0c;
         quant_block(x, o + (size_t) b * 34);
     }
-    g_elems += (uint64_t) n; g_checks += checks; g_lookups += lookups;
+    if (nq == 0) return;
+    g_elems += (uint64_t) nq * 32; g_checks += checks; g_lookups += lookups;
+    g_cyc += __rdtsc() - c0; g_cyc_res += cres; g_nres += nres;
 }
 
+void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int n, const uint8_t* skip) {
+    q8g_quant_h_blocks(h, hl, hh, tt, dst, 0, n / 32, skip);
+}
 std::string q8g_load_table(const std::string& path, bool check_format) {
     if (g_tab.ready) return "";
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -290,6 +302,38 @@ std::string q8g_load_table(const std::string& path, bool check_format) {
             }
         }
     }
+    // the bucket index: <path>.idx when it fits this table (rebuilt on the first check of a table), else built and written
+    const std::string ip = path + ".idx";
+    const size_t ib = kIdxN * sizeof(uint32_t);
+    if (!check_format) {
+        const int fi = ::open(ip.c_str(), O_RDONLY);
+        struct stat si{};
+        if (fi >= 0 && ::fstat(fi, &si) == 0 && (size_t) si.st_size == ib) {
+            void* mi = ::mmap(nullptr, ib, PROT_READ, MAP_SHARED, fi, 0);
+            if (mi != MAP_FAILED) {
+                const uint32_t* x = (const uint32_t*) mi;
+                if (x[0] == 0 && x[kIdxN - 1] == (uint32_t) g_tab.n) { g_tab.idx = x; g_tab.idx_mapped = true; }
+                else ::munmap(mi, ib);
+            }
+        }
+        if (fi >= 0) ::close(fi);
+    }
+    if (g_tab.idx == nullptr) {
+        uint32_t* x = new uint32_t[kIdxN];
+        size_t i = 0;
+        for (size_t b = 0; b + 1 < kIdxN; ++b) {   // x[b] = the first record whose key >> shift >= b
+            while (i < g_tab.n && (rec_key(i) >> kIdxShift) < b) ++i;
+            x[b] = (uint32_t) i;
+        }
+        x[kIdxN - 1] = (uint32_t) g_tab.n;
+        g_tab.idx = x;
+        const std::string tmp = ip + ".tmp" + std::to_string((long) ::getpid());
+        const int fo = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        bool ok = fo >= 0 && ::write(fo, x, ib) == (ssize_t) ib;
+        if (fo >= 0) ok = (::close(fo) == 0) && ok;
+        if (ok) ok = ::rename(tmp.c_str(), ip.c_str()) == 0;
+        if (!ok) ::unlink(tmp.c_str());
+    }
     g_tab.ready = true;
     return "";
 }
@@ -298,5 +342,6 @@ static bool g_active = false;
 void q8g_set_active(bool on) { g_active = on && g_tab.ready; }
 bool q8g_active() { return g_active; }
 void q8g_stats(uint64_t& e, uint64_t& c, uint64_t& l) { e = g_elems; c = g_checks; l = g_lookups; }
+void q8g_prof(uint64_t& cyc, uint64_t& cyc_res, uint64_t& nres) { cyc = g_cyc; cyc_res = g_cyc_res; nres = g_nres; }
 
 }  // namespace strata::kernels::cpu

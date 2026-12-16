@@ -24,7 +24,11 @@ void q8g_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
                  float* const* hl, float* const* hh, float* const* tt, int r0, int r1);
 /// h -> Q8_0 blocks as the GPU's q8_1_store; where a candidate would change an int8 or the block scale, the exception
 /// table decides which value the GPU had (needs q8g_table_ready() for such blocks)
-void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int n);
+// skip (optional, n / 32 bytes): blocks already quantized (non-zero) are left as they are
+void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int n, const uint8_t* skip = nullptr);
+// blocks [b_begin, b_end) only (a pool worker's whole blocks, right after it computed their rows)
+void q8g_quant_h_blocks(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int b_begin, int b_end,
+                        const uint8_t* skip = nullptr);
 
 /// The exp2 exception table (x bits ascending u32, then one i8 delta each; written by exp2tab), mapped read-only.
 /// Returns "" on success, else why not (the caller keeps the old rows and warns).
@@ -37,5 +41,6 @@ void q8g_set_active(bool on);
 bool q8g_active();
 /// counters for the log: elements, candidate checks, table lookups
 void q8g_stats(uint64_t& elems, uint64_t& checks, uint64_t& lookups);
+void q8g_prof(uint64_t& cyc, uint64_t& cyc_res, uint64_t& nres);   // q8g_quant_h TSC cycles: all, the resolve path; blocks resolved
 
 }  // namespace strata::kernels::cpu

@@ -383,6 +383,8 @@ private:
         alignas(64) float hl[MAXT][FF];
         alignas(64) float hh[MAXT][FF];
         alignas(64) float tt[MAXT][FF];
+        uint8_t qdone[MAXT][FF / 32];   // [claude 12-16] h blocks a worker already quantized (q8g); the host does the rest, then clears
+        int qrows[FF / 32];             // [claude 12-16] rows of each h block computed so far (atomic builtins): the worker that completes a block quantizes it
 #endif
     };
     const NativeFmt* nfmt_ = nullptr;
