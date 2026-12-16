@@ -178,7 +178,9 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::
             // scratch, with no native projection in between, passes x_q8_1_ready and the quantize is skipped.
 #if __has_include("strata/core/geometry_selected.hpp")
             if (w.native_type == 30) {   // [claude] q8xl: BF16 x FP32 (mmvf), exact; the q8_1 scratch is not touched
-                bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) w.native_data, y, n_in, n_out, stream);
+                // [claude 12-16] the verify windows' kernel (q8xl_bf16_mmv, 1 row): this row's bits = the same row's in any window
+                if (q8xl_split() || !q8xl_bf16_mmv(x_f32, (const uint16_t*) w.native_data, y, n_in, n_out, 1, stream))
+                    bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) w.native_data, y, n_in, n_out, stream);
                 return true;
             }
 #endif

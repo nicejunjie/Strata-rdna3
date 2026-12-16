@@ -285,6 +285,7 @@ static int64_t g_ms_slot_ctx = 0;
 // [claude ms-20261214] G2-lite: the slots' sessions live in the expert cache's first slots (its VRAM), lent only while a slot
 // runs: the solo path keeps every expert in VRAM (STRATA_MS_SLOTS_ON_CACHE=0: their own VRAM, the cache smaller, as before)
 static bool g_ms_on_cache = false;
+static uint64_t g_ms_tp_slot_bytes = 0;   // [claude 12-16] --batch on a TP pair: one slot session's bytes (the residency refusal)
 static uint64_t g_ms_slot_bytes = 0, g_ms_slot_stride = 0;
 #endif
 namespace {
@@ -4346,11 +4347,24 @@ int main(int argc, char** argv) {
         o.pcie_frac_auto = false;
         std::fprintf(stderr, "strata generate: pcie_frac 0: Q8_0 / Q6_K experts - a decode-time cache miss is computed by the CPU pool "
                              "(Q8_0 activation rows, the GPU kernel's rounding); --pcie-frac / STRATA_Q8_CPU_MISS=0 set it\n");
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-16] --batch with the CPU pool computing misses: which rows of a window reach the CPU depends on the window's
+        // make-up, so batched replies differ from solo (Q8 1 GPU C2/C4 0/2 0/4, static residency too), and the batch is slower than
+        // one stream (C4 98 vs 132 tok/s).  Two cards hold every expert: run --batch there.
+        if (o.batch > 0 && o.tensor_parallel == 0) {
+            std::fprintf(stderr, "strata generate: --batch is not offered on one card with Q8_0 / Q6_K experts: its cache misses run on "
+                                 "the CPU pool, so batched replies would not match one stream's and would be slower; use the "
+                                 "tensor-parallel pair (--tensor-parallel 2)\n");
+            return 1;
+        }
+#endif
     } else if (q4_pcie_exact) {   // [claude] q4ctx: every miss on the GPU's kernel (see above)
         o.pcie_frac = 1.0;
         o.pcie_frac_auto = false;
         std::fprintf(stderr, "strata generate: pcie_frac 1: a decode-time cache miss is read over PCIe and computed by the "
-                             "GPU's own expert kernel, as a hit (never by the CPU's Q8_K rows); --pcie-frac sets it\n");
+                             "GPU's own expert kernel, as a hit; --pcie-frac sets it.  (On a tensor-parallel pair, a card that loses more than "
+                             "STRATA_Q8_VIRT_MAX experts to the K/V leaves them to the host rings: a window routed to one of them is "
+                             "computed by the CPU pool - the same weights and int8 activations, another summation order)\n");
         // one card: the copy engine stages them as the host plans each layer (262K, 1.3 % misses: 13.76 ms/window; the
         // copy kernel in the graph 14.75, the expert kernel reading mapped blobs 14.48); --pcie-mode sets it.  Not on a
         // tensor-parallel pair (its card 0 waited for the copy engine's flag forever: the copy kernel there)
@@ -6654,6 +6668,7 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on_r(tp_dev[r]);
             const strata::core::QsaState* rope = stage_rope(tp_dev[r]);
             const uint64_t bytes = strata::core::session_bytes(tp_g[r], STRATA_SLOT_CTX, K, 0, g.n_layers, rope);
+            g_ms_tp_slot_bytes = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
@@ -8036,6 +8051,29 @@ int main(int argc, char** argv) {
                      (long long) tpd.budget, tpd.src.c_str(), tpd.n0, tpd.n1, (long long) s0, (long long) s1,
                      (int64_t) tpd.n0 <= s0 && (int64_t) tpd.n1 <= s1 ? "yes" : "no");
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-16] --batch on a TP pair: every expert resident, or no start.  A lost expert's read under --batch reaches the CPU
+    // pool (expert_pool_dispatch_multi): batched rows then differ from solo, and a window over its MAXT tokens exits the engine
+    // (Q8 TP 8 x 8K..32K: 0/N identical, C4/C8 exit).  The message says how much the slot sessions must shrink.
+    if (o.batch > 0 && tpd.on && !stages.empty()) {
+        const int64_t s0 = xcache.slots(), s1 = stages[0]->cache.slots();
+        const int64_t all = (int64_t) g.n_layers * (int64_t) g.n_expert;
+        const int64_t lost0 = std::max<int64_t>(0, (int64_t) tpd.n0 - s0), lost1 = std::max<int64_t>(0, (int64_t) tpd.n1 - s1);
+        const int64_t unsel = std::max<int64_t>(0, all - (int64_t) tpd.n0 - (int64_t) tpd.n1);
+        if (lost0 + lost1 + unsel > 0) {
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const double blob = (double) lay.blob_bytes(0), short_b = (double) (std::max(lost0, lost1) + (unsel + 1) / 2) * blob;   // the unselected split over the two cards
+            const double per = (double) g_ms_tp_slot_bytes;
+            std::fprintf(stderr, "strata generate: --batch %d with %lld cells a slot leaves %lld + %lld experts out of the tensor-parallel "
+                                 "caches (%lld not selected): batched replies would not be exact and a wide window would stop the engine. "
+                                 "The slot sessions take %.2f GiB a card (%.2f GiB each); about %.2f GiB more is needed - fewer slots or a "
+                                 "smaller --batch-context\n",
+                         o.batch, (long long) g_ms_slot_ctx, (long long) lost0, (long long) lost1, (long long) unsel,
+                         per * o.batch / 1073741824.0, per / 1073741824.0, short_b / 1073741824.0);
+            return 1;
+        }
+    }
+#endif
 
     // ---- LAYER 2: exact startability probe on the live free figures.  Every session, cache and batch slot is
     // carved by now, so `cudaMemGetInfo` reads what serve's own_fits (5855-5869) will read.  Run serve's own

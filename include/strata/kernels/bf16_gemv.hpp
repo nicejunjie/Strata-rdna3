@@ -76,6 +76,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 /// order differs from bf16_gemv_fp32_mmvf at rounding level).  False (nothing launched) when the shape does not fit
 /// (n_in % 512, n_out % 4, alignment): the caller keeps bf16_gemv_fp32_mmvf_cols.  STRATA_Q8XL_MMV=0 turns it off.
 bool q8xl_bf16_mmv(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols, void* stream);
+bool q8xl_split();
+bool q8xl_takes(int64_t n_in, int64_t n_out);   // [claude 12-16] true: this BF16 shape runs on q8xs at every row count   // [claude 12-16] STRATA_Q8XL_ALL=0: the old 1-2 / 7+ split (3-6 rows on mmvf pairs; bits depend on window size)
 bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
                        const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok, void* stream);
 #endif

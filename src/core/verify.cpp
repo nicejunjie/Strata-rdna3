@@ -1893,7 +1893,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // [claude] q8xl: two BF16 projections of the same f32 rows in ONE launch (q4_bf16_mmvf_pair, bitwise the two
         // mmvf calls) for windows of 3-6 rows (the rows q8xl_bf16_mmv leaves to the mmvf kernels); false: not taken
         auto mm2 = [&](const WeightRef* w1, float* o1, int n1, const WeightRef* w2, float* o2, int n2, int n_in) {
-            return w1->native_type == 30 && w2->native_type == 30 && n >= 3 && n <= 6 && xf_cur != nullptr &&
+            return (strata::kernels::q8xl_split() || (!strata::kernels::q8xl_takes(n_in, n1) && !strata::kernels::q8xl_takes(n_in, n2))) &&
+                   w1->native_type == 30 && w2->native_type == 30 && n >= 3 && n <= 6 && xf_cur != nullptr &&
                    strata::kernels::q4_bf16_mmvf_pair(xf_cur, n_in, (const uint16_t*) w1->native_data, o1, n1, n1,
                                                       (const uint16_t*) w2->native_data, o2, n2, n2, n_in, n, cs);
         };

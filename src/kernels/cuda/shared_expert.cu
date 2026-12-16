@@ -234,7 +234,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                 bf16_gemv_fp32_mmvf_cols(xi, (const uint16_t*) wm, yo, ni, no, n_tok, stream);
         };
         // gate and up in one launch at 3-6 rows (q4_bf16_mmvf_pair: bitwise the two mmvf calls)
-        if (n_tok < 3 || n_tok > 6 || !q4_bf16_mmvf_pair(x, n_embd, (const uint16_t*) nw.gate_data, gate, n_ff, n_ff,
+        if (!(q8xl_split() || !q8xl_takes(n_embd, n_ff)) || n_tok < 3 || n_tok > 6 || !q4_bf16_mmvf_pair(x, n_embd, (const uint16_t*) nw.gate_data, gate, n_ff, n_ff,
                                             (const uint16_t*) nw.up_data, up, n_ff, n_ff, n_embd, n_tok, stream)) {
             mv(x, nw.gate_data, gate, n_embd, n_ff);
             mv(x, nw.up_data, up, n_embd, n_ff);

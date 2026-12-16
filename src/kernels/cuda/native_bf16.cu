@@ -13,7 +13,11 @@
 #if __has_include("strata/core/geometry_selected.hpp")
 #define STRATA_W16 1   // [claude 12-15] W16: 9..16-row windows take one 16-column launch (each column bitwise its narrow result)
 #define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false>, __VA_ARGS__); break; }
+// [claude 12-15] exact 7/8 (each row's arithmetic is the generic loop's: bitwise); harness route_rows: 7.6 -> ~4 us a layer
+#define STRATA_MMVF_X78(N, ...) case 7: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 7, true>, __VA_ARGS__); break; \
+                                case 8: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, true>, __VA_ARGS__); break;
 #else
+#define STRATA_MMVF_X78(N, ...)
 #define STRATA_W16 0
 #define STRATA_MMVF_WIDE_PRE(N, ...)
 #endif
@@ -305,7 +309,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
-        default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
+        STRATA_MMVF_X78(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
     } break
         switch (mmvf_block_size(n_in)) {
             STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
@@ -372,7 +376,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
-        default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
+        STRATA_MMVF_X78(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
     } break
     const uint16_t* w_aux = nullptr; float* y_aux = nullptr; const int64_t ldy_aux = 0; const int64_t n_aux = 0;
     switch (mmvf_block_size(n_in)) {
@@ -453,7 +457,7 @@ bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y,
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
-        default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
+        STRATA_MMVF_X78(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
     } break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
@@ -549,10 +553,26 @@ void q8xs_launch(int nt, const float* x, const uint16_t* w, float* y, int n_out,
 }
 }  // namespace
 
-bool q8xl_bf16_mmv(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols, void* stream) {
+bool q8xl_split() {   // [claude 12-16] STRATA_Q8XL_ALL=0: the old row split (3-6 rows on the mmvf pairs)
+    static const bool v = [] { const char* e = std::getenv("STRATA_Q8XL_ALL"); return e != nullptr && e[0] == '0'; }();
+    return v;
+}
+// [claude 12-16] the kernel a BF16 matrix takes is fixed by its shape, never by the window's rows: q8xs for small matrices (<= 2 Mi
+// values: 2048x512 / 512x2048 - 0.63-0.95x mmvf's time at 1-8 rows), mmvf for the large ones (2048x8192 / 2048x4096 / 4096x2048 -
+// mmvf 1.00-1.37x faster at every row count since its 12-15 rework; harness q8xs_t, weights from DRAM).  Exact across window sizes:
+// batched rows = solo rows, and a reply no longer moves with the draft count.  STRATA_Q8XL_MMV=0: mmvf for every matrix.
+bool q8xl_takes(int64_t n_in, int64_t n_out) {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q8XL_MMV"); return v == nullptr || v[0] != '0'; }();
+    if (!on || (n_in != 512 && n_in != 2048 && n_in != 4096) || n_out <= 0 || n_out % 8 != 0) return false;
+    return q8xl_split() || n_in * n_out <= (int64_t) 2 << 20;
+}
+bool q8xl_bf16_mmv(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols, void* stream) {
+    const bool on = q8xl_takes(n_in, n_out);
     // STRATA_Q8XL_ALL=1 (harness): every row count here, not only 1-2 and 7+
-    static const bool all = [] { const char* v = std::getenv("STRATA_Q8XL_ALL"); return v && v[0] == '1'; }();
+    // [claude 12-16] every row count by default: a row's bits must not depend on its window's size (the 3-6 row mmvf paths sum in
+    // another order: batched != solo, and Q8 replies moved with the draft count).  Each column's bits are the 1-row launch's for
+    // every NT (harness q8xs_nt).  STRATA_Q8XL_ALL=0: the old 1-2 / 7+ split.  Callers' 3-6 row mmvf pairs follow q8xl_split().
+    static const bool all = !q8xl_split();
     if (!on || ncols < 1 || (!all && ncols >= 3 && ncols <= 6) || (n_in != 512 && n_in != 2048 && n_in != 4096) ||
         n_out <= 0 || n_out % 8 != 0 || n_out > std::numeric_limits<int>::max() || !x || !w || !y ||
         (reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0)
