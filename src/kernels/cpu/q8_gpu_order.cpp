@@ -1,0 +1,302 @@
+// src/kernels/cpu/q8_gpu_order.cpp - [claude 12-16] see include/strata/kernels/cpu/q8_gpu_order.hpp.  An AVX-512 unit
+// (VNNI for the exact integer piece sums; the float part is one fma per lane per piece in the GPU's piece order, then
+// the GPU's lane tree), compiled with contraction off: every float operation is written out.
+#include "strata/kernels/cpu/q8_gpu_order.hpp"
+#include "gpu_exp2.hpp"
+
+#include <immintrin.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#pragma clang fp contract(off)
+
+namespace strata::kernels::cpu {
+namespace {
+
+constexpr int kMaxT = 8, kMaxBlocks = 160;   // up to 8 tokens, rows of up to 5120 values
+inline float h2f(const uint8_t* p) { uint16_t h; std::memcpy(&h, p, 2); return _cvtsh_ss(h); }
+inline uint32_t fbits(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
+inline float bitsf(uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; }
+
+inline __m512i load2(const uint8_t* b0) {   // the 32 quants of blocks b0 and b0 + 1 (34-byte stride)
+    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) (b0 + 2))),
+                              _mm256_loadu_si256((const __m256i*) (b0 + 36)), 1);
+}
+// 4-value sums of two block pairs -> the 16 piece sums (lane 4b + p = block b's piece p): neighbours added
+inline __m512i pieces(__m512i s01, __m512i s23) {
+    const __m512i ev = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i od = _mm512_set_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    return _mm512_add_epi32(_mm512_permutex2var_epi32(s01, ev, s23), _mm512_permutex2var_epi32(s01, od, s23));
+}
+inline float lane_tree(__m512 lo, __m512 hi) {   // v += v[l^16], ^8, ^4, ^2, ^1 (each add is symmetric)
+    alignas(64) float v[16];
+    _mm512_store_ps(v, _mm512_add_ps(lo, hi));
+    float s8[8], s4[4];
+    for (int i = 0; i < 8; ++i) s8[i] = v[i] + v[i + 8];
+    for (int i = 0; i < 4; ++i) s4[i] = s8[i] + s8[i + 4];
+    const float a = s4[0] + s4[2], b = s4[1] + s4[3];
+    return a + b;
+}
+// every block's fp16 scale as float, 4 times (one per piece)
+inline void expand_d(const uint8_t* row, int nb, float* d4) {
+    for (int b = 0; b < nb; ++b) { const float d = h2f(row + (size_t) b * 34); d4[4 * b] = d4[4 * b + 1] = d4[4 * b + 2] = d4[4 * b + 3] = d; }
+}
+
+template<int NT>
+void rows_nt(const uint8_t* w, size_t row_bytes, int nb, const uint8_t* const* a, const float (*axd)[kMaxBlocks * 4],
+             float* const* out, int r0, int r1, int out_off) {
+    alignas(64) float wd[kMaxBlocks * 4];
+    const __m512i z = _mm512_setzero_si512();
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* wr = w + (size_t) r * row_bytes;
+        expand_d(wr, nb, wd);
+        __m512 lo[NT], hi[NT];
+        for (int t = 0; t < NT; ++t) { lo[t] = _mm512_setzero_ps(); hi[t] = _mm512_setzero_ps(); }
+        for (int g = 0; g < nb; g += 8) {
+            const uint8_t* w0 = wr + (size_t) g * 34;
+            __m512i aw[4]; __mmask64 neg[4];
+            for (int k = 0; k < 4; ++k) { const __m512i v = load2(w0 + 68 * k); neg[k] = _mm512_movepi8_mask(v); aw[k] = _mm512_abs_epi8(v); }
+            const __m512 wdl = _mm512_load_ps(wd + 4 * g), wdh = _mm512_load_ps(wd + 4 * g + 16);
+            for (int t = 0; t < NT; ++t) {
+                const uint8_t* a0 = a[t] + (size_t) g * 34;
+                __m512i s[4];
+                for (int k = 0; k < 4; ++k) { const __m512i v = load2(a0 + 68 * k); s[k] = _mm512_dpbusd_epi32(z, aw[k], _mm512_mask_sub_epi8(v, neg[k], z, v)); }
+                const __m512 ddl = _mm512_mul_ps(wdl, _mm512_loadu_ps(axd[t] + 4 * g));
+                const __m512 ddh = _mm512_mul_ps(wdh, _mm512_loadu_ps(axd[t] + 4 * g + 16));
+                lo[t] = _mm512_fmadd_ps(ddl, _mm512_cvtepi32_ps(pieces(s[0], s[1])), lo[t]);
+                hi[t] = _mm512_fmadd_ps(ddh, _mm512_cvtepi32_ps(pieces(s[2], s[3])), hi[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - out_off] = lane_tree(lo[t], hi[t]);
+    }
+}
+void rows_any(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int out_off) {
+    const int nb = n / 32;
+    alignas(64) static thread_local float axd[kMaxT][kMaxBlocks * 4];
+    const uint8_t* a[kMaxT];
+    for (int t = 0; t < nt; ++t) { a[t] = (const uint8_t*) act[t]; expand_d(a[t], nb, axd[t]); }
+    switch (nt) {
+        case 1: rows_nt<1>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+        case 2: rows_nt<2>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+        case 3: rows_nt<3>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+        case 4: rows_nt<4>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+        case 5: rows_nt<5>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+        case 6: rows_nt<6>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+        case 7: rows_nt<7>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+        default: rows_nt<8>(w, row_bytes, nb, a, axd, out, r0, r1, out_off); break;
+    }
+}
+
+// exp2f_ref for 8 values at once: the same double operations in the same order (floor, f, u, Horner, exact 2^n
+// scaling, one rounding to float) -> the same bits as the scalar reference
+inline __m256 exp2_ref8(__m256 xf) {
+    const __m512d x = _mm512_cvtps_pd(xf);
+    const __m512d n = _mm512_roundscale_pd(x, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    const __m512d u = _mm512_mul_pd(_mm512_sub_pd(x, n), _mm512_set1_pd(0.69314718055994530942));
+    static constexpr double kInvFact[18] = {1.0 / 355687428096000.0, 1.0 / 20922789888000.0, 1.0 / 1307674368000.0,
+        1.0 / 87178291200.0, 1.0 / 6227020800.0, 1.0 / 479001600.0, 1.0 / 39916800.0, 1.0 / 3628800.0, 1.0 / 362880.0,
+        1.0 / 40320.0, 1.0 / 5040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 1.0 / 2.0, 1.0, 1.0};
+    __m512d p = _mm512_set1_pd(1.0 / 6402373705728000.0);
+    for (int i = 0; i < 18; ++i) p = _mm512_add_pd(_mm512_mul_pd(p, u), _mm512_set1_pd(kInvFact[i]));
+    return _mm512_cvtpd_ps(_mm512_scalef_pd(p, n));
+}
+
+// ---- the exp2 exception table: the file mapped read-only, (u32 x, i8 delta) records ascending by x ----
+struct Table {
+    const uint8_t* rec = nullptr; size_t n = 0; size_t bytes = 0;
+    bool ready = false;
+} g_tab;
+std::atomic<uint64_t> g_elems{0}, g_checks{0}, g_lookups{0};
+
+inline uint32_t rec_key(size_t i) { uint32_t k; std::memcpy(&k, g_tab.rec + 5 * i, 4); return k; }
+inline int8_t table_delta(float t) {   // rare (a block where an int8 or the scale would move): a plain binary search
+    const uint32_t tb = fbits(t);
+    size_t lo = 0, hi = g_tab.n;
+    while (lo < hi) { const size_t m = lo + (hi - lo) / 2; if (rec_key(m) < tb) lo = m + 1; else hi = m; }
+    return (lo < g_tab.n && rec_key(lo) == tb) ? (int8_t) g_tab.rec[5 * lo + 4] : 0;
+}
+inline float apply_delta(float rf, int8_t d) {
+    if (d == 0) return rf;
+    return rf == 0.0f && d == 1 ? bitsf(0x00800000u) : bitsf(fbits(rf) + (uint32_t) (int32_t) d);
+}
+
+// roundf (half away from zero) of 16 floats, exactly: trunc, then +-1 where the dropped fraction is >= 0.5 (x - trunc(x) is exact)
+inline __m512 roundf16(__m512 v) {
+    const __m512 t = _mm512_roundscale_ps(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m512 fr = _mm512_abs_ps(_mm512_sub_ps(v, t));
+    const __mmask16 up = _mm512_cmp_ps_mask(fr, _mm512_set1_ps(0.5f), _CMP_GE_OQ);
+    const __m512 one = _mm512_or_ps(_mm512_set1_ps(1.0f), _mm512_and_ps(v, _mm512_set1_ps(-0.0f)));   // copysign(1, v)
+    return _mm512_mask_add_ps(t, up, t, one);
+}
+inline void quant_block(const float* x, uint8_t* o) {   // the GPU's q8_1_store on one 32-block (Q8_0 layout)
+    const __m512 a = _mm512_loadu_ps(x), b = _mm512_loadu_ps(x + 16);
+    const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b)));   // max: order-free
+    float d = amax / 127.0f;
+    if (std::fabs(d) > 65504.0f) d = std::copysign(65504.0f, d);
+    const uint16_t dh = _cvtss_sh(d, _MM_FROUND_TO_NEAREST_INT);
+    std::memcpy(o, &dh, 2);
+    if (amax == 0.0f) { std::memset(o + 2, 0, 32); return; }
+    const __m512 dv = _mm512_set1_ps(d), lim = _mm512_set1_ps(127.0f), nlim = _mm512_set1_ps(-127.0f);
+    const __m512 qa = _mm512_min_ps(lim, _mm512_max_ps(nlim, roundf16(_mm512_div_ps(a, dv))));
+    const __m512 qb = _mm512_min_ps(lim, _mm512_max_ps(nlim, roundf16(_mm512_div_ps(b, dv))));
+    _mm_storeu_si128((__m128i*) (o + 2), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(qa)));
+    _mm_storeu_si128((__m128i*) (o + 18), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(qb)));
+}
+
+}  // namespace
+
+void q8g_quant(const float* x, void* dst, int n) {
+    uint8_t* o = (uint8_t*) dst;
+    for (int b = 0; b < n / 32; ++b) quant_block(x + (size_t) b * 32, o + (size_t) b * 34);
+}
+
+void q8g_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    rows_any(w, row_bytes, n, act, nt, out, r0, r1, 0);
+}
+
+float q8g_gpu_exp2(float t) { return apply_delta(gpu_exp2_flush(exp2f_ref(t)), table_delta(t)); }
+
+void q8g_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* h,
+                 float* const* hl, float* const* hh, float* const* tt, int r0, int r1) {
+    const int R = r1 - r0;
+    static thread_local std::vector<float> gb, ub;
+    gb.resize((size_t) kMaxT * R + 8); ub.resize((size_t) kMaxT * R + 8);
+    float* gp[kMaxT]; float* up[kMaxT];
+    for (int t = 0; t < nt; ++t) { gp[t] = gb.data() + (size_t) t * R; up[t] = ub.data() + (size_t) t * R; }
+    rows_any(blob, gu_row, n, act, nt, gp, r0, r1, r0);
+    rows_any(blob + up_off, gu_row, n, act, nt, up, r0, r1, r0);
+    const __m256 c = _mm256_set1_ps(bitsf(0xbfb8aa3bu));
+    for (int t = 0; t < nt; ++t) {
+        int i = 0;
+        for (; i + 8 <= R; i += 8) {
+            const __m256 g = _mm256_loadu_ps(gp[t] + i), u = _mm256_loadu_ps(up[t] + i);
+            const __m256 ts = _mm256_mul_ps(g, c);
+            __m256 rf = exp2_ref8(ts);
+            rf = _mm256_mask_blend_ps(_mm256_cmp_ps_mask(_mm256_and_ps(rf, _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000))),
+                                                         _mm256_setzero_ps(), _CMP_EQ_OQ), rf, _mm256_setzero_ps());   // GPU flush
+            const __m256i rb = _mm256_castps_si256(rf);
+            const __m256 rlo = _mm256_mask_blend_ps(_mm256_cmp_ps_mask(rf, _mm256_setzero_ps(), _CMP_EQ_OQ),
+                                                    _mm256_castsi256_ps(_mm256_sub_epi32(rb, _mm256_set1_epi32(1))), rf);
+            const __m256 rhi = _mm256_mask_blend_ps(_mm256_cmp_ps_mask(rf, _mm256_setzero_ps(), _CMP_EQ_OQ),
+                                                    _mm256_castsi256_ps(_mm256_add_epi32(rb, _mm256_set1_epi32(1))),
+                                                    _mm256_castsi256_ps(_mm256_set1_epi32(0x00800000)));   // 0 -> the smallest normal
+            const __m256 one = _mm256_set1_ps(1.0f);
+            _mm256_storeu_ps(h[t] + r0 + i, _mm256_mul_ps(u, _mm256_div_ps(g, _mm256_add_ps(one, rf))));
+            _mm256_storeu_ps(hl[t] + r0 + i, _mm256_mul_ps(u, _mm256_div_ps(g, _mm256_add_ps(one, rlo))));
+            _mm256_storeu_ps(hh[t] + r0 + i, _mm256_mul_ps(u, _mm256_div_ps(g, _mm256_add_ps(one, rhi))));
+            _mm256_storeu_ps(tt[t] + r0 + i, ts);
+        }
+        for (; i < R; ++i) {
+            const float g = gp[t][i], u = up[t][i], ts = g * bitsf(0xbfb8aa3bu);
+            const float rf = gpu_exp2_flush(exp2f_ref(ts));
+            const float rlo = rf == 0.0f ? 0.0f : bitsf(fbits(rf) - 1), rhi = rf == 0.0f ? bitsf(0x00800000u) : bitsf(fbits(rf) + 1);
+            h[t][r0 + i] = u * (g / (1.0f + rf));
+            hl[t][r0 + i] = u * (g / (1.0f + rlo));
+            hh[t][r0 + i] = u * (g / (1.0f + rhi));
+            tt[t][r0 + i] = ts;
+        }
+    }
+}
+
+void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int n) {
+    uint8_t* o = (uint8_t*) dst;
+    uint64_t checks = 0, lookups = 0;
+    const __m512 lim = _mm512_set1_ps(127.0f), nlim = _mm512_set1_ps(-127.0f);
+    for (int b = 0; b < n / 32; ++b) {
+        const int j0 = b * 32;
+        const __m512 h0 = _mm512_loadu_ps(h + j0), h1 = _mm512_loadu_ps(h + j0 + 16);
+        const __m512 l0 = _mm512_loadu_ps(hl + j0), l1 = _mm512_loadu_ps(hl + j0 + 16);
+        const __m512 u0 = _mm512_loadu_ps(hh + j0), u1 = _mm512_loadu_ps(hh + j0 + 16);
+        auto ne = [](__m512 x, __m512 y) { return _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x), _mm512_castps_si512(y)); };
+        const __mmask16 a0 = ne(h0, l0) | ne(h0, u0), a1 = ne(h1, l1) | ne(h1, u1);   // bitwise: a value that differs
+        if ((a0 | a1) == 0) { quant_block(h + j0, o + (size_t) b * 34); continue; }
+        ++checks;
+        // the scale from the smallest and the largest possible amax must agree, and every value's int8 under it for all candidates
+        const __m512 ah0 = _mm512_abs_ps(h0), ah1 = _mm512_abs_ps(h1), al0 = _mm512_abs_ps(l0), al1 = _mm512_abs_ps(l1);
+        const __m512 au0 = _mm512_abs_ps(u0), au1 = _mm512_abs_ps(u1);
+        const float amin = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_min_ps(ah0, _mm512_min_ps(al0, au0)),
+                                                              _mm512_min_ps(ah1, _mm512_min_ps(al1, au1))));
+        const float amaxc = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(ah0, _mm512_max_ps(al0, au0)),
+                                                               _mm512_max_ps(ah1, _mm512_max_ps(al1, au1))));
+        auto dof = [](float am) { float d = am / 127.0f; if (std::fabs(d) > 65504.0f) d = std::copysign(65504.0f, d); return d; };
+        bool resolve_all = fbits(dof(amin)) != fbits(dof(amaxc)) || amin == 0.0f;
+        if (!resolve_all) {
+            const __m512 dv = _mm512_set1_ps(dof(amin));
+            auto q = [&](__m512 v) { return _mm512_min_ps(lim, _mm512_max_ps(nlim, roundf16(_mm512_div_ps(v, dv)))); };
+            const __m512 q0 = q(h0), q1 = q(h1);
+            resolve_all = (ne(q0, q(l0)) | ne(q0, q(u0)) | ne(q1, q(l1)) | ne(q1, q(u1))) != 0;
+        }
+        if (!resolve_all) { quant_block(h + j0, o + (size_t) b * 34); continue; }
+        // The table decides only what can change the bytes (exact: a block's bytes are its scale d and each value's int8):
+        // (1) the values that can be the block's amax (some candidate >= amin: the amax is one of them, as the value that
+        // sets amin is among them and every other value stays below amin) -> d; (2) any other ambiguous value only if its
+        // int8 under that d differs between its candidates.
+        float x[32];
+        float amax = 0.0f;
+        auto pick = [&](int j) {
+            const int8_t dl = table_delta(tt[j0 + j]);
+            ++lookups;
+            return dl == 0 ? h[j0 + j] : dl > 0 ? hh[j0 + j] : hl[j0 + j];
+        };
+        uint32_t done = 0;
+        for (int j = 0; j < 32; ++j) {
+            const float vh = h[j0 + j], vl = hl[j0 + j], vu = hh[j0 + j];
+            x[j] = vh;
+            const bool amb = fbits(vl) != fbits(vh) || fbits(vu) != fbits(vh);
+            const float top = std::fmax(std::fabs(vh), std::fmax(std::fabs(vl), std::fabs(vu)));
+            if (top >= amin) {
+                if (amb) x[j] = pick(j);
+                done |= 1u << j;
+                amax = std::fmax(amax, std::fabs(x[j]));
+            }
+        }
+        const float d = dof(amax);
+        for (int j = 0; j < 32; ++j) {
+            if (done >> j & 1u) continue;
+            const float vh = h[j0 + j], vl = hl[j0 + j], vu = hh[j0 + j];
+            if (fbits(vl) == fbits(vh) && fbits(vu) == fbits(vh)) continue;
+            auto q = [&](float v) { return amax == 0.0f ? 0.0f : std::fmin(127.0f, std::fmax(-127.0f, std::round(v / d))); };
+            const float qh = q(vh);
+            if (fbits(q(vl)) != fbits(qh) || fbits(q(vu)) != fbits(qh)) x[j] = pick(j);
+        }
+        quant_block(x, o + (size_t) b * 34);
+    }
+    g_elems += (uint64_t) n; g_checks += checks; g_lookups += lookups;
+}
+
+std::string q8g_load_table(const std::string& path, bool check_format) {
+    if (g_tab.ready) return "";
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return "cannot open " + path;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size % 5 != 0 || st.st_size == 0) { ::close(fd); return "bad size " + path; }
+    void* m = ::mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (m == MAP_FAILED) return "mmap failed " + path;
+    g_tab.rec = (const uint8_t*) m; g_tab.n = (size_t) st.st_size / 5; g_tab.bytes = (size_t) st.st_size;
+    if (check_format) {   // the first start on a new table: ascending keys, deltas +-1 (a stamp skips this later)
+        for (size_t i = 0; i < g_tab.n; ++i) {
+            const int8_t d = (int8_t) g_tab.rec[5 * i + 4];
+            if ((i > 0 && rec_key(i) <= rec_key(i - 1)) || (d != 1 && d != -1)) {
+                ::munmap(m, g_tab.bytes); g_tab = Table{};
+                return "table malformed at record " + std::to_string(i) + " " + path;
+            }
+        }
+    }
+    g_tab.ready = true;
+    return "";
+}
+bool q8g_table_ready() { return g_tab.ready; }
+static bool g_active = false;
+void q8g_set_active(bool on) { g_active = on && g_tab.ready; }
+bool q8g_active() { return g_active; }
+void q8g_stats(uint64_t& e, uint64_t& c, uint64_t& l) { e = g_elems; c = g_checks; l = g_lookups; }
+
+}  // namespace strata::kernels::cpu

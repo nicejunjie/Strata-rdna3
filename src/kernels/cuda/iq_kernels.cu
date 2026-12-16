@@ -6166,6 +6166,34 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 // ---- Volta prompt experts (STRATA_PF_WMMA): a group's experts as one launch of FP16 tensor-core tiles, the weights
 // dequantized into shared memory by dq_dispatch (the FP16 path's own formulas), the activations FP16, FP32 sums.
 // Replaces MMQ's dp4a products on sm_70, and the FP16 path's dequantize-to-global + one cuBLAS call per expert.
+#if __has_include("strata/core/geometry_selected.hpp")
+namespace strata::kernels {
+// [claude 12-16] Q8 reproducibility (CPU miss rows in the GPU's order, cpu/q8_gpu_order.hpp): the load-time checks -
+// the decode experts' layout mode (the CPU order is mode 0's) and the SwiGLU quotient as swiglu_q8_1_entries_kernel
+// computes it (same expression, same contraction rule), to validate the CPU's exp2 exception table against this card.
+namespace {
+__global__ void silu_probe_kernel(const float* __restrict__ g, float* __restrict__ q, int n) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { const float gi = g[i]; q[i] = gi / (1.0f + __expf(-gi)); }
+}
+}  // namespace
+int native_expert_mode_now() {
+#if STRATA_EXP_LAYOUTS
+    return exp_mode();
+#else
+    return 0;
+#endif
+}
+bool native_silu_probe(const float* g, float* q, int n, void* stream) {
+    if (n <= 0) return true;
+    silu_probe_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(g, q, n);
+    return cudaGetLastError() == cudaSuccess;
+}
+}  // namespace strata::kernels
+#endif
 #if !defined(__HIPCC__)
 #include <mma.h>
 namespace strata::kernels {

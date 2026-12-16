@@ -378,6 +378,12 @@ private:
         alignas(64) float ff[MAXT][FF];
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-16] Q8 rows in the GPU's order (q8_gpu_order.hpp): h with the two exp2 neighbours' values and t
+        alignas(64) float hl[MAXT][FF];
+        alignas(64) float hh[MAXT][FF];
+        alignas(64) float tt[MAXT][FF];
+#endif
     };
     const NativeFmt* nfmt_ = nullptr;
     std::vector<SplitBufMulti> split_multi_;

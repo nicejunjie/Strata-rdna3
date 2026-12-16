@@ -1852,6 +1852,13 @@ if(STRATA_NATIVE_EXPERTS)
                                            src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
                                            src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
                                            src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+  # [claude 12-16] Q8 CPU miss rows in the GPU's order (AVX-512, every float operation written out: no contraction).
+  # Only geometry builds reference it (pool / expert_source / generate under __has_include(geometry_selected)).
+  if(NOT MSVC)
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q8_gpu_order.cpp)
+    set_source_files_properties(src/kernels/cpu/q8_gpu_order.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mf16c;-mfma;-ffp-contract=off")
+  endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp

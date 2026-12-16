@@ -18,6 +18,9 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/cpu/q8_gpu_order.hpp"   // [claude 12-16]
+#endif
 
 #include <cuda_runtime.h>
 
@@ -5094,6 +5097,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+#if __has_include("strata/core/geometry_selected.hpp")
+            else if (native && q8g_active() && lay.fmt[(size_t) d.layers].gu_type == 8 && lay.fmt[(size_t) d.layers].d_type == 8)
+                q8g_quant(x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes, (int) H);   // [claude 12-16] the GPU's q8_1_store
+#endif
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
             else

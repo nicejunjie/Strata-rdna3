@@ -59,6 +59,10 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/cpu/q8_gpu_order.hpp"   // [claude 12-16] Q8 reproducibility
+#include <random>
+#endif
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -7345,6 +7349,133 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr, "strata generate: GPU host-callback thread started before host-core pinning\n");
         }
+    }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-16] Q8 reproducibility: an all-Q8_0 pack's CPU miss rows in the GPU's order (cpu/q8_gpu_order.hpp), bitwise the
+    // GPU's rows (results/ms-20261214 harness q8exact / q8eng / exp2tab: 0 mismatches), so a reply no longer depends on which
+    // experts happened to miss.  Needs the exp2 exception table of this card family (STRATA_EXP2_TABLE, else
+    // $XDG_CACHE_HOME/strata/exp2-<arch>.bin; written by the exp2tab tool) and every card's decode experts in layout mode 0;
+    // each card's SwiGLU is checked against the table here.  Without it: the old rows (same speed class, not reproducible) and a
+    // warning.  STRATA_Q8_GPU_ORDER=0 keeps the old rows.
+    {
+        namespace kc = strata::kernels::cpu;
+        const auto& lay = kc::expert_layout();
+        bool all8 = !lay.fmt.empty();
+        for (const auto& f : lay.fmt)
+            if (f.gu_type != 8 || f.d_type != 8 || f.had_gu || f.had_d || f.n_embd % 256 != 0 || f.n_ff % 256 != 0 ||
+                f.tail_off != 0) all8 = false;
+        const char* ev = std::getenv("STRATA_Q8_GPU_ORDER");
+        // one card only for now: a TP pair's long-context windows switch between the AR and the doorbell graph, whose MoE combines
+        // sum in different orders (verify.cpp refresh_ar) - order-matched rows alone do not make those replies reproducible
+        if (all8 && o.tensor_parallel == 0 && !(ev != nullptr && ev[0] == '0')) {
+            const auto t0 = std::chrono::steady_clock::now();
+            int cur = 0, ndev = 0;
+            cudaGetDevice(&cur);
+            cudaGetDeviceCount(&ndev);
+            std::string path, why;
+            if (const char* p = std::getenv("STRATA_EXP2_TABLE"); p != nullptr && p[0] != 0) path = p;
+            else {
+                cudaDeviceProp prop{};
+                cudaGetDeviceProperties(&prop, cur);
+                std::string arch = prop.gcnArchName;
+                if (const auto c = arch.find(':'); c != std::string::npos) arch.resize(c);
+                const char* xc = std::getenv("XDG_CACHE_HOME");
+                const char* home = std::getenv("HOME");
+                path = (xc != nullptr && xc[0] != 0 ? std::string(xc) : std::string(home != nullptr ? home : ".") + "/.cache") +
+                       "/strata/exp2-" + arch + ".bin";
+            }
+            // a stamp next to the table records a passed validation: the table file, this engine binary and each card (arch, PCI
+            // address); a start that matches maps the table and skips the checks (they run again when any of these change)
+            std::string stamp_key;
+            {
+                struct stat ts{}, es{};
+                char exe[4096] = {0};
+                const ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+                if (el > 0) exe[el] = 0;
+                stat(path.c_str(), &ts);
+                stat(exe, &es);
+                stamp_key = "table " + std::to_string((long long) ts.st_size) + " " + std::to_string((long long) ts.st_mtime) + " " +
+                            std::to_string((long long) ts.st_ino) + " exe " + std::string(exe) + " " + std::to_string((long long) es.st_size) +
+                            " " + std::to_string((long long) es.st_mtime);
+                for (int d = 0; d < ndev; ++d) {
+                    cudaDeviceProp p{};
+                    cudaGetDeviceProperties(&p, d);
+                    stamp_key += " card " + std::string(p.gcnArchName) + " " + std::to_string(p.pciDomainID) + ":" + std::to_string(p.pciBusID) +
+                                 ":" + std::to_string(p.pciDeviceID);
+                }
+            }
+            const std::string stamp_path = path + ".ok";
+            bool stamped = false;
+            if (FILE* sf = std::fopen(stamp_path.c_str(), "r")) {
+                char buf[8192] = {0};
+                const size_t nr = std::fread(buf, 1, sizeof buf - 1, sf);
+                std::fclose(sf);
+                stamped = std::string(buf, nr) == stamp_key + "\n";
+            }
+            why = kc::q8g_load_table(path, /*check_format=*/!stamped);
+            if (why.empty() && stamped) {
+                kc::q8g_set_active(true);
+                const double ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr, "strata generate: Q8 CPU miss rows in the GPU's order (bitwise the GPU's rows: replies do not depend on "
+                                     "which experts miss); exp2 table %s (validated earlier: %s) in %.1f ms\n", path.c_str(), stamp_path.c_str(), ms0);
+                goto q8g_done;
+            }
+            // validation per card: 64K random g (normal + wide scales) and 4K g whose g * -log2(e) is a table entry's neighbourhood
+            std::vector<float> g;
+            if (why.empty()) {
+                std::mt19937 rng(20261216u);
+                std::normal_distribution<float> nd(0.f, 1.f);
+                std::uniform_int_distribution<int> sc(-12, 8);
+                for (int i = 0; i < 65536; ++i) g.push_back(std::ldexp(nd(rng), i % 2 ? sc(rng) : 0));
+                const float c = -1.44269504088896340736f;
+                std::uniform_real_distribution<float> uf(-60.f, 60.f);
+                for (int i = 0; i < 4096; ++i) g.push_back(uf(rng) / -c);
+                (void) c;
+            }
+            std::vector<float> want(g.size());
+            for (size_t i = 0; i < g.size(); ++i) {
+                const float tt = g[i] * -1.44269504088896340736f;
+                want[i] = g[i] / (1.0f + kc::q8g_gpu_exp2(tt));
+            }
+            int checked = 0;
+            for (int d = 0; d < ndev && why.empty(); ++d) {
+                cudaSetDevice(d);
+                if (const int m = strata::kernels::native_expert_mode_now(); m != 0) {
+                    why = "card " + std::to_string(d) + " runs decode experts in layout mode " + std::to_string(m) + " (the CPU order is mode 0's)";
+                    break;
+                }
+                float *dg = nullptr, *dq = nullptr;
+                if (cudaMalloc(&dg, g.size() * 4) != cudaSuccess || cudaMalloc(&dq, g.size() * 4) != cudaSuccess) {
+                    why = "validation buffers";
+                } else {
+                    std::vector<float> got(g.size());
+                    cudaMemcpy(dg, g.data(), g.size() * 4, cudaMemcpyHostToDevice);
+                    strata::kernels::native_silu_probe(dg, dq, (int) g.size(), nullptr);
+                    cudaMemcpy(got.data(), dq, g.size() * 4, cudaMemcpyDeviceToHost);
+                    size_t bad = 0;
+                    for (size_t i = 0; i < g.size(); ++i) bad += std::memcmp(&got[i], &want[i], 4) != 0 && !(got[i] != got[i] && want[i] != want[i]);
+                    if (bad) why = "card " + std::to_string(d) + "'s SwiGLU differs from the table in " + std::to_string(bad) + " of " + std::to_string(g.size()) + " samples";
+                    ++checked;
+                }
+                if (dg) cudaFree(dg);
+                if (dq) cudaFree(dq);
+            }
+            cudaSetDevice(cur);
+            (void) cudaGetLastError();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (why.empty()) {
+                kc::q8g_set_active(true);
+                if (FILE* sf = std::fopen(stamp_path.c_str(), "w")) { std::fputs((stamp_key + "\n").c_str(), sf); std::fclose(sf); }
+                std::fprintf(stderr, "strata generate: Q8 CPU miss rows in the GPU's order (bitwise the GPU's rows: replies do not depend on "
+                                     "which experts miss); exp2 table %s checked on %d card(s) in %.0f ms\n", path.c_str(), checked, ms);
+            } else {
+                std::fprintf(stderr, "strata generate: WARNING: Q8 CPU miss rows are NOT in the GPU's order (%s) - replies that compute "
+                                     "misses on the CPU are not reproducible run to run.  Write the table with exp2tab (see docs) or set "
+                                     "STRATA_EXP2_TABLE; STRATA_Q8_GPU_ORDER=0 silences this\n", why.c_str());
+            }
+        }
+    q8g_done:;
     }
 #endif
     if (o.pool_measure)
@@ -21345,6 +21476,27 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-16] STRATA_DUMP_LOGIT_HASH=<path>: one line per committed position, "<request> <position> <FNV-1a 64 of
+                // the logits row>" appended to <path> (a bitwise comparison of two runs, every generated token; diagnostics only)
+                if (static const char* lh = std::getenv("STRATA_DUMP_LOGIT_HASH"); lh != nullptr) {
+                    static int lh_req = -1;
+                    static int64_t lh_last_p = -1;
+                    if (first_window || p < lh_last_p) ++lh_req;
+                    lh_last_p = p;
+                    std::vector<float> row((size_t) dv.vocab());
+                    if (std::FILE* f = std::fopen(lh, "a")) {
+                        for (int i = merged ? T - 1 : 0; i <= a; ++i) {
+                            if (!dv.copy_logits(i, row.data())) break;
+                            uint64_t h = 1469598103934665603ull;
+                            const unsigned char* b = (const unsigned char*) row.data();
+                            for (size_t j = 0; j < row.size() * sizeof(float); ++j) { h ^= b[j]; h *= 1099511628211ull; }
+                            std::fprintf(f, "%d %lld %016llx\n", lh_req, (long long) (p + i), (unsigned long long) h);
+                        }
+                        std::fclose(f);
+                    }
+                }
+#endif
                 if (req_hold_on)   // (a hold bounds the commit: the server's next pass continues from it; no hold: as before)
                     a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                            req_hold_n, req_hold_id, outv.data()),
@@ -21565,6 +21717,19 @@ int main(int argc, char** argv) {
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, dv.ms_gate);
+#if __has_include("strata/core/geometry_selected.hpp")
+                {   // [claude 12-16] the native multi pool's phases this request (gate/up, h quant, down) + the GPU-order counters
+                    static double p_gu = 0, p_q = 0, p_dn = 0;
+                    static uint64_t q_e = 0, q_c = 0, q_l = 0;
+                    uint64_t e = 0, c = 0, lk = 0;
+                    strata::kernels::cpu::q8g_stats(e, c, lk);
+                    std::fprintf(stderr, "strata decode timing: CPU pool phases ms/window: gate/up %.3f, h quant %.3f, down %.3f; "
+                                         "q8g h elems %llu, checked blocks %llu, table lookups %llu\n",
+                                 (pool.ms_multi_gu - p_gu) / w, (pool.ms_multi_q - p_q) / w, (pool.ms_multi_down - p_dn) / w,
+                                 (unsigned long long) (e - q_e), (unsigned long long) (c - q_c), (unsigned long long) (lk - q_l));
+                    p_gu = pool.ms_multi_gu; p_q = pool.ms_multi_q; p_dn = pool.ms_multi_down; q_e = e; q_c = c; q_l = lk;
+                }
+#endif
                 if (tp_on) std::fprintf(stderr, "strata decode TP: the two window launches took %.2f ms a window of host time\n", dv.ms_launch / w);
                 for (int st = 0; st < n_stages; ++st) {   // every stage's GPU profile, not only the first card's
                     const std::string pr = stage_ver(st).profile_report();

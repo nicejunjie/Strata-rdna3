@@ -1,5 +1,8 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/cpu/q8_gpu_order.hpp"   // [claude 12-16]
+#endif
 #include "strata/core/l3_prefetch.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -1410,6 +1413,14 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 } else if (mode_ == 5) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (q8g_active() && nfmt->gu_type == 8 && nfmt->d_type == 8) {   // [claude 12-16] the GPU's order
+                        float *hl[MAXT], *hh[MAXT], *tt[MAXT];
+                        for (int t = 0; t < mjobs_[e].nt; ++t) { hl[t] = sb.hl[t]; hh[t] = sb.hh[t]; tt[t] = sb.tt[t]; }
+                        q8g_gu_rows(mjobs_[e].blob, nfmt->gu_row, nfmt->up_off, (int) nfmt->n_embd, mjobs_[e].nact, mjobs_[e].nt,
+                                    ff, hl, hh, tt, r0, r1);
+                    } else
+#endif
                     native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
                 } else if (q2_native_kernels(nfmt->d_type)) {
                     // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
@@ -1420,6 +1431,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 } else {
                     const void* hq[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (q8g_active() && nfmt->gu_type == 8 && nfmt->d_type == 8)   // [claude 12-16] the GPU's order
+                        q8g_rows(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) nfmt->n_ff, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    else
+#endif
                     native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                 }
                 g += l1 - l0;
@@ -1640,6 +1656,12 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+#if __has_include("strata/core/geometry_selected.hpp")
+                else if (q8g_active() && f.gu_type == 8 && f.d_type == 8) {   // [claude 12-16] the GPU's q8_1_store + exp2 table
+                    const SplitBufMulti& sb = split_multi_[(size_t) e];
+                    q8g_quant_h(sb.ff[t], sb.hl[t], sb.hh[t], sb.tt[t], split_multi_[(size_t) e].hq[t], (int) f.n_ff);
+                }
+#endif
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
