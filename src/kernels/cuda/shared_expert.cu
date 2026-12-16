@@ -233,11 +233,27 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
             if (!q8xl_bf16_mmv(xi, (const uint16_t*) wm, yo, ni, no, n_tok, stream))
                 bf16_gemv_fp32_mmvf_cols(xi, (const uint16_t*) wm, yo, ni, no, n_tok, stream);
         };
-        // gate and up in one launch at 3-6 rows (q4_bf16_mmvf_pair: bitwise the two mmvf calls)
-        if (!(q8xl_split() || !q8xl_takes(n_embd, n_ff)) || n_tok < 3 || n_tok > 6 || !q4_bf16_mmvf_pair(x, n_embd, (const uint16_t*) nw.gate_data, gate, n_ff, n_ff,
-                                            (const uint16_t*) nw.up_data, up, n_ff, n_ff, n_embd, n_tok, stream)) {
-            mv(x, nw.gate_data, gate, n_embd, n_ff);
-            mv(x, nw.up_data, up, n_embd, n_ff);
+        if (q8xl_split()) {   // STRATA_Q8XL_ALL=0: the old split - gate and up in one launch at 3-6 rows, q8xs at 1-2 / 7+
+            if (n_tok < 3 || n_tok > 6 || !q4_bf16_mmvf_pair(x, n_embd, (const uint16_t*) nw.gate_data, gate, n_ff, n_ff,
+                                                (const uint16_t*) nw.up_data, up, n_ff, n_ff, n_embd, n_tok, stream)) {
+                mv(x, nw.gate_data, gate, n_embd, n_ff);
+                mv(x, nw.up_data, up, n_embd, n_ff);
+            }
+        } else {
+            // [claude 12-16] gate and up ALWAYS on the mmvf order, as one paired launch per 8 rows (q4_bf16_mmvf_pair: each matrix
+            // bitwise its own mmvf call), else the single mmvf calls - never q8xs: a row's bits never depend on the window's rows,
+            // and one launch where the q8xs fallback took two (sw16 TP english +0.18 ms/window with two q8xs launches a layer)
+            for (int c0 = 0; c0 < n_tok; c0 += 8) {
+                const int nc = n_tok - c0 < 8 ? n_tok - c0 : 8;
+                const float* xc = x + (size_t) c0 * (size_t) n_embd;
+                float* gc = gate + (size_t) c0 * (size_t) n_ff;
+                float* uc = up + (size_t) c0 * (size_t) n_ff;
+                if (!q4_bf16_mmvf_pair(xc, n_embd, (const uint16_t*) nw.gate_data, gc, n_ff, n_ff,
+                                       (const uint16_t*) nw.up_data, uc, n_ff, n_ff, n_embd, nc, stream)) {
+                    bf16_gemv_fp32_mmvf_cols(xc, (const uint16_t*) nw.gate_data, gc, n_embd, n_ff, nc, stream);
+                    bf16_gemv_fp32_mmvf_cols(xc, (const uint16_t*) nw.up_data, uc, n_embd, n_ff, nc, stream);
+                }
+            }
         }
         const int nn = (int) (n_ff * n_tok);
         native_swiglu_kernel<<<(unsigned) ((nn + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, nn);

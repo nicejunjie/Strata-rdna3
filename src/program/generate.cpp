@@ -10435,7 +10435,14 @@ int main(int argc, char** argv) {
         // G4b: each slot's DFlash2 ring after its session (STRATA_BATCH_DF2=0: no slot drafts)
         {
             const char* v = std::getenv("STRATA_BATCH_DF2");
-            batch_df2 = use_df2 && !tp_on && !multi_gpu && o.draft_tap_block && !(v != nullptr && v[0] == '0');
+            // [claude 12-16] REFUSED: the one-GPU slot drafters garbled batched replies (ms-20261214 ld-a 0/4; STRATA_BATCH_DF2=0 4/4).
+            // Drafts cannot change a reply, so they touch memory they do not own - off until root-caused; =1 only says so.  The TP
+            // head card's slot drafters are a separate path (identical replies).
+            if (v != nullptr && v[0] == '1')
+                std::fprintf(stderr, "strata generate: --batch: STRATA_BATCH_DF2=1 refused on one GPU (its slot drafters corrupt batched "
+                                     "replies; under investigation) - the slots run without drafts\n");
+            batch_df2 = false;
+            (void) tp_on; (void) multi_gpu;
         }
         // [claude 12-15] + the wide head's per-slot rows and logits after the ring (Dflash2Drafter::wide_bytes; STRATA_BATCH_DF2_WIDE=0: none)
         g_ms_slot_stride = (g_ms_slot_bytes + 65535) / 65536 * 65536 +
