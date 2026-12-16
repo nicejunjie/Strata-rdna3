@@ -6390,8 +6390,10 @@ int main(int argc, char** argv) {
         // VRAM K/V of the other stage's layers (the TP arena already has room for it), every TP chunk writes both
         // halves' rows into it, and run_tp copies the owner's cells before pos0 in.  The DP read (alternating chunks)
         // needs the shared host copy, so it is never planned here (g_dp_resident: thresholds_now)
+        // [claude 12-15] and with --batch: the TP batch admits a prompt through this path, then copies the pair's state into the slot
+        // (copy_to_slot: tp_to first); without it --batch fell back to the layer-split prompt path (TP prefill 8K-16K -45 %)
         if (!ok && asked && tp_on && strata::prefill::Prefill::tp_prefill_env() && multi_gpu && stages.size() == 1 &&
-            o.batch == 0 && o.peer_device < 0 && !stage_trim && g.n_qsa_layers() > 0 &&
+            o.peer_device < 0 && !stage_trim && g.n_qsa_layers() > 0 &&
             ss.qsa_states[ss.qsa_primary()].kv_mode == 0 && stages[0]->ss.qsa_states[stages[0]->ss.qsa_primary()].kv_mode == 0 &&
             // [claude] q4ctx: the elastic K/V too (its pools are mapped past every cell a TP read copies: kvt_ensure)
             !(std::getenv("STRATA_TP_KV_RESIDENT") != nullptr && std::getenv("STRATA_TP_KV_RESIDENT")[0] == '0')) {
