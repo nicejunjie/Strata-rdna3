@@ -9005,32 +9005,50 @@ int main(int argc, char** argv) {
     // points at its mapped host blob - the window plans it like a hit and the same expert kernel reads it over PCIe, so the
     // zero-doorbell graph stays and the miss is computed exactly as a hit (on the card that owns it: on a pair the rows'
     // summation order stays the deal's).  The host tables keep -1 (the prompt path streams those experts).
-    struct VirtTbl { int32_t* dst; int64_t n_slots; const std::vector<char>* own; std::atomic<bool>* rings; };
+    struct VirtTbl { int32_t* dst; int64_t n_slots; const std::vector<char>* own; std::atomic<bool>* rings; int idx; };
     std::atomic<bool> virt_rings0{false}, virt_rings1{false};
     std::vector<VirtTbl> virt_tbls;
     // [claude 12-13] a card that lost more than virt_max of its experts leaves them -1 (the host rings) - see the Q8_0 pair below
     int64_t virt_max = INT64_MAX;
     std::vector<char> virt_own0, virt_own1;
     std::vector<uint64_t> virt_off0, virt_off1;
+    // [claude 12-16] the pair rings jointly: rank 0's doorbell graph reads only its own flag, so a card ringing alone either
+    // drops the other card's lost terms (card 1 alone) or counts card 1's lost terms on both cards (card 0 alone). Each
+    // card's last plain table is kept so a flip re-uploads the other card's table in the joint mode.
+    std::vector<int32_t> virt_last[2];
+    int64_t virt_lost[2] = {0, 0};
+    auto virt_upload = [&](const VirtTbl& v, const std::vector<int32_t>& tbl, bool rings) -> cudaError_t {
+        if (!rings && v.own->size() == tbl.size()) {
+            std::vector<int32_t> m(tbl);
+            for (size_t i = 0; i < m.size(); ++i)
+                if (m[i] < 0 && (*v.own)[i]) m[i] = (int32_t) (v.n_slots + (int64_t) i);
+            return cudaMemcpy(v.dst, m.data(), m.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        }
+        return cudaMemcpy(v.dst, tbl.data(), tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    };
     auto res_put_tbl = [&](int32_t* dst, const std::vector<int32_t>& tbl) -> cudaError_t {
         const VirtTbl* vt = nullptr;
         for (const VirtTbl& v : virt_tbls) if (v.dst == dst) vt = &v;
-        cudaError_t e;
-        int64_t lost = 0;
-        if (vt != nullptr && vt->own->size() == tbl.size() && virt_max != INT64_MAX)
-            for (size_t i = 0; i < tbl.size(); ++i) lost += tbl[i] < 0 && (*vt->own)[i];
-        if (vt != nullptr && vt->rings != nullptr && lost > virt_max != vt->rings->load()) {
-            vt->rings->store(lost > virt_max, std::memory_order_release);
-            std::fprintf(stderr, "strata serve: a card lost %lld experts to the K/V: they are read %s\n", (long long) lost,
-                         lost > virt_max ? "through the host rings (the doorbell graph)" : "at their virtual slots");
-        }
-        if (vt != nullptr && vt->own->size() == tbl.size() && lost <= virt_max) {
-            std::vector<int32_t> m(tbl);
-            for (size_t i = 0; i < m.size(); ++i)
-                if (m[i] < 0 && (*vt->own)[i]) m[i] = (int32_t) (vt->n_slots + (int64_t) i);
-            e = cudaMemcpy(dst, m.data(), m.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-        } else
+        cudaError_t e = cudaSuccess;
+        if (vt == nullptr || vt->own->size() != tbl.size()) {
             e = cudaMemcpy(dst, tbl.data(), tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+        }
+        int64_t lost = 0;
+        if (virt_max != INT64_MAX)
+            for (size_t i = 0; i < tbl.size(); ++i) lost += tbl[i] < 0 && (*vt->own)[i];
+        virt_last[vt->idx] = tbl;
+        virt_lost[vt->idx] = lost;
+        bool rings = false;
+        for (const VirtTbl& v : virt_tbls) rings = rings || virt_lost[v.idx] > virt_max;
+        for (const VirtTbl& v : virt_tbls) {
+            if (v.rings == nullptr || v.rings->load() == rings) continue;
+            v.rings->store(rings, std::memory_order_release);
+            std::fprintf(stderr, "strata serve: a card lost %lld experts to the K/V: they are read %s\n", (long long) virt_lost[v.idx],
+                         rings ? "through the host rings (the doorbell graph)" : "at their virtual slots");
+            if (&v != vt && !virt_last[v.idx].empty() && e == cudaSuccess) e = virt_upload(v, virt_last[v.idx], rings);
+        }
+        if (e == cudaSuccess) e = virt_upload(*vt, tbl, rings);
         return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
     };
 #else
@@ -12008,8 +12026,8 @@ int main(int argc, char** argv) {
             if (on) {
                 vh.virt_off = virt_off0.data();
                 vh.n_virt = (int64_t) N;
-                virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0});
-                if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1});
+                virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0, 0});
+                if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1, 1});
                 vh.virt_rings = &virt_rings0;
                 std::fprintf(stderr, "strata serve: an expert the K/V's growth takes out of %s cache is read over PCIe by the "
                                      "expert kernel at its virtual slot, as a hit (STRATA_Q4_VIRT_MISS=0: the host rings)\n",

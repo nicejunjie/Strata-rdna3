@@ -4934,7 +4934,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-16] TP (tp_other_res set): rank 0's doorbell graph runs its own device plan, which has no PCIe
+        // groups, so a kind-1 row would be neither computed nor zeroed (a stale mapped row in the combine). A lost
+        // expert on TP is always a CPU row (GPU-bitwise under q8g).
+        const bool pcie_ok = d.tp_other_res == nullptr && (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+#else
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+#endif
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
