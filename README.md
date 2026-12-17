@@ -95,6 +95,22 @@ rounds to) instead of reading them over PCIe: 1-GPU decode +9% to +17% (`STRATA_
 Q8_0 on one GPU fits only about 6K of its 10K experts, so the expert cache warms up over the first requests. The first-request
 numbers are included in the medians.
 
+**Reproducible Q8 on one GPU (since release claude-20261216b-main).** On one card, expert-cache misses are computed by the CPU,
+and which experts miss depends on timing. The CPU now computes those rows bitwise equal to the GPU's: the same summation order,
+the same Q8_1 rounding, and the GPU's own `v_exp_f32`. That instruction is not correctly rounded; it differs from the exact
+result by 1 ulp on 31,877,362 inputs. A table of those inputs is checked exhaustively against the card over all 2^32 values.
+So one-card Q8_0 / UD-Q8_K_XL replies are the same on every run and with any draft setting. Decode speed is unchanged.
+
+The table (159 MB) is made once per GPU architecture by [`tools/exp2tab`](tools/exp2tab/exp2tab.cpp), in 1-2 minutes on the card.
+It is written to `$XDG_CACHE_HOME/strata/exp2-<arch>.bin`, or `~/.cache/strata/...`; `STRATA_EXP2_TABLE` names another path.
+On first use the engine validates the table against every card and writes a stamp, so later starts check it in under 1 ms.
+Without the table the engine prints a warning and keeps the earlier, non-reproducible rows. `STRATA_Q8_GPU_ORDER=0` turns the
+feature off.
+
+Two cases are not reproducible yet:
+- 2-GPU Q8 above about 192K, where experts leave both cards; the fix is in progress.
+- 1-GPU UD-Q6_K_XL beyond short contexts.
+
 ### Qwen3.8-Flash-Next (2026-12-01)
 
 <p align="center"><img src="docs/media/rdna3/flash-next-combined.png" width="100%" alt="Qwen3.8 Flash-Next on 1 and 2 RX 7900 XTX: prefill, English decode and code decode for IQ3_S, UD-IQ4_XS and UD-Q4_K_XL, 1K to 256K input"></p>
