@@ -20835,6 +20835,19 @@ int main(int argc, char** argv) {
             const size_t WS = (size_t) std::max(S, merge_T);
             std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
             std::vector<float> dprob(DS, 0.0f);
+#if defined(STRATA_HAVE_DFLASH2)
+            // [claude 12-18] a DFlash2 round's drafts into drafts/dprob: a dropped draft (-1: a timed-out head split's round) and every
+            // one after it becomes token 0 with probability 0.  A -1 that reached a window was read as a token (the embedding's row -1,
+            // a GPU fault: Q8 4 clients); any valid id is safe, the verifier only keeps drafts that match its own tokens.
+            auto df2_take = [&](const int32_t* dd, const float* pp) {
+                bool cut = false;
+                for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                    cut = cut || dd[i] < 0;
+                    drafts[i] = cut ? 0 : dd[i];
+                    dprob[i] = cut ? 0.0f : pp[i];
+                }
+            };
+#endif
             std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
@@ -22077,7 +22090,7 @@ int main(int argc, char** argv) {
                         float pp[strata::core::Dflash2Drafter::kDrafts];
                         drafted = df2.draft(df2v.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
                         if (drafted) {
-                            for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                            df2_take(dd, pp);
                             df2.note_rows(window.data(), a + 1, p);
                         }
                     } else {
@@ -23434,6 +23447,19 @@ int main(int argc, char** argv) {
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
+#if defined(STRATA_HAVE_DFLASH2)
+        // [claude 12-18] a DFlash2 round's drafts into drafts/dprob: a dropped draft (-1: a timed-out head split's round) and every
+        // one after it becomes token 0 with probability 0.  A -1 that reached a window was read as a token (the embedding's row -1,
+        // a GPU fault: Q8 4 clients); any valid id is safe, the verifier only keeps drafts that match its own tokens.
+        auto df2_take = [&](const int32_t* dd, const float* pp) {
+            bool cut = false;
+            for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                cut = cut || dd[i] < 0;
+                drafts[i] = cut ? 0 : dd[i];
+                dprob[i] = cut ? 0.0f : pp[i];
+            }
+        };
+#endif
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
         // STRATA_SPEC_T_CYCLE=1,2,3,4,5,6,7,8 (bench only, off by default): the window size cycles through the list, so one run
         // measures the cost of each verify width (with --spec-oracle drafts every row is accepted); the first round of a
@@ -23557,7 +23583,7 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
-                for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                df2_take(dd, pp);
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
                 // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)
                 if (ss.ple.ready() && ss.ple.table != nullptr) {

@@ -848,7 +848,18 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         static const long hs_fail_at = [] { const char* e = std::getenv("STRATA_DF2_HS_FAIL_AT"); return e ? std::atol(e) : -1L; }();
         static long hs_rounds = 0;
         const bool hs_forced = hs_fail_at >= 0 && hs_rounds++ == hs_fail_at;
-        if (hf[2] != 0u || hf[3] != 0u || hs_forced) {   // a card waited 100 ms for the other: this round's drafts are unsure (the tokens are not), one card from now on
+        // [claude 12-18] a timed-out round (a card waited 100 ms for the other) only drops its drafts: both cards' streams are synchronized
+        // above, so nothing of the round is in flight and the next round resets the flags.  Turning the split off mid-run (rebuilding the
+        // round's graphs for one card) faulted the GPU in a --batch engine (Q8 4 clients, 7 of 8 loads with the timeout forced), so
+        // that is kept for a split that times out 3 rounds in a row.  Drafts are proposals: the tokens are the verifier's either way.
+        static int hs_timeouts = 0;
+        const bool hs_late = hf[2] != 0u || hf[3] != 0u || hs_forced;
+        hs_timeouts = hs_late ? hs_timeouts + 1 : 0;
+        if (hs_late && hs_timeouts < 3) {
+            std::fprintf(stderr, "strata dflash2: the draft head split timed out (CUDA%d waited %u, CUDA%d %u); this round's drafts are dropped (%d in a row)\n",
+                         device_, hf[2], hs_dev_, hf[3], hs_timeouts);
+            for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; ((volatile float*) h_out_)[16 + i] = 0.0f; }
+        } else if (hs_late) {
             std::fprintf(stderr, "strata dflash2: the draft head split timed out (CUDA%d waited %u, CUDA%d %u); the head runs on CUDA%d alone from now on\n",
                          device_, hf[2], hs_dev_, hf[3], device_);
             hs_free();
@@ -856,7 +867,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
                 if (e) { cudaGraphExecDestroy(e); e = nullptr; }
             for (cudaGraphExec_t& e : exec_full_)
                 if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-            for (int i = 0; i < kDrafts; ++i) ((volatile int32_t*) h_out_)[i] = -1;
+            for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; ((volatile float*) h_out_)[16 + i] = 0.0f; }
         }
     }
 #endif
