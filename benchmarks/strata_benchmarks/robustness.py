@@ -160,7 +160,8 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
         row = dict(scenario=name, verdict='PASS', problems=[], steps=[])
         t0 = time.time()
         try:
-            with runner.Server(dict(cfg), cfg.get('port', port), sdir, python, server_src) as base:
+            c = dict(cfg); c['log'] = str(sdir / 'engine.log')   # this scenario's own log (a config's 'log' would hide its crash lines)
+            with runner.Server(c, cfg.get('port', port), sdir, python, server_src) as base:
                 h = Health(sdir)
                 body(base, row, h)
                 row['problems'] += h.check()
@@ -254,12 +255,13 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
     if fresh and checks:   # one cache-off engine: every resumed reply against a full read of the same messages
         fcfg = runner.resolve_config(config, exe, port, no_conversation_cache=True)
         fdir = out / 'fresh'; fdir.mkdir(exist_ok=True)
+        fcfg['log'] = str(fdir / 'engine.log')
         rows = []
         try:
             with runner.Server(fcfg, fcfg.get('port', port), fdir, python, server_src) as base:
                 for sc, label, m, text in checks:
                     r = ask(base, m, stall_s=stall_s, ttft_max_s=ttft_max_s)
-                    rows.append(dict(scenario=sc, step=label, same=(r['text'] == text), error=r['error']))
+                    rows.append(dict(scenario=sc, step=label, same=(r['text'] == text), error=r['error'], cached=text[:300], fresh=r['text'][:300]))
         except Exception as e:
             rows.append(dict(scenario='fresh', step='server', same=False, error=repr(e)[:300]))
         for row in results:
@@ -268,6 +270,7 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
             if row['verdict'] == 'PASS' and any(not x['same'] for x in mine):
                 row['verdict'] = 'WARN'
         log('fresh reads: ' + ', '.join('%s %s' % (r['scenario'], r.get('fresh')) for r in results))
+        (out / 'fresh.json').write_text(json.dumps(rows, indent=1, ensure_ascii=False) + '\n')
     (out / 'robustness.json').write_text(json.dumps(dict(meta=meta, results=results), indent=1, ensure_ascii=False) + '\n')
     lines = ['| scenario | verdict | secs | fresh | problems |', '|---|---|---|---|---|']
     lines += ['| %s | %s | %s | %s | %s |' % (r['scenario'], r['verdict'], r['secs'], r.get('fresh', '-'), '; '.join(r['problems'])[:300] or '-') for r in results]
