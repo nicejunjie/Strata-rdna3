@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
@@ -110,10 +111,21 @@ inline uint64_t soft_reserve_default_mib() {
 /// notifier invalidation that makes KFD evict and restore every queue of the process.  On a two-socket host with
 /// kernel.numa_balancing=1 that stalled requests and, about one long request in 25, hung the engine (#22).  A VMA with
 /// an explicit policy has no MPOL_F_MOF, and task_numa_work skips it.  Page placement and contents are unchanged.
-/// STRATA_NUMA_SCAN_GUARD=0: off.
+/// Only on hosts with more than one NUMA node.  STRATA_NUMA_SCAN_GUARD=0: off, =1: on everywhere (test).
 inline void no_numa_scan(void* p, size_t bytes) {
 #if defined(__linux__)
-    static const bool on = [] { const char* v = std::getenv("STRATA_NUMA_SCAN_GUARD"); return !(v && v[0] == '0'); }();
+    // only where the balancer can act: more than one NUMA node online (a one-node host never runs its scan)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NUMA_SCAN_GUARD");
+        if (v && v[0] == '0') return false;
+        if (v && v[0] == '1') return true;
+        char buf[64] = {};
+        std::FILE* f = std::fopen("/sys/devices/system/node/online", "r");
+        if (f == nullptr) return false;
+        const bool multi = std::fgets(buf, sizeof buf, f) != nullptr && (std::strchr(buf, '-') != nullptr || std::strchr(buf, ',') != nullptr);
+        std::fclose(f);
+        return multi;
+    }();
     if (!on || p == nullptr || bytes == 0) return;
     const uintptr_t pg = 4096, a = reinterpret_cast<uintptr_t>(p) & ~(pg - 1),
                     e = (reinterpret_cast<uintptr_t>(p) + bytes + pg - 1) & ~(pg - 1);
