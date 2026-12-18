@@ -597,8 +597,24 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 
 
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool q8xl_bf16_mmvf_mapped(const float* x, int64_t ldx, const uint16_t* w, const int* map, float* y, int64_t ldy, int64_t n_out,
+                           const uint16_t* w2, const int* map2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok,
+                           void* stream);
+#endif
 void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
                               void* stream) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-18] STRATA_BF16_ROWS_ALL=1: an unmapped matrix through the mapped 4-rows kernel on the identity map (pitch n_in,
+    // one row range): each output bitwise its mmvf launch (the rows kernel = the one-row mapped kernel = mmvf_multi's order),
+    // the activations read once a block for 4 rows instead of once an output.
+    static const bool rows_all = [] { const char* v = std::getenv("STRATA_BF16_ROWS_ALL"); return v != nullptr && v[0] == '1'; }();
+    if (rows_all && n_out >= 1024) {
+        int a[21] = {0};
+        a[0] = (int) n_in; a[1] = 1;
+        if (q8xl_bf16_mmvf_mapped(x, n_in, w, a, y, n_out, n_out, nullptr, nullptr, nullptr, 0, 0, n_in, ncols, stream)) return;
+    }
+#endif
     // columns contiguous: the existing multi-row kernel (weight read once, each output bitwise its one-row call),
     // up to 8 rows per launch
 #if STRATA_W16
