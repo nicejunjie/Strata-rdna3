@@ -33,7 +33,7 @@ from . import PROTOCOLS, protocol, runner
 PROTOCOL = PROTOCOLS['robustness']
 ALL = ['conv-switch', 'cache-churn', 'long-prefill', 'cancel', 'concurrent', 'idle-wake']
 BAD_LOG = re.compile(r'SIGSEGV|Segmentation fault|signal 11|GPU Hang|HW Exception|verify: timed out|watchdog (fired|reload|restart)|illegal memory access|'
-                     r'hipError[A-Z]|Memory access fault|core dumped|terminate called|Aborted', re.I)
+                     r'hipError[A-Z]|Memory access fault|core dumped|terminate called|Aborted|non-finite logits', re.I)
 BAD_KERNEL = re.compile(r'amdgpu.*(fault|timeout|hang|reset|ring .* timeout)|Bad page|BUG:|general protection', re.I)
 WORDS = ['alpha', 'beta', 'gamma', 'delta', 'omega', 'sigma', 'kappa', 'lambda']
 TOK_PER_WORD = 2.9   # 'gamma41 ' is ~2.9 tokens with the Qwen tokenizers (measured: 21000 words ~ 61K tokens)
