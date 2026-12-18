@@ -923,7 +923,10 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 // writes the host copy): the receiving side starts with nothing resident (its map reset, the first
                 // windows' resolve reads the blocks they select back) instead of copying every slot - 4 x 131 MiB
                 // of device copies a hand-over on IQ4 TP (~17 ms each way at 1K)
-                static const bool nopool = [] { const char* v = std::getenv("STRATA_TP_MOVE_NOPOOL"); return v != nullptr && v[0] == '1'; }();
+                // [claude 12-18] #40: unset, it is on whenever the copies are staged through host RAM (no peer access): there each
+                // pool copy ran at ~300 MB/s (9 s a way on a gfx1200 pair); STRATA_TP_MOVE_NOPOOL=0 keeps the copies
+                static const int nopool_env = [] { const char* v = std::getenv("STRATA_TP_MOVE_NOPOOL"); return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0); }();
+                const bool nopool = nopool_env == 1 || (nopool_env < 0 && !stg.direct);
                 const bool skip_pool = nopool && F.kv_mode == 1 && H.kv_mode == 1 && !check_only;
                 if (skip_pool && !host_only && (to_tp || r == 0)) {
                     const int rd = to_tp ? tp_dev[r] : d0;
