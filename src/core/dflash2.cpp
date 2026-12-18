@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <mutex>
 #include <csignal>
+#if !defined(_WIN32)   // [claude 12-18] #37: POSIX only (the abort-time maps dump below); MSVC has neither header
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -985,6 +987,7 @@ void Dflash2Drafter::hs_free() {
 
 // [claude 12-13 DIAG] a GPU memory access fault aborts the process (HIP's handler): copy /proc/self/maps to stderr first, so
 // the faulting address (dmesg) can be mapped to its allocation.  Async-signal-safe (open/read/write only).
+#if !defined(_WIN32)   // [claude 12-18] #37: /proc/self/maps is Linux's; Windows builds have no dump
 namespace {
 void diag_maps_on_abort(int sig) {
     const int fd = ::open("/proc/self/maps", O_RDONLY);
@@ -999,6 +1002,7 @@ void diag_maps_on_abort(int sig) {
     ::raise(sig);
 }
 }  // namespace
+#endif
 bool Dflash2Drafter::set_head_peer(int dev, int type, const void* const w[2], std::string& err) {
     using namespace kernels;
     static_assert(kDf2HeadBlocks == kDf2TopBlocks, "the head split's block count is df2_topk's");
@@ -1062,7 +1066,11 @@ bool Dflash2Drafter::set_head_peer(int dev, int type, const void* const w[2], st
     hs_on_ = true;
     {   // [claude 12-13 DIAG] the head split's mapped flags/hand-off page (both cards read it): its address, and the maps dump on abort
         static std::atomic<bool> inst{false};
+#if !defined(_WIN32)
         if (!inst.exchange(true)) ::signal(SIGABRT, diag_maps_on_abort);
+#else
+        (void) inst;
+#endif
         std::fprintf(stderr, "strata dflash2: head split host block %p (%zu bytes), CUDA%d %p, CUDA%d %p\n", hs_host_, host_bytes, device_,
                      (void*) hs_hd1_, dev, (void*) hs_hd0_);
     }
