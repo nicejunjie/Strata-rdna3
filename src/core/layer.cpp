@@ -609,6 +609,7 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
     auto register_anon = [](uint64_t n) -> uint8_t* {
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
+        strata::core::no_numa_scan(m, (size_t) n);   // [claude 12-18] #22: out of the NUMA balancer's scan
         if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             (void) cudaGetLastError();
             munmap(m, (size_t) n);

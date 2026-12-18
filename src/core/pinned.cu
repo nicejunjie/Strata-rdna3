@@ -563,7 +563,7 @@ void PinnedArena::register_after_reserve(uint64_t bytes, const std::vector<uint6
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count());
             note = "cudaHostRegister PORTABLE ok" + std::string(rs) + "; " + note;
             registered_bytes = bytes;
-#if defined(STRATA_USE_HIP) && defined(__linux__) && __has_include("strata/core/geometry_selected.hpp")
+#if defined(STRATA_USE_HIP) && defined(__linux__)   // [claude 12-18] #22: every build (Flash-Next too)
             // [claude 12-18] ROCm registers host memory through an HMM mirror that does not pin it: kcompactd migrates the
             // arena's pages and each migration makes KFD evict every queue of the engine (0.4-1.4 s stops; ftrace in
             // results/ms-20261214/x/kaddr.ftrace: all 6286 invalidations in this arena).  mlocked pages are never migrated
@@ -578,6 +578,22 @@ void PinnedArena::register_after_reserve(uint64_t bytes, const std::vector<uint6
                     } else {
                         note = "mlock on fault refused (" + std::string(std::strerror(errno)) + "; raise RLIMIT_MEMLOCK); " + note;
                     }
+                    // [claude 12-18] #22: say when nothing keeps kcompactd off this arena (each move of its pages evicts
+                    // every GPU queue of the engine: stalls, and on some hosts a hang the engine is stopped for)
+                    unsigned long long cua = 0;
+                    bool cok = false;
+                    if (std::FILE* cf = std::fopen("/proc/sys/vm/compact_unevictable_allowed", "r")) { cok = std::fscanf(cf, "%llu", &cua) == 1; std::fclose(cf); }
+                    const bool locked = note.rfind("mlock on fault;", 0) == 0;
+                    if (!locked || (cok && cua != 0))
+                        std::fprintf(stderr,
+                                     "strata generate: WARNING: the expert arena (%.1f GiB, registered host memory) can be moved by "
+                                     "the kernel's memory compaction (%s); each move stops the GPUs and long requests can hang "
+                                     "(issue #22).  Fix: sysctl vm.compact_unevictable_allowed=0 (e.g. a file in /etc/sysctl.d) "
+                                     "and a memlock limit of at least the arena (LimitMEMLOCK=infinity in the service, or "
+                                     "ulimit -l unlimited)\n",
+                                     bytes / 1073741824.0,
+                                     !locked ? "its lock was refused: RLIMIT_MEMLOCK is below the arena"
+                                             : "vm.compact_unevictable_allowed=1: locked pages are still compacted");
                 }
             }
 #endif
