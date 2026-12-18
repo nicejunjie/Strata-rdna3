@@ -38,11 +38,26 @@ def stream_chat(base, body, key='', timeout=3600):
     return dict(ttft_s=first, wall_s=time.monotonic() - t, content=''.join(content), timings=timings, usage=usage)
 
 
+def server_python(cfg):
+    """[claude 12-18] the Python that runs serve/server.py when none is given: this one if it has the server's modules (regex),
+    else the venv of the config's `cwd` (the engine's source checkout).  A system Python without `regex` made the server exit at
+    load ("server exited during load")."""
+    import importlib.util
+    if importlib.util.find_spec('regex') is not None:
+        return sys.executable
+    for base in [cfg.get('cwd'), str(Path(__file__).resolve().parents[2])]:
+        if base:
+            v = Path(base) / '.venv' / 'bin' / 'python'
+            if v.exists():
+                return str(v)
+    return sys.executable
+
+
 class Server:
     """`with Server(config_dict, port, out_dir, python=...) as base:` starts serve/server.py of this repo with the run config and stops it."""
 
     def __init__(self, cfg, port, out, python=None, src=None):
-        self.cfg, self.port, self.out, self.python = cfg, port, Path(out), python or sys.executable
+        self.cfg, self.port, self.out, self.python = cfg, port, Path(out), python or server_python(cfg)
         self.src = Path(src) if src else REPO   # the Strata source whose serve/server.py runs the model (a model family may need a newer one)
         self.proc = None
 
