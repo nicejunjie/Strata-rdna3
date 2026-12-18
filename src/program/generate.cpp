@@ -4881,6 +4881,28 @@ int main(int argc, char** argv) {
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
+#if __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
+        // [claude 12-18] the table in RAM when it fits: with direct reads every window waits for its rows from the SSD
+        // (PleReader::collect 0.28 ms/window at C4); --ple-io ram: C4 r1 506.7 -> 511.3, r2 488.0 -> 492.3 (3 interleaved
+        // pairs, replies identical).  Taken when the RAM available after the arena exceeds the table by 16 GiB; an explicit
+        // --ple-io wins.  (results/ms-20261214 pri)
+        if (!o.ple_io_explicit) {
+            struct stat st{};
+            unsigned long long avail_kb = 0;
+            if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+                char line[160];
+                while (std::fgets(line, sizeof line, f) != nullptr)
+                    if (std::sscanf(line, "MemAvailable: %llu kB", &avail_kb) == 1) break;
+                std::fclose(f);
+            }
+            if (::stat(o.ple_gguf.c_str(), &st) == 0 && avail_kb > 0 &&
+                (uint64_t) avail_kb * 1024ull > (uint64_t) st.st_size + (16ull << 30)) {
+                o.ple_io = "ram";
+                std::fprintf(stderr, "strata generate: PLE table in RAM (%.1f GiB; %.1f GiB available; --ple-io direct keeps the SSD reads)\n",
+                             (double) st.st_size / 1073741824.0, (double) avail_kb / 1048576.0);
+            }
+        }
+#endif
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         const auto tpl = Clock::now();

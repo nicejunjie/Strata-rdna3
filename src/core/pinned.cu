@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <linux/mman.h>
+#include <sys/syscall.h>
 #ifndef MAP_HUGE_2MB
 #define MAP_HUGE_2MB (21 << 26)
 #endif
@@ -562,6 +563,24 @@ void PinnedArena::register_after_reserve(uint64_t bytes, const std::vector<uint6
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count());
             note = "cudaHostRegister PORTABLE ok" + std::string(rs) + "; " + note;
             registered_bytes = bytes;
+#if defined(STRATA_USE_HIP) && defined(__linux__) && __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-18] ROCm registers host memory through an HMM mirror that does not pin it: kcompactd migrates the
+            // arena's pages and each migration makes KFD evict every queue of the engine (0.4-1.4 s stops; ftrace in
+            // results/ms-20261214/x/kaddr.ftrace: all 6286 invalidations in this arena).  mlocked pages are never migrated
+            // (vm.compact_unevictable_allowed=0), so the arena is locked as its pages fault in (MLOCK_ONFAULT: no populate,
+            // the load's own touch locks them).  Needs RLIMIT_MEMLOCK >= the arena; otherwise as before.  STRATA_ARENA_ONFAULT=0: off
+            {
+                const char* ev = std::getenv("STRATA_ARENA_ONFAULT");
+                if (!(ev && ev[0] == '0') && backing != PageBacking::LargePages) {
+                    if (syscall(SYS_mlock2, base, (size_t) bytes, 1 /* MLOCK_ONFAULT */) == 0) {
+                        // (locked_bytes stays 0: the destructor's munmap drops the lock)
+                        note = "mlock on fault; " + note;
+                    } else {
+                        note = "mlock on fault refused (" + std::string(std::strerror(errno)) + "; raise RLIMIT_MEMLOCK); " + note;
+                    }
+                }
+            }
+#endif
         } else if (bounds.size() >= 2 && (capped || clear_error())) {
             // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
             // resident through the working-set lock below.  (P6: slices may differ in size, one per layer.)
