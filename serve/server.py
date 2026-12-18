@@ -652,6 +652,38 @@ TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
 START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
 
 
+# [claude 12-16] --batch auto-cap memory: {key: N} - a configuration whose --batch did not fit starts with the N it fit
+BATCH_FIT_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "strata", "batch_fit.json")
+
+
+def batch_fit_key(exe, args, env) -> str:
+    import hashlib
+    keep = {k: v for k, v in (env or {}).items() if k.startswith("STRATA_") or k in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
+    return hashlib.sha256(json.dumps([str(exe), [str(a) for a in args], sorted(keep.items())]).encode()).hexdigest()[:24]
+
+
+def batch_fit_load() -> dict:
+    try:
+        with open(BATCH_FIT_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def batch_fit_remember(key: str, n: int) -> None:
+    try:
+        d = batch_fit_load()
+        d[key] = int(n)
+        os.makedirs(os.path.dirname(BATCH_FIT_FILE), exist_ok=True)
+        tmp = BATCH_FIT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, BATCH_FIT_FILE)
+    except OSError:
+        pass
+
+
 def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
     """True when the start that wrote the log from `offset` failed the transient way above: within 30 s, and its lines
     are only the launcher's own "engine started" line plus (optionally) a GPU runtime failure.  An exit with no line
@@ -1005,6 +1037,26 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
+        if _attempt == 0 and "--batch" in args:   # [claude 12-16] a configuration that fit fewer slots before starts with them
+            fit = batch_fit_load().get(batch_fit_key(exe, args, env))
+            i = args.index("--batch")
+            # [claude 12-17] a negative entry: it fit with the slots' K/V streamed past -fit cells (INFO batch_stream)
+            if isinstance(fit, int) and fit < 0 and "STRATA_MS_SLOT_RESIDENT" not in (env if env is not None else os.environ):
+                env = dict(env if env is not None else os.environ)
+                env["STRATA_MS_SLOT_RESIDENT"] = str(-fit)
+                print(f"[strata] parallel requests: the slots' K/V did not fit in VRAM before; streaming it past {-fit} cells "
+                      f"({BATCH_FIT_FILE})", flush=True)
+            if isinstance(fit, int) and fit >= 0 and i + 1 < len(args) and args[i + 1].isdigit() and fit < int(args[i + 1]):
+                asked, args = args[i + 1], list(args)
+                if fit > 1:
+                    args[i + 1] = str(fit)
+                else:
+                    del args[i:i + 2]
+                    if "--batch-context" in args:
+                        j = args.index("--batch-context")
+                        del args[j:j + 2]
+                print(f"[strata] parallel requests: --batch {asked} did not fit before; starting with "
+                      f"{('--batch ' + str(fit)) if fit > 1 else 'no --batch'} ({BATCH_FIT_FILE})", flush=True)
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
@@ -1116,6 +1168,42 @@ class StrataEngine:
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            # [claude 12-16] --batch auto-cap: the engine found its slots leave experts out of a tensor-parallel pair's caches, said how
+            # many fit (INFO batch_fit=N) and exited 75 - start it again with --batch N (fewer parallel requests, the same context each;
+            # N <= 1: no --batch).  Only on exit 75 with the fact; up to 3 restarts.  The answer is remembered per configuration
+            # (batch_fit_remember) so the next start takes N at once - one second load per configuration, not per start.
+            # [claude 12-17] INFO batch_stream=R: the slots fit only with their K/V streamed past R cells - the same slots and context,
+            # STRATA_MS_SLOT_RESIDENT=R (remembered as -R for this configuration)
+            sr = self.info.get("batch_stream")
+            if not timed_out and self.proc.returncode == 75 and isinstance(sr, int) and sr > 0 and _attempt < 3 and "--batch" in args:
+                batch_fit_remember(batch_fit_key(exe, args, env), -sr)
+                env = dict(env if env is not None else os.environ)
+                env["STRATA_MS_SLOT_RESIDENT"] = str(sr)
+                print(f"[strata] parallel requests: the slots' K/V does not fit in VRAM beside every expert; starting the engine again "
+                      f"with it streamed from host memory past {sr} cells a slot", flush=True)
+                StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
+                return
+            fit = self.info.get("batch_fit")
+            if not timed_out and self.proc.returncode == 75 and isinstance(fit, int) and _attempt < 3 and "--batch" in args:
+                i = args.index("--batch")
+                asked = args[i + 1]
+                if fit < int(asked):
+                    key = batch_fit_key(exe, args, env)
+                    args = list(args)
+                    if fit > 1:
+                        args[i + 1] = str(fit)
+                        what = f"--batch {fit} (the same context a request)"
+                    else:
+                        del args[i:i + 2]
+                        if "--batch-context" in args:
+                            j = args.index("--batch-context")
+                            del args[j:j + 2]
+                        what = "no --batch (one request at a time)"
+                    batch_fit_remember(key, fit)
+                    print(f"[strata] parallel requests: --batch {asked} leaves experts out of the GPU caches; starting the engine "
+                          f"again with {what}", flush=True)
+                    StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
+                    return
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, self.proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away

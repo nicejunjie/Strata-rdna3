@@ -33,7 +33,11 @@ struct QsaAttnPools {
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
+#if __has_include("strata/core/geometry_selected.hpp")
+inline constexpr int kAttnRowsMax = 16;   // [claude 12-16] C4: 9..16-row windows in one attention launch (grid.z = rows)
+#else
 inline constexpr int kAttnRowsMax = 8;
+#endif
 struct QsaAttnPoolsRows {
     QsaAttnPools p[kAttnRowsMax];
     int n = 0;

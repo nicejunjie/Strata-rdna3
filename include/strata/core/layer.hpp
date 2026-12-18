@@ -348,6 +348,21 @@ bool qsa_kv_elastic_map_pos(const KvPlanPos& q, VmmChunk h);   // (the current d
 /// per array of the device's pools: the chunks that hold cells at `cells` (the current streaming caps applied) / now
 void qsa_kv_elastic_live_at_dev(int dev, int64_t cells, std::vector<KvPlanLive>& out);
 void qsa_kv_elastic_live_now_dev(int dev, std::vector<KvPlanLive>& out);
+/// [claude 12-17] GROUPS: the pools of the next session_init join `group` (0: the solo session, as before; k >= 1: --batch
+/// slot k-1's own elastic K/V).  Every call above (and the ones without a device) acts on group 0 only; these act on one group.
+void qsa_kv_elastic_group_next(int32_t group);
+int64_t qsa_kv_elastic_cells_grp(int dev, int32_t group);
+int64_t qsa_kv_elastic_need_grp(int64_t cells, int dev, int32_t group);
+bool qsa_kv_elastic_grow_grp(int64_t cells, const std::function<VmmChunk()>& take, int dev, int32_t group);
+int64_t qsa_kv_elastic_shrink_grp(int64_t cells, const std::function<void(VmmChunk)>& give, int dev, int32_t group);
+uint64_t qsa_kv_elastic_mapped_bytes_grp(int dev, int32_t group);
+uint64_t qsa_kv_elastic_full_bytes_grp(int dev, int32_t group);
+std::vector<KvPlanPos> qsa_kv_elastic_unmapped_grp(int dev, int32_t group);
+void qsa_kv_elastic_live_at_grp(int dev, int64_t cells, std::vector<KvPlanLive>& out, int32_t group);
+void qsa_kv_elastic_live_now_grp(int dev, std::vector<KvPlanLive>& out, int32_t group);
+#if __has_include("strata/core/geometry_selected.hpp")
+void qsa_kv_ledger_written(int64_t cells);   ///< [claude 12-17] STRATA_KV_LEDGER=1: which pools were written
+#endif
 bool qsa_kv_elastic_plan_close();
 /// [claude] q4ctx-20261208 C3: an elastic state switched to KV STREAMING at run time and back.  `qsa_stream_begin`
 /// copies the cells its K/V holds in VRAM to a pinned host copy (made on first use, kept), keeps the first
@@ -397,6 +412,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-17] streamed batch slots: n (<= kKvResolveMaxMaps) distinct streamed states resolved in one launch, state i for
+/// queries [q0[i], q0[i] + nq[i]) of ids/steps.  false (nothing launched): a state not streamed, mixed formats, too many.
+bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* nq, int n, const ModelGeometry& g,
+                         const int32_t* ids, const int32_t* steps, int64_t cap, void* stream);
+#endif
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);

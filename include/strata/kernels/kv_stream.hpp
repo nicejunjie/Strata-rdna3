@@ -89,6 +89,18 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-17] streamed batch slots: kv_stream_resolve for up to kKvResolveMaxMaps maps in one launch (one block per map;
+/// map i resolves queries [q0[i], q0[i] + nq[i]) of ids/steps).  The maps must be distinct.  Same placement rules per map.
+inline constexpr int kKvResolveMaxMaps = 8;
+void kv_stream_resolve_multi(const KvStreamMap* maps, const QsaAttnPools* slots, const KvHostPools* hosts, int fmt,
+                             const int* q0, const int* nq, int n, const int32_t* ids, const int32_t* steps, int64_t cap,
+                             const QsaShapes& s, void* stream, bool check_on = false);
+/// [claude 12-17] DEBUG (STRATA_MS_STREAM_CHECK=1): `check_on` above adds a capturable kernel that compares every block the resolve
+/// stamped with its host copy; the totals (this device, since start) are read here, outside any capture.
+bool kv_stream_check_counts(unsigned long long* compared, unsigned long long* differ);
+#endif
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 

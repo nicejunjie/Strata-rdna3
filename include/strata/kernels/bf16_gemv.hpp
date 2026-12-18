@@ -80,5 +80,12 @@ bool q8xl_split();
 bool q8xl_takes(int64_t n_in, int64_t n_out);   // [claude 12-16] true: this BF16 shape runs on q8xs at every row count   // [claude 12-16] STRATA_Q8XL_ALL=0: the old 1-2 / 7+ split (3-6 rows on mmvf pairs; bits depend on window size)
 bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
                        const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok, void* stream);
+/// [claude 12-16] a TP slice read in place out of its full BF16 matrix through a map (WeightRef::map_*, element units: pitch =
+/// the full row's elements, row ranges rlo / radd, column ranges cw / cgap / cadd) on the mmvf order - each output bitwise
+/// bf16_gemv_fp32_mmvf_cols on a dense copy of the slice.  w2 != nullptr: a second mapped matrix on the same rows in the
+/// same launch (its outputs bitwise their own call).  False: a map the kernel does not take (odd element offsets) - nothing launched.
+bool q8xl_bf16_mmvf_mapped(const float* x, int64_t ldx, const uint16_t* w, const int* map, float* y, int64_t ldy, int64_t n_out,
+                           const uint16_t* w2, const int* map2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok,
+                           void* stream);
 #endif
 }  // namespace strata::kernels

@@ -657,6 +657,7 @@ struct ElasticPool {
     std::vector<uint64_t> fill_bytes;
     std::vector<std::vector<float>> tables;   // the RoPE tables' host copies (fill points into them)
     int dev = 0;                           // the card its chunks are on
+    int32_t group = 0;                     // [claude 12-17] the session it belongs to: 0 the solo session, k >= 1 batch slot k-1
     bool alias = false;                    // maps src's chunks, owns none
     int32_t src[2] = {-1, -1};             // alias: the source pools (src[1] >= 0: twice the kv-heads, interleaved)
     // [claude] C3 (qsa_stream_begin): the K/V arrays (the first n_kv) stay at kv_cap page slots while streamed (-1: no
@@ -683,6 +684,18 @@ struct ElasticPool {
 #endif
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
+#if STRATA_ELASTIC_IDX
+int32_t g_group_next = 0;   // [claude 12-17] the group the next session_init's pools join (qsa_kv_elastic_group_next)
+#endif
+/// [claude 12-17] a batch slot's pool (group >= 1): the calls without a group leave it alone
+inline bool slot_pool(const ElasticPool& p) {
+#if STRATA_ELASTIC_IDX
+    return p.group != 0;
+#else
+    (void) p;
+    return false;
+#endif
+}
 #if STRATA_ELASTIC_IDX
 // [claude] q4ctx fixed mapping: on unless STRATA_Q4_KV_FIXED=0 (the run-time map / unmap of 0.1.40's --kv-grow, A/B only);
 // a chunk is mapped at most once (at load, or the first time the K/V reaches it past the plan) and never unmapped
@@ -823,15 +836,58 @@ bool qsa_kv_elastic() { return g_kv_elastic; }
 #if STRATA_ELASTIC_IDX
 int64_t qsa_kv_elastic_init_cells() { return g_kv_elastic ? g_kv_elastic_init : 0; }
 #endif
+#if STRATA_ELASTIC_IDX
+// [claude 12-17] STRATA_KV_LEDGER=1 (measurement): per own pool, an FNV hash of each array over cells [0, cells) per kv-head
+// (K / V / their scales per head; the pooled keys, RoPE, shadow per page row), to pair the prompt layout's heads with the TP pools
+void qsa_kv_ledger_written(int64_t cells) {
+    static const bool ledger = [] { const char* e = std::getenv("STRATA_KV_LEDGER"); return e && e[0] == '1'; }();
+    if (!ledger || cells <= 0) return;
+    int cur = 0;
+    cudaGetDevice(&cur);
+    for (size_t pi = 0; pi < g_pools.size(); ++pi) {
+        const ElasticPool& p = *g_pools[pi];
+        if (p.alias || p.off.empty() || p.page_size <= 0) continue;
+        const int64_t pages = (cells + p.page_size - 1) / p.page_size;
+        if (pages > p.n_slots) continue;
+        cudaSetDevice(p.dev);
+        cudaDeviceSynchronize();
+        std::string out;
+        // the K/V arrays: [page][head][cell in page][row bytes]; per head the page's head part
+        const int64_t heads = (int64_t) (p.per_slot[0] / (uint64_t) p.page_size / 256);   // head_dim 256 int8 K
+        for (size_t a = 0; a < p.per_slot.size(); ++a) {
+            const uint64_t per = p.per_slot[a];
+            std::vector<uint8_t> h((size_t) (pages * per));
+            if (cudaMemcpy(h.data(), p.range.base() + p.off[a], h.size(), cudaMemcpyDeviceToHost) != cudaSuccess) { out += " ERR"; continue; }
+            const bool kv = a < p.n_kv;
+            const int64_t nh = kv ? heads : 1;
+            const uint64_t part = per / (uint64_t) nh;
+            for (int64_t hd = 0; hd < nh; ++hd) {
+                uint64_t f = 1469598103934665603ull;
+                for (int64_t pg = 0; pg < pages; ++pg) {
+                    const uint8_t* b = h.data() + pg * per + hd * part;
+                    for (uint64_t k = 0; k < part; ++k) { f ^= b[k]; f *= 1099511628211ull; }
+                }
+                char t[48];
+                std::snprintf(t, sizeof t, " a%zu%s:%016llx", a, kv ? (hd ? "h1" : "h0") : "", (unsigned long long) f);
+                out += t;
+            }
+        }
+        std::fprintf(stderr, "strata kv ledger hash: cells %lld pool %zu dev %d heads %lld per%s\n", (long long) cells, pi, p.dev,
+                     (long long) heads, out.c_str());
+    }
+    cudaSetDevice(cur);
+}
+#endif
 int64_t qsa_kv_elastic_cells() {
     int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+    for (const auto& p : g_pools) if (!slot_pool(*p)) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
     return cells;
 }
 int64_t qsa_kv_elastic_need(int64_t cells) {
     const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
     for (const auto& p : g_pools) {
+        if (slot_pool(*p)) continue;
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
@@ -845,7 +901,7 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
 }
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take)) return false;
+        if (!slot_pool(*p) && !pool_grow(*p, cells, take)) return false;
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
@@ -854,7 +910,7 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
 #if STRATA_ELASTIC_IDX
     if (kv_fixed()) {   // logical: the chunks stay mapped where the plan put them
         for (auto& p : g_pools) {
-            if (p->alias) continue;
+            if (p->alias || slot_pool(*p)) continue;
             const int64_t slots = pool_slots(*p, cells);
             for (size_t a = 0; a < p->off.size() && a < p->live.size(); ++a) {
                 const int64_t k1 = pool_chunks(*p, a, slots);
@@ -866,6 +922,7 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
     }
 #endif
     for (auto& p : g_pools) {
+        if (slot_pool(*p)) continue;
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
@@ -881,17 +938,17 @@ uint64_t qsa_kv_elastic_mapped_bytes() {
 #if STRATA_ELASTIC_IDX
     if (kv_fixed()) {
         for (const auto& p : g_pools)
-            if (!p->alias)
+            if (!p->alias && !slot_pool(*p))
                 for (size_t a = 0; a < p->off.size(); ++a) n += (uint64_t) live_chunks(*p, a) * strata::core::vmm_granularity();
         return n;
     }
 #endif
-    for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+    for (const auto& p : g_pools) if (!slot_pool(*p)) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
     return n;
 }
 uint64_t qsa_kv_elastic_full_bytes() {
     uint64_t n = 0;
-    for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
+    for (const auto& p : g_pools) if (!slot_pool(*p)) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     return n;
 }
 #if STRATA_ELASTIC_IDX
@@ -956,17 +1013,17 @@ bool alias_sync_dev(int dev) {
 }
 }  // namespace
 void qsa_kv_elastic_alias_next(const QsaState* src, int64_t n) { g_alias_src = src; g_alias_n = n; g_alias_next = 0; }
-int64_t qsa_kv_elastic_cells_dev(int dev) {
+int64_t qsa_kv_elastic_cells_grp(int dev, int32_t group) {
     int64_t cells = std::numeric_limits<int64_t>::max();
     for (const auto& p : g_pools)
-        if (p->dev == dev && !p->alias) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+        if (p->dev == dev && !p->alias && p->group == group) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
     return cells;
 }
-int64_t qsa_kv_elastic_need_dev(int64_t cells, int dev) {
+int64_t qsa_kv_elastic_need_grp(int64_t cells, int dev, int32_t group) {
     const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
     for (const auto& p : g_pools) {
-        if (p->dev != dev || p->alias) continue;
+        if (p->dev != dev || p->alias || p->group != group) continue;
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
@@ -976,19 +1033,19 @@ int64_t qsa_kv_elastic_need_dev(int64_t cells, int dev) {
     }
     return n;
 }
-bool qsa_kv_elastic_grow_dev(int64_t cells, const std::function<strata::core::VmmChunk()>& take, int dev) {
+bool qsa_kv_elastic_grow_grp(int64_t cells, const std::function<strata::core::VmmChunk()>& take, int dev, int32_t group) {
     for (auto& p : g_pools)
-        if (p->dev == dev && !p->alias && !pool_grow(*p, cells, take)) return false;
+        if (p->dev == dev && !p->alias && p->group == group && !pool_grow(*p, cells, take)) return false;
     const bool ok = alias_sync_dev(dev);
     return cudaDeviceSynchronize() == cudaSuccess && ok;
 }
-int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give, int dev) {
+int64_t qsa_kv_elastic_shrink_grp(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give, int dev, int32_t group) {
     const uint64_t G = strata::core::vmm_granularity();
     // the aliases follow before any chunk is handed away
     int64_t n = 0;
     if (kv_fixed()) {   // logical: the chunks stay mapped where the plan put them
         for (auto& p : g_pools) {
-            if (p->dev != dev || p->alias) continue;
+            if (p->dev != dev || p->alias || p->group != group) continue;
             const int64_t slots = pool_slots(*p, cells);
             for (size_t a = 0; a < p->off.size() && a < p->live.size(); ++a) {
                 const int64_t k1 = pool_chunks(*p, a, slots);
@@ -1001,7 +1058,7 @@ int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(strata
     }
     std::vector<strata::core::VmmChunk> out;
     for (auto& p : g_pools) {
-        if (p->dev != dev || p->alias) continue;
+        if (p->dev != dev || p->alias || p->group != group) continue;
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
@@ -1014,10 +1071,10 @@ int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(strata
     for (const strata::core::VmmChunk h : out) give(h);
     return n;
 }
-uint64_t qsa_kv_elastic_mapped_bytes_dev(int dev) {
+uint64_t qsa_kv_elastic_mapped_bytes_grp(int dev, int32_t group) {
     uint64_t n = 0;
     for (const auto& p : g_pools)
-        if (p->dev == dev && !p->alias) {
+        if (p->dev == dev && !p->alias && p->group == group) {
             if (kv_fixed())
                 for (size_t a = 0; a < p->off.size(); ++a) n += (uint64_t) live_chunks(*p, a) * strata::core::vmm_granularity();
             else
@@ -1025,19 +1082,19 @@ uint64_t qsa_kv_elastic_mapped_bytes_dev(int dev) {
         }
     return n;
 }
-uint64_t qsa_kv_elastic_full_bytes_dev(int dev) {
+uint64_t qsa_kv_elastic_full_bytes_grp(int dev, int32_t group) {
     uint64_t n = 0;
     for (const auto& p : g_pools)
-        if (p->dev == dev && !p->alias) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
+        if (p->dev == dev && !p->alias && p->group == group) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     return n;
 }
 bool qsa_kv_elastic_fixed() { return g_kv_elastic && kv_fixed(); }
-std::vector<KvPlanPos> qsa_kv_elastic_unmapped_dev(int dev) {
+std::vector<KvPlanPos> qsa_kv_elastic_unmapped_grp(int dev, int32_t group) {
     const uint64_t G = strata::core::vmm_granularity();
     std::vector<KvPlanPos> out;
     for (size_t pi = 0; pi < g_pools.size(); ++pi) {
         const ElasticPool& p = *g_pools[pi];
-        if (p.dev != dev || p.alias) continue;
+        if (p.dev != dev || p.alias || p.group != group) continue;
         for (size_t a = 0; a < p.off.size(); ++a) {
             const int64_t c0 = (int64_t) (p.off[a] / G);
             const int64_t extra = a < p.extra.size() ? p.extra[a] : 0;
@@ -1073,23 +1130,39 @@ bool qsa_kv_elastic_map_pos(const KvPlanPos& q, VmmChunk h) {
     p.borrowed[(size_t) c] = 1;   // a donor's chunk: its home range frees it
     return true;
 }
-void qsa_kv_elastic_live_at_dev(int dev, int64_t cells, std::vector<KvPlanLive>& out) {
+void qsa_kv_elastic_live_at_grp(int dev, int64_t cells, std::vector<KvPlanLive>& out, int32_t group) {
     out.clear();
     for (size_t pi = 0; pi < g_pools.size(); ++pi) {
         const ElasticPool& p = *g_pools[pi];
-        if (p.dev != dev || p.alias) continue;
+        if (p.dev != dev || p.alias || p.group != group) continue;
         const int64_t slots = pool_slots(p, cells);
         for (size_t a = 0; a < p.off.size(); ++a) out.push_back(KvPlanLive{(int32_t) pi, (int32_t) a, pool_chunks(p, a, slots)});
     }
 }
-void qsa_kv_elastic_live_now_dev(int dev, std::vector<KvPlanLive>& out) {
+void qsa_kv_elastic_live_now_grp(int dev, std::vector<KvPlanLive>& out, int32_t group) {
     out.clear();
     for (size_t pi = 0; pi < g_pools.size(); ++pi) {
         const ElasticPool& p = *g_pools[pi];
-        if (p.dev != dev || p.alias) continue;
+        if (p.dev != dev || p.alias || p.group != group) continue;
         for (size_t a = 0; a < p.off.size(); ++a) out.push_back(KvPlanLive{(int32_t) pi, (int32_t) a, live_chunks(p, a)});
     }
 }
+// [claude 12-17] the device-wide calls act on group 0 (the solo session) - every pool is group 0 unless --batch slots made
+// their own (qsa_kv_elastic_group_next), so without them nothing changes
+void qsa_kv_elastic_group_next(int32_t group) { g_group_next = group; }
+int64_t qsa_kv_elastic_cells_dev(int dev) { return qsa_kv_elastic_cells_grp(dev, 0); }
+int64_t qsa_kv_elastic_need_dev(int64_t cells, int dev) { return qsa_kv_elastic_need_grp(cells, dev, 0); }
+bool qsa_kv_elastic_grow_dev(int64_t cells, const std::function<strata::core::VmmChunk()>& take, int dev) {
+    return qsa_kv_elastic_grow_grp(cells, take, dev, 0);
+}
+int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give, int dev) {
+    return qsa_kv_elastic_shrink_grp(cells, give, dev, 0);
+}
+uint64_t qsa_kv_elastic_mapped_bytes_dev(int dev) { return qsa_kv_elastic_mapped_bytes_grp(dev, 0); }
+uint64_t qsa_kv_elastic_full_bytes_dev(int dev) { return qsa_kv_elastic_full_bytes_grp(dev, 0); }
+std::vector<KvPlanPos> qsa_kv_elastic_unmapped_dev(int dev) { return qsa_kv_elastic_unmapped_grp(dev, 0); }
+void qsa_kv_elastic_live_at_dev(int dev, int64_t cells, std::vector<KvPlanLive>& out) { qsa_kv_elastic_live_at_grp(dev, cells, out, 0); }
+void qsa_kv_elastic_live_now_dev(int dev, std::vector<KvPlanLive>& out) { qsa_kv_elastic_live_now_grp(dev, out, 0); }
 bool qsa_kv_elastic_plan_close() {
     bool ok = true;
     for (auto& p : g_pools)
@@ -1265,6 +1338,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         pool->page_size = s.page_size;
 #if STRATA_ELASTIC_IDX
         pool->dev = cur_dev();
+        pool->group = g_group_next;
         if (g_alias_src != nullptr) {   // the alias: src states 2k, 2k+1 (or k), every array no wider than twice theirs
             const int64_t k = g_alias_next++;
             auto pool_of = [&](int64_t j) -> int32_t { return j < g_alias_n ? g_alias_src[j].kv_elastic : -1; };
@@ -1314,6 +1388,25 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 rope_sin_at = (float*) (b + o[n_kv + 2]);
             }
             if (shadow_a != 0) shadow_at = b + o[shadow_a];
+        }
+#endif
+#if STRATA_ELASTIC_IDX
+        {   // [claude 12-17] STRATA_KV_LEDGER=1 (measurement): each elastic pool's arrays, bytes per cell at full size
+            static const bool ledger = [] { const char* e = std::getenv("STRATA_KV_LEDGER"); return e && e[0] == '1'; }();
+            if (ledger) {
+                double tot = 0;
+                std::string arr;
+                for (size_t a = 0; a < pool->per_slot.size(); ++a) {
+                    const double pc = (double) pool->per_slot[a] / (double) s.page_size;
+                    tot += pc;
+                    arr += " " + std::to_string((long long) pool->per_slot[a]);
+                }
+                std::fprintf(stderr, "strata kv ledger: pool %zu dev %d %s max_cells %lld ring %lld mode %d slots %lld page %lld kv_heads %lld "
+                             "head_dim %lld idx_dim %lld n_rot %lld | per-page bytes:%s | %.1f B/cell, range %.3f GiB\n",
+                             g_pools.size(), pool->dev, pool->alias ? "ALIAS" : "own", (long long) max_cells, (long long) ring_cells,
+                             p.mode, (long long) p.slots, (long long) s.page_size, (long long) s.n_head_kv, (long long) s.head_dim,
+                             (long long) s.idx_dim, (long long) s.n_rot, arr.c_str(), tot, (double) at / 1073741824.0);
+            }
         }
 #endif
         st.kv_elastic = (int32_t) g_pools.size();
@@ -1646,6 +1739,27 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                                        qsa_shapes(g), stream);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* nq, int n, const ModelGeometry& g,
+                         const int32_t* ids, const int32_t* steps, int64_t cap, void* stream) {
+    if (n <= 0) return true;
+    if (n > strata::kernels::kKvResolveMaxMaps) return false;
+    strata::kernels::KvStreamMap maps[strata::kernels::kKvResolveMaxMaps];
+    strata::kernels::QsaAttnPools pools[strata::kernels::kKvResolveMaxMaps];
+    strata::kernels::KvHostPools hosts[strata::kernels::kKvResolveMaxMaps];
+    const int fmt = qsa_kv_format(*sts[0]);
+    for (int i = 0; i < n; ++i) {
+        if (sts[i]->kv_mode != 1 || qsa_kv_format(*sts[i]) != fmt) return false;
+        maps[i] = sts[i]->map;
+        pools[i] = qsa_attn_pools(*sts[i]);
+        hosts[i] = sts[i]->host;
+    }
+    // [claude 12-17] STRATA_MS_STREAM_CHECK=1 (gate only): every block the attention reads next compared with its host copy on the GPU
+    static const bool check = [] { const char* v = std::getenv("STRATA_MS_STREAM_CHECK"); return v != nullptr && v[0] == '1'; }();
+    strata::kernels::kv_stream_resolve_multi(maps, pools, hosts, fmt, q0, nq, n, ids, steps, cap, qsa_shapes(g), stream, check);
+    return true;
+}
+#endif
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
 // block_q8_0
 n += (uint64_t) g.n_embd * 2;    n += (uint64_t) g.n_head * 2 * g.head_dim * 4;    n += (uint64_t) g.n_head * g.head_dim * 4;    n += (uint64_t) g.n_head_kv * g.head_dim * 4 * 2;    n += (uint64_t) g.idx_key_dim * 4;    n += (uint64_t) g.idx_q_heads * g.idx_key_dim * 4;    n += (uint64_t) max_cells * 4;    n += (uint64_t) cap * 4;    n += (uint64_t) cap * g.n_head_kv * g.head_dim * 2 * 2;    n += (uint64_t) g.n_head * g.head_dim * 4;

@@ -289,4 +289,32 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-18] native_ple_postops_batch_snap split for a window of several slots (Codex c600 #8): the five per-row kernels once over
+// every row (they read no history), then each slot's conv + history with its own history - the same kernels and per-row arithmetic
+void native_ple_postops_rows(float* key, float* hidden, const float* value, const PleWeights& w, float* query_norm, float* gated,
+                             float* gate, int T, void* stream) {
+    if (!stream || T <= 0 || !key || !hidden || !value || !query_norm || !gated || !gate)
+        throw std::invalid_argument("native PLE postops rows: null input or empty batch");
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    launch_check();
+}
+void native_ple_postops_slot_tail(float* hidden, float* history, const PleWeights& w, float* query_norm, float* gated, int T,
+                                  float* snap, void* stream) {
+    if (!stream || T <= 0 || !hidden || !history || !query_norm || !gated || !snap)
+        throw std::invalid_argument("native PLE postops slot tail: null input or empty batch");
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
+    launch_check();
+}
+#endif
 } // namespace strata::kernels

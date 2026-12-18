@@ -3282,6 +3282,14 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if STRATA_W16
+    if (ncols > MAX_NCOLS) {   // [claude 12-15] W32: 17..32-column windows in 16-column launches (each column as before)
+        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
+            native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * (size_t) (n_in / 32) * 36, y + (size_t) c0 * (size_t) n_out,
+                        n_in, n_out, ncols - c0 < MAX_NCOLS ? ncols - c0 : MAX_NCOLS, stream);
+        return;
+    }
+#endif
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -3713,8 +3721,11 @@ template<int NC, bool SPLIT = false>
 __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                             const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                             const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
-                                            float* __restrict__ g) {
-    if (bid == n_ff / 4) {
+                                            float* __restrict__ g, int gcpb = 0) {
+    if (bid >= n_ff / 4) {
+        // [claude 12-15] gcpb > 0 (STRATA_Q4S_GCPB): gate block (bid - n_ff / 4) takes columns [k0, k0 + gcpb) only - each
+        // column's FMAs, warp sums and partial sum exactly as below (bitwise); 0: one block, every column
+        const int k0 = gcpb > 0 ? (bid - n_ff / 4) * gcpb : 0, k1 = gcpb > 0 ? (k0 + gcpb < NC ? k0 + gcpb : NC) : NC;
         // the scalar gate's dot (raw; the down kernel takes its sigmoid): bf16_f32_mmvf_multi_kernel<256, NC> / the
         // single-row bf16_f32_mmvf_kernel<256> (the block size mmvf_block_size picks at n_embd 1024..): pairs, two ordered
         // FMAs, the warp sum, the 8 warps' partials (the rest zero) summed by one warp
@@ -3734,6 +3745,7 @@ __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __res
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NC; ++k) {
+                if (k < k0 || k >= k1) continue;
                 const float2 input = reinterpret_cast<const float2*>(xf + std::size_t(k) * n_embd)[pair];
                 acc[k] = __fmaf_rn(w0, input.x, acc[k]);
                 acc[k] = __fmaf_rn(w1, input.y, acc[k]);
@@ -3752,7 +3764,7 @@ __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __res
         }
         if (t == 0) {
 #pragma unroll
-            for (int k = 0; k < NC; ++k) g[k] = acc[k];
+            for (int k = 0; k < NC; ++k) if (k >= k0 && k < k1) g[k] = acc[k];
         }
         return;
     }
@@ -3779,12 +3791,12 @@ template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                                      const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                                      const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
-                                                     float* __restrict__ g) { STRATA_KACQ();
-    q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g);
+                                                     float* __restrict__ g, int gcpb) { STRATA_KACQ();
+    q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g, gcpb);
 }
 // SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
 // before its wait)
-template<int NC, bool SPLIT = false>
+template<int NC, bool SPLIT = false, int RPW = 1>
 __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
                                               const float* __restrict__ g, float* __restrict__ out, int n_embd,
                                               int n_ff, int scale, const SplitW<Q4sF, 16>* pre = nullptr) {
@@ -3815,7 +3827,11 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
         if (lane == 0) s_x[b].ds = q8_1_ds(d, sum);
     }
     __syncthreads();
-    const int row = bid * 8 + w;
+    // [claude 12-15] RPW > 1 (not SPLIT): a wave takes RPW consecutive rows - the block's h quantization above (the same
+    // values in every block) is shared by 8 x RPW rows instead of 8; each row's dot is unchanged (bitwise)
+#pragma unroll
+    for (int rr = 0; rr < RPW; ++rr) {
+    const int row = (bid * 8 + w) * RPW + rr;
     float v[NC];
     if constexpr (SPLIT) q4s_row<NC, 16>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v, &wpre);
     else q4s_row<NC>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v);
@@ -3829,19 +3845,31 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
             }
             out[std::size_t(j) * n_embd + row] = o;
         }
+    }
 }
-template<int NC, bool SPLIT = false>
+template<int NC, bool SPLIT = false, int RPW = 1>
 __global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restrict__ wd, const float* __restrict__ h,
                                                        const float* __restrict__ g, float* __restrict__ out, int n_embd,
                                                        int n_ff, int scale) { STRATA_KACQ();
-    q4s_down_body<NC, SPLIT>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
+    q4s_down_body<NC, SPLIT, RPW>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
 }
 template<int NC, bool SPLIT>
 void q4s_launch_t(const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g, float* out,
                   int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, cudaStream_t s) {
-    q4s_gu_kernel<NC, SPLIT><<<unsigned(n_ff / 4 + (xf != nullptr ? 1 : 0)), 256, 0, s>>>(
+    static const int gcpb_env = [] { const char* v = std::getenv("STRATA_Q4S_GCPB"); return v ? std::atoi(v) : 0; }();
+    const int gcpb = gcpb_env > 0 && gcpb_env < NC ? gcpb_env : 0, ngb = xf == nullptr ? 0 : gcpb > 0 ? (NC + gcpb - 1) / gcpb : 1;
+    q4s_gu_kernel<NC, SPLIT><<<unsigned(n_ff / 4 + ngb), 256, 0, s>>>(
         static_cast<const Q80Block*>(wg), static_cast<const Q80Block*>(wu), static_cast<const Q81Block*>(xq), h, n_embd, n_ff,
-        xf, wgi, g);
+        xf, wgi, g, gcpb);
+    // [claude 12-15] STRATA_Q4S_DRPW (default 1; 2 / 4 opt-in): down rows a wave (not SPLIT)
+    // harness shexp_rows (bitwise every width): 2 at 6+ columns: 8 cols 21.4 -> 18.7 us, 16 cols 42.6 -> 36.5; <= 4 even
+    static const int drpw_env = [] { const char* v = std::getenv("STRATA_Q4S_DRPW"); return v ? std::atoi(v) : 0; }();
+    const int drpw = drpw_env > 0 ? drpw_env : 1;   // engine A/B (sx-c8 / sx-c4): no gain - the shared expert overlaps on its side stream
+    if (!SPLIT && drpw == 4 && n_embd % 32 == 0)
+        q4s_down_kernel<NC, false, 4><<<unsigned(n_embd / 32), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
+    else if (!SPLIT && drpw == 2 && n_embd % 16 == 0)
+        q4s_down_kernel<NC, false, 2><<<unsigned(n_embd / 16), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
+    else
     q4s_down_kernel<NC, SPLIT><<<unsigned(n_embd / 8), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
 }
 // [claude] q4split: the split bodies where their iteration counts hold (n_embd 2048: 2, n_ff 512: 1)

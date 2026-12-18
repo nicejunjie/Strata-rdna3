@@ -19,11 +19,18 @@
 namespace strata::kernels {
 
 #if __has_include("strata/core/geometry_selected.hpp")
-inline constexpr int kVerifyMaxT = 16;   // [claude 12-15] multi-stream W16: batch windows of up to 16 rows (solo windows stay <= 8)
+inline constexpr int kVerifyMaxT = 32;   // [claude 12-15] multi-stream W32: batch windows of up to 32 rows (solo windows stay <= 8)
+inline constexpr int kVerifyPolicyT = 16;   ///< [claude 12-15] W32: the rows every slot / MTP policy used (W16's kVerifyMaxT)
 #else
 inline constexpr int kVerifyMaxT = 8;
+inline constexpr int kVerifyPolicyT = 8;
 #endif
 inline constexpr int kVerifyNarrowT = 8;   ///< [claude 12-15] the rows every pre-W16 kernel was built for
+#if __has_include("strata/core/geometry_selected.hpp")
+inline constexpr int kGdnSlotsMax = 32;   ///< [claude 12-17] slots (row groups) one GDN groups launch takes (was 8: C9+ fell back to per-slot launches)
+#else
+inline constexpr int kGdnSlotsMax = 8;
+#endif
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise
@@ -44,8 +51,8 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
 /// gdn_conv_l2_multi(hist[g], qkv + first*C, .., h + first*C, n = ntok[g], t_begin 0, commit)); the a/b rows per row as the q4
 /// fused kernel computes them (bitwise gdn_ab_multi).  `commit`: every group holds one row (a self-committing window).
 struct GdnConvGroups {
-    float* hist[8] = {};
-    int first[8] = {};
+    float* hist[kGdnSlotsMax] = {};
+    int first[kGdnSlotsMax] = {};
     int n = 0;
     int row_grp[32] = {};
 };
@@ -63,10 +70,10 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-15] the batch commit's GDN part for all layers and slot groups at once (gdn_commit_slots)
 struct GdnCommitSlots {
-    float* state[8] = {};            ///< the group's first GDN layer's state (layers follow at state_stride)
-    const int32_t* keep[8] = {};
-    int first[8] = {};               ///< the group's first window row
-    int multi[8] = {};               ///< 1: its recurrence commits here (2+ rows); 0: conv only
+    float* state[kGdnSlotsMax] = {};            ///< the group's first GDN layer's state (layers follow at state_stride)
+    const int32_t* keep[kGdnSlotsMax] = {};
+    int first[kGdnSlotsMax] = {};               ///< the group's first window row
+    int multi[kGdnSlotsMax] = {};               ///< 1: its recurrence commits here (2+ rows); 0: conv only
     long long conv_off = 0;          ///< the conv history's offset in a layer's state
     int n = 0;
 };
@@ -75,17 +82,21 @@ bool gdn_commit_slots(const GdnCommitSlots& g, int64_t state_stride, const float
                       void* stream);
 #endif
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kGdnSlotsMax] = {};
+    const int32_t* keep[kGdnSlotsMax] = {};
+    int first[kGdnSlotsMax] = {};
+    int ntok[kGdnSlotsMax] = {};
     int n = 0;
 };
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+#if __has_include("strata/core/geometry_selected.hpp")
+                          void* stream, void* xq_out = nullptr);
+#else
                           void* stream);
+#endif
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);

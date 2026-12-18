@@ -4938,7 +4938,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // [claude 12-16] TP (tp_other_res set): rank 0's doorbell graph runs its own device plan, which has no PCIe
         // groups, so a kind-1 row would be neither computed nor zeroed (a stale mapped row in the combine). A lost
         // expert on TP is always a CPU row (GPU-bitwise under q8g).
-        const bool pcie_ok = d.tp_other_res == nullptr && (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+        static const bool tp_lost_pcie = [] { const char* v = std::getenv("STRATA_TP_LOST_PCIE"); return v && v[0] == '1'; }();   // TEST: the 16b bug
+        const bool pcie_ok = (d.tp_other_res == nullptr || tp_lost_pcie) && (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
 #else
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
 #endif

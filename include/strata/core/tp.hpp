@@ -105,6 +105,12 @@ private:
 /// and, when streamed, the host copy and the slot map - by kv-head, the indexer / PLE history / token window
 /// replicated); `to_tp == false` copies it back (before a snapshot or the next prompt read).  `stage_of(l)` names the
 /// stage session that holds layer l.  Every stream of both sides must be idle.
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-17] the leading pages a RESIDENT layer's move skips (>= 0: set by the caller for one call; -1: host_skip_pages).
+// Separate from host_skip_pages, which may count precopied host pages a resident layer never got.
+extern int64_t g_tp_resident_skip_pages;
+extern uint64_t g_tp_skip_check_pages, g_tp_skip_check_bad;   // STRATA_TP_SKIP_CHECK=1: pages compared / differing
+#endif
 bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState* const* stage_ss, const int* stage_dev,
                    int n_stages, const int64_t* stage_lb, SessionState* const* tp_ss, const int* tp_dev, int64_t cells,
                    bool to_tp, std::string& err, int64_t host_skip_pages = 0, int64_t host_only_pages = -1);

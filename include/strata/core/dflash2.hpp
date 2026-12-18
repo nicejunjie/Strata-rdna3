@@ -267,6 +267,8 @@ private:
     static bool record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err);
     float* xdp2_ = nullptr;
     uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
+    const Dflash2Drafter* hparent_ = nullptr;   ///< [claude 12-17] a clone's parent (its head split: the batched head's other half)
+    static bool batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err);
 #endif
 };
 

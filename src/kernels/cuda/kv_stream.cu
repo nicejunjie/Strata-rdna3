@@ -8,6 +8,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <cstring>
+#include <vector>
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -194,6 +198,134 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
         table[i] = (int32_t) (i % n_slots);
 }
 
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-17] STREAMED BATCH SLOTS: up to kKvResolveMaxMaps slots' maps resolved in ONE launch, one block each (block i: map
+// i, queries [q0[i], q0[i] + nq[i])) - the per-row single-block launches cost ~0.2 ms each (+10 ms a C2 window at 217K).  The
+// body is resolve_kernel's, unchanged (one map per block: the maps share nothing); copy_kernel's likewise, the map on y.
+struct MultiArgs {
+    KvStreamMap m[kKvResolveMaxMaps];
+    Runs r[kKvResolveMaxMaps];
+    int q0[kKvResolveMaxMaps];
+    int nq[kKvResolveMaxMaps];
+};
+__global__ void __launch_bounds__(RT) resolve_multi_kernel(MultiArgs A, const int32_t* __restrict__ ids0,
+                                                           const int32_t* __restrict__ steps0, int cap, int page_size) {
+    const KvStreamMap m = A.m[blockIdx.x];
+    const int n_q = A.nq[blockIdx.x];
+    const int32_t* ids = ids0 + (long long) A.q0[blockIdx.x] * cap;
+    const int32_t* steps = steps0 + (long long) A.q0[blockIdx.x] * kStepCount;
+    __shared__ int s_nmiss, s_lookups, s_cut;
+    __shared__ int warp_sums[32];
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
+    __syncthreads();
+    int lookups = 0;
+    for (int q = 0; q < n_q; ++q) {
+        const int width = steps[q * kStepCount + kStepWidth];
+        const int32_t* qi = ids + (long long) q * cap;
+        for (int i = threadIdx.x; i < width; i += RT) {
+            const int b = qi[i] / page_size;
+            if (i > 0 && qi[i - 1] / page_size == b) continue;
+            ++lookups;
+            const int sl = m.page_table[b];
+            if (sl >= 0) {
+                m.slot_stamp[sl] = epoch;
+                m.slot_ref[sl] = 1;
+            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+            }
+        }
+    }
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+    __syncthreads();
+    const int need = s_nmiss, n = (int) m.n_slots;
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = m.slot_stamp[j] == epoch;
+        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int b = m.miss_block[k];
+        if (k >= placed) { m.page_table[b] = -1; continue; }
+        const int sl = m.miss_slot[k];
+        const int old = m.slot_block[sl];
+        if (old >= 0) m.page_table[old] = -1;
+        m.slot_block[sl] = b;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+        m.page_table[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+        m.ctl[2] = placed;
+        if (placed < need) m.ctl[3] = 1;
+        unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+        c[0] += (unsigned long long) placed;
+        c[1] += (unsigned long long) s_lookups;
+        c[2] += 1ull;
+    }
+}
+__global__ void copy_multi_kernel(MultiArgs A) {
+    const KvStreamMap m = A.m[blockIdx.y];
+    const Runs r = A.r[blockIdx.y];
+    const int need = m.ctl[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+// [claude 12-17] DEBUG (STRATA_MS_STREAM_CHECK=1), capturable: every slot this epoch stamped (the blocks the attention reads next)
+// compared with its host copy (mapped memory) - counts in device globals, read outside any capture (kv_stream_check_counts)
+__device__ unsigned long long g_stream_check[2];   // [0] blocks compared, [1] blocks that differ
+__global__ void check_multi_kernel(MultiArgs A) {
+    const KvStreamMap m = A.m[blockIdx.y];
+    const Runs r = A.r[blockIdx.y];
+    const int epoch = m.ctl[0];
+    for (long long j = blockIdx.x; j < m.n_slots; j += gridDim.x) {
+        const int b = m.slot_block[j];
+        if (m.slot_stamp[j] != epoch || b < 0) continue;   // (uniform across the block)
+        int diff = 0;
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* h = reinterpret_cast<const uint4*>(r.src[a] + (long long) b * r.len[a]);
+            const uint4* d = reinterpret_cast<const uint4*>(r.dst[a] + j * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) {
+                const uint4 x = h[i], y = d[i];
+                diff |= (x.x != y.x) | (x.y != y.y) | (x.z != y.z) | (x.w != y.w);
+            }
+        }
+        diff = __syncthreads_or(diff);
+        if (threadIdx.x == 0) {
+            atomicAdd(&g_stream_check[0], 1ull);
+            if (diff) atomicAdd(&g_stream_check[1], 1ull);
+        }
+    }
+}
+#endif
 }  // namespace
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
@@ -233,6 +365,43 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     check("copy");
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+void kv_stream_resolve_multi(const KvStreamMap* maps, const QsaAttnPools* slots, const KvHostPools* hosts, int fmt,
+                             const int* q0, const int* nq, int n, const int32_t* ids, const int32_t* steps, int64_t cap,
+                             const QsaShapes& s, void* stream, bool check_on) {
+    if (n <= 0) return;
+    if (n > kKvResolveMaxMaps || s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
+        std::fprintf(stderr, "kv_stream: resolve_multi: %d maps (at most %d) or a scale run not a multiple of 16 bytes\n", n, kKvResolveMaxMaps);
+        std::exit(1);
+    }
+    MultiArgs A{};
+    for (int i = 0; i < n; ++i) {
+        if (maps[i].n_slots < RT) {
+            std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d)\n", (long long) maps[i].n_slots, RT);
+            std::exit(1);
+        }
+        A.m[i] = maps[i];
+        A.r[i] = runs_of(slots[i], hosts[i], fmt, s);
+        A.q0[i] = q0[i];
+        A.nq[i] = nq[i];
+    }
+    resolve_multi_kernel<<<n, RT, 0, (cudaStream_t) stream>>>(A, ids, steps, (int) cap, (int) s.page_size);
+    check("resolve multi");
+    copy_multi_kernel<<<dim3(48, (unsigned) n), 128, 0, (cudaStream_t) stream>>>(A);
+    check("copy multi");
+    if (check_on) {
+        check_multi_kernel<<<dim3(96, (unsigned) n), 128, 0, (cudaStream_t) stream>>>(A);
+        check("stream check");
+    }
+}
+bool kv_stream_check_counts(unsigned long long* compared, unsigned long long* differ) {
+    unsigned long long c[2] = {0, 0};
+    if (cudaMemcpyFromSymbol(c, g_stream_check, sizeof c) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    *compared = c[0];
+    *differ = c[1];
+    return true;
+}
+#endif
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
     ring_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(page_table, n_blocks, n_slots);
     check("ring table");

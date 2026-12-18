@@ -53,6 +53,9 @@
 //     version was O(k*n) with a serial `exp` inside.
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/tp_tail.cuh"   // [claude 12-18] the routing send fused into the plan block
+#endif
 
 #include <cuda_runtime.h>
 
@@ -428,6 +431,11 @@ __global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restric
     __threadfence();   // every wave: the other blocks' ids
     if (threadIdx.x == 0) *ctr = 0u;
     q4_plan_body(pa);
+    if (pa.xsend != nullptr) {   // [claude 12-18] the routing to the peer (tp_exchange mode 1: the store, then the flag)
+        __syncthreads();
+        for (long long i = threadIdx.x; i < pa.xsend_n; i += blockDim.x) pa.xa.peer_inbox[i] = pa.xsend[i];
+        tp_fused_tail(pa.xsend, pa.xsend_n, pa.xa);
+    }
 }
 
 // the launch counters of q4_topk_plan_kernel: per device (module globals), one per plan buffer for the process's life

@@ -217,6 +217,14 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
 #if __has_include("strata/core/geometry_selected.hpp")
+    if (n_tok > 16) {   // [claude 12-15] W32: 17..32 rows in 16-row calls (each row as before)
+        for (int c0 = 0; c0 < n_tok; c0 += 16)
+            shared_expert_multi(n_tok - c0 < 16 ? n_tok - c0 : 16, x ? x + (size_t) c0 * n_embd : nullptr, x_bf16 ? x_bf16 + (size_t) c0 * n_embd : nullptr,
+                                nw, gate_inp_bf16, gate + (size_t) c0 * n_ff, up + (size_t) c0 * n_ff, g ? g + c0 : nullptr, out + (size_t) c0 * n_embd,
+                                n_embd, n_ff, stream,
+                                x_q8_1_ready ? (const void*) ((const uint8_t*) x_q8_1_ready + (size_t) c0 * (size_t) (n_embd / 32) * 36) : nullptr, lfuse);
+        return;
+    }
     if (n_tok < 1 || n_tok > 16 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)   // [claude 12-15] W16
 #else
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)

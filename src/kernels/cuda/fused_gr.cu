@@ -2213,9 +2213,12 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-15] W16: a 9..16-row window reads in slices of kFusedGrMaxT tokens (each token's read is its own: exact);
     // the fused q8_1 image is not written then (false: the caller quantizes the rows itself)
-    if (n_tok > kFusedGrMaxT && n_tok <= 2 * kFusedGrMaxT && xn_scratch != nullptr) {
-        FusedGrArgs b[2 * kFusedGrMaxT];
+    if (n_tok > kFusedGrMaxT && n_tok <= strata::kernels::kVerifyMaxT && xn_scratch != nullptr) {   // (W32: up to 4 slices)
+        FusedGrArgs b[strata::kernels::kVerifyMaxT];
         for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = nullptr; b[t].q8_cnt = nullptr; }
+        if (n_tok <= 16 && stamp_buf == nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr &&
+            rdna_gr_read_wide(b, n_tok, xn_scratch, stream))   // [claude 12-15] STRATA_GR_WIDE: one pass
+            return false;
         for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
             const int nt = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;
             fused_gr_read_multi(b + t0, nt, xn_scratch + (size_t) t0 * (size_t) D, stream, t0 == 0 ? stamp_buf : nullptr, stamp_i0);

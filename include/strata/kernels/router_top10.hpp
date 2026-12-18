@@ -9,6 +9,9 @@
 #pragma once
 
 #include <cstdint>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/verify_kernels.hpp"   // TpXArgs
+#endif
 
 namespace strata::kernels {
 
@@ -30,6 +33,11 @@ struct RouterPlanArgs {
     const unsigned long long* slot_off; long long blob; int32_t* pl; long long capx; uint32_t* skip; uint32_t ring;
     uint32_t* plan_err; bool partial;
     uint32_t* usage = nullptr;   // [claude q4reg] the layer's routed counts (one per token-expert entry), or none
+    // [claude 12-18] TP routing share: the plan's block also sends xsend[0, xsend_n) (the window's weights then ids) to the peer
+    // (TpXArgs mode 1, one publishing block) - the separate send launch on rank 0's chain goes.  nullptr: no send
+    float* xsend = nullptr;
+    long long xsend_n = 0;
+    TpXArgs xa{};
 };
 void router_top10_attach_plan(const RouterPlanArgs* plan);
 bool router_top10_plan_taken();
