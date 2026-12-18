@@ -745,20 +745,37 @@ bool copy2d(Stager& st, int ddev, void* dst, size_t dpitch, int sdev, const void
         return true;
     }
     if (!st.ensure(width * height)) { err = "tp: the hand-over staging buffer"; return false; }
+    // [claude 12-18] #40: the same split as the direct copies above - HIP refuses a 2D copy whose rows span more than one
+    // 2 MiB chunk of the elastic K/V, so without peer access (the staged path) every TP request died here ("the hand-over
+    // read failed").  A refused block is halved until it fits, a single row goes as a 1D copy; the same bytes.
+    struct SplitSync {
+        static bool run(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, decltype(cudaMemcpyDeviceToHost) k) {
+            if (cudaMemcpy2D(d, dp, s, sp, w, h, k) == cudaSuccess) return true;
+            (void) cudaGetLastError();
+            if (h == 1) {
+                if (cudaMemcpy(d, s, w, k) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                return false;
+            }
+            const size_t h0 = h / 2;
+            return run(d, dp, s, sp, w, h0, k) && run((uint8_t*) d + h0 * dp, dp, (const uint8_t*) s + h0 * sp, sp, w, h - h0, k);
+        }
+    };
     {
         const OnDevice on(sdev);
-        if (cudaMemcpy2D(st.h, width, src, spitch, width, height, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (!SplitSync::run(st.h, width, src, spitch, width, height, cudaMemcpyDeviceToHost)) {
             err = "tp: the hand-over read failed";
             return false;
         }
     }
     {
         const OnDevice on(ddev);
-        if (cudaMemcpy2D(dst, dpitch, st.h, width, width, height, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!SplitSync::run(dst, dpitch, st.h, width, width, height, cudaMemcpyHostToDevice)) {
             err = "tp: the hand-over write failed";
             return false;
         }
     }
+    if (ddev >= 0 && ddev < 2 && sdev >= 0 && sdev < 2) st.bytes[sdev][ddev] += (double) width * (double) height;
     return true;
 }
 }  // namespace
