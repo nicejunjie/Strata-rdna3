@@ -1,4 +1,4 @@
-"""Suite `robustness` (`robust-v1`): the usage patterns users' crash and hang reports came from, as pass / fail scenarios.
+"""Suite `robustness` (`robust-v2`): the usage patterns users' crash and hang reports came from, as pass / fail scenarios.
 
 The speed suites read one prompt per request with every cache off, so they never park a conversation, switch the K/V's form,
 cancel a request, or interleave clients.  Users do all of that at once.  Each scenario below is the shape of one or more
@@ -6,7 +6,9 @@ reports; a scenario FAILS on: the server or engine exiting, a request error, a s
 once the reply started, or no first token within --ttft-max-s), a crash / hang line in the engine log (SIGSEGV, GPU hang,
 verify timed out, watchdog, illegal memory access), or a new amdgpu error line in the kernel log (when readable).
 A resumed conversation's reply is also compared with a fresh full read of the same messages on a cache-off engine (`fresh`
-column): a difference is reported as WARN (a restored K/V written by decode need not be bit-identical to one written by prefill).
+column).  A restored K/V written by decode or in other chunks need not be bit-identical to one written by one prefill, so a
+reply that agrees for 16+ characters and then drifts is counted ("diverge later", rounding); WARN only when the resumed reply
+differs within its first 16 characters or looks degenerate (empty, a repeating pattern, control characters).
 
 Scenarios (--scenarios, default all but `pressure`):
   conv-switch   long A past the K/V streaming threshold -> short B (another conversation) -> A resumed -> B resumed   (#35 #36 #24)
@@ -137,11 +139,29 @@ class Conv:
         pre, self.codes = filler(tokens, seed) if tokens > 0 else ('', [])
         self.msgs = [{'role': 'user', 'content': pre + 'Turn 1 of conversation %s: write two sentences about rivers.' % name}]
         self.turn = 1
+        self.asks_codes = False
 
     def follow(self, reply):
+        # [claude 12-18] robust-v2: a conversation with planted codes asks for them every odd turn from turn 3 on - a resumed
+        # (parked / restored / re-streamed) K/V must still hold its prompt, which a text compare with a fresh read cannot show
+        # (greedy replies of a restored K/V may take another token at a near-tie and drift)
         self.turn += 1
-        self.msgs = self.msgs + [{'role': 'assistant', 'content': reply},
-                                 {'role': 'user', 'content': 'Turn %d of conversation %s: two sentences about mountains.' % (self.turn, self.name)}]
+        if self.codes and self.turn % 2 == 1:
+            q = ('Turn %d of conversation %s: list every code of the form WORD-NNNN that appears in the list in my first message, '
+                 'nothing else.' % (self.turn, self.name))
+        else:
+            q = 'Turn %d of conversation %s: two sentences about mountains.' % (self.turn, self.name)
+        self.asks_codes = 'WORD-NNNN' in q
+        self.msgs = self.msgs + [{'role': 'assistant', 'content': reply}, {'role': 'user', 'content': q}]
+
+
+def degenerate(t):
+    """[claude 12-18] a reply that is empty, mostly one repeating pattern, or full of control characters"""
+    t = t.strip()
+    if len(t) < 8: return True
+    if sum(1 for c in t if ord(c) < 32 and c not in '\n\t') > len(t) // 20: return True
+    chunks = [t[i:i + 8] for i in range(0, len(t) - 7, 8)]
+    return len(chunks) >= 8 and len(set(chunks)) < len(chunks) * 0.3
 
 
 def run(config, exe, out, port, python=None, server_src=None, scenarios=None, long_tokens=200000, switch_tokens=80000,
@@ -172,6 +192,9 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
                 row['problems'].append('%s: %s' % (s['step'], s['error']))
         if row['problems']:
             row['verdict'] = 'FAIL'
+        elif row.get('warn'):
+            row['verdict'] = 'WARN'
+            row['problems'] += row['warn']
         row['secs'] = round(time.time() - t0)
         results.append(row)
         log('%-13s %s %ds %s' % (name, row['verdict'], row['secs'], '; '.join(row['problems'])[:400]))
@@ -187,6 +210,13 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
         if conv is not None and not r['error'] and not r['dropped']:
             if conv.codes and conv.turn == 1 and label.endswith('codes'):
                 row.setdefault('codes_found', []).append(sum(c in r['text'] for c in conv.codes))
+            if conv.codes and conv.asks_codes:   # a resumed conversation's recall: 0 of 3 fails, fewer than 3 warns
+                n = sum(c in r['text'] for c in conv.codes)
+                row.setdefault('recall', []).append('%s %d/3' % (label, n))
+                if n == 0:
+                    row['problems'].append('%s: none of the 3 planted codes recalled (%r)' % (label, r['text'][:120]))
+                elif n < 3:
+                    row.setdefault('warn', []).append('%s recalled %d/3 codes' % (label, n))
             conv.follow(r['text'])
         return r
 
@@ -264,11 +294,21 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
                     rows.append(dict(scenario=sc, step=label, same=(r['text'] == text), error=r['error'], cached=text[:300], fresh=r['text'][:300]))
         except Exception as e:
             rows.append(dict(scenario='fresh', step='server', same=False, error=repr(e)[:300]))
+        for x in rows:   # [claude 12-18] how far the two replies agree, and whether the resumed one looks broken
+            a, b = x.get('cached') or '', x.get('fresh') or ''
+            k = 0
+            while k < min(len(a), len(b)) and a[k] == b[k]: k += 1
+            x['agree_chars'] = k
+            x['broken'] = (not x['same']) and (k < 16 or degenerate(a))
         for row in results:
             mine = [x for x in rows if x['scenario'] == row['scenario']]
-            row['fresh'] = '%d/%d identical' % (sum(x['same'] for x in mine), len(mine))
-            if row['verdict'] == 'PASS' and any(not x['same'] for x in mine):
+            same = sum(x['same'] for x in mine); later = sum((not x['same']) and not x['broken'] for x in mine)
+            bad = [x for x in mine if x['broken']]
+            row['fresh'] = '%d/%d identical' % (same, len(mine)) + (', %d diverge later' % later if later else '') + (', %d BROKEN' % len(bad) if bad else '')
+            if row['verdict'] == 'PASS' and bad:
                 row['verdict'] = 'WARN'
+                row['problems'].append('resumed reply differs from a fresh read within %d chars or looks degenerate: %s' %
+                                       (min(x['agree_chars'] for x in bad), ', '.join(x['step'] for x in bad)))
         log('fresh reads: ' + ', '.join('%s %s' % (r['scenario'], r.get('fresh')) for r in results))
         (out / 'fresh.json').write_text(json.dumps(rows, indent=1, ensure_ascii=False) + '\n')
     (out / 'robustness.json').write_text(json.dumps(dict(meta=meta, results=results), indent=1, ensure_ascii=False) + '\n')
