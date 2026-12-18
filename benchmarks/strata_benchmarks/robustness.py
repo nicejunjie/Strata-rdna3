@@ -6,9 +6,10 @@ reports; a scenario FAILS on: the server or engine exiting, a request error, a s
 once the reply started, or no first token within --ttft-max-s), a crash / hang line in the engine log (SIGSEGV, GPU hang,
 verify timed out, watchdog, illegal memory access), or a new amdgpu error line in the kernel log (when readable).
 A resumed conversation's reply is also compared with a fresh full read of the same messages on a cache-off engine (`fresh`
-column).  A restored K/V written by decode or in other chunks need not be bit-identical to one written by one prefill, so a
-reply that agrees for 16+ characters and then drifts is counted ("diverge later", rounding); WARN only when the resumed reply
-differs within its first 16 characters or looks degenerate (empty, a repeating pattern, control characters).
+column).  A restored K/V written by decode or in other chunks need not be bit-identical to one written by one prefill: a greedy
+reply may take another token at a near-tie, even the first, and drift ("diverge", counted only).  WARN when a differing resumed
+reply looks degenerate (empty, a repeating pattern, control characters).  What the restored K/V holds is checked by recall: a
+conversation with planted codes asks for them on its odd turns from turn 3 (0 of 3 fails, fewer warns).
 
 Scenarios (--scenarios, default all but `pressure`):
   conv-switch   long A past the K/V streaming threshold -> short B (another conversation) -> A resumed -> B resumed   (#35 #36 #24)
@@ -299,16 +300,15 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
             k = 0
             while k < min(len(a), len(b)) and a[k] == b[k]: k += 1
             x['agree_chars'] = k
-            x['broken'] = (not x['same']) and (k < 16 or degenerate(a))
+            x['broken'] = (not x['same']) and degenerate(a)
         for row in results:
             mine = [x for x in rows if x['scenario'] == row['scenario']]
             same = sum(x['same'] for x in mine); later = sum((not x['same']) and not x['broken'] for x in mine)
             bad = [x for x in mine if x['broken']]
-            row['fresh'] = '%d/%d identical' % (same, len(mine)) + (', %d diverge later' % later if later else '') + (', %d BROKEN' % len(bad) if bad else '')
+            row['fresh'] = '%d/%d identical' % (same, len(mine)) + (', %d diverge' % later if later else '') + (', %d BROKEN' % len(bad) if bad else '')
             if row['verdict'] == 'PASS' and bad:
                 row['verdict'] = 'WARN'
-                row['problems'].append('resumed reply differs from a fresh read within %d chars or looks degenerate: %s' %
-                                       (min(x['agree_chars'] for x in bad), ', '.join(x['step'] for x in bad)))
+                row['problems'].append('resumed reply looks degenerate: %s' % ', '.join(x['step'] for x in bad))
         log('fresh reads: ' + ', '.join('%s %s' % (r['scenario'], r.get('fresh')) for r in results))
         (out / 'fresh.json').write_text(json.dumps(rows, indent=1, ensure_ascii=False) + '\n')
     (out / 'robustness.json').write_text(json.dumps(dict(meta=meta, results=results), indent=1, ensure_ascii=False) + '\n')
