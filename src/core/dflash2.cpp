@@ -842,7 +842,11 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
             if (cudaStreamSynchronize(hs_cs_) != cudaSuccess) { err = std::string("dflash2 draft (the other card): ") + cudaGetErrorString(cudaGetLastError()); return false; }
         }
         const volatile uint32_t* hf = (const volatile uint32_t*) hs_host_;
-        if (hf[2] != 0u || hf[3] != 0u) {   // a card waited 100 ms for the other: this round's drafts are unsure (the tokens are not), one card from now on
+        // [claude 12-18] STRATA_DF2_HS_FAIL_AT=N (test only): round N takes the timeout's fallback, as if a card had waited
+        static const long hs_fail_at = [] { const char* e = std::getenv("STRATA_DF2_HS_FAIL_AT"); return e ? std::atol(e) : -1L; }();
+        static long hs_rounds = 0;
+        const bool hs_forced = hs_fail_at >= 0 && hs_rounds++ == hs_fail_at;
+        if (hf[2] != 0u || hf[3] != 0u || hs_forced) {   // a card waited 100 ms for the other: this round's drafts are unsure (the tokens are not), one card from now on
             std::fprintf(stderr, "strata dflash2: the draft head split timed out (CUDA%d waited %u, CUDA%d %u); the head runs on CUDA%d alone from now on\n",
                          device_, hf[2], hs_dev_, hf[3], device_);
             hs_free();
