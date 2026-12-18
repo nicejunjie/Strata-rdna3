@@ -1421,6 +1421,15 @@ bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std:
             df2_conv_quant(b.xn, b.dyn, ds, base_a, B, N, c0->group_, b.xq2, b.xd2, cs);   // every slot's rows (a slot's row 0 has no predecessor)
             gw({qp.c_str(), kp.c_str(), vp.c_str()}, {b.q, b.k, b.v}, b.xq2, b.xd2);
             df2_norm_rope_qk(b.q, b.k, c0->f32(p + "self_attn.q_norm.weight"), c0->f32(p + "self_attn.k_norm.weight"), b.rt, b.qn, b.kblk, B, NH, NKV, c0->eps_, cs);
+            const float* kr[8]; const float* vr[8]; const int32_t* an[8]; float* pt[8];
+            for (int i = 0; i < G && i < 8; ++i) {
+                Dflash2Drafter* c = b.slot[b.sel[i]];
+                kr[i] = c->kring_[l]; vr[i] = c->vring_[l]; an[i] = c->d_meta_ + 17; pt[i] = c->part_;
+            }
+            // [claude 12-18] every slot's attention in one launch pair (bitwise the per-slot launches)
+            if (!(NKV == 2 && NH / NKV == 8 &&
+                  df2_attention_qwen4_many(G, b.qn, (long long) R * A, kr, vr, b.kblk, b.v, (long long) R * NKV * HD, an, kRing, pt, b.xq,
+                                           (long long) R * A, b.xd, (long long) R * (A / 32), cs)))
             for (int i = 0; i < G; ++i) {
                 Dflash2Drafter* c = b.slot[b.sel[i]];
                 df2_attention_gqa(NKV, NH / NKV, b.qn + (size_t) i * R * A, c->kring_[l], c->vring_[l], b.kblk + (size_t) i * R * NKV * HD,

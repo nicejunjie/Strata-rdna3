@@ -459,10 +459,23 @@ __global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __
 // each tile's correction first - with K and V read straight from memory (no tile staging, 3 barriers instead of 4 a tile).  Per query the
 // arithmetic is attn_part_gqa_kernel's exactly (the same dot order, the same 4-lane sums, the same fma chain, zeros past the last key), so
 // the partials and attn_merge_gqa_kernel's output are bitwise the same.  1 XTX, with the merge: 36 -> 18 us (s = 130), 43 -> 27 us (s = 3000).
+// [claude 12-18] the batched round's slots in one launch (blockIdx.z = slot): each slot's ring, anchor and partials; its query / block
+// K/V / output rows at a fixed stride.  n = 0: one slot (the arguments as given)
+struct Df2AttnZ {
+    const float* kring[8]; const float* vring[8]; const int32_t* anchor[8]; float* part[8];
+    long long q_st, kv_st, xq_st, xd_st;
+    int n;
+};
 template <int KV, int GQA, int QB, int QPT, int NT>
 __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                          const float* __restrict__ kblk, const float* __restrict__ vblk,
-                                                         const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part) { STRATA_KACQ();
+                                                         const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
+                                                         const Df2AttnZ z) { STRATA_KACQ();
+    if (z.n > 0) {
+        const int i = blockIdx.z;
+        q += i * z.q_st; kblk += i * z.kv_st; vblk += i * z.kv_st;
+        kring = z.kring[i]; vring = z.vring[i]; anchor_pos = z.anchor[i]; part = z.part[i];
+    }
     constexpr int HD = 128, NQB = GQA * 8 / QB, GS = Df2Log2<GQA>::v, NHQ = KV * GQA, QG = GQA * 8 / 32, CH = kDf2Chunk;
     constexpr int QS = 132, PSS = QB + 1;
     constexpr int DPT = QB * HD / NT / QPT;   // PV: dims a thread
@@ -620,7 +633,7 @@ void attention_qwen4(const float* q, const float* kring, const float* vring, con
 #if __has_include("strata/core/geometry_selected.hpp")
         if (g_attn_variant == 0) {   // [claude] q4dfuse: 16 queries a block, 128 threads
             attn_part_q4_kernel<2, 8, 16, 4, 128><<<dim3(2 * 64 / 16, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos,
-                                                                                                                 ring_slots, window, part);
+                                                                                                                 ring_slots, window, part, Df2AttnZ{});
             check("attn_part_q4");
             attn_merge_gqa_kernel<2, 8><<<2 * 2 * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
             check("attn_merge_gqa");
@@ -634,6 +647,30 @@ void attention_qwen4(const float* q, const float* kring, const float* vring, con
         throw std::invalid_argument("df2_attention_gqa: the 2 x 8 head attention (Qwen4's drafter) is not compiled into a Flash-Next build");
     }
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-18] attn_merge_gqa_kernel per slot of a batched round (blockIdx.y = slot): the same arithmetic, the slot's partials and rows
+template <int KV, int GQA>
+__global__ void attn_merge_gqa_z_kernel(const Df2AttnZ z, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
+    const float* __restrict__ part = z.part[blockIdx.y];
+    xq += blockIdx.y * z.xq_st; xd += blockIdx.y * z.xd_st;
+    constexpr int QG = GQA * kDf2Rows / 32, GS = Df2Log2<GQA>::v, NHQ = KV * GQA;
+    const int a = blockIdx.x;                      // (kvh * QG + query group) * 32 + qi
+    const int b = a >> 5, qi = a & 31, d = threadIdx.x;
+    float M = -INFINITY;
+    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * (KV * QG) + b) * 32 + qi) * 130]);
+    float L = 0.0f, o = 0.0f;
+    for (int c = 0; c < kDf2MaxChunks; ++c) {
+        const float* p = part + (((size_t) c * (KV * QG) + b) * 32 + qi) * 130;
+        const float mc = p[0];
+        const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
+        L += p[1] * w;
+        o = fmaf(p[2 + d], w, o);
+    }
+    const int kvh = b / QG, qq = (b % QG) * 32 + qi, row = qq >> GS, g = qq & (GQA - 1);
+    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * GQA + g) * (HD / 32) + (d >> 5), row, NHQ * HD, xq, xd);
+}
+#endif
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
 //
@@ -1175,6 +1212,29 @@ __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, con
 }
 
 }  // namespace
+
+bool df2_attention_qwen4_many(int n, const float* q, long long q_st, const float* const* kring, const float* const* vring, const float* kblk,
+                              const float* vblk, long long kv_st, const int32_t* const* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd,
+                              long long xd_st, void* stream) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const bool on = [] { const char* e = std::getenv("STRATA_DF2_ATTN_Z"); return !(e && e[0] == '0'); }();
+    if (strata::core::kFlashNextShape || !on || g_attn_variant != 0 || n < 2 || n > 8) return false;
+    Df2AttnZ z{};
+    for (int i = 0; i < n; ++i) { z.kring[i] = kring[i]; z.vring[i] = vring[i]; z.anchor[i] = anchor[i]; z.part[i] = part[i]; }
+    z.q_st = q_st; z.kv_st = kv_st; z.xq_st = xq_st; z.xd_st = xd_st; z.n = n;
+    attn_part_q4_kernel<2, 8, 16, 4, 128><<<dim3(2 * 64 / 16, kDf2MaxChunks, n), 128, 0, (cudaStream_t) stream>>>(q, nullptr, nullptr, kblk, vblk, nullptr, ring_slots, -1,
+                                                                                                                 nullptr, z);
+    check("attn_part_q4 (slots)");
+    attn_merge_gqa_z_kernel<2, 8><<<dim3(2 * 2 * 32, n), HD, 0, (cudaStream_t) stream>>>(z, static_cast<int8_t*>(xq), xd);
+    check("attn_merge_gqa (slots)");
+    return true;
+#else
+    (void) n; (void) q; (void) q_st; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) kv_st; (void) anchor; (void) ring_slots; (void) part; (void) xq; (void) xq_st;
+    (void) xd; (void) xd_st; (void) stream;
+    return false;
+#endif
+}
+
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
                 int rows, int64_t n_embd, int hc, void* stream) {

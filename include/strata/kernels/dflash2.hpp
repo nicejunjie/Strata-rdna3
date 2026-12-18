@@ -55,6 +55,10 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 bool df2_attention_supported(int kv_heads, int gqa);
 void df2_attention_gqa(int kv_heads, int gqa, const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                        const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd, void* stream);
+/// [claude 12-18] the (2, 8) attention of n batched slots in one launch pair (STRATA_DF2_ATTN_Z=0: off); false: not taken, run it per slot
+bool df2_attention_qwen4_many(int n, const float* q, long long q_st, const float* const* kring, const float* const* vring, const float* kblk,
+                              const float* vblk, long long kv_st, const int32_t* const* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd,
+                              long long xd_st, void* stream);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
