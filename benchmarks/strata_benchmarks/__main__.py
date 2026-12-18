@@ -1,4 +1,4 @@
-"""python -m strata_benchmarks <suite> ...   suites: context-sweep, strata-bench, ab-window, chart, chart-multi, freeze-prompts"""
+"""python -m strata_benchmarks <suite> ...   suites: context-sweep, strata-bench, ab-window, robustness, chart, chart-multi, freeze-prompts"""
 import argparse
 import sys
 from pathlib import Path
@@ -33,6 +33,15 @@ def main(argv=None):
     a.add_argument('--config', type=Path, required=True); a.add_argument('--exe'); a.add_argument('--out', type=Path, required=True)
     a.add_argument('--port', type=int, default=18461); a.add_argument('--python'); a.add_argument('--server-src'); a.add_argument('--quick', action='store_true')
     a.add_argument('--compare', type=Path, nargs=2, metavar=('BASE.json', 'NEW.json'), help='compare two result files instead of running')
+    rb = sub.add_parser('robustness', help='crash / hang scenarios from user reports (conversation switches, cache churn, long prompts, cancels, ...)')
+    rb.add_argument('--config', type=Path, required=True); rb.add_argument('--exe'); rb.add_argument('--out', type=Path, required=True)
+    rb.add_argument('--port', type=int, default=18462); rb.add_argument('--python'); rb.add_argument('--server-src')
+    rb.add_argument('--scenarios', help='comma list (default: all but pressure)')
+    rb.add_argument('--long', type=int, default=200000, help='tokens of the long-prefill prompt')
+    rb.add_argument('--switch', type=int, default=80000, help='tokens of the long conversation (past the K/V streaming threshold)')
+    rb.add_argument('--idle-s', type=int, default=120); rb.add_argument('--stall-s', type=float, default=30); rb.add_argument('--ttft-max-s', type=float, default=900)
+    rb.add_argument('--cache-mib', type=int, help='--conversation-cache-mib for the run (default: the config\'s)')
+    rb.add_argument('--no-fresh', action='store_true', help='skip the cache-off comparison of resumed replies')
     ch = sub.add_parser('chart', help='social charts from context-sweep results')
     ch.add_argument('--help-chart', action='store_true')
     ch.add_argument('rest', nargs=argparse.REMAINDER)
@@ -65,6 +74,9 @@ def main(argv=None):
     elif args.suite == 'ab-window':
         from . import ab_window
         return ab_window.main(args)
+    elif args.suite == 'robustness':
+        from . import robustness
+        return robustness.main(args)
     elif args.suite == 'chart':
         from . import chart
         return chart.main(args.rest)
