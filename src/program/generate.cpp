@@ -18088,6 +18088,22 @@ int main(int argc, char** argv) {
                     if (kvs_pin.t.joinable()) kvs_pin.t.join();
                     kv_quiesce();
                     (void) cudaDeviceSynchronize();
+                    // [claude 12-18] #35/#36: resident again, the switch below ends the streamed K/V (st.host cleared, the
+                    // pools trimmed to this short prompt), and the park further down used to save the outgoing conversation's
+                    // 65K+ cells from those trimmed pools: a host read of unmapped memory (SIGSEGV in conversation_kv_save).
+                    // Park it now, while its K/V is whole; the live session is not whole after the switch, so it is dropped as
+                    // the tensor-parallel switch drops it (a later request for it restores the parked copy).
+                    if (streamed && live_ok && !live.empty()) {
+                        if (!park_current(0)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        live_ok = false;
+                        checks.clear();
+                        tail_ckpt_len = -1;
+                        std::fprintf(stderr, "strata serve: K/V resident again: the outgoing conversation (%zu tokens) was "
+                                             "parked before the switch (#35)\n", live.size());
+                    }
                     std::string se;
                     bool ok = true;
                     const int64_t ps = strata::kernels::qsa_real_shapes().page_size;
