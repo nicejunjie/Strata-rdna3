@@ -5165,8 +5165,16 @@ class Service:
             lead = self.deepseek_shared_start(messages)
             if lead:
                 req["strata_prefix"] = {"messages": lead}
+        qwen4_auto = False
+        if self.family == "qwen4" and req is not None and req.get("strata_prefix") is None and not images:
+            lead = self.qwen4_shared_start(messages)
+            if lead:
+                req["strata_prefix"] = {"messages": lead}
+                qwen4_auto = True
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+            if qwen4_auto and int((req["strata_prefix"] or {}).get("tokens", 0)) < self.QWEN4_AUTO_PIN_MIN:
+                req["strata_prefix"] = {}           # a short system prompt costs little to read again: no split, no pin
         return ids, thinking_enabled(kwargs), max_new
 
     @staticmethod
@@ -5176,6 +5184,26 @@ class Service:
         engine keeps a checkpoint of its state there (pin=N): the next agent behind the same start goes back to it
         instead of reading it again.  0: none (off unless STRATA_DS4_AUTO_PIN=1, no system message, or nothing after it)."""
         if os.environ.get("STRATA_DS4_AUTO_PIN", "0") != "1":
+            return 0
+        n = 0
+        for m in messages:
+            if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+                n += 1
+            else:
+                break
+        return n if 0 < n < len(messages) else 0
+
+    # [claude 12-18] Qwen4: the leading system/developer messages (the tools render with them) of at least this many tokens are
+    # a shared start.  Owner 12-18: always split the read there (cold or shared): the engine pins its state at the boundary
+    # and another conversation or stream behind the same start borrows it (second conversation 0.83 -> 0.08 s first token;
+    # 4 streams at C4 up to 4.4 -> 0.36 s).  Exact: the read is split at the boundary whether or not it is cached, so a
+    # reply depends only on its prompt (cold split read == borrowed, solo and --batch); it differs once from releases that
+    # read the prompt in one piece.  STRATA_QWEN4_AUTO_PIN=0: off (one-piece reads, as before).
+    QWEN4_AUTO_PIN_MIN = 1024
+
+    @staticmethod
+    def qwen4_shared_start(messages) -> int:
+        if os.environ.get("STRATA_QWEN4_AUTO_PIN", "1") == "0":
             return 0
         n = 0
         for m in messages:

@@ -2242,6 +2242,9 @@ private:
 //     back rejected drafts.
 // A checkpoint is only valid while the positional cells below it still hold ITS tokens, so the serve loop keeps
 // just the checkpoints that are prefixes of the tokens the session holds now.
+#if __has_include("strata/core/geometry_selected.hpp")
+static bool g_conv_slots_given = false;   // [claude 12-18] --conversation-cache-slots was on the command line
+#endif
 using ImgKey = strata::core::ConversationImageKey;
 using ConvCheckpoint = strata::core::ConversationCheckpoint;
 
@@ -3352,7 +3355,12 @@ int main(int argc, char** argv) {
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
-            else o.conversation_cache_slots = (int) number;
+            else {
+                o.conversation_cache_slots = (int) number;
+#if __has_include("strata/core/geometry_selected.hpp")
+                g_conv_slots_given = true;
+#endif
+            }
         }
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
@@ -3720,6 +3728,13 @@ int main(int argc, char** argv) {
             }
         }
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-18] --batch N: N streams park their conversations together, so 4 parked slots evicted each other at C4 (an
+    // agent's next turn read its whole prompt again).  Not given: 2 a stream (the RAM budget, --conversation-cache-mib, still
+    // decides how many fit; it evicts by bytes as before)
+    if (o.serve && o.batch > 0 && !g_conv_slots_given)
+        o.conversation_cache_slots = std::max(o.conversation_cache_slots, 2 * (int) o.batch);
+#endif
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
@@ -17773,7 +17788,16 @@ int main(int argc, char** argv) {
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "pin") {
+                        req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-18] down to a 64-token boundary: the part after the pin then starts on a K/V block (4) and a
+                        // recurrence chunk (64), so one card's and --batch's reads of it take the same path (the TP head split
+                        // read an unaligned start through the windows on a plain server, the layer pipeline with --batch:
+                        // ps2 11K prompt pinned at 8883 differed solo vs C4, unpinned identical)
+                        req_pin = req_pin / 64 * 64;
+#endif
+                    }
                     else if (key == "hold") {
                         char* he = nullptr;
                         const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
@@ -18434,6 +18458,12 @@ int main(int argc, char** argv) {
                 resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-18] the server pins every Qwen4 system prompt (agents, chats): the outgoing conversation's suffix
+            // past the pin is its whole history there, not a query's few dozen tokens - park it unless reading it again is
+            // as cheap as parking (under 512 tokens, ~60 ms at 8K tok/s vs ~35 ms a park)
+            if (pin_sibling && (int64_t) live.size() - resume >= 512) pin_sibling = false;
+#endif
             // --conversation-cache-park-gain N: a park now would supersede the entry parked_prefix_tokens() reports (the copy
             // this conversation wrote last), so a conversation that advanced fewer than N tokens since then keeps it:
             // it still holds this conversation's prefix, and re-parking writes the whole snapshot only for the next
