@@ -6241,6 +6241,7 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         cudaStreamSynchronize(x->copy_);
         x->copy_used_ = false;
         if (x->prof_on_) x->collect_profile();
+        tp_xtrace_dump(x->device_, S);   // [claude 12-19] STRATA_TP_XTRACE for batch windows too (nothing when unset)
         ++x->windows;
     }
     Verifier* h = tp_head_ ? this : tp_peer_;

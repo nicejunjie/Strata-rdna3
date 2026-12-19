@@ -46,8 +46,12 @@ __global__ void __launch_bounds__(256) kern(const Q80Block* __restrict__ w, Map 
             for (int i = 0; i < 8; ++i) { c1[t][i] = 0.0f; c2[t][i] = 0.0f; }
         for (int k = b0 + 8 * g; k < bpr; k += BPI) {
             const Q80Block* wb = wrow + k + m.cadd + (k >> m.cshift) * m.cgap;
-            const i4 A1 = i4{b2(wb->qs, 0), b2(wb->qs, 1), b2(wb->qs, 2), b2(wb->qs, 3)};
-            const i4 A2 = i4{b2(wb->qs, 4), b2(wb->qs, 5), b2(wb->qs, 6), b2(wb->qs, 7)};
+            // [claude 12-19] two 16-byte loads (a Q8_0 block is 2-byte aligned; gfx11 unaligned global loads, as rdna_mmvq's
+            // ld32u) instead of 16 two-byte loads: the same bytes, so the same ints.  Harness rowcost-20261219/h/q80pf:
+            // bitwise; 2048->2048 12.4 -> 10.2 us (8 cols), 2048->4096 16 cols 23.9 -> 22.8, 4096->2048 17.9 -> 17.0
+            typedef i4 i4u __attribute__((aligned(2)));
+            const i4 A1 = *reinterpret_cast<const i4u*>(wb->qs);
+            const i4 A2 = *reinterpret_cast<const i4u*>(wb->qs + 16);
             const float dme = __half2float(wb->d);
             float d0[8];
 #pragma unroll
