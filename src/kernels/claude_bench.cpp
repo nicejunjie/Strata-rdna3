@@ -145,6 +145,7 @@ int main(int argc, char** argv) {
             report(nm, timeit(1, 500, [&](int) { claude_empty_kernel<<<nb, 256, 0, st>>>(nullptr); }), 0);
         }
     }
+#if __has_include("strata/core/geometry_selected.hpp")
     if (which == "route") {   // [claude 12-13] Qwen4 decode router stage parts: projection, top-k, shared expert (Q8_0), cold weights
         constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, NE = (int) strata::core::kCompiledGeometry.n_expert, FF = 512;
         const size_t rb = (size_t) N * NE * 2, qb = (size_t) N * FF / 32 * 34, wb = rb + 3 * qb + (size_t) N * 2;
@@ -173,6 +174,11 @@ int main(int argc, char** argv) {
             std::snprintf(nm, 64, "all three T%d", T); report(nm, timeit(reps, 400, [&](int r) { proj(r); topk(r); shx(r); }), (double) wb);
         }
     }
+#else
+    if (which == "route") {
+        std::fprintf(stderr, "claude_bench: route times the Qwen4 shared expert (q4_shared_q80), which the Flash-Next shape does not compile; configure with -DSTRATA_GEOMETRY=q4_lite\n");
+    }
+#endif
     if (which == "all" || which == "mmvf") {
         const int shapes[][2] = {{2560, 512}, {2560, 1}, {320, 10240}, {2560, 128}};
         float* x = (float*) dalloc_rand(8 * 10240 * 4, 7, false);
