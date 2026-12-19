@@ -771,7 +771,12 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 #endif
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 #ifdef STRATA_Q6K_EXPERTS
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] + Q4_K (12) and IQ3_S (21) downs: Qwen4 UD-IQ4_XS (IQ4_XS/Q4_K) and UD-IQ3_XXS (IQ3_XXS/IQ3_S) experts
+#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(12) X(21)
+#else
 #define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146)
+#endif
 #else
 #define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146)
 #endif

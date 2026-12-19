@@ -213,6 +213,23 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 }
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    constexpr bool kExactCols = true;   // [claude 12-19] Q4_K/Q5_K: THIS kernel at every column count (1-3 took the wave kernel: solo != batched)
+#else
+    constexpr bool kExactCols = false;
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is
+    // the same at any NC); a 9+ column window used to fall to another kernel and drift from solo (Qwen4 IQ quants, C9+)
+    if (ncols > 8 && ncols <= 64 && n_in % QK == 0) {
+        const size_t xs8 = (size_t) (n_in / 32);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            if (!rdna_kq_mmvq2(type, w, static_cast<const Q81*>(xq) + (size_t) c0 * xs8, y + (size_t) c0 * n_out, n_in, n_out, nc, stream, w2v, y2 != nullptr ? y2 + (size_t) c0 * n_out2 : nullptr, n_out2)) return false;
+        }
+        return true;
+    }
+#endif
     if (n_in % QK != 0 || ncols < 1 || ncols > 8) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -221,9 +238,9 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
     cudaStream_t s = (cudaStream_t) stream;
     switch (type) {
         // Q4_K / Q5_K: measured slower than the native wave kernels on gfx1100 - not taken (kept for the bench)
-        case 12: if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;   // faster than the wave kernel from 4 columns
+        case 12: if (!kExactCols && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;   // faster than the wave kernel from 4 columns
             kq_launch<12>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
-        case 13: if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+        case 13: if (!kExactCols && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
             kq_launch<13>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
         case 23: kq_launch<23>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
         case 21: kq_launch<21>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
@@ -243,6 +260,18 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 }
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is
+    // the same at any NC); a 9+ column window used to fall to another kernel and drift from solo (Qwen4 IQ quants, C9+)
+    if (ncols > 8 && ncols <= 64 && n_in % QK == 0) {
+        const size_t xs8 = (size_t) (n_in / 32);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            if (!rdna_q6k_mmvq2(w, static_cast<const Q81*>(xq) + (size_t) c0 * xs8, y + (size_t) c0 * n_out, n_in, n_out, nc, stream, w2v, y2 != nullptr ? y2 + (size_t) c0 * n_out2 : nullptr, n_out2)) return false;
+        }
+        return true;
+    }
+#endif
     if (n_in % QK != 0 || ncols < 1 || ncols > 8) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;   // the second matrix starts on a block boundary
     const auto* wb = static_cast<const uint8_t*>(w);
