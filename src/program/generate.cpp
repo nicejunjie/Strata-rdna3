@@ -18996,7 +18996,9 @@ int main(int argc, char** argv) {
                 // a short prompt reads in half the windows (C4 TTFT 273 -> 238 ms, solo 101 -> 95, Q8 C4 183 -> 173)
                 static const int SR = [&] {
                     const char* v = std::getenv("STRATA_READ_T");
-                    const int r = v ? std::atoi(v) : (int) strata::kernels::kVerifyPolicyT;
+                    // [claude 12-18] default 16 on the tensor-parallel pair only: one card with --batch read 16-row prompt windows that
+                    // were not exact (1-GPU Q4 C4: 0/8 identical, READ_T=8 8/8; TP Q4/Q8 16/16) - one card keeps the decode window's rows
+                    const int r = v ? std::atoi(v) : tp_on ? (int) strata::kernels::kVerifyPolicyT : S;
                     return r > 0 ? std::min(r, (int) strata::kernels::kVerifyPolicyT) : S;
                 }();
 #else
