@@ -79,10 +79,10 @@ public:
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
 #if __has_include("strata/core/geometry_selected.hpp")
-    /// [claude 12-19] context() without its host wait (n <= kRows): the same kernels on the same stream, then ctx_event() recorded.
-    /// The caller orders whatever next writes `taps_dev` after ctx_event() (a stream wait); this drafter's next call that stages
+    /// [claude 12-19] context() without its host wait (n <= kRows): the same kernels on the same stream, then ctx_event() recorded,
+    /// all on `s` - the stream that next writes `taps_dev` (no cross-stream wait: 12-19 one C16 run hung with one); this drafter's next call that stages
     /// h_meta_ waits for it on the host (ctx_wait) - by then long done.  --batch plain windows: the GPU no longer idles for it.
-    bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    bool context_async(const float* taps_dev, int64_t n, int64_t pos0, cudaStream_t s, std::string& err);   // on stream s
     cudaEvent_t ctx_event() const { return ctx_ev_; }
     void ctx_wait() { if (ctx_pending_) { cudaEventSynchronize(ctx_ev_); ctx_pending_ = false; } }
 #endif

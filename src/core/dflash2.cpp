@@ -755,7 +755,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
-bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, cudaStream_t s, std::string& err) {
     if (n > kRows) return context(taps, n, pos0, err);
     ctx_wait();
     const OnDevice on_device(device_);
@@ -765,9 +765,9 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     const int m = (int) n;
     for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + i);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
-    if (!record_context(taps, m, cs_, err)) return false;
-    if (cudaEventRecord(ctx_ev_, cs_) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, s);
+    if (!record_context(taps, m, s, err)) return false;
+    if (cudaEventRecord(ctx_ev_, s) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     ctx_pending_ = true;
     have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
     return true;

@@ -16943,20 +16943,22 @@ int main(int argc, char** argv) {
                         // its ring now (a context pass, no drafts), the buffer starts over
                         if (sl.pend + kept > strata::core::Dflash2Drafter::kRows) {
                             std::string ce;
-                            cudaEventRecord(tap_ev, tapq);
-                            cudaStreamWaitEvent(slot_df2[(size_t) b]->stream(), tap_ev, 0);
-                            // [claude 12-19] plain windows (C6 and up): the pass without the host wait (0.42 / 0.77 ms a window at C8 / C16
-                            // with the GPU idle); the next tap copy into this buffer waits for it on the GPU.  STRATA_BATCH_CTX_ASYNC=0: off
-                            static const bool ctx_async = [] { const char* e = std::getenv("STRATA_BATCH_CTX_ASYNC"); return !(e && e[0] == '0'); }();
+                            static const bool ctx_async = [] { const char* e = std::getenv("STRATA_BATCH_CTX_ASYNC"); return e && e[0] == '1'; }();   // [claude 12-19] off until the hang soak clears it
                             const bool as = ctx_async && plain_win;
-                            if (!(as ? slot_df2[(size_t) b]->context_async(slot_df2_taps[(size_t) b], sl.pend, sl.pend_p0, ce)
+                            if (!as) {   // [claude 12-19] async: the pass runs on tapq itself, after the copies that staged its rows
+                                cudaEventRecord(tap_ev, tapq);
+                                cudaStreamWaitEvent(slot_df2[(size_t) b]->stream(), tap_ev, 0);
+                            }
+                            // [claude 12-19] plain windows (C6 and up): the pass without the host wait (0.42 / 0.77 ms a window at C8 / C16
+                            // with the GPU idle), on tapq: the next tap copy into this buffer follows it on the same stream - no
+                            // cross-stream wait (one with a wait on the slot's own stream hung a C16 window).  STRATA_BATCH_CTX_ASYNC=0: off
+                            if (!(as ? slot_df2[(size_t) b]->context_async(slot_df2_taps[(size_t) b], sl.pend, sl.pend_p0, tapq, ce)
                                      : slot_df2[(size_t) b]->context(slot_df2_taps[(size_t) b], sl.pend, sl.pend_p0, ce))) {
                                 std::fprintf(stderr, "strata batch: slot %d's drafter context pass failed (%s); it drafts no more this request\n", b, ce.c_str());
                                 sl.df2_ok = false;
                                 sl.pend = 0;
                                 continue;
                             }
-                            if (as && slot_df2[(size_t) b]->stream() != tapq) cudaStreamWaitEvent(tapq, slot_df2[(size_t) b]->ctx_event(), 0);
                             slot_df2[(size_t) b]->note_rows(sl.pend_tok.data(), sl.pend, sl.pend_p0);
                             ++bt_ctx_passes;
                             sl.pend = 0;
