@@ -164,13 +164,17 @@ int main(int argc, char** argv) {
             K::quantize_q8_1_rows(x, T, N, xq, st);
             auto proj = [&](int r) { K::bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w[r], lg, N, NE, T, st); };
             auto topk = [&](int) { K::router_top10(lg, T, NE, 8, ids, wt, st); };
+#if __has_include("strata/core/geometry_selected.hpp")   // #42: q4_shared_q80 exists only in the Qwen4 (non-Flash-Next) builds
             auto shx = [&](int r) { uint8_t* p = w[r] + rb;
                 K::q4_shared_q80(T, xq, p, p + qb, p + 2 * qb, h, g, out, N, FF, true, x, (const uint16_t*) (p + 3 * qb), st); };
+#endif
             char nm[64];
             std::snprintf(nm, 64, "router proj T%d", T); report(nm, timeit(reps, 400, proj), (double) rb);
             std::snprintf(nm, 64, "router top8 T%d", T); report(nm, timeit(reps, 400, topk), 0);
+#if __has_include("strata/core/geometry_selected.hpp")
             std::snprintf(nm, 64, "shared q80 T%d", T); report(nm, timeit(reps, 400, shx), (double) 3 * qb);
             std::snprintf(nm, 64, "all three T%d", T); report(nm, timeit(reps, 400, [&](int r) { proj(r); topk(r); shx(r); }), (double) wb);
+#endif
         }
     }
     if (which == "all" || which == "mmvf") {
