@@ -47,6 +47,8 @@
 #include <hsa/hsa_ven_amd_loader.h>
 #include "strata/kernels/kacq.cuh"   // STRATA_KACQ_MAGIC
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -114,6 +116,7 @@ public:
         for (char* p : retired_) (void) cudaFree(p);
         if (sig_ != nullptr) (void) cudaFree(sig_);
         if (probe_ != nullptr) (void) cudaFreeHost(probe_);
+        for (void* p : stages_) (void) cudaFreeHost(p);
     }
 
     // Launches `graph` (a verify window exec with `nodes` graph nodes) on the stream.  Returns false when the caller must
@@ -200,6 +203,25 @@ private:
         std::fprintf(stderr, "strata own-dispatch: card %d: %s - windows stay on hipGraphLaunch\n", device_, why);
         return false;
     }
+    // [claude] q4ctx 12-08: every device read goes through pinned staging (hipHostMalloc, kept until the destructor).  hsa_memory_copy
+    // into a pageable destination (these were a stack array and std::vectors) makes ROCr register and GPU-map that host range for
+    // the copy and drop it after: ~850 KFD SVM registrations of a main-thread stack page and small heap ranges a run (IOMMU-strict
+    // trial, strace -k: OwnDispatch::kinfo / snap_args).  Pinned staging: no pageable host memory is ever mapped for the GPU.
+    bool dev_read(void* dst, const void* src, size_t n) {
+        if (n == 0) return true;
+        if (n > stage_cap_) {   // grow (power of two, >= 64 KiB); the old buffer stays until the destructor
+            size_t cap = (size_t) 64 << 10;
+            while (cap < n) cap <<= 1;
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, cap, cudaHostAllocPortable) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+            stages_.push_back(p);
+            stage_ = p;
+            stage_cap_ = cap;
+        }
+        if (OwnDispatchHsa::get().memory_copy(stage_, src, n) != HSA_STATUS_SUCCESS) return false;
+        std::memcpy(dst, stage_, n);
+        return true;
+    }
     void retire(char* p) { if (p != nullptr) retired_.push_back(p); }   // no cudaFree while windows run (it synchronizes)
     void prune(cudaGraphExec_t keep, const std::function<bool(cudaGraphExec_t)>& alive) {
         for (auto it = tapes_.begin(); it != tapes_.end();) {
@@ -218,9 +240,8 @@ private:
         auto it = kinfo_.find(kobj);
         if (it != kinfo_.end()) return it->second;
         KInfo k;
-        const OwnDispatchHsa& h = OwnDispatchHsa::get();
         uint8_t kd[64];
-        if (h.memory_copy(kd, (const void*) (uintptr_t) kobj, sizeof kd) == HSA_STATUS_SUCCESS) {
+        if (dev_read(kd, (const void*) (uintptr_t) kobj, sizeof kd)) {
             uint32_t ka;
             int64_t entry;
             std::memcpy(&ka, kd + 8, 4);
@@ -231,7 +252,9 @@ private:
             // fence) and s_gl1_inv; s_dcache_inv (inline asm), within the first instructions (only kernarg s_loads and a
             // waitcnt may come first).  Each is 8 bytes; look for all four in order.
             uint32_t code[96];
-            if (h.memory_copy(code, (const void*) (uintptr_t) (kobj + (uint64_t) entry), sizeof code) == HSA_STATUS_SUCCESS) {
+            // [claude q4reg 12-10, issue #31] the code read only for a plausible entry offset (a garbage descriptor must not send a
+            // host read to a wild address); the descriptor itself is the 64 bytes above, nothing past it
+            if (entry > -((int64_t) 1 << 32) && entry < ((int64_t) 1 << 32) && dev_read(code, (const void*) (uintptr_t) (kobj + (uint64_t) entry), sizeof code)) {
                 static const uint32_t want[4][2] = {{0xE0B00000u, 0}, {0xE0AC0000u, 0}, {0xF4800000u, 0}, {0xF4840000u, 0}};
                 int m = 0;
                 for (int i = 0; i + 1 < 96 && m < 4; ++i)
@@ -294,10 +317,29 @@ private:
         for (uint64_t k = w0; k < w1; ++k) out.push_back(ring[k & (q_->size - 1)]);
         return true;
     }
+    // [claude q4reg 12-10, issue #31] true when every page of [lo, hi) is mapped in this process (mincore: ENOMEM for a hole;
+    // one syscall, no /proc/self/maps).  A host read through hsa_memory_copy of an unmapped source is a plain memcpy -> SIGSEGV.
+    static bool host_mapped(uint64_t lo, uint64_t hi) {
+        if (hi <= lo) return true;
+        const uint64_t pg = (uint64_t) sysconf(_SC_PAGESIZE);
+        const uint64_t a = lo & ~(pg - 1), n = (hi - a + pg - 1) / pg;
+        unsigned char vec[256];
+        for (uint64_t i = 0; i < n; i += sizeof vec) {
+            const uint64_t m = std::min<uint64_t>(sizeof vec, n - i);
+            if (mincore((void*) (uintptr_t) (a + i * pg), (size_t) (m * pg), vec) != 0) return false;
+        }
+        return true;
+    }
+    // [claude q4reg 12-10, issue #31] each packet's own kernarg range [a, a + karg), sorted, coalesced only where the ranges
+    // overlap or lie less than a page apart (the bytes between are then on the two ranges' own pages, which are read anyway); one read per run.  Before: one copy
+    // of the whole [lo, hi) span - a TP window graph's arguments sit in 2+ HIP kernarg pools with an unmapped gap between them
+    // (packets 0-477 in one, 478-625 ~3 MiB below), and the span copy read into the gap: SIGSEGV in libc memcpy at the end of a
+    // ~213K TP prefill.  A run that is not mapped: no read, the window stays on hipGraphLaunch (logged).
     bool snap_args(const std::vector<hsa_kernel_dispatch_packet_t>& p, std::vector<std::vector<uint8_t>>& args) {
-        const OwnDispatchHsa& h = OwnDispatchHsa::get();
         args.assign(p.size(), {});
-        uint64_t lo = ~0ull, hi = 0;
+        struct R { uint64_t a, b; size_t i; };
+        std::vector<R> r;
+        r.reserve(p.size());
         for (size_t i = 0; i < p.size(); ++i) {
             const KInfo& k = kinfo(p[i].kernel_object);
             if (!k.ok) return false;
@@ -305,20 +347,29 @@ private:
             if (k.karg == 0) continue;
             if (p[i].kernarg_address == nullptr) return false;
             const uint64_t a = (uint64_t) (uintptr_t) p[i].kernarg_address;
-            lo = std::min(lo, a);
-            hi = std::max(hi, a + k.karg);
+            r.push_back({a, a + k.karg, i});
         }
-        if (hi == 0) return true;
-        // HIP keeps a graph's kernel arguments in one pool: one copy of the span (each copy is a DMA round trip)
-        if (hi - lo <= ((uint64_t) 16 << 20)) {
-            std::vector<uint8_t> span(hi - lo);
-            if (h.memory_copy(span.data(), (const void*) (uintptr_t) lo, span.size()) != HSA_STATUS_SUCCESS) return false;
-            for (size_t i = 0; i < p.size(); ++i)
-                if (!args[i].empty()) std::memcpy(args[i].data(), span.data() + ((uint64_t) (uintptr_t) p[i].kernarg_address - lo), args[i].size());
-            return true;
+        if (r.empty()) return true;
+        std::sort(r.begin(), r.end(), [](const R& x, const R& y) { return x.a < y.a; });
+        const uint64_t pg = (uint64_t) sysconf(_SC_PAGESIZE);
+        std::vector<uint8_t> buf;
+        for (size_t s = 0; s < r.size();) {
+            uint64_t lo = r[s].a, hi = r[s].b;
+            size_t e = s + 1;
+            while (e < r.size() && (r[e].a <= hi || r[e].a - hi < pg) && r[e].b - lo <= ((uint64_t) 16 << 20)) {
+                hi = std::max(hi, r[e].b);
+                ++e;
+            }
+            if (!host_mapped(lo, hi)) {
+                std::fprintf(stderr, "strata own-dispatch: card %d: kernel arguments [%#llx, %#llx) are not mapped - the window stays on "
+                                     "hipGraphLaunch\n", device_, (unsigned long long) lo, (unsigned long long) hi);
+                return false;
+            }
+            buf.resize(hi - lo);
+            if (!dev_read(buf.data(), (const void*) (uintptr_t) lo, buf.size())) return false;
+            for (size_t j = s; j < e; ++j) std::memcpy(args[r[j].i].data(), buf.data() + (r[j].a - lo), r[j].b - r[j].a);
+            s = e;
         }
-        for (size_t i = 0; i < p.size(); ++i)
-            if (!args[i].empty() && h.memory_copy(args[i].data(), p[i].kernarg_address, args[i].size()) != HSA_STATUS_SUCCESS) return false;
         return true;
     }
     // kernel packets first, then 1-2 dependency-free barrier-AND packets.  Classified by the packet body: the command
@@ -477,6 +528,9 @@ private:
     std::unordered_map<uint64_t, KInfo> kinfo_;
     std::map<uint64_t, std::string> names_;
     std::vector<char*> retired_;
+    std::vector<void*> stages_;   // pinned staging of dev_read (every size it grew to)
+    void* stage_ = nullptr;
+    size_t stage_cap_ = 0;
     std::unordered_map<cudaGraphExec_t, size_t> nodes_;
 };
 

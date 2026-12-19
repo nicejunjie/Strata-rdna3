@@ -24,6 +24,10 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+#include <cstring>
+#include "strata/kernels/megakernel.hpp"   // [claude 12-15] MkMat (q80_wmma.cuh)
+#endif
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -834,7 +838,12 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 // row) value is accumulated over kbx in the same order, summed across warps in the same order and reduced with
 // the same warp tree as the ncols = 1 kernel, so every column is BITWISE equal to a single-column call on that
 // column (checked by bench/micro/native_mmvq_multi.cpp). The ncols = 1 kernels are untouched.
-constexpr int MAX_NCOLS = 8;
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_W16 1   // [claude 12-15] W16: 9..16-column launches (the q4_lite build's 16-row batch windows)
+#else
+#define STRATA_W16 0
+#endif
+constexpr int MAX_NCOLS = STRATA_W16 ? 16 : 8;
 
 // Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
 // unpacked scales, block scale) and `apply` (the activation loads and the original *_impl expression). `load` runs
@@ -1687,6 +1696,16 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
         case 6: launch_multi_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: launch_multi_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: launch_multi_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
+#if STRATA_W16
+        case 9: launch_multi_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 10: launch_multi_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 11: launch_multi_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 12: launch_multi_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 13: launch_multi_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 14: launch_multi_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 15: launch_multi_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 16: launch_multi_n<F, 16>(weights, x_q8_1, y, n_in, n_out, s); break;
+#endif
         default: throw std::invalid_argument("native MMVQ multi-column launch requires 2 <= ncols <= 8");
     }
 }
@@ -2169,6 +2188,16 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
         case 6: wave_launch_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: wave_launch_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: wave_launch_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
+#if STRATA_W16
+        case 9: wave_launch_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 10: wave_launch_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 11: wave_launch_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 12: wave_launch_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 13: wave_launch_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 14: wave_launch_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 15: wave_launch_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 16: wave_launch_n<F, 16>(weights, x_q8_1, y, n_in, n_out, s); break;
+#endif
         default: throw std::invalid_argument("native MMVQ (wave) requires 1 <= ncols <= 8");
     }
 }
@@ -2389,6 +2418,16 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         case 6: q8_packed_launch<6>(found->second, x, y, s); break;
         case 7: q8_packed_launch<7>(found->second, x, y, s); break;
         case 8: q8_packed_launch<8>(found->second, x, y, s); break;
+#if STRATA_W16
+        case 9: q8_packed_launch<9>(found->second, x, y, s); break;
+        case 10: q8_packed_launch<10>(found->second, x, y, s); break;
+        case 11: q8_packed_launch<11>(found->second, x, y, s); break;
+        case 12: q8_packed_launch<12>(found->second, x, y, s); break;
+        case 13: q8_packed_launch<13>(found->second, x, y, s); break;
+        case 14: q8_packed_launch<14>(found->second, x, y, s); break;
+        case 15: q8_packed_launch<15>(found->second, x, y, s); break;
+        case 16: q8_packed_launch<16>(found->second, x, y, s); break;
+#endif
         default: throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
     }
     launch_check();
@@ -2524,6 +2563,16 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         case 6: q6_packed_launch<6>(found->second, x, y, s); break;
         case 7: q6_packed_launch<7>(found->second, x, y, s); break;
         case 8: q6_packed_launch<8>(found->second, x, y, s); break;
+#if STRATA_W16
+        case 9: q6_packed_launch<9>(found->second, x, y, s); break;
+        case 10: q6_packed_launch<10>(found->second, x, y, s); break;
+        case 11: q6_packed_launch<11>(found->second, x, y, s); break;
+        case 12: q6_packed_launch<12>(found->second, x, y, s); break;
+        case 13: q6_packed_launch<13>(found->second, x, y, s); break;
+        case 14: q6_packed_launch<14>(found->second, x, y, s); break;
+        case 15: q6_packed_launch<15>(found->second, x, y, s); break;
+        case 16: q6_packed_launch<16>(found->second, x, y, s); break;
+#endif
         default: throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
     }
     launch_check();
@@ -3165,9 +3214,17 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+#include "q80_wmma.cuh"   // (inside namespace strata::kernels: its Q80Block / Q81Block)
+#endif
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+    if (!q8_packed_registry().count(weights) &&
+        q80w::launch(weights, (const MkMat*) nullptr, x_q8_1, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream)))
+        return;   // [claude 12-15] W1: exact, matrix cores
+#endif
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -3207,6 +3264,9 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
+#if __has_include("strata/core/geometry_selected.hpp")
+    case 30: block_elems = 2; block_bytes = 4; break;   // [claude] q8xl: BF16 rows (the TP slices' byte count)
+#endif
     case 16: case 17: case 18: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -3222,6 +3282,14 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if STRATA_W16
+    if (ncols > MAX_NCOLS) {   // [claude 12-15] W32: 17..32-column windows in 16-column launches (each column as before)
+        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
+            native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * (size_t) (n_in / 32) * 36, y + (size_t) c0 * (size_t) n_out,
+                        n_in, n_out, ncols - c0 < MAX_NCOLS ? ncols - c0 : MAX_NCOLS, stream);
+        return;
+    }
+#endif
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -3653,8 +3721,11 @@ template<int NC, bool SPLIT = false>
 __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                             const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                             const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
-                                            float* __restrict__ g) {
-    if (bid == n_ff / 4) {
+                                            float* __restrict__ g, int gcpb = 0) {
+    if (bid >= n_ff / 4) {
+        // [claude 12-15] gcpb > 0 (STRATA_Q4S_GCPB): gate block (bid - n_ff / 4) takes columns [k0, k0 + gcpb) only - each
+        // column's FMAs, warp sums and partial sum exactly as below (bitwise); 0: one block, every column
+        const int k0 = gcpb > 0 ? (bid - n_ff / 4) * gcpb : 0, k1 = gcpb > 0 ? (k0 + gcpb < NC ? k0 + gcpb : NC) : NC;
         // the scalar gate's dot (raw; the down kernel takes its sigmoid): bf16_f32_mmvf_multi_kernel<256, NC> / the
         // single-row bf16_f32_mmvf_kernel<256> (the block size mmvf_block_size picks at n_embd 1024..): pairs, two ordered
         // FMAs, the warp sum, the 8 warps' partials (the rest zero) summed by one warp
@@ -3674,6 +3745,7 @@ __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __res
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NC; ++k) {
+                if (k < k0 || k >= k1) continue;
                 const float2 input = reinterpret_cast<const float2*>(xf + std::size_t(k) * n_embd)[pair];
                 acc[k] = __fmaf_rn(w0, input.x, acc[k]);
                 acc[k] = __fmaf_rn(w1, input.y, acc[k]);
@@ -3692,7 +3764,7 @@ __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __res
         }
         if (t == 0) {
 #pragma unroll
-            for (int k = 0; k < NC; ++k) g[k] = acc[k];
+            for (int k = 0; k < NC; ++k) if (k >= k0 && k < k1) g[k] = acc[k];
         }
         return;
     }
@@ -3719,12 +3791,12 @@ template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                                      const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                                      const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
-                                                     float* __restrict__ g) { STRATA_KACQ();
-    q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g);
+                                                     float* __restrict__ g, int gcpb) { STRATA_KACQ();
+    q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g, gcpb);
 }
 // SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
 // before its wait)
-template<int NC, bool SPLIT = false>
+template<int NC, bool SPLIT = false, int RPW = 1>
 __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
                                               const float* __restrict__ g, float* __restrict__ out, int n_embd,
                                               int n_ff, int scale, const SplitW<Q4sF, 16>* pre = nullptr) {
@@ -3755,7 +3827,11 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
         if (lane == 0) s_x[b].ds = q8_1_ds(d, sum);
     }
     __syncthreads();
-    const int row = bid * 8 + w;
+    // [claude 12-15] RPW > 1 (not SPLIT): a wave takes RPW consecutive rows - the block's h quantization above (the same
+    // values in every block) is shared by 8 x RPW rows instead of 8; each row's dot is unchanged (bitwise)
+#pragma unroll
+    for (int rr = 0; rr < RPW; ++rr) {
+    const int row = (bid * 8 + w) * RPW + rr;
     float v[NC];
     if constexpr (SPLIT) q4s_row<NC, 16>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v, &wpre);
     else q4s_row<NC>(wd + std::size_t(row) * hb, s_x, hb, hb, lane, v);
@@ -3769,19 +3845,31 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
             }
             out[std::size_t(j) * n_embd + row] = o;
         }
+    }
 }
-template<int NC, bool SPLIT = false>
+template<int NC, bool SPLIT = false, int RPW = 1>
 __global__ void __launch_bounds__(256) q4s_down_kernel(const Q80Block* __restrict__ wd, const float* __restrict__ h,
                                                        const float* __restrict__ g, float* __restrict__ out, int n_embd,
                                                        int n_ff, int scale) { STRATA_KACQ();
-    q4s_down_body<NC, SPLIT>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
+    q4s_down_body<NC, SPLIT, RPW>(int(blockIdx.x), wd, h, g, out, n_embd, n_ff, scale);
 }
 template<int NC, bool SPLIT>
 void q4s_launch_t(const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g, float* out,
                   int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, cudaStream_t s) {
-    q4s_gu_kernel<NC, SPLIT><<<unsigned(n_ff / 4 + (xf != nullptr ? 1 : 0)), 256, 0, s>>>(
+    static const int gcpb_env = [] { const char* v = std::getenv("STRATA_Q4S_GCPB"); return v ? std::atoi(v) : 0; }();
+    const int gcpb = gcpb_env > 0 && gcpb_env < NC ? gcpb_env : 0, ngb = xf == nullptr ? 0 : gcpb > 0 ? (NC + gcpb - 1) / gcpb : 1;
+    q4s_gu_kernel<NC, SPLIT><<<unsigned(n_ff / 4 + ngb), 256, 0, s>>>(
         static_cast<const Q80Block*>(wg), static_cast<const Q80Block*>(wu), static_cast<const Q81Block*>(xq), h, n_embd, n_ff,
-        xf, wgi, g);
+        xf, wgi, g, gcpb);
+    // [claude 12-15] STRATA_Q4S_DRPW (default 1; 2 / 4 opt-in): down rows a wave (not SPLIT)
+    // harness shexp_rows (bitwise every width): 2 at 6+ columns: 8 cols 21.4 -> 18.7 us, 16 cols 42.6 -> 36.5; <= 4 even
+    static const int drpw_env = [] { const char* v = std::getenv("STRATA_Q4S_DRPW"); return v ? std::atoi(v) : 0; }();
+    const int drpw = drpw_env > 0 ? drpw_env : 1;   // engine A/B (sx-c8 / sx-c4): no gain - the shared expert overlaps on its side stream
+    if (!SPLIT && drpw == 4 && n_embd % 32 == 0)
+        q4s_down_kernel<NC, false, 4><<<unsigned(n_embd / 32), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
+    else if (!SPLIT && drpw == 2 && n_embd % 16 == 0)
+        q4s_down_kernel<NC, false, 2><<<unsigned(n_embd / 16), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
+    else
     q4s_down_kernel<NC, SPLIT><<<unsigned(n_embd / 8), 256, 0, s>>>(static_cast<const Q80Block*>(wd), h, g, out, n_embd, n_ff, scale ? 1 : 0);
 }
 // [claude] q4split: the split bodies where their iteration counts hold (n_embd 2048: 2, n_ff 512: 1)
@@ -3866,7 +3954,7 @@ thread_local Q4sJob t_q4s_job;
 bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, const void* wd, float* h, float* g,
                    float* out, int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, void* stream) {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_SHEXP"); return v == nullptr || v[0] != '0'; }();
-    if (!on || ncols < 1 || ncols > 8 || n_ff != 512 || n_embd % 1024 != 0) return false;
+    if (!on || ncols < 1 || ncols > (STRATA_W16 ? 16 : 8) || n_ff != 512 || n_embd % 1024 != 0) return false;
     if (out == nullptr) return true;   // the query form: applicable, nothing launched
     if (!xq || !wg || !wu || !wd || !h || (scale && (!g || !xf || !wgi)) || !stream) return false;
     if (!scale) xf = nullptr, wgi = nullptr;
@@ -3885,6 +3973,17 @@ bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, co
         case 5: q4s_launch<5>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
         case 6: q4s_launch<6>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
         case 7: q4s_launch<7>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+#if STRATA_W16
+        case 8: q4s_launch<8>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 9: q4s_launch<9>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 10: q4s_launch<10>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 11: q4s_launch<11>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 12: q4s_launch<12>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 13: q4s_launch<13>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 14: q4s_launch<14>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 15: q4s_launch<15>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+        case 16: q4s_launch<16>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
+#endif
         default: q4s_launch<8>(xq, wg, wu, wd, h, g, out, n_embd, n_ff, scale, xf, wgi, s); break;
     }
     launch_check();

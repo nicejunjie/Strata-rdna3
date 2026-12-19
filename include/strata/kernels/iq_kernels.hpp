@@ -129,4 +129,11 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-16] Q8 reproducibility load checks (iq_kernels.cu): the decode experts' layout mode on the current device,
+/// and q = g / (1 + __expf(-g)) as the decode SwiGLU kernel computes it (device pointers, n values, async on `stream`)
+int native_expert_mode_now();
+bool native_silu_probe(const float* g, float* q, int n, void* stream);
+#endif
+
 }  // namespace strata::kernels

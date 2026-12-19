@@ -52,6 +52,11 @@ private:
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4ctx-20261208: the slots taken since the last reset - reset clears these only.  The table is sized for
+    // the whole --max-context (128 MiB at 1M), and clearing all of it cost ~4 ms before every request's first token.
+    std::vector<uint32_t> used_;
+#endif
     size_t mask_ = 0;
     int last_match_ = 0;
 };

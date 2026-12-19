@@ -216,9 +216,73 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (n_tok > 16) {   // [claude 12-15] W32: 17..32 rows in 16-row calls (each row as before)
+        for (int c0 = 0; c0 < n_tok; c0 += 16)
+            shared_expert_multi(n_tok - c0 < 16 ? n_tok - c0 : 16, x ? x + (size_t) c0 * n_embd : nullptr, x_bf16 ? x_bf16 + (size_t) c0 * n_embd : nullptr,
+                                nw, gate_inp_bf16, gate + (size_t) c0 * n_ff, up + (size_t) c0 * n_ff, g ? g + c0 : nullptr, out + (size_t) c0 * n_embd,
+                                n_embd, n_ff, stream,
+                                x_q8_1_ready ? (const void*) ((const uint8_t*) x_q8_1_ready + (size_t) c0 * (size_t) (n_embd / 32) * 36) : nullptr, lfuse);
+        return;
+    }
+    if (n_tok < 1 || n_tok > 16 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)   // [claude 12-15] W16
+#else
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+#endif
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q8xl-20261214: BF16 gate / up / down (unsloth UD-Q8_K_XL): FP32 rows x BF16 weights (llama.cpp's mmvf),
+    // the SwiGLU in f32 and the down projection on its f32 output - no q8_1 activations anywhere, exact
+    if (nw.gate_type == 30 || nw.up_type == 30 || nw.down_type == 30) {
+        if (nw.gate_type != 30 || nw.up_type != 30 || nw.down_type != 30 || !x)
+            throw std::invalid_argument("shared_expert_multi: a BF16 shared expert needs all three matrices in BF16");
+        auto mv = [&](const float* xi, const void* wm, float* yo, int64_t ni, int64_t no) {   // the q8xl kernel at 1-2 and 7+ rows
+            if (!q8xl_bf16_mmv(xi, (const uint16_t*) wm, yo, ni, no, n_tok, stream))
+                bf16_gemv_fp32_mmvf_cols(xi, (const uint16_t*) wm, yo, ni, no, n_tok, stream);
+        };
+        if (q8xl_split()) {   // STRATA_Q8XL_ALL=0: the old split - gate and up in one launch at 3-6 rows, q8xs at 1-2 / 7+
+            if (n_tok < 3 || n_tok > 6 || !q4_bf16_mmvf_pair(x, n_embd, (const uint16_t*) nw.gate_data, gate, n_ff, n_ff,
+                                                (const uint16_t*) nw.up_data, up, n_ff, n_ff, n_embd, n_tok, stream)) {
+                mv(x, nw.gate_data, gate, n_embd, n_ff);
+                mv(x, nw.up_data, up, n_embd, n_ff);
+            }
+        } else {
+            // [claude 12-16] gate and up ALWAYS on the mmvf order, as one paired launch per 8 rows (q4_bf16_mmvf_pair: each matrix
+            // bitwise its own mmvf call), else the single mmvf calls - never q8xs: a row's bits never depend on the window's rows,
+            // and one launch where the q8xs fallback took two (sw16 TP english +0.18 ms/window with two q8xs launches a layer)
+            for (int c0 = 0; c0 < n_tok; c0 += 8) {
+                const int nc = n_tok - c0 < 8 ? n_tok - c0 : 8;
+                const float* xc = x + (size_t) c0 * (size_t) n_embd;
+                float* gc = gate + (size_t) c0 * (size_t) n_ff;
+                float* uc = up + (size_t) c0 * (size_t) n_ff;
+                if (!q4_bf16_mmvf_pair(xc, n_embd, (const uint16_t*) nw.gate_data, gc, n_ff, n_ff,
+                                       (const uint16_t*) nw.up_data, uc, n_ff, n_ff, n_embd, nc, stream)) {
+                    bf16_gemv_fp32_mmvf_cols(xc, (const uint16_t*) nw.gate_data, gc, n_embd, n_ff, nc, stream);
+                    bf16_gemv_fp32_mmvf_cols(xc, (const uint16_t*) nw.up_data, uc, n_embd, n_ff, nc, stream);
+                }
+            }
+        }
+        const int nn = (int) (n_ff * n_tok);
+        native_swiglu_kernel<<<(unsigned) ((nn + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, nn);
+        mv(gate, nw.down_data, out, n_ff, n_embd);
+        if (gate_deferred) {
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+            return;
+        }
+        if (n_tok == 1) {
+            bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+            launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, cs);
+        } else {
+            bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+            launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+        return;
+    }
+#endif
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
     if (!x_q8_1) {

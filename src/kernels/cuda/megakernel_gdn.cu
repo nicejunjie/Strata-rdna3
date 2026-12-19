@@ -668,8 +668,22 @@ static void q80_mapped_split_launch(const Q80Block* W, const MkMat& m, const Q81
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+#include "q80_wmma.cuh"   // (inside the kernels namespace: its Q80Block / Q81Block; std::strncmp: <cstring> via the HIP headers)
+#endif
 void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
+#if __has_include("strata/core/geometry_selected.hpp")
+#if defined(STRATA_USE_HIP)
+    if (q80w::launch(w, &m, xq, y, n_in, n_out, ncols, s)) return;   // [claude 12-15] W1: exact, matrix cores
+#endif
+    if (ncols > 8) {   // [claude 12-15] wide batch windows: 8 columns a launch (each column's arithmetic as before)
+        for (int c0 = 0; c0 < ncols; c0 += 8)
+            q80_mmvq_mapped(w, m, (const Q81Block*) xq + (size_t) c0 * (size_t) (n_in / 32), y + (size_t) c0 * (size_t) n_out, n_in, n_out,
+                            ncols - c0 < 8 ? ncols - c0 : 8, stream);
+        return;
+    }
+#endif
     const unsigned g = (unsigned) ((n_out + 7) / 8);
     const Q80Block* W = (const Q80Block*) w;
     const Q81Block* X = (const Q81Block*) xq;

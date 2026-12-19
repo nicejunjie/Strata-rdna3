@@ -1,7 +1,10 @@
 // claude_bench: isolated decode-kernel timings at Flash-Next production shapes (gfx1100 tuning work).
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +18,7 @@
 namespace K = strata::kernels;
 static void ck(cudaError_t e, const char* at) { if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", at, cudaGetErrorString(e)); std::exit(2); } }
 static cudaStream_t st;
+__global__ void claude_empty_kernel(float* p) { if (p && threadIdx.x == 0 && blockIdx.x == 0x7fffffff) p[0] = 1.f; }
 static void* dalloc_rand(size_t bytes, unsigned seed, bool sane_fp16 = true) {
     std::vector<uint8_t> h(bytes); std::mt19937 r(seed);
     for (size_t i = 0; i < bytes; ++i) h[i] = (uint8_t) r();
@@ -46,9 +50,11 @@ int main(int argc, char** argv) {
     const std::string which = argc > 1 ? argv[1] : "all";
     const int TT = argc > 2 ? std::atoi(argv[2]) : 3;
     ck(cudaStreamCreate(&st), "stream");
-    const size_t WS = 384ull << 20;   // rotating working set > 96 MiB infinity cache
+    const size_t WS = (size_t) (std::getenv("CLAUDE_WS_MB") ? std::atoll(std::getenv("CLAUDE_WS_MB")) : 384) << 20;   // rotating working set > 96 MiB infinity cache (CLAUDE_WS_MB: smaller = IC-hot)
     if (which == "all" || which == "gr" || which == "grq8") {
-        constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+        // [claude 12-13] the compiled geometry's widths (q4_lite: N 2048, LR 256; Flash-Next 2560 / 320)
+        constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC,
+                      LR = (int) strata::core::kCompiledGeometry.hc_lr;
         K::rdna_r8_scratch_init((long long) D * LR);   // the STRATA_GR_FUSED grid-barrier words (as the engine at load)
         const size_t wb = D * 4 + 2 * (size_t) D * LR * 2 + (size_t) HC * D * 2;
         const int reps = (int) (WS / wb) + 1;
@@ -131,6 +137,40 @@ int main(int argc, char** argv) {
                 std::string fn = std::string(dump) + "_T" + std::to_string(T) + ".bin";
                 if (FILE* fp = std::fopen(fn.c_str(), "wb")) { std::fwrite(o3.data(), 4, o3.size(), fp); std::fclose(fp); }
             }
+        }
+    }
+    if (which == "empty") {   // [claude 12-13] the graph's per-kernel floor: back-to-back near-empty kernels (72 blocks x 256)
+        for (int nb : {1, 72, 512}) {
+            char nm[64]; std::snprintf(nm, 64, "empty kernel g%d b256", nb);
+            report(nm, timeit(1, 500, [&](int) { claude_empty_kernel<<<nb, 256, 0, st>>>(nullptr); }), 0);
+        }
+    }
+    if (which == "route") {   // [claude 12-13] Qwen4 decode router stage parts: projection, top-k, shared expert (Q8_0), cold weights
+        constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, NE = (int) strata::core::kCompiledGeometry.n_expert, FF = 512;
+        const size_t rb = (size_t) N * NE * 2, qb = (size_t) N * FF / 32 * 34, wb = rb + 3 * qb + (size_t) N * 2;
+        const size_t WS = (size_t) (std::getenv("CLAUDE_WS_MB") ? std::atoll(std::getenv("CLAUDE_WS_MB")) : 384) << 20;
+        const int reps = (int) (WS / wb) + 1;
+        std::vector<uint8_t*> w(reps);
+        for (int i = 0; i < reps; ++i) w[i] = (uint8_t*) dalloc_rand(wb, 31 + i);
+        float* x = (float*) dalloc_rand(8 * N * 4, 7, false);
+        std::vector<float> hx(8 * N); for (auto& v : hx) v = (float) (rand() % 2001 - 1000) / 1000.0f;
+        ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x");
+        float *lg, *wt, *h, *g, *out; int* ids; void* xq;
+        ck(cudaMalloc(&lg, 8 * NE * 4), "lg"); ck(cudaMalloc(&wt, 8 * 16 * 4), "wt"); ck(cudaMalloc(&ids, 8 * 16 * 4), "ids");
+        ck(cudaMalloc(&h, 8 * FF * 4 * 2), "h"); ck(cudaMalloc(&g, 64), "g"); ck(cudaMalloc(&out, 8 * N * 4), "o");
+        ck(cudaMalloc(&xq, 8 * (N / 32) * 36), "xq");
+        for (int T = 1; T <= 8; ++T) {
+            if (TT > 0 && T != TT) continue;
+            K::quantize_q8_1_rows(x, T, N, xq, st);
+            auto proj = [&](int r) { K::bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w[r], lg, N, NE, T, st); };
+            auto topk = [&](int) { K::router_top10(lg, T, NE, 8, ids, wt, st); };
+            auto shx = [&](int r) { uint8_t* p = w[r] + rb;
+                K::q4_shared_q80(T, xq, p, p + qb, p + 2 * qb, h, g, out, N, FF, true, x, (const uint16_t*) (p + 3 * qb), st); };
+            char nm[64];
+            std::snprintf(nm, 64, "router proj T%d", T); report(nm, timeit(reps, 400, proj), (double) rb);
+            std::snprintf(nm, 64, "router top8 T%d", T); report(nm, timeit(reps, 400, topk), 0);
+            std::snprintf(nm, 64, "shared q80 T%d", T); report(nm, timeit(reps, 400, shx), (double) 3 * qb);
+            std::snprintf(nm, 64, "all three T%d", T); report(nm, timeit(reps, 400, [&](int r) { proj(r); topk(r); shx(r); }), (double) wb);
         }
     }
     if (which == "all" || which == "mmvf") {

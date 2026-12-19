@@ -38,11 +38,26 @@ def stream_chat(base, body, key='', timeout=3600):
     return dict(ttft_s=first, wall_s=time.monotonic() - t, content=''.join(content), timings=timings, usage=usage)
 
 
+def server_python(cfg):
+    """[claude 12-18] the Python that runs serve/server.py when none is given: this one if it has the server's modules (regex),
+    else the venv of the config's `cwd` (the engine's source checkout).  A system Python without `regex` made the server exit at
+    load ("server exited during load")."""
+    import importlib.util
+    if importlib.util.find_spec('regex') is not None:
+        return sys.executable
+    for base in [cfg.get('cwd'), str(Path(__file__).resolve().parents[2])]:
+        if base:
+            v = Path(base) / '.venv' / 'bin' / 'python'
+            if v.exists():
+                return str(v)
+    return sys.executable
+
+
 class Server:
     """`with Server(config_dict, port, out_dir, python=...) as base:` starts serve/server.py of this repo with the run config and stops it."""
 
     def __init__(self, cfg, port, out, python=None, src=None):
-        self.cfg, self.port, self.out, self.python = cfg, port, Path(out), python or sys.executable
+        self.cfg, self.port, self.out, self.python = cfg, port, Path(out), python or server_python(cfg)
         self.src = Path(src) if src else REPO   # the Strata source whose serve/server.py runs the model (a model family may need a newer one)
         self.proc = None
 
@@ -80,7 +95,10 @@ class Server:
 
 
 def resolve_config(path, exe=None, port=None, extra_args=(), no_conversation_cache=True):
-    """The run config as the sweep starts it: exe override, port, conversation cache off (the protocol is 'no prompt cache')."""
+    """The run config as the sweep starts it: exe override, port, no prompt reuse of any kind (the protocol is 'no prompt cache'):
+    the conversation cache off AND the live session's prompt checkpoints off (--prompt-cache 0).  --conversation-cache-mib 0
+    alone only drops parked conversations: a 1-GPU engine still resumed a longer prompt from its mid-prompt checkpoint of the
+    previous one (frozen prompts of different lengths share their first records), e.g. 196608 after 98304 = 32768 reused."""
     cfg = json.loads(Path(path).read_text())
     if exe:
         cfg['exe'] = str(exe)
@@ -88,6 +106,8 @@ def resolve_config(path, exe=None, port=None, extra_args=(), no_conversation_cac
         cfg['port'] = port
     if no_conversation_cache and '--conversation-cache-mib' not in cfg['args']:
         cfg['args'] = list(cfg['args']) + ['--conversation-cache-mib', '0']
+    if no_conversation_cache and '--prompt-cache' not in cfg['args']:
+        cfg['args'] = list(cfg['args']) + ['--prompt-cache', '0']
     for x in extra_args:
         cfg['args'] = list(cfg['args']) + x.split(None, 1)
     return cfg

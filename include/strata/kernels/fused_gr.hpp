@@ -74,6 +74,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
 bool rdna_gr_enabled();
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-15] STRATA_GR_WIDE=1: a 9..16-row hc read in one rdna_gr_fused2 pass (the production fused path only);
+/// false = not taken. The q8_1 image is never written (the caller quantizes), as with the sliced read.
+bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream);
+#endif
 bool rdna_r8_scratch_init(long long elems);
 /// a BF16 image of an hc_r8 matrix (rows x cols, row-major as stored) in this device's scratch for `role` (0 down, 1 up)
 const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols, int role, void* stream);

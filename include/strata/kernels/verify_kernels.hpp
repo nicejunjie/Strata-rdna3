@@ -18,7 +18,19 @@
 
 namespace strata::kernels {
 
+#if __has_include("strata/core/geometry_selected.hpp")
+inline constexpr int kVerifyMaxT = 32;   // [claude 12-15] multi-stream W32: batch windows of up to 32 rows (solo windows stay <= 8)
+inline constexpr int kVerifyPolicyT = 16;   ///< [claude 12-15] W32: the rows every slot / MTP policy used (W16's kVerifyMaxT)
+#else
 inline constexpr int kVerifyMaxT = 8;
+inline constexpr int kVerifyPolicyT = 8;
+#endif
+inline constexpr int kVerifyNarrowT = 8;   ///< [claude 12-15] the rows every pre-W16 kernel was built for
+#if __has_include("strata/core/geometry_selected.hpp")
+inline constexpr int kGdnSlotsMax = 32;   ///< [claude 12-17] slots (row groups) one GDN groups launch takes (was 8: C9+ fell back to per-slot launches)
+#else
+inline constexpr int kGdnSlotsMax = 8;
+#endif
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise
@@ -33,6 +45,21 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
                        int h_v, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-15] batch windows: gdn_conv_ab_multi over several slots' row groups in ONE launch - row r belongs to group
+/// row_grp[r], whose conv history is hist[g] and whose rows start at first[g] (each group's conv exactly as its own
+/// gdn_conv_l2_multi(hist[g], qkv + first*C, .., h + first*C, n = ntok[g], t_begin 0, commit)); the a/b rows per row as the q4
+/// fused kernel computes them (bitwise gdn_ab_multi).  `commit`: every group holds one row (a self-committing window).
+struct GdnConvGroups {
+    float* hist[kGdnSlotsMax] = {};
+    int first[kGdnSlotsMax] = {};
+    int n = 0;
+    int row_grp[32] = {};
+};
+void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
+                        float eps, bool commit, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
+                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream);
+#endif
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
@@ -40,18 +67,36 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
 /// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-15] the batch commit's GDN part for all layers and slot groups at once (gdn_commit_slots)
+struct GdnCommitSlots {
+    float* state[kGdnSlotsMax] = {};            ///< the group's first GDN layer's state (layers follow at state_stride)
+    const int32_t* keep[kGdnSlotsMax] = {};
+    int first[kGdnSlotsMax] = {};               ///< the group's first window row
+    int multi[kGdnSlotsMax] = {};               ///< 1: its recurrence commits here (2+ rows); 0: conv only
+    long long conv_off = 0;          ///< the conv history's offset in a layer's state
+    int n = 0;
+};
+bool gdn_commit_slots(const GdnCommitSlots& g, int64_t state_stride, const float* qkv, int64_t qkv_stride, const float* h, int64_t h_stride,
+                      const float* gate, const float* beta, int64_t gb_stride, int conv_channels, int h_k, int h_v, int n_layers, bool any_multi,
+                      void* stream);
+#endif
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kGdnSlotsMax] = {};
+    const int32_t* keep[kGdnSlotsMax] = {};
+    int first[kGdnSlotsMax] = {};
+    int ntok[kGdnSlotsMax] = {};
     int n = 0;
 };
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+#if __has_include("strata/core/geometry_selected.hpp")
+                          void* stream, void* xq_out = nullptr);
+#else
                           void* stream);
+#endif
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
@@ -149,6 +194,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx: fetch_blobs / rebase_ptrs for the first `cap` groups only; the groups past them keep their mapped host
+/// pointers (read over PCIe by the expert kernel in place)
+void fetch_blobs_cap(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+void rebase_ptrs_cap(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, int cap, void* stream);
+#endif
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).

@@ -139,25 +139,17 @@ async function labelTime(github, owner, repo, number, fallback) {
   return t || fallback;
 }
 
-// scheduled: close items that kept the needs-format label for more than 5 days
+// scheduled: report items that still carry the needs-format label. Nothing is closed automatically: a real bug
+// report with missing details stays open (labelled) until a maintainer handles it.
 async function sweep({ github, context, core }) {
   const { owner, repo } = context.repo;
-  const cutoff = Date.now() - STALE_DAYS * 86400 * 1000;
   const items = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', labels: LABEL, per_page: 100 });
   core.info(items.length + ' open items with ' + LABEL);
   for (const item of items) {
-    const since = new Date(await labelTime(github, owner, repo, item.number, item.created_at)).getTime();
-    if (since > cutoff) continue;
     const isPull = Boolean(item.pull_request);
-    // Re-check first: an edit that fixed it should have cleared the label already; do not close good items.
+    // An edit that fixed it clears the label; otherwise the label just stays.
     const res = check.checkItem({ isPull, title: item.title, body: item.body, labels: labelNames(item), mode: 'intake' });
-    if (res.ok) {
-      await removeLabel(github, context, item.number);
-      continue;
-    }
-    await github.rest.issues.createComment({ owner, repo, issue_number: item.number, body: check.staleComment(isPull) });
-    await github.rest.issues.update({ owner, repo, issue_number: item.number, state: 'closed', state_reason: 'not_planned' });
-    core.info('closed #' + item.number);
+    if (res.ok) await removeLabel(github, context, item.number);
   }
 }
 

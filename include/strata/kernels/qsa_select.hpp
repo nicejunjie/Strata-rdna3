@@ -87,6 +87,42 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
                             const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// STRATA_TOPK_OLD=1: the same ids.
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx: > 0 - no uncounted call's query has more blocks than this (the elastic K/V's mapped indexer rows)
+void qsa_topk_set_decode_reach(int64_t blocks);
+void qsa_topk_set_capture_reach(int64_t cells);   // [claude] q4ctx cycle: a short-window capture's reach (0: off)
+/// [claude q4reg 12-10] true once a multi-CTA (STRATA_TOPK_SPLIT_MIN) capture's top-k fell back to a kernel the decode reach
+/// picks; while false those graphs read no reach (the split kernels size by the capacity), so a grown K/V keeps them
+bool qsa_topk_split_used_reach();
+/// [claude] qsa-wmma-20261210: STRATA_QSA_SELREC=<dir> - record a prompt select batch (keys, dead, queries, steps, ids) for
+/// the standalone scorer harness.  STRATA_QSA_SELREC_MIN_ACTIVE (0), _EVERY (1: every eligible call), _MAX (16) records.
+void qsa_selrec(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                int64_t max_blocks, int64_t cap, const int32_t* ids, int64_t active_blocks, void* stream);
+/// [claude] qsa-wmma-20261210: the prompt selection (scores + ids) with an exact pre-filter - an fp16 one-product WMMA
+/// bound, then the production WMMA scorer's arithmetic on the candidate blocks only and block_topk_kernel's rule over
+/// them: the same ids as qsa_block_scores_tc + qsa_block_topk.  gfx1100 with STRATA_SELECT_WMMA (its arm), prompt calls of
+/// at least STRATA_QSA_PREFILTER_MIN (20480) active blocks; false (nothing launched) otherwise or with
+/// STRATA_QSA_PREFILTER=0.  `scores` [nq, max_blocks] is used as scratch (it ends holding exact scores for the candidates).
+bool qsa_block_select_prefilter(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                                int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids, void* stream,
+                                int64_t active_blocks);
+/// [claude lctx-20261211] DPF: the decode selection (scores of the candidates + ids) with an exact int8 pre-filter: a per-state
+/// shadow of the pooled keys (`shadow` [max_blocks][144 B]: 128 int8 codes, float scale, float sum |code|) bounds every block's
+/// score, and only the blocks that can reach a row's top-k (bounded with the exact scores of `list`, the previous window's
+/// candidates) are rescored with the decode scorer's arithmetic: the same ids as qsa_block_scores + qsa_block_topk.  `list`
+/// [max_blocks] and `ctl` [4] (W, count, epoch seen) persist per state; `epoch` (device, read by the kernels): a value other than
+/// the one `ctl` saw means the pooled keys may have changed elsewhere - every live shadow row is converted and the old list is
+/// dropped.  `bits` [(max_blocks + 31) / 32], `L` [8] scratch; `hist` [8 * 65536] int32 scratch, all zero on entry (left zero).
+/// nq <= 8.  false (nothing launched) with STRATA_QSA_DPF=0.
+/// [claude qsasplit] `L` holds kQsaDpfLFloats floats: L[8] plus the queries' int8 quantization (thr_kernel -> mark_kernel).
+constexpr int64_t kQsaDpfLFloats = 1200;
+/// [claude qsasplit] `bits` words: the candidate bits, then one int per mark CTA (256 blocks) - its candidate count.
+inline int64_t qsa_dpf_bits_words(int64_t max_blocks) { return (max_blocks + 31) / 32 + (max_blocks + 255) / 256; }
+bool qsa_decode_select_dpf(const float* pooled, const float* dead, uint8_t* shadow, const float* q_idx, const int32_t* steps,
+                           int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids,
+                           int32_t* list, int32_t* ctl, const int32_t* epoch, uint32_t* bits, float* L, int32_t* hist,
+                           void* stream);
+#endif
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 

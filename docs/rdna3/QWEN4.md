@@ -1,0 +1,220 @@
+# Qwen4-35B-A3B on RX 7900 XTX: details
+
+<!-- [claude 12-13] moved from README.md unchanged (owner 12-13: front page = headlines only) -->
+
+Back to the [front page](../../README.md).
+
+## Exactness
+
+> [!IMPORTANT]
+> **Exact by design: no speed bought with answer quality (Qwen4-35B-A3B).** Every expert is computed (no expert
+> skipping or rerouting), weights run at the GGUF's own precision, the K/V cache stays int8 as in upstream, and no
+> step takes a lower-precision shortcut (no int8 attention, no 4-bit V cache, no CPU re-quantization of experts).
+> Before an engine change ships it must reproduce the reference replies token for token on a 46-prompt set plus
+> long-context needle tests. Several fast engines for these cards gain part of their speed from such shortcuts; this
+> fork does not. The int8 hyper-connection switches `STRATA_GR_RDNA_Q8` / `STRATA_GR_RDNA_A8` are on by default on
+> gfx1100: on Qwen4 `Q8` reads the GGUF's own Q8_0 hyper-connection weights as stored (off: BF16 copies of them), and
+> `A8` gives those products q8_1 int8 activations, as the decode's other quantized matrices get (off: FP32 activations). Off,
+> 11 of 46 replies differ in wording (`A8=0` alone: 9 of 46). For a
+> Flash-Next pack whose hyper-connection tensors are not Q8_0 they re-quantize - set both to `0` there. The Qwen4
+> charts below (2026-12-11) are exact on one and two cards at every length, including one card above 64K.
+
+## Build and tested setup
+
+Branch: `main` is the only branch and is what the numbers were measured on. Tested build: Linux, ROCm 7.10 (TheRock
+wheels `7.10.0a20251120` in the `.venv`), gfx1100 (RX 7900 XTX), rocWMMA headers at `1ab208f4`, AVX2 or AVX-512 CPUs.
+Windows builds are community-maintained (issue #25); other RDNA3 cards and ROCm versions are untested here.
+
+## Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-11
+
+> [!NOTE]
+> **The long-context path is exact on one and two cards (`main`, 2026-12-10).** Replies are identical to the all-resident
+> path on the 46-prompt set (1 GPU and 2 GPUs, each also forced onto the streamed K/V path), needles 4/4 and long-document
+> QA 8/8. Known open issue: on a few long one-card runs (>~500K prompts) the host kernel reported a corrupted free page
+> (`Bad page state`); not reproduced since and still under investigation - on one card, prefer prompts under ~500K until
+> it is closed.
+
+<!-- Every number in this section comes from these files (localLLM production/results/):
+     perf-20261211/sweeps-final/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_final.sh and charts/NOTES.md): 1 GPU =
+       sweeps/sw-1gpu-* run with main c3869ba76 (build-q4lite md5 72f89eeb), 2 GPUs = sweeps/sw2-tp-* run with main be014fe3a
+       (md5 60c284fc: the decode-start TP hand-over counted as prompt time); configs q4ctx/cfg/{1gpu,tp}-1m-grow.json; protocol
+       ctxsweep-v1, runner of c3869ba76 (--conversation-cache-mib 0 --prompt-cache 0), 3 trials at every length;
+       tables-final.md (per-length medians with the 12-10 and 12-07 deltas), charts/summary.md + source-data.csv;
+     qwen4-social-20261210/sweeps-max (the 2026-12-10 data, baseline of charts/before-after.png). -->
+
+| Qwen4-35B-A3B UD-Q4_K_M, tokens/s | 1 GPU | 2 GPUs (tensor parallel) |
+|---|---|---|
+| Prefill 16K / ≈64K / 256K / 512K / ≈1M | 7,107 / 7,017 / 6,269 / 5,421 / 4,015 | 12,791 / 12,320 / 11,128 / 10,153 / 7,718 |
+| Time to first token, 1K / 2K / 4K prompt | 0.23 / 0.36 / 0.64 s | 0.18 / 0.25 / 0.40 s |
+| Time to first token, 256K / ≈1M prompt | 42 s / 261 s | 24 s / 136 s |
+| Decode, English prose, at 4K / ≈64K / 256K / ≈1M context | 237.3 / 225.4 / 211.6 / 180.1 | 311.1 / 303.1 / 259.3 / 206.2 |
+| Decode, Python code, at 4K / ≈64K / 256K / ≈1M context | 320.8 / 267.5 / 241.1 / 198.8 | 400.8 / 357.1 / 309.5 / 251.8 |
+
+Medians of 3 trials at every length (1K to ≈1M); prefill and time to first token are the mean of the English and code prompts
+(time to first token at 256K / ≈1M = prompt / prefill rate). 2026-12-11 `main`; charts: `docs/media/rdna3/qwen4/`.
+
+<p align="center"><img src="../media/rdna3/qwen4/context-sweep-combined.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
+
+**Long context: one config for every length.** Qwen4 runs up to its 1,048,576-token window on one card and on two (a real
+1,048,064-token prompt, the three hidden codes returned). The configs use `--max-context 1048576 --kv-grow`: the K/V cache
+grows with the conversation instead of being allocated for the whole window at load, so short prompts keep every expert
+resident and there is no per-length setting to tune. Once the K/V no longer fits in VRAM (above ≈64K on one card) the
+full K/V lives in host RAM and each layer's part is streamed to the GPU as it is needed; the replies are identical to the
+all-resident path. Host RAM measured on 2026-12-10 (the machine has 128 GB): about 12 GiB at the peak on one card, about 57 GiB
+with two cards at 1M (each card keeps its own K/V copy), so plan RAM for two cards at long windows. The cost is decode speed: on two cards 357 tok/s at 64K ->
+252 at 1M (code), 303 -> 206 (English); on one card 268 -> 199 and 225 -> 180.
+
+**How it was measured.** 2026-12-11. 2 GPUs: Strata-rdna3 `main` be014fe3a (`build-q4lite/strata`); 1 GPU: `main`
+c3869ba76 (be014fe3a changes only how the two-card hand-over is timed, below). Served by `serve/` of `main`, with the run configs
+[`docs/qwen4/strata-qwen4-best-1gpu.json`](../qwen4/strata-qwen4-best-1gpu.json) and
+[`docs/qwen4/strata-qwen4-best-tp.json`](../qwen4/strata-qwen4-best-tp.json) (flags the same as the measured q4ctx configs
+`1gpu-1m-grow.json` / `tp-1m-grow.json`: `--max-context 1048576 --kv-grow`). Both cards were reserved for every run, the
+1-GPU runs included. Context sweep: the standard [`benchmarks/`](../../benchmarks/README.md) package (protocol `ctxsweep-v1`),
+English and code prompts at 1K - 1,048,064 tokens, 3 trials at every length (median shown, band = trial range), 256 output
+tokens, temperature 0, thinking off, **no prompt cache of any kind** (`--conversation-cache-mib 0 --prompt-cache 0`), INT8 K/V.
+All 168 requests had the exact input length; one reply ended early (a 2-card English refusal at 96K, 194 tokens; kept);
+154/168 returned all three hidden codes, the other 14 were refusals (the model declining to repeat the codes; one of them,
+1-GPU English at 96K, is counted as a retrieval error by the classifier). The 96K English dip is those refusals.
+
+Compared with 2026-12-10 (the `before-after.png` chart, median change over all lengths): prefill +2.5 % / +2.5 % (1 / 2 GPUs,
++19 % at 512K and +33 % at ≈1M from the exact QSA pre-filter), English decode +0.4 / +0.3 %, code decode -0.8 / +1.2 %.
+The runner changed in between: the 2026-12-10 sweep left the prompt cache on, which reads every prompt in two parts (split
+at its last turn); now a prompt is read in one piece. The arithmetic order of the prompt read differs, so some greedy replies
+differ from the 12-10 ones (both exact), and with them the draft acceptance; decode tok/s at a single length moves by up to
+±10 % with the reply (e.g. 1 GPU code at 4K 345 -> 321, 2 GPUs code at 512K 280 -> 301), while the time per verify window stays
+within a few percent (it follows the window lengths the drafter proposes). A/B of the same build with both protocols: 1 GPU code 4K, prompt cache on: reply as on
+12-10, 338 tok/s; off: 301-311 tok/s, a different reply. With the prompt read in one piece, two cards moved the prompt's K/V
+to the tensor-parallel sessions at decode start and the engine counted it as decode (at ≈1M: 1.6 s, decode 98 instead of
+252 tok/s); since be014fe3a it counts as prompt time, as it always did with the prompt cache on (it comes before the first
+token either way): the time to the first token the client measures is unchanged (≈1M: 136.3 / 135.7 s
+before, 136.1 / 136.2 s after, English / code) and the prefill rate at 192K and above now includes the move (≈1M: about
+-1 %). This changes how the time is counted, not how fast anything runs.
+
+**What makes it fast** (each change was measured on its own, A/B against the build before it):
+- **DFlash2 speculative decoding:** a 5-layer Q8_0 block drafter drafts 8 tokens from the target's block-input taps; the
+  block is cut where the draft confidence falls below 0.35, and one verify window checks it.
+- **Tensor parallel on two cards:** every layer runs on both cards (attention by head, routed experts by expert id); the
+  two all-reduces of a layer are done by the kernels that produce the data; prompts are read tensor parallel too, on
+  resident K/V.
+- **Fused decode kernels for the q4_lite shape:** a persistent routed-expert kernel (gate/up, SwiGLU and down in one
+  launch), fused GDN and QSA graph nodes, a fused drafter, top-k + expert plan in one launch, split-load Q8_0 GEMVs that
+  issue every weight load before the first dot product.
+- **Own-packet dispatch:** the verify window and the drafter round are replayed from AQL packets the engine writes into
+  the stream's own queue instead of `hipGraphLaunch`; the few kernels that need it take the memory acquire themselves.
+- **Exact pre-filter for QSA block selection (long prompts):** a cheap FP16 one-product WMMA score with a proven error
+  bound discards blocks that cannot reach the top-k; only the remaining candidates are rescored with the production
+  scorer's arithmetic and the same top-k rule, so the selected blocks are unchanged (verified bit-identical: recorded
+  batches, 46-prompt set, needles and 16 long-context replies on 1 and 2 cards). Prefill +4 % at 192K, +19 % at 512K,
+  +33 % at 1M (calls of 20,480+ indexer blocks; `STRATA_QSA_PREFILTER=0` turns it off).
+- **QSA decode scorer, four lanes per key block (long contexts):** at decode every QSA layer scores all indexer blocks of
+  the context for each row of the verify window. A wave now scores 8 blocks with 4 lanes each, in the same reduction
+  order as the one-block-per-wave kernel it replaces, so the scores are bit-identical (1,776 harness cases, the window
+  logits of a whole ≈1M run, 46-prompt set, needles and long-context replies on 1 and 2 cards). Scorer at ≈1M, 5 rows:
+  457 -> 217 µs per layer; decode A/B: code at ≈1M +9 to +11 % on one and two cards, English at ≈1M +2 / +4 %, 256K +2 to
+  +3 %, 32K and below unchanged (`STRATA_QSA_QUAD=0` turns it off). Added after the 2026-12-11 sweep above.
+- **QSA decode selection through an int8 copy of the indexer keys (long contexts):** past 96K cells each QSA layer also
+  keeps an int8 copy of its indexer keys (144 B per key block, ~36 MiB a layer at ≈1M, grown with the K/V). A window
+  bounds every block's score from that copy, with a proven error bound, against a lower bound of the top-k threshold
+  taken from the previous window's candidates; only the blocks that can still reach the top-k are scored again with the
+  scorer's own arithmetic, and the top-k rule runs on those. So the selected blocks are the same (harness: every window
+  identical on synthetic 1M contexts and on recorded keys; 46-prompt set, needles and long-context replies on 1 and 2
+  cards). Selection at ≈1M: 2.9 -> 1.9 ms per window (all QSA layers, profiled). Decode A/B at ≈1M, two cards: code
+  +9.5 %, English +10.4 % (3 pairs each); one card: code +2 %, English +5 % (the copy takes ~180 expert slots there);
+  256K: two cards +1.5 %, one card unchanged (`STRATA_QSA_DPF=0` turns it off and frees the copy). Added after the
+  2026-12-11 sweep above.
+- **Two cards: K/V hand-over beside the prompt read (long prompts):** after a two-card prompt read, decode starts on
+  the tensor-parallel sessions, which first took over every page of the prompt's host K/V (≈10.5 GiB at ≈1M). Now the
+  read reports each chunk that is finished on both cards, and CPU threads copy those pages while the read goes on, so
+  decode start copies only the last chunk's pages. Time to first token at ≈1M: code 144.2 -> 142.3 s (3 pairs), English
+  143.6 -> 142.6 s (5 pairs); decode unchanged; replies identical (`STRATA_TP_PRECOPY_TP=0` turns it off).
+- **Fix, two cards: decode exchange inbox race (2026-12-12):** the cards exchanged partial sums through two inbox
+  slots used in turn. A send-only exchange does not wait for the peer, so after two of them a card could write the slot
+  the peer was still reading. It showed as rare greedy-reply changes on two cards when one card ran late (host memory
+  under load); with a delay injected before card 1's reads (test build), 2 slots changed every reply and 4 slots
+  changed none. The exchange now rotates through 4 slots, and building a decode window aborts if a run of send-only
+  exchanges could ever reach a slot still being read. No speed change; one-card runs and Qwen3.8-Flash-Next builds are
+  unchanged.
+- **Prompt path:** thin GEMMs moved from hipBLASLt to WMMA kernels, paired prompt attention, io_uring reads of the PLE
+  table for new prompts, a fixed HIP queue order, two cards read every prompt of 2,048+ tokens tensor parallel, and on
+  one card every prompt chunk streams (no CPU share).
+
+**Exactness.** Every decode optimization is bit-exact: each has an off switch, and greedy replies are identical with it
+on and off (46-prompt set, thinking on and off, long-context needles); against the previous release the 46 replies are
+identical on 1 and 2 GPUs. No expert is skipped and no weight or activation is quantized further than the model file
+and INT8 KV. One prompt-path change is not bit-identical to the path it replaced: on one card a short prompt chunk now
+reads through the FP16 prompt path instead of the int8-activation path (the finer of the two); 2 of 8 long-document
+replies changed wording (equivalent). Two cards add up partial results in a different order than one, so 1-GPU and
+2-GPU replies can differ in the last bits, as with any change of summation order; the same holds when a prompt switches
+between the layer-split and the tensor-parallel prompt path (2K and 4K prompts on two cards since this release).
+
+**Reproduce it.**
+- Build (`main`; ROCm and rocWMMA as in the manual build below), with the Qwen4 shape compiled in:
+  `cmake -S . -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON
+  -DSTRATA_PREFILL_MMQ=ON -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_NATIVE_EXPERTS=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 ...`
+  (the rest of the flags as below), then `cmake --build build-q4lite --target strata`.
+- Run configs: [`docs/qwen4/strata-qwen4-best-1gpu.json`](../qwen4/strata-qwen4-best-1gpu.json) (`--prefill 8192`, `--max-context 1048576 --kv-grow`) and
+  [`docs/qwen4/strata-qwen4-best-tp.json`](../qwen4/strata-qwen4-best-tp.json) (`--tensor-parallel 2`,
+  `--prefill 16384`, `--max-context 1048576 --kv-grow`, `GPU_MAX_HW_QUEUES=8`); both draft with DFlash2 (`--spec 8 --draft-conf 0.35`, block-input taps).
+  Paths are the maintainer's (models under `/models/qwen4-35b-a3b`). The published GGUF is llama.cpp's layout (merged
+  `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject`, the MTP block in the trunk); make the trunk GGUF once with
+  `python tools/qwen4_split_gguf.py --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --out qwen4-35b-a3b-trunk40.gguf`
+  (byte-exact row slices, no re-quantization; `--ple-gguf` stays on the original shard), then the expert pack and
+  profile with `tools/iq_pack.py` and `tools/make_profile.py`; the drafter packed from the
+  Qwen4-35B-A3B DFlash2 checkpoint with `tools/dflash2_pack.py`, and `draft_vocab_full.bin` = the identity map of all
+  248,320 token ids (int32).
+- Long context: the same configs cover every length (`--max-context 1048576 --kv-grow`); sweep the long lengths with
+  `--lengths 98304,131072,196608,262144` (3 trials) or `--lengths 524288,1048064 --repeats 1 --rotate-repeats` (the frozen
+  prompts are in `benchmarks/prompts/Qwen4`).
+- Slower than the charts? `python3 rdna3/doctor.py --config <your config> --log <engine log>` checks the usual causes
+  (experts not all in VRAM, model files larger than RAM, a hipBLASLt table rejected for its version, PCIe link and probe,
+  the VRAM reserve) without starting anything. On one card the engine also warns at startup when the expert cache holds
+  fewer than all 10,240 experts.
+- Benchmarks (from the repo root, `benchmarks/` on `PYTHONPATH`):
+
+```bash
+python -m strata_benchmarks context-sweep --family Qwen4 --text english --config docs/qwen4/strata-qwen4-best-tp.json \
+  --exe build-q4lite/strata --quant UD-Q4_K_M --model-label "Qwen4-35B-A3B UD-Q4_K_M" --out results/tp-english   # also --text code, and the 1gpu config
+python -m strata_benchmarks chart --dir results --out results/charts --release <name> --panel-label "Qwen4-35B-A3B UD-Q4_K_M"
+python -m strata_benchmarks strata-bench --config docs/qwen4/strata-qwen4-best-tp.json --long --out results/bench-tp
+```
+
+## Q8_0
+
+The `Q8_0` GGUF (unsloth, experts Q8_0 gate/up and down; 34 GB of experts against 20 GB for UD-Q4_K_M) runs on the same
+engine. On one XTX about 6,000 of the 10,240 experts fit in VRAM, so 1-GPU decode is bound by PCIe misses.
+
+| Change (12-13) | Result |
+|---|---|
+| Decode experts on the fused q4f kernel (`STRATA_Q4F_Q8`, default on; the q4lat tile bodies) | bitwise the generic Q8_0 kernels (replies identical 4K - 512K); TP ms/window -2.5 .. -7.6 % at 4K - 128K; 1 GPU unchanged |
+| Prompt experts on the FP16 pair kernels (`STRATA_PF_Q8_PAIRS`, default on; was dequant + GEMM) | TP prefill 32K 4.6K -> 10.3K tok/s, 128K 5.5K -> 10.4K, 512K 4.7K -> 8.1K; 1 GPU 32K 3.6K -> 5.8K, 128K 3.55K -> 4.92K. FP16 activations (no int8 step); `tests/hip/pf_q8_parity.cpp` rel err 1.2e-3 against FP64 |
+| One card: decode-time cache misses computed by the CPU pool (`STRATA_Q8_CPU_MISS`, default on for an all-Q8_0 pack; the CPU gets Q8_0 activation rows, the GPU kernel's rounding) | 1 GPU decode 86.7 -> ~125 tok/s (6 cells 4K - 128K, +40 - 47 %, every cell faster); 2 GPUs unchanged |
+| Two cards, past 225K: the streamed K/V's tables take expert slots (480 / 684 a card at 1M); a card that lost more than 64 (`STRATA_Q8_VIRT_MAX`) reads them through the host rings instead of over PCIe at their virtual slots | 2 GPU decode 512K code 155 -> 242, English 133 -> 190; 1M code 82 -> 236, English 84 -> 190 tok/s; 256K and below the same replies and speed |
+
+
+## UD-Q8_K_XL (2026-12-14)
+
+unsloth's `UD-Q8_K_XL` (Q8_0 experts, BF16 dense and attention weights) replaced `Q8_0` as the 8-bit build here. The BF16 dense
+weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers are in the README table.
+
+| Change | Result |
+|---|---|
+| Two cards: the K/V stays resident through 128K (`STRATA_Q4_TP_RESIDENT`, default 139264 cells), borrowing expert-cache slots; before, UD-Q8 streamed it from RAM past 84K | 96K / 128K prefill +11 %, code decode +14 % to +21 %; `Q8_0` and UD-Q4_K_M were already resident there (unchanged) |
+| The lost-expert ring limit (`STRATA_Q8_VIRT_MAX`) applies to every tensor-parallel pair, not only all-Q8_0 packs | Q4 TP 1M the same replies and speed; Q6 TP 1M code 129 -> 238, English 102 -> 191 tok/s |
+
+## UD-Q6_K_XL (2026-12-15)
+
+unsloth's `UD-Q6_K_XL` (Q6_K experts, Q8_0 dense, 30 GB). KL divergence against BF16: 0.032 (wiki) / 0.022 (code), about
+`Q8_0`'s (0.030 / 0.021) at 18 % less size.
+
+| Change | Result |
+|---|---|
+| Q6_K on the gate/up side of the fused FP16 prompt pair kernels (before: Q6 prefill fell back to the pipe path) | TP prefill 4K 3.6K -> 10.0K, 16K 6.4K -> 12.7K, 64K 8.1K -> 12.3K tok/s; 1 GPU 4K 4.2K -> 5.7K, 16K 5.1K -> 6.9K |
+| One card: decode-time cache misses computed by the CPU pool (`STRATA_Q6_CPU_Q80`, default on for an all-Q6_K pack). The CPU kernel multiplies the Q6_K weights by the same Q8_0 activation rows the GPU kernel rounds to (rel. err 5.8e-6 against ggml's dequantized dot) | 1 GPU decode code 230 / 179 / 190 -> 261 / 206 / 218, English 177 / 147 / 153 -> 193 / 168 / 160 at 4K / 256K / 1M; prefill unchanged |
+
+As with `Q8_0` on one card, which expert runs on the CPU depends on the cache's history, so replies are exact but not
+bit-identical from run to run; `STRATA_Q6_CPU_Q80=0` gives the GPU-only path.
+
+## Vision (2026-12-14)
+
+Image input uses upstream's own vision tower (`strata-vision` with the model's mmproj, resident on the CPU), on every Qwen4
+quant. Real-use tests read bar-chart values and error screenshots on 1 and 2 GPUs.

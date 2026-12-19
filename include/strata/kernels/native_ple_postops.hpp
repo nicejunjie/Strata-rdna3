@@ -41,5 +41,13 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 /// as the per-token path's copies leave it for the commit.
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-18] native_ple_postops_batch_snap in two parts for a window of several slots: the per-row kernels over all rows, then
+/// each slot's conv + history (its own history and snapshots).  Bitwise the per-slot calls.
+void native_ple_postops_rows(float* key, float* hidden, const float* value, const PleWeights& w, float* query_norm, float* gated,
+                             float* gate, int T, void* stream);
+void native_ple_postops_slot_tail(float* hidden, float* history, const PleWeights& w, float* query_norm, float* gated, int T,
+                                  float* snap, void* stream);
+#endif
 
 } // namespace strata::kernels

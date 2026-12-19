@@ -1,4 +1,5 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
+#include "strata/core/pin_budget.hpp"   // no_numa_scan (#22)
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/l3_prefetch.hpp"
@@ -18,6 +19,9 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/cpu/q8_gpu_order.hpp"   // [claude 12-16]
+#endif
 
 #include <cuda_runtime.h>
 
@@ -3814,6 +3818,11 @@ bool FileExpertSource::pin_cache_complement(
                                  "nothing placed\n");
         }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (pin && paced)   // [claude q4reg] the paced complement is registered ordinary memory: HMM-tracked, whatever the env
+            std::fprintf(stderr, "FileExpertSource: note: the paced complement is registered user memory (HMM-tracked: the kernel's "
+                                 "compaction can invalidate it and evict the GPU queues); free more RAM for a GTT complement\n");
+#endif
         if (pin && !paced) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
@@ -3923,6 +3932,7 @@ bool FileExpertSource::pin_cache_complement(
                         if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
                     }
                     if (w > 0) {
+                        strata::core::no_numa_scan(arena, (size_t) w);   // [claude 12-18] #22
                         if (cudaHostRegister(arena, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
                             cudaSuccess) {
                             void* alias = nullptr;
@@ -3966,6 +3976,7 @@ bool FileExpertSource::pin_cache_complement(
                             if (offsets[i] < want && offsets[i] + b > want) { w = offsets[i]; break; }
                         }
                         if (w == 0) break;
+                        strata::core::no_numa_scan(arena, (size_t) w);   // [claude 12-18] #22
                         if (cudaHostRegister(arena, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
                             cudaSuccess) {
                             void* alias = nullptr;
@@ -4926,7 +4937,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-16] TP (tp_other_res set): rank 0's doorbell graph runs its own device plan, which has no PCIe
+        // groups, so a kind-1 row would be neither computed nor zeroed (a stale mapped row in the combine). A lost
+        // expert on TP is always a CPU row (GPU-bitwise under q8g).
+        static const bool tp_lost_pcie = [] { const char* v = std::getenv("STRATA_TP_LOST_PCIE"); return v && v[0] == '1'; }();   // TEST: the 16b bug
+        const bool pcie_ok = (d.tp_other_res == nullptr || tp_lost_pcie) && (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+#else
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+#endif
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
@@ -4935,8 +4954,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx: pcie_frac 1 (the exact miss path: never the CPU's Q8_K rows) takes every miss the window has
+        // (up to 8 tokens x 10 experts); the kernel copy mode stages the first staging_cap, the rest are read in place
+        constexpr int kFetchMax = 128;
+        // (the copy engine mode stages the first staging_cap too, through the copy engine; the rest are read in place)
+        const int fetch_cap = d.pcie_num >= 256 ? kFetchMax : (P.staging_cap < 64 ? P.staging_cap : 64);
+        const uint8_t* dma_src[kFetchMax];
+        int64_t pcie_i0[kFetchMax];
+#else
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
+#endif
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -4963,7 +4992,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (miss_rank >= nmiss - m && fetches < fetch_cap) {
+#else
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
+#endif
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
@@ -4992,8 +5025,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const uint64_t bb = lay.blob_bytes(d.layers);
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
+#if __has_include("strata/core/geometry_selected.hpp")
+            P.ptr2[q] = P.pcie_mode != 0 || q >= P.staging_cap ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
+                                 : P.staging + (unsigned long long) q * (unsigned long long) bb;
+#else
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
+#endif
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
@@ -5011,7 +5049,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);
         pt("fetch", fetches);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : (fetches < P.staging_cap ? fetches : (int) P.staging_cap), (size_t) bb);
+#else
         if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+#endif
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
@@ -5066,6 +5108,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+#if __has_include("strata/core/geometry_selected.hpp")
+            else if (native && q8g_active() && lay.fmt[(size_t) d.layers].gu_type == 8 && lay.fmt[(size_t) d.layers].d_type == 8)
+                q8g_quant(x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes, (int) H);   // [claude 12-16] the GPU's q8_1_store
+#endif
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
             else
@@ -6210,6 +6256,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const uint64_t arena_left = want + (uint64_t) blob;
 #endif
     bool unbuffered = shm_attached ? false : experts_unbuffered(files, arena_left, why);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (unbuffered && a->gtt) {   // [claude q4reg] O_DIRECT cannot read into a driver (GTT) mapping: the buffered readers
+        unbuffered = false;
+        why = "buffered: the arena is GTT memory (" + why + ")";
+    }
+#endif
     const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
     LoadStats st;
     std::atomic<int> ready{0};

@@ -10,6 +10,9 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/bf16_gemv.hpp"   // [claude 12-16] the BF16 map check
+#endif
 
 #include <cuda_runtime.h>
 #if defined(STRATA_USE_HIP)
@@ -95,9 +98,9 @@ bool pinned_coherent(void** h, size_t bytes) {
 
 TpPages::~TpPages() {
     for (int c = 0; c < 2; ++c) {
-        for (int p = 0; p < 2; ++p) if (inbox_h[c][p]) cudaFreeHost(inbox_h[c][p]);
+        for (int p = 0; p < kTpSlots; ++p) if (inbox_h[c][p]) cudaFreeHost(inbox_h[c][p]);
         if (flag_h[c]) cudaFreeHost(flag_h[c]);
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < kTpSlots + 1; ++i)
             if (vram_owned[c][i] != nullptr) {
                 const OnDevice on(dev[c]);
                 cudaFree(vram_owned[c][i]);
@@ -149,7 +152,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
         }
         for (int c = 0; ok && c < 2; ++c) {
             const OnDevice on(dev[c]);
-            for (int p = 0; ok && p < 2; ++p) {
+            for (int p = 0; ok && p < kTpSlots; ++p) {
                 void* q = nullptr;
                 if (hipExtMallocWithFlags(&q, bytes, hipDeviceMallocUncached) != hipSuccess || hipMemset(q, 0, bytes) != hipSuccess) { ok = false; break; }
                 vram_owned[c][p] = q;
@@ -158,7 +161,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
             void* f = nullptr;
             if (ok && (hipExtMallocWithFlags(&f, 256, hipDeviceMallocUncached) != hipSuccess || hipMemset(f, 0, 256) != hipSuccess)) ok = false;
             if (ok) {
-                vram_owned[c][2] = f;
+                vram_owned[c][kTpSlots] = f;
                 for (int d = 0; d < 2; ++d) flag_d[c][d] = (uint32_t*) f;
             }
             if (ok && hipDeviceSynchronize() != hipSuccess) ok = false;
@@ -170,7 +173,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
         }
         (void) cudaGetLastError();
         for (int c = 0; c < 2; ++c)
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < kTpSlots + 1; ++i)
                 if (vram_owned[c][i] != nullptr) {
                     const OnDevice on(dev[c]);
                     cudaFree(vram_owned[c][i]);
@@ -183,7 +186,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
     }
 #endif
     for (int c = 0; c < 2; ++c) {
-        for (int p = 0; p < 2; ++p) {
+        for (int p = 0; p < kTpSlots; ++p) {
             if (!pinned_coherent((void**) &inbox_h[c][p], bytes)) { err = "tp: the exchange inbox allocation failed"; return false; }
             std::memset(inbox_h[c][p], 0, bytes);
         }
@@ -193,7 +196,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
     for (int d = 0; d < 2; ++d) {
         const OnDevice on(dev[d]);
         for (int c = 0; c < 2; ++c) {
-            for (int p = 0; p < 2; ++p)
+            for (int p = 0; p < kTpSlots; ++p)
                 if (cudaHostGetDevicePointer((void**) &inbox_d[c][p][d], inbox_h[c][p], 0) != cudaSuccess) {
                     err = "tp: the exchange inbox has no device address on CUDA" + std::to_string(dev[d]);
                     return false;
@@ -360,7 +363,11 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                     if (!mine || (it0 != table_.table_.end() && it0->second.native_data != nullptr)) continue;
                     kind = 5;
                 }
-                if (!strata::kernels::native_mmvq_supported(t.type)) { err = "tp: " + t.name + ": format not native"; return false; }
+                if (!strata::kernels::native_mmvq_supported(t.type)
+#if __has_include("strata/core/geometry_selected.hpp")
+                    && t.type != 30   // [claude] q8xl: BF16 slices (the verifier's BF16 GEMV)
+#endif
+                ) { err = "tp: " + t.name + ": format not native"; return false; }
                 if (!done.insert(t.name).second) { err = "tp: duplicate tensor " + t.name; return false; }
                 auto it = table_.table_.find(t.name);
                 if (it == table_.table_.end()) { err = "tp: " + t.name + " is not in the table"; return false; }
@@ -438,16 +445,34 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                         std::fprintf(stderr, "strata generate: tensor parallel: %s keeps its copy (STRATA_TP_ALIAS_MAP: %s)\n", t.name.c_str(), why);
                     return false;
                 };
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-16] STRATA_TP_BF16_MAP=1: a BF16 slice (UD-Q8_K_XL's GDN qkv / gate rows, ssm_out and the QSA out
+                // columns) reads its full matrix through the map on the mmvf order (q8xl_bf16_mmvf_mapped: bitwise the slice's
+                // own mmvf launch) - about 1 GiB a card for the --batch slots' K/V.  Not the shapes q8xs takes (q8xl_takes).
+                static const bool bf16_map = [] { const char* v = std::getenv("STRATA_TP_BF16_MAP"); return v != nullptr && v[0] == '1'; }();
+                const bool bf16_mapped = bf16_map && alias_env && t.type == 30 && kind != 1 && kind != 5 && !shexp &&   // (the shared expert's kernels take no map - Codex 12-16)
+                                         !strata::kernels::q8xl_takes((int64_t) new_in, (int64_t) new_out);
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (alias_env && (bf16_mapped || (alias_map && (kind == 0 || kind == 3 || (kind == 4 && alias_map_mode == 2)) && t.type == 8)) &&
+                    (r.native_data != nullptr || why_not("no full matrix on this card")) &&
+                    (r.native_type == (int) t.type || why_not("the full matrix is not the file's type")) &&
+#else
                 if (alias_env && alias_map && (kind == 0 || kind == 3 || (kind == 4 && alias_map_mode == 2)) && t.type == 8 &&
                     (r.native_data != nullptr || why_not("no full matrix on this card")) &&
                     (r.native_type == 8 || why_not("the full matrix is not Q8_0")) &&
+#endif
                     ((rows.size() <= 8 && (rows.empty() != cols.empty()) && [&] {   // columns: equal ranges, equally spaced
                         for (size_t k = 1; k < cols.size(); ++k)
                             if (cols[k].count != cols[0].count || cols[k].begin - cols[k - 1].begin != cols[1].begin - cols[0].begin) return false;
                         const uint64_t cwb = cols.empty() ? 1 : cols[0].count / (uint64_t) be;   // the kernel shifts by log2
                         return cols.size() <= 1 || (cwb & (cwb - 1)) == 0;
                     }()) || why_not("ranges")) &&
+#if __has_include("strata/core/geometry_selected.hpp")
+                    ((bf16_mapped ? n_out * n_in * 2 : strata::kernels::native_mmvq_weight_bytes(8, (int) n_in, (int) n_out)) == n_out * row_bytes || why_not("layout size")) && [&] {
+#else
                     (strata::kernels::native_mmvq_weight_bytes(8, (int) n_in, (int) n_out) == n_out * row_bytes || why_not("layout size")) && [&] {
+#endif
                         const uint64_t full = n_out * row_bytes, n = std::min<uint64_t>(full, 65536);
                         std::vector<uint8_t> a(n);
                         for (const uint64_t at : {(uint64_t) 0, full - n}) {
@@ -497,13 +522,41 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                         for (float& v : xh) { seed = seed * 1664525u + 1013904223u; v = (float) ((int32_t) (seed >> 8) % 2001 - 1000) / 1000.0f; }
                         void *dcopy = nullptr, *dx = nullptr, *dxq = nullptr, *dy = nullptr;
                         std::vector<float> y1((size_t) new_out), y2((size_t) new_out);
+#if __has_include("strata/core/geometry_selected.hpp")
+                        bool ok = off == bytes && cudaMalloc(&dcopy, bytes) == cudaSuccess && cudaMalloc(&dx, new_in * 4 * 16) == cudaSuccess &&
+#else
                         bool ok = off == bytes && cudaMalloc(&dcopy, bytes) == cudaSuccess && cudaMalloc(&dx, new_in * 4) == cudaSuccess &&
+#endif
                                   cudaMalloc(&dxq, strata::kernels::native_q8_1_bytes((int) new_in, 1)) == cudaSuccess &&
                                   cudaMalloc(&dy, new_out * 4) == cudaSuccess &&
                                   cudaMemcpy(dcopy, h.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
                                   cudaMemcpy(dx, xh.data(), new_in * 4, cudaMemcpyHostToDevice) == cudaSuccess;
                         cudaStream_t cks = nullptr;
                         ok = ok && cudaStreamCreateWithFlags(&cks, cudaStreamNonBlocking) == cudaSuccess;
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (ok && bf16_mapped) {   // the slice's own mmvf launch against the mapped one, 1 and 8 rows
+                            std::vector<float> x8((size_t) new_in * 16);   // 16 pseudo-random rows (C4 windows reach 16)
+                            for (float& v : x8) { seed = seed * 1664525u + 1013904223u; v = (float) ((int32_t) (seed >> 8) % 20001 - 10000) / 7919.0f; }
+                            void* dy8 = nullptr;
+                            ok = cudaMemcpy(dx, x8.data(), x8.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                                 cudaMalloc(&dy8, new_out * 4 * 16) == cudaSuccess;
+                            const int mp[21] = {r.map_pitch, r.map_nr, r.map_cw, r.map_cgap, r.map_cadd,
+                                                r.map_rlo[0], r.map_rlo[1], r.map_rlo[2], r.map_rlo[3], r.map_rlo[4], r.map_rlo[5], r.map_rlo[6], r.map_rlo[7],
+                                                r.map_radd[0], r.map_radd[1], r.map_radd[2], r.map_radd[3], r.map_radd[4], r.map_radd[5], r.map_radd[6], r.map_radd[7]};
+                            for (const int nt : {1, 8, 16}) {
+                                std::vector<float> a((size_t) new_out * nt), b((size_t) new_out * nt);
+                                if (!ok) break;
+                                strata::kernels::bf16_gemv_fp32_mmvf_cols((const float*) dx, (const uint16_t*) dcopy, (float*) dy8, (int64_t) new_in, (int64_t) new_out, nt, cks);
+                                ok = cudaStreamSynchronize(cks) == cudaSuccess && cudaMemcpy(a.data(), dy8, a.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+                                ok = ok && strata::kernels::q8xl_bf16_mmvf_mapped((const float*) dx, (int64_t) new_in, (const uint16_t*) r.native_data, mp, (float*) dy8,
+                                                                                (int64_t) new_out, (int64_t) new_out, nullptr, nullptr, nullptr, 0, 0, (int64_t) new_in, nt, cks);
+                                ok = ok && cudaStreamSynchronize(cks) == cudaSuccess && cudaMemcpy(b.data(), dy8, b.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+                                ok = ok && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+                            }
+                            if (dy8) cudaFree(dy8);
+                            y1.assign(1, ok ? 0.0f : 1.0f); y2.assign(1, 0.0f);   // the verdict below
+                        } else
+#endif
                         if (ok) {
                             strata::kernels::native_quantize_q8_1((const float*) dx, dxq, (int) new_in, 1, cks);
                             strata::kernels::MkMat plain, m;
@@ -518,7 +571,11 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                         for (void* p : {dcopy, dx, dxq, dy}) if (p) cudaFree(p);
                         (void) cudaGetLastError();
                         if (!ok || std::memcmp(y1.data(), y2.data(), y1.size() * 4) != 0) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                            err = "tp: " + t.name + ": the mapped read differs from the slice (STRATA_TP_ALIAS_MAP=0 / STRATA_TP_BF16_MAP=0 turn the map off)";
+#else
                             err = "tp: " + t.name + ": the mapped read differs from the slice (STRATA_TP_ALIAS_MAP=0 turns the map off)";
+#endif
                             return false;
                         }
                     }
@@ -536,7 +593,10 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                 cudaError_t st = cudaSuccess;
                 if (!cols.empty()) {   // every row's blocks of the column ranges: strided copies from the mapped file
                     const uint64_t new_row = new_in / (uint64_t) be * (uint64_t) bb;
-#if defined(_WIN32)
+                    // [claude] q4ctx 12-08: Linux too - ROCclr pins the pageable source of a 2D copy in place whatever
+                    // GPU_PINNED_MIN_XFER_SIZE says (140-384 overlapping 8.5 MiB KFD SVM registrations of the mapped GGUF per TP
+                    // load; the IOMMU-strict trial's fault class).  The packed 1D copy below stages through ROCclr's own pinned
+                    // buffers instead.  Load time only; the bytes on the card are the same.
                     (void) new_row;
                     // [claude] issue #6: on Windows a strided hipMemcpy2D from the read-only file mapping (MapViewOfFile,
                     // FILE_MAP_READ) returned success and wrote wrong bytes (8.3 of 8.4 MB of a slice differed; a standalone
@@ -553,15 +613,6 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                         }
                     if (poff != bytes) { err = "tp: " + t.name + ": the slice bytes do not add up"; return false; }
                     st = cudaMemcpy(dst, packed.data(), bytes, cudaMemcpyHostToDevice);
-#else
-                    uint64_t doff = 0;
-                    for (const Range& c : cols) {
-                        const uint64_t w = c.count / (uint64_t) be * (uint64_t) bb, so = c.begin / (uint64_t) be * (uint64_t) bb;
-                        st = cudaMemcpy2D((uint8_t*) dst + doff, new_row, src + so, row_bytes, w, n_out, cudaMemcpyHostToDevice);
-                        if (st != cudaSuccess) break;
-                        doff += w;
-                    }
-#endif
                 } else {
                     uint64_t off = 0;
                     for (const Range& rg : rows) {
@@ -659,30 +710,72 @@ bool copy2d(Stager& st, int ddev, void* dst, size_t dpitch, int sdev, const void
     if (height == 0 || width == 0) return true;
     if (st.direct) {
         const OnDevice on(ddev);
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx-20261208: the elastic K/V (--kv-grow, VMM ranges of 2 MiB chunks) - HIP refuses a 2D copy whose
+        // rows span more than one mapped chunk ("invalid argument", harness q4ctx/harness/vmm2d.cpp) while a 1D copy across
+        // chunks works: a refused block is halved until it fits in a chunk, a single row goes as a 1D copy.  The bytes
+        // copied are the same.
+        struct Split {
+            static bool run(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h) {
+                if (cudaMemcpy2DAsync(d, dp, s, sp, w, h, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                if (h == 1) {
+                    if (cudaMemcpyAsync(d, s, w, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                const size_t h0 = h / 2;
+                return run(d, dp, s, sp, w, h0) &&
+                       run((uint8_t*) d + h0 * dp, dp, (const uint8_t*) s + h0 * sp, sp, w, h - h0);
+            }
+        };
+        if (!Split::run(dst, dpitch, src, spitch, width, height)) {
+            err = "tp: a hand-over copy failed to start";
+            return false;
+        }
+#else
         if (cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDefault, 0) != cudaSuccess) {
             err = "tp: a hand-over copy failed to start";
             return false;
         }
+#endif
         if (ddev >= 0 && ddev < 2 && sdev >= 0 && sdev < 2) st.bytes[sdev][ddev] += (double) width * (double) height;
         if (ddev >= 0 && ddev < 64) st.used[ddev] = true;
         if (sdev >= 0 && sdev < 64) st.used[sdev] = true;
         return true;
     }
     if (!st.ensure(width * height)) { err = "tp: the hand-over staging buffer"; return false; }
+    // [claude 12-18] #40: the same split as the direct copies above - HIP refuses a 2D copy whose rows span more than one
+    // 2 MiB chunk of the elastic K/V, so without peer access (the staged path) every TP request died here ("the hand-over
+    // read failed").  A refused block is halved until it fits, a single row goes as a 1D copy; the same bytes.
+    struct SplitSync {
+        static bool run(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, decltype(cudaMemcpyDeviceToHost) k) {
+            if (cudaMemcpy2D(d, dp, s, sp, w, h, k) == cudaSuccess) return true;
+            (void) cudaGetLastError();
+            if (h == 1) {
+                if (cudaMemcpy(d, s, w, k) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                return false;
+            }
+            const size_t h0 = h / 2;
+            return run(d, dp, s, sp, w, h0, k) && run((uint8_t*) d + h0 * dp, dp, (const uint8_t*) s + h0 * sp, sp, w, h - h0, k);
+        }
+    };
     {
         const OnDevice on(sdev);
-        if (cudaMemcpy2D(st.h, width, src, spitch, width, height, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (!SplitSync::run(st.h, width, src, spitch, width, height, cudaMemcpyDeviceToHost)) {
             err = "tp: the hand-over read failed";
             return false;
         }
     }
     {
         const OnDevice on(ddev);
-        if (cudaMemcpy2D(dst, dpitch, st.h, width, width, height, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!SplitSync::run(dst, dpitch, st.h, width, width, height, cudaMemcpyHostToDevice)) {
             err = "tp: the hand-over write failed";
             return false;
         }
     }
+    if (ddev >= 0 && ddev < 2 && sdev >= 0 && sdev < 2) st.bytes[sdev][ddev] += (double) width * (double) height;
     return true;
 }
 }  // namespace
@@ -736,6 +829,10 @@ static void run_host_jobs(const std::vector<HostJob>& jobs, int nt) {
     for (auto& x : th) x.join();
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+int64_t g_tp_resident_skip_pages = -1;
+uint64_t g_tp_skip_check_pages = 0, g_tp_skip_check_bad = 0;
+#endif
 bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState* const* stage_ss, const int* stage_dev,
                    int n_stages, const int64_t* stage_lb, SessionState* const* tp_ss, const int* tp_dev, int64_t cells,
                    bool to_tp, std::string& err, int64_t host_skip_pages, int64_t host_only_pages) {
@@ -826,7 +923,10 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 // writes the host copy): the receiving side starts with nothing resident (its map reset, the first
                 // windows' resolve reads the blocks they select back) instead of copying every slot - 4 x 131 MiB
                 // of device copies a hand-over on IQ4 TP (~17 ms each way at 1K)
-                static const bool nopool = [] { const char* v = std::getenv("STRATA_TP_MOVE_NOPOOL"); return v != nullptr && v[0] == '1'; }();
+                // [claude 12-18] #40: unset, it is on whenever the copies are staged through host RAM (no peer access): there each
+                // pool copy ran at ~300 MB/s (9 s a way on a gfx1200 pair); STRATA_TP_MOVE_NOPOOL=0 keeps the copies
+                static const int nopool_env = [] { const char* v = std::getenv("STRATA_TP_MOVE_NOPOOL"); return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0); }();
+                const bool nopool = nopool_env == 1 || (nopool_env < 0 && !stg.direct);
                 const bool skip_pool = nopool && F.kv_mode == 1 && H.kv_mode == 1 && !check_only;
                 if (skip_pool && !host_only && (to_tp || r == 0)) {
                     const int rd = to_tp ? tp_dev[r] : d0;
@@ -835,11 +935,50 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                     if (cudaPeekAtLastError() != cudaSuccess) { err = "tp: the K/V map reset failed"; return false; }
                     if (rd >= 0 && rd < 64) stg.used[rd] = true;
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-17] a resident layer skips the same leading pages a streamed one skips on the host
+                // (g_tp_resident_skip_pages: the way back / the forward credit - pages equal on both sides; never the precopy's)
+                const uint64_t rp0 = F.kv_mode != 1 ? std::min<uint64_t>(vp, (uint64_t) std::max<int64_t>(0, g_tp_resident_skip_pages)) : 0;
+                auto rpool = [&](const void* fp, const void* hp, uint64_t per_head) -> bool {
+                    if (fp == nullptr || hp == nullptr) return true;
+                    // [claude 12-17] STRATA_TP_SKIP_CHECK=1 (gate only): the skipped pages compared byte for byte, not trusted
+                    static const bool skip_check = [] { const char* v = std::getenv("STRATA_TP_SKIP_CHECK"); return v != nullptr && v[0] == '1'; }();
+                    if (skip_check && rp0 > 0) {
+                        const uint64_t fpitch = NKV * PS * per_head, hpitch = nkv * PS * per_head, w = nkv * PS * per_head;
+                        // (1-D copies of the whole pages: a 2-D copy of thousands of rows returned invalid argument)
+                        std::vector<uint8_t> a(fpitch * rp0), b(hpitch * rp0);
+                        bool ok = true;
+                        { const OnDevice on(d0); ok = cudaMemcpy(a.data(), fp, fpitch * rp0, cudaMemcpyDeviceToHost) == cudaSuccess && ok; }
+                        { const OnDevice on(tp_dev[r]); ok = cudaMemcpy(b.data(), hp, hpitch * rp0, cudaMemcpyDeviceToHost) == cudaSuccess && ok; }
+                        if (!ok) (void) cudaGetLastError();
+                        uint64_t badp = 0;
+                        for (uint64_t q = 0; ok && q < rp0; ++q) badp += std::memcmp(a.data() + q * fpitch + r * w, b.data() + q * hpitch, w) != 0;
+                        static int said = 0;
+                        if ((!ok || badp > 0) && said < 6) {
+                            ++said;
+                            uint64_t fb = 0;
+                            std::fprintf(stderr, "strata tp: skip check detail: l %lld r %d per_head %llu rp0 %llu ok %d bad %llu first diff byte %llu (a %02x b %02x) err %s\n",
+                                         (long long) l, r, (unsigned long long) per_head, (unsigned long long) rp0, (int) ok, (unsigned long long) badp,
+                                         (unsigned long long) fb, 0, 0, "-");
+                        }
+                        g_tp_skip_check_pages += rp0;
+                        g_tp_skip_check_bad += ok ? badp : rp0;
+                    }
+                    return pool((const uint8_t*) fp + rp0 * NKV * PS * per_head, (const uint8_t*) hp + rp0 * nkv * PS * per_head,
+                                per_head, vp - rp0);
+                };
+                if (!host_only && !skip_pool &&
+                    (!rpool(F.k_pool, H.k_pool, HD * 2) || !rpool(F.v_pool, H.v_pool, HD * 2) ||
+                     !rpool(F.k_q, H.k_q, HD) || !rpool(F.v_q, H.v_q, HD) || !rpool(F.k_scale, H.k_scale, scale_row) ||
+                     !rpool(F.v_scale, H.v_scale, scale_row) || !rpool(F.k_q4, H.k_q4, q4_row) || !rpool(F.v_q4, H.v_q4, q4_row)))
+                    return false;
+#else
                 if (!host_only && !skip_pool &&
                     (!pool(F.k_pool, H.k_pool, HD * 2, vp) || !pool(F.v_pool, H.v_pool, HD * 2, vp) ||
                      !pool(F.k_q, H.k_q, HD, vp) || !pool(F.v_q, H.v_q, HD, vp) || !pool(F.k_scale, H.k_scale, scale_row, vp) ||
                      !pool(F.v_scale, H.v_scale, scale_row, vp) || !pool(F.k_q4, H.k_q4, q4_row, vp) || !pool(F.v_q4, H.v_q4, q4_row, vp)))
                     return false;
+#endif
                 if (F.kv_mode == 1) {   // streamed: the host copy (the used pages), the page table, the slot map
                     // [claude] both host copies are pinned RAM: CPU threads (run_host_jobs) unless STRATA_TP_MOVE_THREADS=0
                     // [claude] pages [p0, p1) only: host_skip_pages / host_only_pages

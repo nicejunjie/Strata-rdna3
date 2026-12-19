@@ -90,5 +90,12 @@ bool q4_qsa_append(const Q4QsaAppendArgs& a, const QsaShapes& s, const RopeScali
 struct Q4NormRopeGroup;
 bool q4_nr_append(const Q4NormRopeGroup* groups3, int n_rot, float epsilon, const Q4QsaAppendArgs& a, const QsaShapes& s,
                   const RopeScaling& scaling, void* stream);
+/// [claude ms-20261214] q4_nr_append over a batch window: the rows [first[i], first[i + 1]) are slot i's steps and append
+/// to as[i]'s state (its kv_step / kcur / vcur / raw / pos_dev at its first row; a slot's kcur = as[0].kcur + first[i] rows).
+/// groups3 as q4_nr_append's over all the rows.  Bitwise q4_nr_append on each slot's rows.  False: not applicable
+/// (STRATA_Q4_NRAP_SLOTS=0, more than kQ4SlotsMax slots, other shapes), nothing launched.
+inline constexpr int kQ4SlotsMax = 8;
+bool q4_nr_append_slots(const Q4NormRopeGroup* groups3, int n_rot, float epsilon, const Q4QsaAppendArgs* as, const int* first,
+                        int n_slots, const QsaShapes& s, const RopeScaling& scaling, void* stream);
 #endif
 } // namespace strata::kernels

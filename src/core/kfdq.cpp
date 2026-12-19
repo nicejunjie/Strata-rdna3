@@ -157,8 +157,15 @@ void* watcher(void*) {
                 for (int g = 0; g < ng; g++) seen |= gpus[g] == q.a.gpu_id;
                 if (seen) continue;
                 int others = 0, tot = sys_queues(q.a.gpu_id, &others);
-                all[ng] = tot > slots && others > 0;
-                if (logon && all[ng]) fprintf(stderr, "[kfdq %.3f] gpu %u shared: %d compute queues, %d of other processes -> park all %d of ours\n", wall(), q.a.gpu_id, tot, others, gpu_queues(q.a.gpu_id));
+                // Our own queues can exceed the slots even without the utility queue: HIP pools GPU_MAX_HW_QUEUES per
+                // stream priority, so a high-priority stream (q4_lite's K/V prefetch) opens one more. Park them all then.
+                const int own = gpu_queues(q.a.gpu_id);
+                int util = 0;
+                for (auto& u : qs) util += u.used && u.util && u.a.gpu_id == q.a.gpu_id;
+                const bool own_over = own - util > slots;
+                all[ng] = (tot > slots && others > 0) || own_over;
+                if (logon && own_over) fprintf(stderr, "[kfdq %.3f] gpu %u: %d own queues, %d without the utility queue, over %ld slots -> park all\n", wall(), q.a.gpu_id, own, own - util, slots);
+                else if (logon && all[ng]) fprintf(stderr, "[kfdq %.3f] gpu %u shared: %d compute queues, %d of other processes -> park all %d of ours\n", wall(), q.a.gpu_id, tot, others, gpu_queues(q.a.gpu_id));
                 gpus[ng++] = q.a.gpu_id;
             }
             for (auto& q : qs) {

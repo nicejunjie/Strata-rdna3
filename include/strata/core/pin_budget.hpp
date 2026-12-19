@@ -26,10 +26,15 @@
 #include <sys/mman.h>   // MADV_DONTDUMP (no_core_block); the uses are #if defined(MADV_DONTDUMP), so Windows needs no header
 #endif
 #include <cuda_runtime.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
@@ -100,11 +105,41 @@ inline uint64_t soft_reserve_default_mib() {
 }
 }  // namespace pin_detail
 
+/// [claude 12-18, issue #22] a registered host range gets its own memory policy (local allocation, the default's placement),
+/// so automatic NUMA balancing skips it: the balancer's scan unmaps the pages of every VMA whose policy may move pages
+/// (the default task policy) to take hinting faults, and on ROCm each unmap of a registered (HMM-mirrored) range is an MMU
+/// notifier invalidation that makes KFD evict and restore every queue of the process.  On a two-socket host with
+/// kernel.numa_balancing=1 that stalled requests and, about one long request in 25, hung the engine (#22).  A VMA with
+/// an explicit policy has no MPOL_F_MOF, and task_numa_work skips it.  Page placement and contents are unchanged.
+/// Only on hosts with more than one NUMA node.  STRATA_NUMA_SCAN_GUARD=0: off, =1: on everywhere (test).
+inline void no_numa_scan(void* p, size_t bytes) {
+#if defined(__linux__)
+    // only where the balancer can act: more than one NUMA node online (a one-node host never runs its scan)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NUMA_SCAN_GUARD");
+        if (v && v[0] == '0') return false;
+        if (v && v[0] == '1') return true;
+        char buf[64] = {};
+        std::FILE* f = std::fopen("/sys/devices/system/node/online", "r");
+        if (f == nullptr) return false;
+        const bool multi = std::fgets(buf, sizeof buf, f) != nullptr && (std::strchr(buf, '-') != nullptr || std::strchr(buf, ',') != nullptr);
+        std::fclose(f);
+        return multi;
+    }();
+    if (!on || p == nullptr || bytes == 0) return;
+    const uintptr_t pg = 4096, a = reinterpret_cast<uintptr_t>(p) & ~(pg - 1),
+                    e = (reinterpret_cast<uintptr_t>(p) + bytes + pg - 1) & ~(pg - 1);
+    (void) syscall(SYS_mbind, a, e - a, 1 /* MPOL_PREFERRED, no nodes: local */, nullptr, 0ul, 0u);   // (a huge-page VMA refuses: skipped by the balancer anyway)
+#else
+    (void) p; (void) bytes;
+#endif
+}
 /// cudaHostRegister through the (test) budget.
 inline void no_core_block(void* p, size_t bytes);   // below (core dumps)
 inline cudaError_t pin_register(void* p, size_t bytes, unsigned flags) {
     auto& s = pin_detail::st();
     no_core_block(p, bytes);
+    no_numa_scan(p, bytes);
     if (s.sim_budget == 0) return cudaHostRegister(p, bytes, flags);
     std::lock_guard<std::mutex> g(s.mu);
     if (s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;

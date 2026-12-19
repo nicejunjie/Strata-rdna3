@@ -594,6 +594,160 @@ bool q4_nr_append(const Q4NormRopeGroup* g3, int n_rot, float epsilon, const Q4Q
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
     return true;
 }
+// [claude ms-20261214] G5 item 5: q4_nr_append over a batch window's rows, each run of rows (a slot) appending to its own
+// session's K/V and indexer (q4_nr_append_slots).  The norm + RoPE rows as q4f_nr_append_kernel; a key row's block appends
+// its row's K cells to its slot's state; blocks [nr_rows, nr_rows + n): slot s's snapshot + indexer append (append
+// block 0 of q4_nr_append for that slot's steps); the rest: the V blocks, each to its row's slot.  The slots' states are
+// disjoint, so each slot's cells are what q4_nr_append on that slot's rows alone writes: bitwise the per-row launches.
+struct Q4NrapSlots {
+    int n = 0;
+    int first[kQ4SlotsMax + 1] = {};   // slot s's rows (steps) [first[s], first[s + 1])
+    Q4QsaAppendArgs a[kQ4SlotsMax];    // slot s's arguments, its kv_step / kcur / vcur / raw / pos_dev at its first row
+};
+namespace {
+__device__ __forceinline__ int q4nrs_slot(const Q4NrapSlots& sl, int j) {
+    int s = 0;
+    while (s + 1 < sl.n && j >= sl.first[s + 1]) ++s;
+    return s;
+}
+__global__ void __launch_bounds__(THREADS) q4f_nr_append_slots_kernel(const Q4NrapArgs r, const Q4NrapSlots sl, float theta_scale,
+                                                                       float freq_scale, float corr_low, float corr_high,
+                                                                       float ext_factor, float mscale, const int32_t* __restrict__ mtab) { STRATA_KACQ();
+    if ((int) blockIdx.x < r.nr_rows) {
+        int row = (int) blockIdx.x, gi = 0;
+        while (gi < 2 && row >= r.g[gi].rows) { row -= r.g[gi].rows; ++gi; }
+        const Q4NormRopeGroup& g = r.g[gi];
+        const int n_cols = g.cols;
+        const int tid = threadIdx.x;
+        const float* input = g.x + (size_t) row * g.in_stride;
+        float partial = 0.0f;
+        for (size_t col = tid; col < size_t(n_cols); col += 256) {
+            const float x = input[col];
+            partial += x * x;
+        }
+        __shared__ float sums[32];
+        __shared__ float yv[256];
+        partial = q4nrap_warp_sum(partial);
+        const int lane = tid % 32;
+        if (lane == 0) sums[tid / 32] = partial;
+        __syncthreads();
+        partial = lane < 256 / 32 ? sums[lane] : 0.0f;
+        partial = q4nrap_warp_sum(partial);
+        const float mean = partial / n_cols;
+        const float scale = rsqrtf(mean + r.epsilon);
+        for (size_t col = tid; col < size_t(n_cols); col += 256)
+            yv[col] = scale * input[col] * g.gamma[col];
+        __syncthreads();
+        const int pair = tid;
+        if (!(pair >= 128 || pair >= n_cols / 2)) {
+            float* out = g.out + (size_t) row * n_cols;
+            if (pair >= r.n_rot / 2) {
+                out[2 * pair] = yv[2 * pair];
+                out[2 * pair + 1] = yv[2 * pair + 1];
+            } else {
+                float c, s;
+                const float theta_extrap = mrope_pos(r.mtab, g.pos[row], pair) * powf(r.theta_scale, float(pair));
+                rope_scaled_angle(theta_extrap, r.freq_scale, r.corr_low, r.corr_high, r.ext_factor, r.mscale, pair, c, s);
+                const float av = yv[pair], bv = yv[pair + r.n_rot / 2];
+                out[pair] = av * c - bv * s;
+                out[pair + r.n_rot / 2] = av * s + bv * c;
+            }
+        }
+        if (gi != 0) return;
+        __threadfence();
+        __syncthreads();
+        __threadfence();
+        const int hk = sl.a[0].kv_heads, gr = sl.a[0].head_dim / KV_Q8_GROUP;
+        const int j = row / hk, h = row % hk;
+        const int si = q4nrs_slot(sl, j);
+        const Q4QsaAppendArgs& a = sl.a[si];
+        const int jj = j - sl.first[si];
+        for (int q = 0; q < gr; ++q) {
+            q4f_kv_q8_body(h, q, 2 * jj, a.k_q, a.v_q, a.k_scale, a.v_scale, a.page_table, a.kv_step, a.kcur, a.vcur, hk,
+                           a.head_dim, a.page_size, a.host, a.kv_step_stride, a.cur_stride);
+            __syncthreads();
+        }
+        return;
+    }
+    const int bx = (int) blockIdx.x - r.nr_rows;
+    if (bx < sl.n) {
+        const Q4QsaAppendArgs& a = sl.a[bx];
+        if (a.snap != nullptr) {
+            const volatile float4* src = (const volatile float4*) a.ib.tail;
+            for (int i = (int) threadIdx.x; i < a.snap_n / 4; i += THREADS) {
+                const float4 v = const_cast<const float4*>(src)[i];
+                reinterpret_cast<float4*>(a.snap)[i] = v;
+            }
+            __syncthreads();
+        }
+        append_body<false>(a.raw, a.pos_dev, a.pos_stride, a.n_steps, 0, a.gamma, a.eps, a.ib.tail, a.ib.dead, a.ib.pooled,
+                           a.ib.block_pos, a.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab,
+                           RopeTab{});
+        return;
+    }
+    const int vb = bx - sl.n, hk = sl.a[0].kv_heads, gr = sl.a[0].head_dim / KV_Q8_GROUP;
+    const int b_h = vb % hk, b_g = (vb / hk) % gr, j = vb / (hk * gr);
+    const int si = q4nrs_slot(sl, j);
+    const Q4QsaAppendArgs& a = sl.a[si];
+    q4f_kv_q8_body(b_h, b_g, 2 * (j - sl.first[si]) + 1, a.k_q, a.v_q, a.k_scale, a.v_scale, a.page_table, a.kv_step, a.kcur,
+                   a.vcur, hk, a.head_dim, a.page_size, a.host, a.kv_step_stride, a.cur_stride);
+}
+}  // namespace
+
+bool q4_nr_append_slots(const Q4NormRopeGroup* g3, int n_rot, float epsilon, const Q4QsaAppendArgs* as, const int* first,
+                        int n_slots, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_NRAP_SLOTS"); return v == nullptr || v[0] != '0'; }();
+    if (!on || g3 == nullptr || as == nullptr || first == nullptr || n_slots < 1 || n_slots > kQ4SlotsMax || !stream) return false;
+    if (n_rot != 64 || !std::isfinite(epsilon) || epsilon < 0.0f || rope_table_for(scaling).cos != nullptr) return false;
+    const int n_steps = first[n_slots] - first[0];
+    if (first[0] != 0 || g3[0].x != as[0].kcur || g3[0].out != as[0].kcur || g3[0].cols != (int) s.head_dim ||
+        g3[0].rows != n_steps * (int) s.n_head_kv)
+        return false;
+    Q4NrapSlots sl;
+    sl.n = n_slots;
+    for (int i = 0; i <= n_slots; ++i) sl.first[i] = first[i];
+    for (int i = 0; i < n_slots; ++i) {
+        const Q4QsaAppendArgs& a = as[i];
+        // q4_nr_append's checks, per slot
+        if (a.raw == nullptr || first[i + 1] - first[i] != a.n_steps || a.n_steps < 1 || s.idx_dim != D || s.idx_block != R ||
+            s.n_rot != ROT || a.max_cells < 1 || !std::isfinite(a.eps) || a.eps <= 0.0f || rope_scaling_invalid(scaling) != nullptr ||
+            s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0 || a.kv_heads != (int) s.n_head_kv ||
+            a.head_dim != (int) s.head_dim || a.page_size != (int) s.page_size || a.head_dim > 256 ||
+            a.cur_stride != a.kv_heads * a.head_dim || !a.k_q || !a.v_q || !a.k_scale || !a.v_scale || !a.page_table || !a.kv_step ||
+            a.kcur != as[0].kcur + (size_t) first[i] * a.cur_stride ||
+            (a.snap != nullptr && (a.snap_n % 4 != 0 || ((uintptr_t) a.snap & 15) || ((uintptr_t) a.ib.tail & 15))))
+            return false;
+        const std::size_t pos_span = (a.n_steps == 1 || a.pos_stride <= 0) ? 4 : (std::size_t(a.n_steps - 1) * a.pos_stride + 1) * 4;
+        const Span spans[] = {{a.raw,std::size_t(a.n_steps)*D*4},{a.pos_dev,pos_span},{a.gamma,D*4},{a.ib.tail,(R-1)*D*4},
+            {a.ib.dead,D*4},{a.ib.pooled,std::size_t(a.max_cells/R+1)*D*4},{a.ib.block_pos,4}};
+        for (const auto& span : spans) validate(span);
+        for (int x = 0; x < 7; ++x) for (int y = x + 1; y < 7; ++y)
+            if (overlaps(spans[x], spans[y])) throw std::invalid_argument("native QSA indexer buffers overlap");
+        sl.a[i] = a;
+    }
+    Q4NrapArgs r{};
+    int rows = 0;
+    for (int i = 0; i < 3; ++i) {
+        const Q4NormRopeGroup& g = g3[i];
+        if (!g.x || !g.gamma || !g.out || !g.pos || g.rows < 1 || (g.cols != 128 && g.cols != 256) || g.in_stride < g.cols) return false;
+        r.g[i] = g;
+        rows += g.rows;
+    }
+    const unsigned vblocks = (unsigned) (as[0].kv_heads * (as[0].head_dim / KV_Q8_GROUP) * n_steps);
+    if (rows + n_slots + (long long) vblocks > 65535) return false;
+    r.epsilon = epsilon;
+    r.theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
+    const RopeKernelArgs k = scaling.kernel_args(n_rot);
+    r.freq_scale = k.freq_scale; r.corr_low = k.corr_low; r.corr_high = k.corr_high; r.ext_factor = k.ext_factor;
+    r.mscale = k.attn_factor; r.n_rot = n_rot; r.nr_rows = rows; r.mtab = mrope_table();
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs ka = scaling.kernel_args(ROT);
+    q4f_nr_append_slots_kernel<<<(unsigned) rows + (unsigned) n_slots + vblocks, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+        r, sl, theta_scale, ka.freq_scale, ka.corr_low, ka.corr_high, ka.ext_factor, ka.attn_factor, mrope_table());
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return true;
+}
 namespace {
 }  // namespace
 

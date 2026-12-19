@@ -22,19 +22,35 @@ def classify_retrieval(content):
         return 'refusal'
     return 'retrieval_error'
 # What the model is asked to write.  MTP / draft acceptance, and so decode tok/s, depend on the generated text.
-CODE_TASK = ('\nReturn the three secret codes in order, then write a complete, well-structured Python module that '
-             'implements an inventory auditing system for these records (dataclasses, parsing, validation, a report '
-             'generator, and pytest unit tests). Output only code after the codes. Do not stop after listing the codes.')
-ENGLISH_TASK = ('\nReturn the three secret codes in order, then write a detailed '
-                'inventory auditing guide of at least 1500 words. Do not stop after listing the codes.')
+# Prompt sets: v1 (12-07, the published charts up to 12-13) calls the planted strings "secret codes"; Qwen4 then sometimes refuses
+# ("I cannot provide the secret codes ...": 13 of 168 Q4 requests, English only) and a refusal's text drafts worse (~2.0 vs ~2.5
+# tokens/window), so decode dips at those lengths.  v2 (12-13) is the same task with a neutral name, "audit reference numbers".
+WORDING = {
+    'v1': dict(mark=' Secret code: ', ask='Return the three secret codes in order', after='listing the codes'),
+    'v2': dict(mark=' Audit reference: ', ask='List the three audit reference numbers in order', after='listing the reference numbers'),
+}
 
 
-def build(count, repeat, text, padding=0):
+def tasks(pset='v1'):
+    w = WORDING[pset]
+    code = (f'\n{w["ask"]}, then write a complete, well-structured Python module that '
+            'implements an inventory auditing system for these records (dataclasses, parsing, validation, a report '
+            f'generator, and pytest unit tests). Output only code after the {"codes" if pset == "v1" else "reference numbers"}. '
+            f'Do not stop after {w["after"]}.')
+    english = f'\n{w["ask"]}, then write a detailed inventory auditing guide of at least 1500 words. Do not stop after {w["after"]}.'
+    return code, english
+
+
+CODE_TASK, ENGLISH_TASK = tasks('v1')
+
+
+def build(count, repeat, text, padding=0, pset='v1'):
     lines = [f'Record {i}: warehouse cedar has blue crates and green labels; inventory is checked daily.' for i in range(count)]
     for i, code in zip([0, count // 2, count - 1], CODES):
-        lines[i] += ' Secret code: ' + code + '.'
+        lines[i] += WORDING[pset]['mark'] + code + '.'
+    code_task, english_task = tasks(pset)
     return (f'Benchmark trial {repeat}. Read all records.\n' + '\n'.join(lines) + '\nPadding:' + ' x' * padding
-            + (CODE_TASK if text == 'code' else ENGLISH_TASK))
+            + (code_task if text == 'code' else english_task))
 
 
 def request_body(prompt, max_tokens=256, model='strata', reasoning_effort_none=False):
@@ -48,12 +64,13 @@ def request_body(prompt, max_tokens=256, model='strata', reasoning_effort_none=F
     return body
 
 
-def frozen_path(family, text, target, repeat):
-    return FROZEN / family / text / f'{target}-r{repeat}.json'
+def frozen_path(family, text, target, repeat, pset='v1'):
+    """v1: prompts/<family>/...; any later set: prompts/<family>-<set>/..."""
+    return FROZEN / (family if pset == 'v1' else f'{family}-{pset}') / text / f'{target}-r{repeat}.json'
 
 
-def load_frozen(family, text, target, repeat):
-    return json.loads(frozen_path(family, text, target, repeat).read_text())['text']
+def load_frozen(family, text, target, repeat, pset='v1'):
+    return json.loads(frozen_path(family, text, target, repeat, pset).read_text())['text']
 
 
 def encoder(tokenizer_dir, name='model', src=None):
@@ -83,31 +100,31 @@ def encoder(tokenizer_dir, name='model', src=None):
     return lambda prompt: service.encode_prompt(*openai_to_messages(request_body(prompt)))
 
 
-def generate(token_ids, target, repeat, text):
+def generate(token_ids, target, repeat, text, pset='v1'):
     """The prompt of exactly `target` tokens (records + 3 hidden codes + task; the deficit is padded with ' x' pairs)."""
     lo, hi = 3, max(4, target // 10)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if len(token_ids(build(mid, repeat, text))) <= target:
+        if len(token_ids(build(mid, repeat, text, pset=pset))) <= target:
             lo = mid
         else:
             hi = mid - 1
-    deficit = target - len(token_ids(build(lo, repeat, text)))
+    deficit = target - len(token_ids(build(lo, repeat, text, pset=pset)))
     if deficit < 0:
         raise ValueError('prompt framing exceeds the target length')
-    prompt = build(lo, repeat, text, deficit)
+    prompt = build(lo, repeat, text, deficit, pset=pset)
     ids = token_ids(prompt)
     assert len(ids) == target, (len(ids), target)
     return prompt, ids
 
 
-def freeze(family, text, target, repeat, token_ids, force=False):
-    path = frozen_path(family, text, target, repeat)
+def freeze(family, text, target, repeat, token_ids, force=False, pset='v1'):
+    path = frozen_path(family, text, target, repeat, pset)
     if path.exists() and not force:
         return path
-    prompt, ids = generate(token_ids, target, repeat, text)
+    prompt, ids = generate(token_ids, target, repeat, text, pset)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({'text': prompt, 'input_tokens': len(ids), 'repeat': repeat,
+    path.write_text(json.dumps({'text': prompt, 'input_tokens': len(ids), 'repeat': repeat, 'prompt_set': pset,
                                 'text_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
                                 'token_sha256': hashlib.sha256(json.dumps(ids).encode()).hexdigest()}, indent=2, ensure_ascii=False) + '\n')
     return path

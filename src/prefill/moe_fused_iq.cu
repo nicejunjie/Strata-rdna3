@@ -1476,7 +1476,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT) || WT == T_Q6_K;           // [claude] q4pf: Q6_K's scale per 16 values
     // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs)
-    constexpr bool SB = GU || kq_sb(WT);
+    constexpr bool SB = (GU && WT != T_Q8_0) || kq_sb(WT);   // [claude 12-13] q8pf: Q8_0 gate/up has 32-value blocks
     static_assert(!SB || KD % 256 == 0, "a super-block format along K needs whole super-blocks");
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     constexpr int TP = NT * kTileRows;                    // tokens of a work item
@@ -2092,8 +2092,13 @@ constexpr bool kKqDown = !strata::core::kFlashNextShape && D_ROWS_K % 256 == 0;
 bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
-    const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS;
+    // [claude 12-14] q6pf: unsloth UD-Q6_K_XL keeps gate/up in Q6_K too (the down kernel's Q6_K decode, per-16 scales)
+    const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS || gu_type == T_Q6_K;
     const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K;
+    // [claude 12-13] q8pf: Qwen4 Q8_0 experts (gate/up and down Q8_0) on the same FP16 pair kernels (FP16 activations,
+    // the weights decoded in the kernel - no int8 activation step)
+    static const bool q8 = [] { const char* v = std::getenv("STRATA_PF_Q8_PAIRS"); return v == nullptr || v[0] != '0'; }();
+    if (q8 && gu_type == T_Q8_0 && d_type == T_Q8_0) return true;
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -2411,6 +2416,10 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         case T_IQ3_S: STRATA_NH_GU(T_IQ3_S); break;
         case T_Q4_K: STRATA_NH_GU(T_Q4_K); break;
         case T_Q5_K: STRATA_NH_GU(T_Q5_K); break;
+#if STRATA_FUSED_GEO_SEL
+        case T_Q6_K: if constexpr (kKqDown) { STRATA_NH_GU(T_Q6_K); break; } [[fallthrough]];   // [claude 12-14] q6pf
+        case T_Q8_0: if constexpr (kKqDown) { STRATA_NH_GU(T_Q8_0); break; } [[fallthrough]];   // [claude 12-13] q8pf
+#endif
         default: STRATA_NH_GU(T_IQ4_XS); break;
     }
 #undef STRATA_NH_GU

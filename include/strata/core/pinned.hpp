@@ -104,6 +104,12 @@ struct PinnedArena {
     PinnedArena& operator=(const PinnedArena&) = delete;
 
     bool valid() const { return base != nullptr; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude q4reg] the arena is one kernel-owned GTT allocation (hipHostMalloc with HSA_USERPTR_FOR_PAGED_MEM=0), not a
+    /// registered (HMM-tracked) mapping: the kernel never migrates or reclaims its pages, so the driver never invalidates it.
+    /// The destructor frees it with cudaFreeHost; O_DIRECT cannot read into it (a driver mapping), so loads are buffered.
+    bool gtt = false;
+#endif
     /// the registration (whole, sliced, or the working-set lock) of a reserved or adopted arena
     void register_after_reserve(uint64_t bytes, const std::vector<uint64_t>& bounds, uint64_t max_pinned_bytes);
     uint8_t* data() const { return (uint8_t*) base; }

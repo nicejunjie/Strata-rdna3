@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include "strata/kernels/verify_kernels.hpp"   // [claude 12-15] W16: kVerifyMaxT sizes the per-row arrays
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
@@ -79,6 +80,15 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
     int64_t blob = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4ctx: virtual slots n_slots + i (i = layer * n_expert + expert): host [n_virt] offsets from cache_base to the
+    /// expert's mapped host blob.  A residency table entry n_slots + i plans the expert like a hit, read over PCIe in place
+    const uint64_t* virt_off = nullptr;
+    int64_t n_virt = 0;
+    /// [claude 12-13] set by the owner while this card's table leaves its lost experts -1 (the host rings, a Q8_0 TP pair past
+    /// STRATA_Q8_VIRT_MAX): the doorbell graph must then run although the virtual slots exist
+    const std::atomic<bool>* virt_rings = nullptr;
+#endif
 };
 
 class Verifier {
@@ -170,6 +180,11 @@ public:
     /// [claude] N2: capture_all also captures the long-context twins (STRATA_TOPK_SPLIT_MIN) - the pipelined decode's
     /// verifiers; off where the stage verifiers never decode past the threshold pipelined (tensor parallel)
     void set_eager_long(bool on) { eager_long_ = on; }
+    /// [claude lctx-20261211] DPF: the pooled keys may have changed outside this verifier's windows (a new request, a restored
+    /// or handed-over state): the next long window converts the whole shadow and starts without a candidate list
+#if STRATA_QSA_DPF_LAYOUT
+    void dpf_invalidate() { dpf_prev_long_ = false; }
+#endif
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -213,6 +228,19 @@ public:
     /// [claude] issue #18: the persistent kernel off for the rest of the process; this verifier's and its TP peer's window
     /// graphs are dropped, so the next window is captured with the plain kernels
     void megakernel_off();
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude] q4ctx C3: every captured window goes (this verifier and its TP peer); the next window of each size is
+    /// captured again - after the session's K/V changed how it is held (qsa_stream_begin / qsa_stream_end)
+    void drop_graphs();
+    /// [claude] q4ctx cycle: only the long twins (STRATA_TOPK_SPLIT_MIN's windows) go - after the K/V grew past the reach they
+    /// were captured for; the short windows are captured with the fixed reach below the threshold and stay
+    void drop_long_graphs();
+    /// [claude] q4ctx cycle: the window sizes whose short (below the threshold) zero-doorbell graph is captured (bit T)
+    unsigned base_mask() const;
+    /// [claude] q4ctx cycle: capture those short windows now (this verifier and its TP peer), as their first use would at
+    /// position 0 - so the request after a K/V switch captures nothing.  Never with a window in flight.
+    bool precapture_base(unsigned mask, std::string& err);
+#endif
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
@@ -233,6 +261,12 @@ public:
                    std::string& err);
     /// The same over the S slots `rows` (row t is slot rows[t], any distinct slots in any order): the slots not
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-15] TP batch: run_slot_rows on a tensor-parallel pair (call on rank 0): both cards' batch graphs (each card's
+    /// slot sessions, init_slots on both), the head card's picks.  The whole head on the head card (tp_hs_mode(false)).
+    bool run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
+                          int32_t* out, std::string& err);
+#endif
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
     /// Keep every row of the last batch window.
@@ -279,8 +313,13 @@ public:
     // `next_`, so the head-side accessors forward to it as a layer split's do).  Before init.
     struct TpLink {
         int rank = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        float* inbox[4] = {};        ///< this card's inboxes (device addresses), by exchange slot k % kTpSlots (tp.hpp)
+        float* peer_inbox[4] = {};   ///< the peer card's inboxes, as this device addresses them
+#else
         float* inbox[2] = {};        ///< this card's inboxes (device addresses of pinned pages), by exchange parity
         float* peer_inbox[2] = {};   ///< the peer card's inboxes, as this device addresses them
+#endif
         uint32_t* flag = nullptr;    ///< this card's flag: the peer raises it when its partial is in my inbox
         uint32_t* flag_h = nullptr;  ///< ... its host address (the watchdog releases it)
         uint32_t* peer_flag = nullptr;
@@ -397,6 +436,11 @@ public:
     void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude ms-20261214] G4b: batch windows tap their rows (block-input taps only), before their graphs are captured
+    void set_batch_taps(bool on) { batch_taps_ = on; }
+    bool batch_taps_ = false;
+#endif
     bool tap_block_input() const { return tap_block_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
@@ -474,16 +518,19 @@ private:
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
-    int brow_[8] = {};                     ///< ... and row t is slot brow_[t]
+    int brow_[strata::kernels::kVerifyMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
-    int last_rows_[8] = {};                ///< the slots of the last batch window's rows
+    int last_rows_[strata::kernels::kVerifyMaxT] = {};                ///< the slots of the last batch window's rows
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
+#if __has_include("strata/core/geometry_selected.hpp")
+        k.push_back(tp_ && hs_avail_ && hs_mode_ ? 1 : 0);   // [claude 12-15] a TP batch window's head mode (run_slot_rows_tp)
+#endif
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -509,14 +556,14 @@ private:
             std::chrono::steady_clock::duration(b_last_.load(std::memory_order_acquire)));
     }
     std::chrono::steady_clock::time_point ext_checked_{};   ///< batch_poll's last check with external serving
-    int32_t b_out_[8] = {};
+    int32_t b_out_[strata::kernels::kVerifyMaxT] = {};
     std::vector<strata::kernels::SamplerParams> slot_sp_;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
-    int64_t last_pos_b_[8] = {};
+    int64_t last_pos_b_[strata::kernels::kVerifyMaxT] = {};
     bool capture_batch(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
@@ -636,11 +683,11 @@ private:
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
-    double prof_t_sum_[9][2][kProfPer] = {};   // the same per window size T (1..8), for profile_by_t_report
-    int64_t prof_t_win_[9] = {};
+    double prof_t_sum_[strata::kernels::kVerifyMaxT + 1][2][kProfPer] = {};   // the same per window size T (1..8), for profile_by_t_report
+    int64_t prof_t_win_[strata::kernels::kVerifyMaxT + 1] = {};
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
     unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
-    int64_t rs_win_[9] = {};
+    int64_t rs_win_[strata::kernels::kVerifyMaxT + 1] = {};
 
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
@@ -652,11 +699,21 @@ private:
     float* ple_val_ = nullptr;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    int32_t last_tokens_[strata::kernels::kVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool virt_ = false;   // [claude] q4ctx: VerifyHits::virt_off is on the device: a table's -1 never stops the zero-doorbell graph
+    const std::atomic<bool>* virt_rings_ = nullptr;   // [claude 12-13] VerifyHits::virt_rings
+    // [claude q4reg] with virtual slots: every routed (layer, expert) entry of a window counted on the device (the fused top-k
+    // plan), so the adaptive tier - blind on the zero-doorbell graph - learns what the decode reads (usage_counts())
+    uint32_t* usage_d_ = nullptr;
+public:
+    const uint32_t* usage_counts() const { return usage_d_; }
+private:
+#endif
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer
     bool df_branch_ = false;
@@ -664,13 +721,13 @@ private:
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
     bool mk_in_graph_ = false;   // [claude] #18: a captured window graph holds the persistent kernel (tests: STRATA_TEST_MK_STALL)
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[9] = {}, launched_nr_[9] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_[strata::kernels::kVerifyMaxT + 1] = {};
+    cudaGraphExec_t exec_nr_[strata::kernels::kVerifyMaxT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[strata::kernels::kVerifyMaxT + 1] = {}, launched_nr_[strata::kernels::kVerifyMaxT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     // [claude] STRATA_TOPK_SPLIT_MIN=P: windows starting at position >= P run graphs captured with the multi-CTA decode
     // top-k (the same ids; captured on first use); below it the graphs above.  0 / unset: off (one set, as before)
-    cudaGraphExec_t exec_l_[9] = {}, exec_nr_l_[9] = {};
-    bool launched_l_[9] = {}, launched_nr_l_[9] = {};
+    cudaGraphExec_t exec_l_[strata::kernels::kVerifyMaxT + 1] = {}, exec_nr_l_[strata::kernels::kVerifyMaxT + 1] = {};
+    bool launched_l_[strata::kernels::kVerifyMaxT + 1] = {}, launched_nr_l_[strata::kernels::kVerifyMaxT + 1] = {};
     bool long_ = false;
     bool eager_long_ = true;
     void refresh_long(int64_t pos0);
@@ -744,7 +801,10 @@ private:
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch
-    int groups_[9] = {};
+    int groups_[strata::kernels::kVerifyMaxT + 1] = {};
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool serve_one_group_ = false;   // [claude 12-15] serve_rings for a batch window (one group)
+#endif
     float* peer_rows_ = nullptr;
     int32_t* h_peer_kind_ = nullptr; int32_t* m_peer_kind_ = nullptr;
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
@@ -769,8 +829,8 @@ private:
     bool hs_avail_ = false, hs_mode_ = true;      // [claude] q4tp2: tp_hs_init / tp_hs_mode
     const NativeHead* hs_half_ = nullptr;
     int64_t hs_row0_ = 0;
-    cudaGraphExec_t hs_alt_[4][9] = {};           // the other head mode's exec_, exec_nr_, exec_l_, exec_nr_l_
-    bool hs_alt_lau_[4][9] = {};
+    cudaGraphExec_t hs_alt_[4][strata::kernels::kVerifyMaxT + 1] = {};           // the other head mode's exec_, exec_nr_, exec_l_, exec_nr_l_
+    bool hs_alt_lau_[4][strata::kernels::kVerifyMaxT + 1] = {};
     void hs_drop_alt();
 #endif
     float *hv_own_ = nullptr, *hv_peer_ = nullptr;   // the split head's picks (T x 4 floats each)
@@ -805,6 +865,18 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+#if STRATA_QSA_DPF_LAYOUT
+    // [claude lctx-20261211] DPF (qsa_decode_select_dpf): per QSA layer a list [max_blocks] and control ints [4]; one bit row and
+    // the 8 bounds (scratch); the host epoch (staged after the positions) and the last staged window it was decided for
+    int32_t* dpf_list_ = nullptr;
+    int32_t* dpf_ctl_ = nullptr;
+    uint32_t* dpf_bits_ = nullptr;
+    float* dpf_L_ = nullptr;
+    int32_t* dpf_hist_ = nullptr;   ///< [8][65536] the rows' score histograms (zero between calls)
+    int32_t dpf_epoch_ = 0;
+    int64_t dpf_prev_pos0_ = -1;
+    bool dpf_prev_long_ = false;
+#endif
 };
 
 }  // namespace strata::core

@@ -55,6 +55,10 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 bool df2_attention_supported(int kv_heads, int gqa);
 void df2_attention_gqa(int kv_heads, int gqa, const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                        const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd, void* stream);
+/// [claude 12-18] the (2, 8) attention of n batched slots in one launch pair (STRATA_DF2_ATTN_Z=0: off); false: not taken, run it per slot
+bool df2_attention_qwen4_many(int n, const float* q, long long q_st, const float* const* kring, const float* const* vring, const float* kblk,
+                              const float* vblk, long long kv_st, const int32_t* const* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd,
+                              long long xd_st, void* stream);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -135,4 +139,20 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
 
+
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-15] the Q8_0 draft head over up to 32 q8_1 columns in one pass over its weights.  Columns come in `groups` groups of
+/// `cols_per_group` (a batch slot's draft rows): column j of group g reads its q8_1 row at x0 + g * x_group_bytes + j * (n_in / 32)
+/// blocks and writes its logits at y0 + g * y_group_bytes (bytes) + j * ld_y floats, rows [0, rows)
+void df2_head_wide(const void* w_q80, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_y, int rows,
+                   int n_in, int groups, int cols_per_group, void* stream);
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-15] df2_gemm for up to 64 columns in one launch (gfx11 WMMA; the batched drafter round). False: not run (another card)
+bool df2_gemm_wide(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+/// [claude 12-15] the wide head (gfx11 WMMA, one weight pass) over `rows` rows: groups in `full_mask` write all rows at pitch ld_full,
+/// the others their first rows_part rows at pitch ld_part.  False: not run (another card / shape)
+bool df2_head_wide_mixed(const void* w_q80, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_part, int rows,
+                         int n_in, int groups, int cols_per_group, unsigned full_mask, int64_t ld_full, int rows_part, void* stream);
+#endif
 }  // namespace strata::kernels

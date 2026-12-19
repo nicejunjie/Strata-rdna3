@@ -206,6 +206,12 @@ bool layer_shared_early();
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
+// [claude lctx-20261211] DPF's members only in the geometry builds that run it (the other builds keep their layouts)
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_QSA_DPF_LAYOUT 1
+#else
+#define STRATA_QSA_DPF_LAYOUT 0
+#endif
 struct QsaState {
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
@@ -246,6 +252,11 @@ struct QsaState {
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+#if STRATA_QSA_DPF_LAYOUT
+    /// [claude lctx-20261211] DPF: the int8 shadow of `idx_pooled` (144 B rows, kernels/qsa_select.hpp), an elastic array after
+    /// the pooled keys' (q4_lite --kv-grow states with an indexer; null elsewhere: the decode scores every block as before)
+    uint8_t* idx_shadow = nullptr;
+#endif
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -288,6 +299,10 @@ void qsa_set_kv_resident(int64_t cells);
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx: the cells an elastic K/V starts with (0: not elastic) - the prompt path sizes its selection scores for them
+int64_t qsa_kv_elastic_init_cells();
+#endif
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.
@@ -300,6 +315,71 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] q4ctx-20261208: the elastic K/V of a tensor-parallel pair, card by card.  Each pool belongs to the device
+/// current when its state was initialized; these act on one device's pools.  An ALIAS pool (below) owns no chunk: it
+/// maps its source pools' chunks and follows them on every grow and shrink.
+int64_t qsa_kv_elastic_cells_dev(int dev);
+int64_t qsa_kv_elastic_need_dev(int64_t cells, int dev);
+bool qsa_kv_elastic_grow_dev(int64_t cells, const std::function<VmmChunk()>& take, int dev);
+int64_t qsa_kv_elastic_shrink_dev(int64_t cells, const std::function<void(VmmChunk)>& give, int dev);
+uint64_t qsa_kv_elastic_mapped_bytes_dev(int dev);
+uint64_t qsa_kv_elastic_full_bytes_dev(int dev);
+/// The next session_init's elastic states alias `src`'s (n states): a session that is live only while `src` is not
+/// (the DP prompt path's foreign session in the TP session's arena, STRATA_TP_SHARE_DP).  State k of the new session
+/// maps src states 2k and 2k+1 when it has twice their kv-heads (their pages interleaved chunk by chunk), src state k
+/// when it has as many.  nullptr: off.
+void qsa_kv_elastic_alias_next(const QsaState* src, int64_t n);
+/// [claude] q4ctx FIXED MAPPING (12-08 host-memory corruption; STRATA_Q4_KV_FIXED=0: off): every chunk a pool can use is
+/// mapped at load and never unmapped.  The pools' first cells map chunks of their own (session_init); the caller then maps
+/// every other position once on donor chunks (qsa_kv_elastic_unmapped_dev lists them in the order the K/V grows into
+/// them, qsa_kv_elastic_map_pos maps one) and closes the plan; from then on grow / shrink only change which of them hold
+/// cells (`live`), and the caller keeps any donor chunk's other owner (expert cache, prompt pool) away from those.
+struct KvPlanPos {
+    int32_t pool = -1, arr = -1;   // the pool (global index) and its array
+    int64_t chunk = 0;             // the chunk within the array
+    int64_t need = 0;              // the fewest cells at which the array reaches it
+    bool kv = false;               // a K/V array (capped while streamed), else an indexer-key / RoPE array
+};
+struct KvPlanLive { int32_t pool = -1, arr = -1; int64_t chunks = 0; };
+bool qsa_kv_elastic_fixed();
+std::vector<KvPlanPos> qsa_kv_elastic_unmapped_dev(int dev);
+bool qsa_kv_elastic_map_pos(const KvPlanPos& q, VmmChunk h);   // (the current device must be the pool's)
+/// per array of the device's pools: the chunks that hold cells at `cells` (the current streaming caps applied) / now
+void qsa_kv_elastic_live_at_dev(int dev, int64_t cells, std::vector<KvPlanLive>& out);
+void qsa_kv_elastic_live_now_dev(int dev, std::vector<KvPlanLive>& out);
+/// [claude 12-17] GROUPS: the pools of the next session_init join `group` (0: the solo session, as before; k >= 1: --batch
+/// slot k-1's own elastic K/V).  Every call above (and the ones without a device) acts on group 0 only; these act on one group.
+void qsa_kv_elastic_group_next(int32_t group);
+int64_t qsa_kv_elastic_cells_grp(int dev, int32_t group);
+int64_t qsa_kv_elastic_need_grp(int64_t cells, int dev, int32_t group);
+bool qsa_kv_elastic_grow_grp(int64_t cells, const std::function<VmmChunk()>& take, int dev, int32_t group);
+int64_t qsa_kv_elastic_shrink_grp(int64_t cells, const std::function<void(VmmChunk)>& give, int dev, int32_t group);
+uint64_t qsa_kv_elastic_mapped_bytes_grp(int dev, int32_t group);
+uint64_t qsa_kv_elastic_full_bytes_grp(int dev, int32_t group);
+std::vector<KvPlanPos> qsa_kv_elastic_unmapped_grp(int dev, int32_t group);
+void qsa_kv_elastic_live_at_grp(int dev, int64_t cells, std::vector<KvPlanLive>& out, int32_t group);
+void qsa_kv_elastic_live_now_grp(int dev, std::vector<KvPlanLive>& out, int32_t group);
+#if __has_include("strata/core/geometry_selected.hpp")
+void qsa_kv_ledger_written(int64_t cells);   ///< [claude 12-17] STRATA_KV_LEDGER=1: which pools were written
+#endif
+bool qsa_kv_elastic_plan_close();
+/// [claude] q4ctx-20261208 C3: an elastic state switched to KV STREAMING at run time and back.  `qsa_stream_begin`
+/// copies the cells its K/V holds in VRAM to a pinned host copy (made on first use, kept), keeps the first
+/// `resident_pages` pages resident in their own slots (the map: identity there, the rest streamed), and caps the
+/// pool's K/V arrays there - the indexer keys and RoPE tables keep growing with the context.  `qsa_stream_end`
+/// lifts the cap and makes the state fully resident again (identity table); `qsa_stream_restore` then copies the
+/// host copy's first `cells` cells into the K/V (after the caller grew it).  Synchronous; nothing may be running on
+/// the device; the graphs that read the state must be captured again.
+/// The pinned host copy alone, made ahead (a thread at load: pinning 10 GiB takes over a second).
+bool qsa_stream_prepare(const QsaState& st, const ModelGeometry& g, std::string& err);
+/// `host_from`: another state's host copy (a session that shares its owner's: the DP prompt path's foreign one, an alias
+/// pool); `copy` false: the session is being dropped - nothing is copied, nothing starts resident.
+bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err,
+                      const strata::kernels::KvHostPools* host_from = nullptr, bool copy = true);
+void qsa_stream_end(QsaState& st);
+bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells);
+#endif
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
@@ -332,6 +412,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-17] streamed batch slots: n (<= kKvResolveMaxMaps) distinct streamed states resolved in one launch, state i for
+/// queries [q0[i], q0[i] + nq[i]) of ids/steps.  false (nothing launched): a state not streamed, mixed formats, too many.
+bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* nq, int n, const ModelGeometry& g,
+                         const int32_t* ids, const int32_t* steps, int64_t cap, void* stream);
+#endif
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);

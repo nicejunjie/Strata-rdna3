@@ -653,6 +653,38 @@ TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
 START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
 
 
+# [claude 12-16] --batch auto-cap memory: {key: N} - a configuration whose --batch did not fit starts with the N it fit
+BATCH_FIT_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "strata", "batch_fit.json")
+
+
+def batch_fit_key(exe, args, env) -> str:
+    import hashlib
+    keep = {k: v for k, v in (env or {}).items() if k.startswith("STRATA_") or k in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
+    return hashlib.sha256(json.dumps([str(exe), [str(a) for a in args], sorted(keep.items())]).encode()).hexdigest()[:24]
+
+
+def batch_fit_load() -> dict:
+    try:
+        with open(BATCH_FIT_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def batch_fit_remember(key: str, n: int) -> None:
+    try:
+        d = batch_fit_load()
+        d[key] = int(n)
+        os.makedirs(os.path.dirname(BATCH_FIT_FILE), exist_ok=True)
+        tmp = BATCH_FIT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, BATCH_FIT_FILE)
+    except OSError:
+        pass
+
+
 def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
     """True when the start that wrote the log from `offset` failed the transient way above: within 30 s, and its lines
     are only the launcher's own "engine started" line plus (optionally) a GPU runtime failure.  An exit with no line
@@ -1006,6 +1038,26 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
+        if _attempt == 0 and "--batch" in args:   # [claude 12-16] a configuration that fit fewer slots before starts with them
+            fit = batch_fit_load().get(batch_fit_key(exe, args, env))
+            i = args.index("--batch")
+            # [claude 12-17] a negative entry: it fit with the slots' K/V streamed past -fit cells (INFO batch_stream)
+            if isinstance(fit, int) and fit < 0 and "STRATA_MS_SLOT_RESIDENT" not in (env if env is not None else os.environ):
+                env = dict(env if env is not None else os.environ)
+                env["STRATA_MS_SLOT_RESIDENT"] = str(-fit)
+                print(f"[strata] parallel requests: the slots' K/V did not fit in VRAM before; streaming it past {-fit} cells "
+                      f"({BATCH_FIT_FILE})", flush=True)
+            if isinstance(fit, int) and fit >= 0 and i + 1 < len(args) and args[i + 1].isdigit() and fit < int(args[i + 1]):
+                asked, args = args[i + 1], list(args)
+                if fit > 1:
+                    args[i + 1] = str(fit)
+                else:
+                    del args[i:i + 2]
+                    if "--batch-context" in args:
+                        j = args.index("--batch-context")
+                        del args[j:j + 2]
+                print(f"[strata] parallel requests: --batch {asked} did not fit before; starting with "
+                      f"{('--batch ' + str(fit)) if fit > 1 else 'no --batch'} ({BATCH_FIT_FILE})", flush=True)
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
@@ -1117,6 +1169,42 @@ class StrataEngine:
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            # [claude 12-16] --batch auto-cap: the engine found its slots leave experts out of a tensor-parallel pair's caches, said how
+            # many fit (INFO batch_fit=N) and exited 75 - start it again with --batch N (fewer parallel requests, the same context each;
+            # N <= 1: no --batch).  Only on exit 75 with the fact; up to 3 restarts.  The answer is remembered per configuration
+            # (batch_fit_remember) so the next start takes N at once - one second load per configuration, not per start.
+            # [claude 12-17] INFO batch_stream=R: the slots fit only with their K/V streamed past R cells - the same slots and context,
+            # STRATA_MS_SLOT_RESIDENT=R (remembered as -R for this configuration)
+            sr = self.info.get("batch_stream")
+            if not timed_out and self.proc.returncode == 75 and isinstance(sr, int) and sr > 0 and _attempt < 3 and "--batch" in args:
+                batch_fit_remember(batch_fit_key(exe, args, env), -sr)
+                env = dict(env if env is not None else os.environ)
+                env["STRATA_MS_SLOT_RESIDENT"] = str(sr)
+                print(f"[strata] parallel requests: the slots' K/V does not fit in VRAM beside every expert; starting the engine again "
+                      f"with it streamed from host memory past {sr} cells a slot", flush=True)
+                StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
+                return
+            fit = self.info.get("batch_fit")
+            if not timed_out and self.proc.returncode == 75 and isinstance(fit, int) and _attempt < 3 and "--batch" in args:
+                i = args.index("--batch")
+                asked = args[i + 1]
+                if fit < int(asked):
+                    key = batch_fit_key(exe, args, env)
+                    args = list(args)
+                    if fit > 1:
+                        args[i + 1] = str(fit)
+                        what = f"--batch {fit} (the same context a request)"
+                    else:
+                        del args[i:i + 2]
+                        if "--batch-context" in args:
+                            j = args.index("--batch-context")
+                            del args[j:j + 2]
+                        what = "no --batch (one request at a time)"
+                    batch_fit_remember(key, fit)
+                    print(f"[strata] parallel requests: --batch {asked} leaves experts out of the GPU caches; starting the engine "
+                          f"again with {what}", flush=True)
+                    StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
+                    return
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, self.proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
@@ -1162,6 +1250,9 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        # [claude ms-20261214] --batch-context: the cells a slot holds (0: the engine's whole context).  A request whose prompt +
+        # max_new does not fit there (e.g. no max_tokens: the whole room) runs on the solo path only, never in a slot
+        self.slot_ctx = int(self.info.get("batch_context") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1830,6 +1921,18 @@ class StrataEngine:
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
+    def _pick_slot_for(self, prompt: list[int], out: list[int]):
+        """[claude ms-20261214] pick_slot, except that a new request (no output yet) takes no slot while a request that
+        only fits the solo path waits for the slots to empty (the caller holds slot_cv)."""
+        if getattr(self, "solo_wanted", 0) > 0 and not out:
+            return None
+        return self.pick_slot(prompt)
+
+    def _fits_slot(self, plen: int, left: int) -> bool:
+        """[claude ms-20261214] whether a request with `plen` prompt tokens and `left` to generate fits a slot's context."""
+        ctx = getattr(self, "slot_ctx", 0) or 0
+        return ctx <= 0 or plen + left + 8 <= ctx
+
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
@@ -1879,8 +1982,35 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                fits = self._fits_slot(len(prompt), left)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
+                    if not fits:   # [claude ms-20261214] solo only: once the slots are idle, whoever else waits
+                        alone = not any(self.slot_busy)
+                if not fits and not alone:
+                    # wait for the slots to empty, without the control lines (a slot's read may need them), then run solo
+                    if holding:
+                        self.ctl.release()
+                        holding = False
+                    with self.slot_cv:
+                        self.solo_wanted = getattr(self, "solo_wanted", 0) + 1
+                    try:
+                        beat = time.monotonic()
+                        while not cancel.is_set():
+                            with self.slot_cv:
+                                if not any(self.slot_busy):
+                                    break
+                                self.slot_cv.wait(timeout=0.5)
+                            if time.monotonic() - beat >= 10.0:
+                                beat = time.monotonic()
+                                yield None
+                    finally:
+                        with self.slot_cv:
+                            self.solo_wanted -= 1
+                            self.slot_cv.notify_all()
+                    if cancel.is_set():
+                        return
+                    continue
                 if alone and left > 1:
                     head = f"GENI {left}{leg_keys()} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -1911,7 +2041,7 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
+                    for x in self._control(cancel, pending.append, stop_when=others if fits else None, on_quiet=give_way):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -1956,7 +2086,9 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt)
+                                # [claude ms-20261214] a request that only fits the solo path waits for the slots to empty:
+                                # new requests do not take a slot meanwhile (a stopped solo one, with output, still does)
+                                slot = self._pick_slot_for(prompt, out)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -1971,7 +2103,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt) is None:
+                                if self._pick_slot_for(prompt, out) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -1982,7 +2114,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                if self._pick_slot_for(prompt, out) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -3593,6 +3725,11 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    # [claude q4reg 12-10] ROCm: host buffers as kernel-owned GTT memory, not HMM-tracked user mappings that the kernel's
+    # compaction / reclaim invalidates (KFD evicts the queues and re-faults them; the "Bad page state" events came with
+    # these).  Every engine; a value the user or the config set is kept.  (Harmless where no ROCm runtime reads it.)
+    env.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "0")
+    env.setdefault("HSA_SVM_FOR_PAGED_MEM", "0")      # newer ROCr: else paged allocations may go SVM (HMM-tracked too)
     if (cfg.get("arch") or "") == "deepseek41":      # (only this engine reads these; Qwen's environment is untouched)
         deepseek_slot_env(env, cfg)
     # Strict offline reaches children through the environment, because a tool subprocess or a model
@@ -5068,8 +5205,16 @@ class Service:
             lead = self.deepseek_shared_start(messages)
             if lead:
                 req["strata_prefix"] = {"messages": lead}
+        qwen4_auto = False
+        if self.family == "qwen4" and req is not None and req.get("strata_prefix") is None and not images:
+            lead = self.qwen4_shared_start(messages)
+            if lead:
+                req["strata_prefix"] = {"messages": lead}
+                qwen4_auto = True
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+            if qwen4_auto and int((req["strata_prefix"] or {}).get("tokens", 0)) < self.QWEN4_AUTO_PIN_MIN:
+                req["strata_prefix"] = {}           # a short system prompt costs little to read again: no split, no pin
         return ids, thinking_enabled(kwargs), max_new
 
     @staticmethod
@@ -5079,6 +5224,26 @@ class Service:
         engine keeps a checkpoint of its state there (pin=N): the next agent behind the same start goes back to it
         instead of reading it again.  0: none (off unless STRATA_DS4_AUTO_PIN=1, no system message, or nothing after it)."""
         if os.environ.get("STRATA_DS4_AUTO_PIN", "0") != "1":
+            return 0
+        n = 0
+        for m in messages:
+            if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+                n += 1
+            else:
+                break
+        return n if 0 < n < len(messages) else 0
+
+    # [claude 12-18] Qwen4: the leading system/developer messages (the tools render with them) of at least this many tokens are
+    # a shared start.  Owner 12-18: always split the read there (cold or shared): the engine pins its state at the boundary
+    # and another conversation or stream behind the same start borrows it (second conversation 0.83 -> 0.08 s first token;
+    # 4 streams at C4 up to 4.4 -> 0.36 s).  Exact: the read is split at the boundary whether or not it is cached, so a
+    # reply depends only on its prompt (cold split read == borrowed, solo and --batch); it differs once from releases that
+    # read the prompt in one piece.  STRATA_QWEN4_AUTO_PIN=0: off (one-piece reads, as before).
+    QWEN4_AUTO_PIN_MIN = 1024
+
+    @staticmethod
+    def qwen4_shared_start(messages) -> int:
+        if os.environ.get("STRATA_QWEN4_AUTO_PIN", "1") == "0":
             return 0
         n = 0
         for m in messages:

@@ -427,6 +427,26 @@ runs in a systemd unit, limit it with `MemoryMax`, never `MemoryHigh`: `MemoryHi
 `--mmap-experts` reads from, and a 16K prompt stalled in `pread` for 8 minutes under it. In a report, give the runtime and
 kernel versions, whether reclaim coincides with KFD queue eviction, and paired timings.
 
+### Pages the kernel moves: NUMA balancing and compaction (#22)
+
+The expert arena and the engine's other registered host buffers are HMM-mirrored on ROCm: their pages are not pinned, and
+when the kernel unmaps or moves one, KFD stops every GPU queue of the process and restores it. Each event is a stall (0.4 to
+1.4 s measured); during a long request a run of them can pass the 5 s verify timeout. Two kernel features do this:
+
+- **Automatic NUMA balancing** (`kernel.numa_balancing=1`, the default on multi-socket hosts) unmaps pages to sample
+  accesses. Since 12-18 the engine gives every registered range an explicit local memory policy on hosts with more than
+  one NUMA node, and the balancer skips such ranges (placement unchanged; `STRATA_NUMA_SCAN_GUARD=0` turns it off). Before
+  that, about one long request in 25 hung on a two-socket host (#22).
+- **Memory compaction** (`kcompactd`) moves the arena's pages. The engine locks the arena as it loads (`mlock2`, on fault).
+  That keeps compaction off it only with both of these, which most distributions do not have by default:
+
+```
+echo 'vm.compact_unevictable_allowed = 0' | sudo tee /etc/sysctl.d/60-strata-compaction.conf && sudo sysctl --system
+```
+
+  and a memlock limit at least the arena's size for the process that starts the engine (`LimitMEMLOCK=infinity` in a
+  systemd unit, or `ulimit -l unlimited`). The engine prints a `WARNING` at start when either is missing.
+
 ## RDNA4 (gfx1201)
 
 The RX 9070 / 9070 XT and the Radeon AI PRO R9700 run the same kernels as gfx1100: wave32, 64 KiB of LDS per

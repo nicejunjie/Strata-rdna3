@@ -35,7 +35,7 @@ python -m strata_benchmarks context-sweep --family FlashNext --text code --url h
 
 Protocol: per length 3 trials of an exact-length prompt from the frozen set `benchmarks/prompts/<family>/<english|code>/<tokens>-r<k>.json` (synthetic warehouse
 records + 3 hidden codes + a task: an inventory-auditing guide in English, or a Python module with tests), 256 output tokens, temperature 0, seed 42, thinking off,
-**no prompt cache** (the config mode appends `--conversation-cache-mib 0`; in endpoint mode switch it off yourself), warm-ups until two consecutive decode speeds
+**no prompt cache** (the config mode appends `--conversation-cache-mib 0 --prompt-cache 0`: the parked conversations AND the live session's prompt checkpoints, which a 1-GPU engine otherwise resumes a longer frozen prompt from; in endpoint mode switch both off yourself), warm-ups until two consecutive decode speeds
 agree within 5 % (at most 6), then one **discarded** first request at the first length (variant `r9`, 32 tokens) so the first cell is not a cold start.
 Every request checks: prompt tokens == target and nothing read from a cache, 256 tokens generated, all three codes in the reply (a failed exact-length / length check stops
 the run). Each reply is classified `pass` (all codes), `refusal` (no code and a refusal phrase such as "I cannot" / "I can't" / "I'm unable" in the first 200 characters)
@@ -45,6 +45,10 @@ Per cell: `prefill_tps`, `decode_tps`, `ttft_s`, `draft_offered`, `draft_accepte
 Lengths: Flash Next 1K ... 128K and 261,632; Qwen4 1K ... 32K, 48K and 65,024 (context 65,536 minus 512). Different lengths for a new family: `--lengths`.
 Frozen sets are named by family because the text is identical for every quant of it; a new family: `python -m strata_benchmarks freeze-prompts --family X --tokenizer DIR --lengths ...`
 (the new set is part of the protocol: commit it and do not edit it).
+Prompt sets: `v1` (default; `prompts/<family>/`) plants each code as "Secret code: ..." and asks for "the three secret codes"; Qwen4 refuses some of those
+(7 of 12 Q4 2-GPU English requests at 64K-192K, 12-11 sweep), and a refusal's text drafts worse, so decode dips at those lengths. `v2`
+(`--prompt-set v2`, `prompts/<family>-v2/`, Qwen4 since 2026-12-13) is the same records and task with the codes called "audit reference numbers": 0 of 12 refused.
+Each result's meta records `prompt_set`; compare only sweeps of the same set.
 
 Run the GPU ones under your GPU lock, 1 GPU and 2 GPU config each (Qwen4: `strata-qwen4-best-1gpu.json`, `strata-qwen4-best-tp.json`). Expected time: 5-10 min per sweep.
 
