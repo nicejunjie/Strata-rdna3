@@ -2243,6 +2243,11 @@ private:
 // A checkpoint is only valid while the positional cells below it still hold ITS tokens, so the serve loop keeps
 // just the checkpoints that are prefixes of the tokens the session holds now.
 #if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] Codex review: the slot tap copies (tapq) read the verifier's taps, which the NEXT window overwrites - with no
+// draft round in a plain window nothing ordered them; the host waits for this event (after the copies, before any deferred
+// pass) before it launches the next window
+static cudaEvent_t g_tap_src_ev = nullptr;
+static bool g_tap_src_pending = false;
 static bool g_conv_slots_given = false;   // [claude 12-18] --conversation-cache-slots was on the command line
 #endif
 using ImgKey = strata::core::ConversationImageKey;
@@ -12531,11 +12536,11 @@ int main(int argc, char** argv) {
             for (size_t b = 0; b < bslot_ss[0].size() && why.empty(); ++b) {
                 auto d = std::make_unique<strata::core::Dflash2Drafter>();
                 float* tb = nullptr;
-                if (cudaMalloc((void**) &tb, (size_t) strata::core::Dflash2Drafter::kRows * nt * (size_t) g.n_embd * 4) != cudaSuccess) {
+                if (cudaMalloc((void**) &tb, (size_t) (strata::core::Dflash2Drafter::kRows + 1) * nt * (size_t) g.n_embd * 4) != cudaSuccess) {
                     why = "a slot's taps buffer does not fit";
                     break;
                 }
-                cudaMemset(tb, 0, (size_t) strata::core::Dflash2Drafter::kRows * nt * (size_t) g.n_embd * 4);
+                cudaMemset(tb, 0, (size_t) (strata::core::Dflash2Drafter::kRows + 1) * nt * (size_t) g.n_embd * 4);
                 slot_df2_taps.push_back(tb);
                 if (!d->clone_from(df2, xcache.device_slot(0) + b * g_ms_slot_stride + ring_at, why) ||
                     (strata::core::Dflash2Drafter::wide_on() && !d->set_wide((int) b, g_ms_slot_stride, g.n_vocab, why)) ||   // [claude 12-15]
@@ -12828,11 +12833,11 @@ int main(int argc, char** argv) {
             for (size_t b = 0; b < nslot && why.empty(); ++b) {
                 auto d = std::make_unique<strata::core::Dflash2Drafter>();
                 float* tb = nullptr;
-                if (cudaMalloc((void**) &tb, (size_t) strata::core::Dflash2Drafter::kRows * nt * (size_t) g.n_embd * 4) != cudaSuccess) {
+                if (cudaMalloc((void**) &tb, (size_t) (strata::core::Dflash2Drafter::kRows + 1) * nt * (size_t) g.n_embd * 4) != cudaSuccess) {
                     why = "a slot's taps buffer does not fit";
                     break;
                 }
-                cudaMemset(tb, 0, (size_t) strata::core::Dflash2Drafter::kRows * nt * (size_t) g.n_embd * 4);
+                cudaMemset(tb, 0, (size_t) (strata::core::Dflash2Drafter::kRows + 1) * nt * (size_t) g.n_embd * 4);
                 slot_df2_taps.push_back(tb);
                 if (!d->clone_from(df2, area + b * stride, why) ||
                     (strata::core::Dflash2Drafter::wide_on() && !d->set_wide((int) b, stride, g.n_vocab, why)) ||
@@ -16769,6 +16774,10 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             WinEvt::get().host_done();
             WinEvt::get().rec(0, (tp_on ? tpv[1] : ver).device(), (tp_on ? tpv[1] : ver).stream());
+            if (g_tap_src_pending) {   // [claude 12-19] the last window's slot tap copies have read its taps
+                if (cudaEventSynchronize(g_tap_src_ev) != cudaSuccess) { err = "the slot tap copies failed"; }
+                g_tap_src_pending = false;
+            }
             if (!(tp_on ? tpv[0].run_slot_rows_tp(rows, S, tok, pos, win_pool_fn, dv_pool_user, outb, err)
                         : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err)) || drive.d.failed) {
 #else
@@ -16923,6 +16932,8 @@ int main(int argc, char** argv) {
                 static cudaStream_t tapq = nullptr;   // every slot's tap copies on one stream (the rounds wait for it below)
                 static cudaEvent_t tap_ev = nullptr;
                 bool tap_copies = false;
+                struct CtxDefer { int b; int32_t tok; int64_t p; };
+                std::vector<CtxDefer> ctx_defer;   // [claude 12-19] slots whose full buffer passes after every tap copy is queued
                 for (int t = 0; t < A; ++t) {
                     const int b = active[t];
                     BSlot& sl = bs[(size_t) b];
@@ -16941,19 +16952,30 @@ int main(int argc, char** argv) {
                         }
                         // [claude 12-15] step 4: the rows waiting in its taps buffer and this window's would not fit: the waiting ones into
                         // its ring now (a context pass, no drafts), the buffer starts over
+                        static const bool ctx_async = [] { const char* e = std::getenv("STRATA_BATCH_CTX_ASYNC"); return !(e && e[0] == '0'); }();   // [claude 12-19] on: soak 68 runs (48 C16) 0 hangs, identical, C6 +3.2% (=0: the synchronous pass)
+                        // [claude 12-19] plain windows (C6 and up), STRATA_BATCH_CTX_ASYNC (default on): a full buffer's pass does not wait on the host
+                        // (0.42 / 0.77 ms a window at C8 / C16 with the GPU idle).  This window's row goes to the spare row now (every
+                        // slot's tap copy is queued before any pass, so none waits behind one while the next window overwrites the
+                        // taps); after the loop each such slot's pass runs on tapq, then a tapq copy moves the spare row to row 0 -
+                        // all on one stream, no cross-stream wait (one with a wait on the slot's own stream hung a C16 window)
+                        if (ctx_async && plain_win && kept == 1 && sl.pend == strata::core::Dflash2Drafter::kRows) {
+                            if (cudaMemcpyAsync(slot_df2_taps[(size_t) b] + (size_t) strata::core::Dflash2Drafter::kRows * row_f,
+                                                (tp_on ? tpv[1] : ver).tap_dev() + (size_t) first[t] * row_f, (size_t) row_f * 4,
+                                                cudaMemcpyDeviceToDevice, tapq) != cudaSuccess) {
+                                std::fprintf(stderr, "strata batch: slot %d's taps did not copy; it drafts no more this request\n", b);
+                                sl.df2_ok = false;
+                                sl.pend = 0;
+                                continue;
+                            }
+                            tap_copies = true;
+                            ctx_defer.push_back({b, tok[first[t]], pos[first[t]]});
+                            continue;   // plain window: no draft round
+                        }
                         if (sl.pend + kept > strata::core::Dflash2Drafter::kRows) {
                             std::string ce;
-                            static const bool ctx_async = [] { const char* e = std::getenv("STRATA_BATCH_CTX_ASYNC"); return e && e[0] == '1'; }();   // [claude 12-19] off until the hang soak clears it
-                            const bool as = ctx_async && plain_win;
-                            if (!as) {   // [claude 12-19] async: the pass runs on tapq itself, after the copies that staged its rows
-                                cudaEventRecord(tap_ev, tapq);
-                                cudaStreamWaitEvent(slot_df2[(size_t) b]->stream(), tap_ev, 0);
-                            }
-                            // [claude 12-19] plain windows (C6 and up): the pass without the host wait (0.42 / 0.77 ms a window at C8 / C16
-                            // with the GPU idle), on tapq: the next tap copy into this buffer follows it on the same stream - no
-                            // cross-stream wait (one with a wait on the slot's own stream hung a C16 window).  STRATA_BATCH_CTX_ASYNC=0: off
-                            if (!(as ? slot_df2[(size_t) b]->context_async(slot_df2_taps[(size_t) b], sl.pend, sl.pend_p0, tapq, ce)
-                                     : slot_df2[(size_t) b]->context(slot_df2_taps[(size_t) b], sl.pend, sl.pend_p0, ce))) {
+                            cudaEventRecord(tap_ev, tapq);
+                            cudaStreamWaitEvent(slot_df2[(size_t) b]->stream(), tap_ev, 0);
+                            if (!slot_df2[(size_t) b]->context(slot_df2_taps[(size_t) b], sl.pend, sl.pend_p0, ce)) {
                                 std::fprintf(stderr, "strata batch: slot %d's drafter context pass failed (%s); it drafts no more this request\n", b, ce.c_str());
                                 sl.df2_ok = false;
                                 sl.pend = 0;
@@ -17008,6 +17030,30 @@ int main(int argc, char** argv) {
                     dl[nd] = slot_df2[(size_t) b].get(); tl[nd] = slot_df2_taps[(size_t) b]; nn[nd] = keep[b]; p0[nd] = pos[first[t]];
                     an[nd] = sl.x; dd[nd] = sl.d2.data(); dp[nd] = sl.d2p.data(); who[nd] = b;
                     ++nd;
+                }
+                if (tap_copies && tapq != nullptr) {   // [claude 12-19] the copies' end (the next window waits for it, not for the passes)
+                    const strata::core::OnDevice on_d2(slot_df2[0]->device());
+                    if (g_tap_src_ev == nullptr) cudaEventCreateWithFlags(&g_tap_src_ev, cudaEventDisableTiming);
+                    if (g_tap_src_ev != nullptr && cudaEventRecord(g_tap_src_ev, tapq) == cudaSuccess) g_tap_src_pending = true;
+                }
+                for (const CtxDefer& cd : ctx_defer) {   // [claude 12-19] the deferred passes, then the spare row to row 0 (all on tapq)
+                    BSlot& sl = bs[(size_t) cd.b];
+                    const strata::core::OnDevice on_d2(slot_df2[(size_t) cd.b]->device());
+                    std::string ce;
+                    float* tb = slot_df2_taps[(size_t) cd.b];
+                    if (!slot_df2[(size_t) cd.b]->context_async(tb, sl.pend, sl.pend_p0, tapq, ce) ||
+                        cudaMemcpyAsync(tb, tb + (size_t) strata::core::Dflash2Drafter::kRows * row_f, (size_t) row_f * 4,
+                                        cudaMemcpyDeviceToDevice, tapq) != cudaSuccess) {
+                        std::fprintf(stderr, "strata batch: slot %d's drafter context pass failed (%s); it drafts no more this request\n", cd.b, ce.c_str());
+                        sl.df2_ok = false;
+                        sl.pend = 0;
+                        continue;
+                    }
+                    slot_df2[(size_t) cd.b]->note_rows(sl.pend_tok.data(), sl.pend, sl.pend_p0);
+                    ++bt_ctx_passes;
+                    sl.pend = 1;
+                    sl.pend_p0 = cd.p;
+                    sl.pend_tok[0] = cd.tok;
                 }
                 if (nd > 0 && tap_copies && tapq != nullptr && dl[0]->stream() != tapq) {   // [claude 12-15] the rounds read the staged taps
                     const strata::core::OnDevice on_d2(dl[0]->device());

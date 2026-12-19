@@ -84,7 +84,11 @@ public:
     /// h_meta_ waits for it on the host (ctx_wait) - by then long done.  --batch plain windows: the GPU no longer idles for it.
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, cudaStream_t s, std::string& err);   // on stream s
     cudaEvent_t ctx_event() const { return ctx_ev_; }
-    void ctx_wait() { if (ctx_pending_) { cudaEventSynchronize(ctx_ev_); ctx_pending_ = false; } }
+    /// [claude 12-19] also every clone's pending pass (clones share this drafter's scratch: Fable review 12-19)
+    void ctx_wait() {
+        if (ctx_pending_) { cudaEventSynchronize(ctx_ev_); ctx_pending_ = false; }
+        for (Dflash2Drafter* c : clones_) if (c->ctx_pending_) { cudaEventSynchronize(c->ctx_ev_); c->ctx_pending_ = false; }
+    }
 #endif
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
@@ -235,6 +239,8 @@ private:
 #if __has_include("strata/core/geometry_selected.hpp")
     cudaEvent_t ctx_ev_ = nullptr;   // [claude 12-19] context_async's completion
     bool ctx_pending_ = false;
+    mutable std::vector<Dflash2Drafter*> clones_;   // [claude 12-19] the slot drafters cloned from this one (their passes share its scratch)
+    const Dflash2Drafter* parent_ = nullptr;
 #endif
     bool timing_ = false;
 #if __has_include("strata/core/geometry_selected.hpp")

@@ -1294,7 +1294,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 // block, every m.a[k] / part / ss row shifted by the half's first row): each row's arithmetic is fused2<T>'s, which is the
 // same per row at any T (batched == solo) - exact.  fused2 itself is untouched.
 template <int T>
-__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2h(RdnaGr m) { STRATA_KACQ();
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2h(GrArgT<2 * T> m) { STRATA_KACQ();   // [claude 12-19] RdnaGrWide for 2T > 8 (T <= 4: RdnaGr, code unchanged)
     GR2_STH(0);
     constexpr int RW2 = gr2_rw<T>(), NB2 = gr2_nbx<T>();
     // the int8 rows (row groups 0..15) or, in the inject group, two tokens' float rows: one LDS region
@@ -1827,8 +1827,16 @@ static void launch_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2<T
 #if defined(STRATA_GR2_TRACE)
 void gr2_trace_read(unsigned long long* h) { cudaMemcpyFromSymbol(h, g_gr2_tr, sizeof(g_gr2_tr)); }   // harness only
 #endif
+template <int T>
+static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); }
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_WIDE"); return v != nullptr && v[0] == '1'; }();
+    // [claude 12-19] STRATA_GR_HALF16 (default on; with STRATA_GR_HALF=1, which --batch sets): an even 10..16-row window's hc read in ONE
+    // rdna_gr_fused2h<n/2> launch (two half-grids of fused2<n/2>'s blocks, one ticket barrier on its own counter) instead of two
+    // 8-row slices of fused2h<4>.  The same 144-block grid as fused2h<4> (gr2_nbx does not depend on T), fused2<T>'s registers and
+    // LDS; each row's arithmetic is fused2<T>'s (the same per row at any T): exact.  C16 profile: 110 launches a window, ~16 us each.
+    static const bool half16 = [] { const char* v = std::getenv("STRATA_GR_HALF16"); return !(v && v[0] == '0'); }();   // default on: C16 +1.7%, C12 +3.2%, C10 +3.4%, identical
+    static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return v && v[0] == '1'; }();
     static const bool a8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
     static const bool inj_up = [] { const char* v = std::getenv("STRATA_GR_INJ_UP"); return v && v[0] == '1'; }();
     static const bool fused = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
@@ -1836,6 +1844,25 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     static const int only = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();
     // 15-16 rows: fused2<T> needs > 192 VGPRs (4 waves/SIMD) and one pass is slower than two 8-row slices (harness hc_wide:
     // 16 rows 45.5 vs 38.0 us); 9-14 rows win (9: 21.2 vs 32.4, 12: 28.0 vs 41.4, 14: 31.3 vs 37.7 us), bitwise
+    if (half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && n_tok % 2 == 0 &&
+        scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
+        RdnaGrWide m;
+        for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
+        m.part = scratch;
+        m.ss = scratch + (size_t) n_tok * 2 * HC * PR;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr) {
+            m.bar = g_gr_bar[dev];
+            cudaStream_t st = (cudaStream_t) stream;
+            switch (n_tok / 2) {
+                case 5: launch_half_wide<5>(m, st); break;
+                case 6: launch_half_wide<6>(m, st); break;
+                case 7: launch_half_wide<7>(m, st); break;
+                default: launch_half_wide<8>(m, st); break;
+            }
+            return true;
+        }
+    }
     if (!on || !a8 || !inj_up || !fused || !gr2 || only != 0 || n_tok <= kFusedGrMaxT || n_tok > 14 || scratch == nullptr) return false;
     if (a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     RdnaGrWide m;

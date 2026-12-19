@@ -61,6 +61,12 @@ Dflash2Drafter::~Dflash2Drafter() {
 #if __has_include("strata/core/geometry_selected.hpp")
     hs_free();
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a pass still running on another stream
+    if (parent_ != nullptr) { auto& v = parent_->clones_; for (size_t k = 0; k < v.size(); ++k) if (v[k] == this) { v.erase(v.begin() + (long) k); break; } }
+    for (Dflash2Drafter* cl : clones_) cl->parent_ = nullptr;
+    if (ctx_ev_) cudaEventDestroy(ctx_ev_);
+#endif
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
@@ -756,7 +762,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 
 #if __has_include("strata/core/geometry_selected.hpp")
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, cudaStream_t s, std::string& err) {
-    if (n > kRows) return context(taps, n, pos0, err);
+    if (n < 1 || n > kRows) { err = "dflash2: context_async takes 1..kRows rows"; return false; }
     ctx_wait();
     const OnDevice on_device(device_);
     if (ctx_ev_ == nullptr && cudaEventCreateWithFlags(&ctx_ev_, cudaEventDisableTiming) != cudaSuccess) {
@@ -1144,6 +1150,10 @@ namespace strata::core {
 bool Dflash2Drafter::clone_from(const Dflash2Drafter& parent, uint8_t* ring_mem, std::string& err) {
     if (parent.blob_ == nullptr || parent.device_ < 0 || !parent.bound_) { err = "dflash2: the parent drafter is not loaded and bound"; return false; }
     if (ring_mem == nullptr) { err = "dflash2: a slot drafter needs its ring's memory"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    parent.clones_.push_back(this);   // [claude 12-19] the parent's ctx_wait drains this clone's pass (shared scratch)
+    parent_ = &parent;
+#endif
     device_ = parent.device_;
     const OnDevice on_device(device_);
     N_ = parent.N_; L_ = parent.L_; NH_ = parent.NH_; NKV_ = parent.NKV_; HD_ = parent.HD_; I_ = parent.I_; window_ = parent.window_;
@@ -1206,7 +1216,8 @@ bool Dflash2Drafter::clone_from(const Dflash2Drafter& parent, uint8_t* ring_mem,
 
 bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
 #if __has_include("strata/core/geometry_selected.hpp")
-    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+    ctx_wait();
+    src.ctx_wait();   // [claude 12-19] the source slot's pass runs on the tap stream, not src.cs_   // [claude 12-19] a context_async still reading h_meta_ / the taps
 #endif
     if (&src == this) return true;
     if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_ || src.HD_ != HD_) { err = "dflash2: the two drafters are not alike"; return false; }
@@ -1681,6 +1692,8 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     Batch* bt = batch_env && !any_odd && n >= 2 ? batch_of(ds[0]->device_, false) : nullptr;
     int G = 0;
     for (int i = 0; bt != nullptr && i < n; ++i) G = std::max(G, ds[i]->wide_idx_ + 1);
+    if (G > 8) bt = nullptr;   // [claude 12-19] Codex review: slot[8] / sel[8] / blkm[256] hold 8 wide indices; a C9..C16 batch draining
+                               // to <= 5 drafting streams can keep a slot >= 8 - the per-slot rounds below, not an out-of-bounds read
     for (int i = 0; bt != nullptr && i < G; ++i)
         if (bt->slot[i] == nullptr) bt = nullptr;
 #if __has_include("strata/core/geometry_selected.hpp")
