@@ -15467,6 +15467,20 @@ int main(int argc, char** argv) {
                             std::fflush(stdout);
                             return 75;
                         }
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-18] generic concurrency: streamed slots that still leave the solo session short (16 x 256K: 16 x 0.51 GiB a
+                        // card at 32768 resident) step down - half the resident cells, to 8192 - before giving up (the server restarts on
+                        // exit 75 up to 3 times and remembers the answer).  16 x 256K at 16384: the solo session reaches 262144 cells.
+                        if (ms_slot_auto() && ms_slot_stream() > 8192 && g_ms_slot_ctx > g_q4ctx_kv_floor) {
+                            const int64_t r = std::max<int64_t>(8192, ms_slot_stream() / 2);
+                            std::fprintf(stderr, "strata serve: --batch %d x %lld cells with %lld resident a slot leaves the solo session too little "
+                                                 "VRAM; %lld resident instead (INFO batch_stream=%lld, exit 75)\n", o.batch,
+                                         (long long) g_ms_slot_ctx, (long long) ms_slot_stream(), (long long) r, (long long) r);
+                            std::printf("INFO batch_stream=%lld\n", (long long) r);
+                            std::fflush(stdout);
+                            return 75;
+                        }
+#endif
                         std::fprintf(stderr, "strata serve: --batch %d x %lld cells: the solo session cannot reach a slot's context without "
                                              "the expert cache - fewer slots or a smaller --batch-context\n", o.batch, (long long) g_ms_slot_ctx);
                         return 1;
