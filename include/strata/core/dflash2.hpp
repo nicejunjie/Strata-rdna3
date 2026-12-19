@@ -32,6 +32,8 @@
 
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/dflash2.hpp"   // [claude] q4dfuse: Df2Mat
+#include <memory>
+#include <mutex>
 #endif
 
 namespace strata::core {
@@ -229,6 +231,24 @@ private:
     int wide_idx_ = 0;
     uint64_t wide_stride_ = 0;
     cudaGraphExec_t exec_post_ = nullptr;   ///< top-k + selector over this clone's logits (wide rounds)
+    // [claude 12-19] the draft head's context ring (STRATA_DF2_RING=R with a vocabulary file): the gathered head holds the file's
+    // tokens + the control tokens (static) and R slots that take the tokens the session sees (prompt and replies), oldest out.
+    // Shared by a drafter and its clones; the rows move in ring_flush, on the round's stream, before its graph.
+    struct Ring {
+        std::mutex mu;
+        std::vector<int32_t> slot_of;    ///< token -> slot (-1: not in the head)
+        std::vector<int32_t> slot_tok;   ///< slot -> token
+        std::vector<int32_t> pend;       ///< (slot, token) pairs not on the GPU yet
+        int64_t n_static = 0, cap = 0, next = 0, moved = 0;
+        const void* full = nullptr;      ///< the whole head (rows by token id)
+        int64_t row_bytes = 0;
+        int32_t* h_pairs = nullptr;      ///< pinned, mapped: the pairs the scatter reads
+        int32_t* d_pairs = nullptr;
+        cudaEvent_t done = nullptr;      ///< the last scatter finished reading h_pairs
+    };
+    std::shared_ptr<Ring> ring_;
+    void ring_note(const int32_t* tok, int64_t n);
+    bool ring_flush(cudaStream_t s);
 public:
     int64_t full_rounds = 0;        ///< rounds that read the whole head
 private:

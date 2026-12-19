@@ -2105,4 +2105,28 @@ bool df2_gemm_wide(const Df2Mat* mats, int n, const void* xq, const float* xd, i
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] the draft head's context ring (STRATA_DF2_RING): pairs[2i] = slot, pairs[2i+1] = token; the token's row of the whole
+// head goes to the slot's row of the gathered head and the slot's id to the token.  One block a pair (slots are distinct).
+namespace {
+__global__ void __launch_bounds__(256) df2_ring_scatter_kernel(const uint32_t* __restrict__ full, int64_t row_words,
+                                                               const int32_t* __restrict__ pairs, int n, uint32_t* __restrict__ head,
+                                                               int32_t* __restrict__ vocab) {
+    for (int i = blockIdx.x; i < n; i += gridDim.x) {
+        const int32_t slot = pairs[2 * i], tok = pairs[2 * i + 1];
+        const uint32_t* src = full + (int64_t) tok * row_words;
+        uint32_t* dst = head + (int64_t) slot * row_words;
+        for (int64_t w = threadIdx.x; w < row_words; w += blockDim.x) dst[w] = src[w];
+        if (threadIdx.x == 0) vocab[slot] = tok;
+    }
+}
+}  // namespace
+void df2_ring_scatter(const void* full_head, int64_t row_bytes, const int32_t* pairs, int n, void* head, int32_t* vocab, void* stream) {
+    if (n <= 0) return;
+    if (row_bytes % 4 != 0) throw std::invalid_argument("df2_ring_scatter: row bytes not a multiple of 4");
+    df2_ring_scatter_kernel<<<(unsigned) (n < 1024 ? n : 1024), 256, 0, (cudaStream_t) stream>>>(
+        (const uint32_t*) full_head, row_bytes / 4, pairs, n, (uint32_t*) head, vocab);
+}
+#endif
+
 }  // namespace strata::kernels

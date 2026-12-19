@@ -431,10 +431,32 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     // A fixed 131K / 200K prefix lost 11% / 4% on Spanish.  STRATA_DF2_HEAD_ROWS=M sets the prefix, 0 = the whole head always.
     int64_t full_rows = 0;
     if (vocab.empty() && head_rows == whole_rows) {
-        constexpr int64_t kDf2HeadRows = 200000;
+        // [claude 12-19] 200K -> 131,072: draft 1.60 -> 1.40 ms/round on English/code (AMD-Engine prompts), Chinese 1.60 -> 1.56,
+        // 10 languages flat, replies identical (98,304 was 1.30 but Chinese 1.71: its whole-head rounds came more often)
+        constexpr int64_t kDf2HeadRows = 131072;
         const char* hr = std::getenv("STRATA_DF2_HEAD_ROWS");
         const int64_t m = hr != nullptr ? std::atoll(hr) : kDf2HeadRows;
         if (m > 0 && m < head_rows) { full_rows = head_rows; head_rows = m; }
+    }
+    // [claude 12-19] STRATA_DF2_RING=R (with a vocabulary file): the file's tokens + every control token stay; R more slots take the
+    // tokens the session sees (ring_note), so a reply's own rare words (names, identifiers, another language) can be drafted.
+    // The slots start with tokens outside the static set (distinct: a token is in the head at most once).
+    int64_t ring_cap = 0, ring_static = 0;
+    const void* const full_hw = hw;
+    if (!vocab.empty()) {
+        const char* rv = std::getenv("STRATA_DF2_RING");
+        ring_cap = rv != nullptr ? std::max<int64_t>(0, std::atoll(rv)) : 0;
+        if (ring_cap > 0) {
+            std::vector<char> in((size_t) head_rows, 0);
+            std::vector<int32_t> v2;
+            v2.reserve(vocab.size() + 512 + (size_t) ring_cap);
+            for (int32_t t : vocab) if (t >= 0 && t < head_rows && !in[(size_t) t]) { in[(size_t) t] = 1; v2.push_back(t); }
+            for (int64_t t = kSpecialFrom; t < head_rows; ++t) if (!in[(size_t) t]) { in[(size_t) t] = 1; v2.push_back((int32_t) t); }
+            ring_static = (int64_t) v2.size();
+            ring_cap = std::min<int64_t>(ring_cap, head_rows - ring_static);
+            for (int64_t t = 0, k = 0; t < head_rows && k < ring_cap; ++t) if (!in[(size_t) t]) { in[(size_t) t] = 1; v2.push_back((int32_t) t); ++k; }
+            vocab.swap(v2);
+        }
     }
 #endif
     if (!vocab.empty()) {
@@ -460,6 +482,25 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
 #endif
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ring_cap > 0) {
+        auto r = std::make_shared<Ring>();
+        r->n_static = ring_static; r->cap = ring_cap; r->full = full_hw; r->row_bytes = row_bytes;
+        r->slot_of.assign((size_t) whole_rows, -1);
+        r->slot_tok.assign(vocab.begin(), vocab.end());
+        for (size_t i = 0; i < vocab.size(); ++i) r->slot_of[(size_t) vocab[i]] = (int32_t) i;
+        void* hp = nullptr;
+        if (cudaHostAlloc(&hp, (size_t) ring_cap * 2 * 4, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &r->d_pairs, hp, 0) != cudaSuccess || cudaEventCreateWithFlags(&r->done, cudaEventDisableTiming) != cudaSuccess) {
+            err = "dflash2: the draft head ring's staging";
+            return false;
+        }
+        r->h_pairs = (int32_t*) hp;
+        ring_ = r;
+        std::fprintf(stderr, "strata dflash2: draft head ring: %lld static tokens + %lld ring slots (STRATA_DF2_RING)\n",
+                     (long long) ring_static, (long long) ring_cap);
+    }
+#endif
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
     return true;
@@ -828,6 +869,9 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         return false;
     };
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ring_ && !ring_flush(cs_)) { err = "dflash2: the draft head ring's rows"; return false; }
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (timing_) cudaEventRecord(ev_a_, cs_);
     // [claude] df2q4 serve: the ring's rows of this session start at floor_ (begin_request), above where the window would start: the
@@ -943,10 +987,53 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+void Dflash2Drafter::ring_note(const int32_t* tok, int64_t n) {
+    Ring& r = *ring_;
+    std::lock_guard<std::mutex> lk(r.mu);
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t t = tok[i];
+        if (t < 0 || (size_t) t >= r.slot_of.size() || r.slot_of[(size_t) t] >= 0) continue;
+        const int64_t slot = r.n_static + (r.next++ % r.cap);
+        const int32_t old = r.slot_tok[(size_t) slot];
+        if (old >= 0) r.slot_of[(size_t) old] = -1;
+        r.slot_of[(size_t) t] = (int32_t) slot;
+        r.slot_tok[(size_t) slot] = t;
+        r.pend.push_back((int32_t) slot);
+        r.pend.push_back(t);
+    }
+}
+bool Dflash2Drafter::ring_flush(cudaStream_t s) {
+    Ring& r = *ring_;
+    std::lock_guard<std::mutex> lk(r.mu);
+    if (r.pend.empty()) return true;
+    if (cudaEventSynchronize(r.done) != cudaSuccess) return false;   // the last scatter read its pairs
+    // each slot's latest token only (a slot taken twice since the last flush)
+    std::vector<char> seen((size_t) r.cap, 0);
+    int n = 0;
+    for (size_t i = r.pend.size(); i >= 2; i -= 2) {
+        const int32_t slot = r.pend[i - 2], t = r.pend[i - 1];
+        const size_t k = (size_t) (slot - r.n_static);
+        if (seen[k] || r.slot_tok[(size_t) slot] != t) continue;
+        seen[k] = 1;
+        r.h_pairs[2 * n] = slot; r.h_pairs[2 * n + 1] = t; ++n;
+    }
+    r.pend.clear();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    kernels::df2_ring_scatter(r.full, r.row_bytes, r.d_pairs, n, dhead_, dvocab_, s);
+    r.moved += n;
+    // the round's graph may go out as own packets on another queue (q4aql): the rows are in place before it starts
+    return cudaEventRecord(r.done, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
+}
+#endif
+
 void Dflash2Drafter::note_rows(const int32_t* tok, int64_t n, int64_t pos0) {
     if (ring_pos_.size() != (size_t) kRing) ring_pos_.assign((size_t) kRing, -1);
     if (n <= 0 || pos0 < 0) return;
     if ((int64_t) seq_.size() < pos0 + n) seq_.resize((size_t) (pos0 + n), -1);   // (a gap below pos0 keeps its tokens or -1)
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ring_) ring_note(tok, n);
+#endif
     for (int64_t i = 0; i < n; ++i) {
         const int64_t p = pos0 + i;
         seq_[(size_t) p] = tok[i];
@@ -972,6 +1059,13 @@ int64_t Dflash2Drafter::begin_request(const int64_t* ids, int64_t n_ids, int64_t
     while (m < cmp && seq_[(size_t) m] == ids[m]) ++m;
     for (int64_t& rp : ring_pos_)
         if (rp >= m) rp = -1;   // built on other tokens (or about to be rewritten)
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ring_ && n_ids > 0) {   // the prompt's tokens (its last ones last: they stay longest)
+        std::vector<int32_t> t((size_t) n_ids);
+        for (int64_t i = 0; i < n_ids; ++i) t[(size_t) i] = (int32_t) ids[i];
+        ring_note(t.data(), n_ids);
+    }
+#endif
     seq_.assign(ids, ids + n_ids);   // the target's session holds these tokens from here on (rows not written yet stay invalid in ring_pos_)
 #if __has_include("strata/core/geometry_selected.hpp")
     last_high_ = -1;
@@ -1165,6 +1259,9 @@ bool Dflash2Drafter::clone_from(const Dflash2Drafter& parent, uint8_t* ring_mem,
     // the parent's pack, head, embedding and round scratch
     blob_ = parent.blob_; embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; n_full_ = parent.n_full_; logits_ = parent.logits_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    ring_ = parent.ring_;
+#endif
     xq_ = parent.xq_; xqp_ = parent.xqp_; xdp_ = parent.xdp_; xqc_ = parent.xqc_; xdc_ = parent.xdc_;
     fcy_ = parent.fcy_; hctx_ = parent.hctx_; kc_ = parent.kc_; vc_ = parent.vc_; h_ = parent.h_; xn_ = parent.xn_; xc_ = parent.xc_;
     dyn_ = parent.dyn_; q_ = parent.q_; qn_ = parent.qn_; k_ = parent.k_; v_ = parent.v_; kblk_ = parent.kblk_; ao_ = parent.ao_;
@@ -1684,6 +1781,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     // one stream: the first drafter's.  Its own earlier work (a context() call) is on it; the others' streams are quiet (their
     // context() calls synchronize) - a round of drafter i waits for nothing else of theirs
     cudaStream_t cs = ds[0]->cs_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ds[0]->ring_ && !ds[0]->ring_flush(cs)) { err = "dflash2: the draft head ring's rows"; return false; }   // shared by the clones
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     static const bool batch_env = [] { const char* e = std::getenv("STRATA_DF2_BATCH"); return !(e && e[0] == '0'); }();
     static const bool mixed_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_MIXED"); return e == nullptr || e[0] != '0'; }();

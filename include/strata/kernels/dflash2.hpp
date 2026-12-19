@@ -155,4 +155,9 @@ bool df2_gemm_wide(const Df2Mat* mats, int n, const void* xq, const float* xd, i
 bool df2_head_wide_mixed(const void* w_q80, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_part, int rows,
                          int n_in, int groups, int cols_per_group, unsigned full_mask, int64_t ld_full, int rows_part, void* stream);
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-19] the draft head's context ring: n (slot, token) pairs (device-readable): each token's row of full_head to its slot's row
+/// of head, and vocab[slot] = token
+void df2_ring_scatter(const void* full_head, int64_t row_bytes, const int32_t* pairs, int n, void* head, int32_t* vocab, void* stream);
+#endif
 }  // namespace strata::kernels
