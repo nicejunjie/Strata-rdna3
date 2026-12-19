@@ -6174,7 +6174,22 @@ int main(int argc, char** argv) {
             const bool set_b = std::getenv("STRATA_TP_DEAL_BUDGET") != nullptr;
             // STRATA_TP_DEAL_RATIO: card 1's share of each layer's selected pairs (default 0.5).  Card 0 also waits for the
             // CPU rows and rings the host, so a little more of the GPU expert work on card 1 balances the pair.
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-18] 4-bit experts (Q4_K / IQ4_XS gate/up): card 1 also runs the LM head and the head card's routing, so
+            // its share defaults to 0.44 - C4 run 9.55 -> 9.45 ms/window at the same rows (3 pairs x 3 rounds, 526.7 -> 532.3 tok/s,
+            // 12/12 identical); 0.38-0.42 and 0.46-0.48 slower.  Q6_K / Q8_0 experts keep 0.5 (their VRAM sets the floor).
+            static const double ratio = [] {
+                const char* v = std::getenv("STRATA_TP_DEAL_RATIO");
+                if (v) return std::atof(v);
+                // the 4-bit class: no layer's gate/up in Q8_0 (8), Q6_K (14), F16 (1) or BF16 (30) - ggml types
+                bool q4 = true;
+                for (const auto& f : strata::kernels::cpu::expert_layout().fmt)
+                    q4 = q4 && f.gu_type != 8 && f.gu_type != 14 && f.gu_type != 1 && f.gu_type != 30;
+                return q4 ? 0.44 : 0.5;
+            }();
+#else
             static const double ratio = [] { const char* v = std::getenv("STRATA_TP_DEAL_RATIO"); return v ? std::atof(v) : 0.5; }();
+#endif
             const strata::program::tp_deal::Deal dl = strata::program::tp_deal::deal(profile, split_at[0], g.n_layers, deal, budget, ratio);
             for (int c = 0; c < 2; ++c) {
                 auto& dst = c == 0 ? mine : stages[0]->profile;
