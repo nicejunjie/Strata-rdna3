@@ -6053,6 +6053,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;   // [claude 12-19] #871 as run_slot_rows_tp
+#endif
     const cudaError_t le = launch_window(exec_bm_[bkey(rows, S, 0)]);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) window_query();
@@ -6075,6 +6078,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         const cudaError_t se = window_sync();
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // [claude 12-19] #871: never a silent wrong window
+            *(volatile uint32_t*) h_plan_err_ = 0;
+            err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+            return false;
+        }
+#endif
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
         ++windows;

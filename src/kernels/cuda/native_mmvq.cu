@@ -3997,7 +3997,10 @@ bool q4_shared_capture(bool on) {
     return t_q4s_capture;
 }
 bool q4_route_shared_launch(const float* logits, int n_tokens, int* ids, float* weights, const RouterPlanArgs* plan, void* stream) {
-    if (!t_q4s_have || plan == nullptr || t_q4s_job.nc != n_tokens || n_tokens < 1 || n_tokens > 8) return false;
+    // [claude 12-19] STRATA_Q4_RSHARED16 (default on, W16): 9..16 rows in the fused launch too (plan 16 x 8 = kQ4PlanMax; the
+    // bodies are q4s_launch<NC>'s: bitwise) - one card's C9+ windows ran the routing and the shared expert as separate launches
+    static const bool w16 = [] { const char* v = std::getenv("STRATA_Q4_RSHARED16"); return STRATA_W16 && !(v && v[0] == '0'); }();
+    if (!t_q4s_have || plan == nullptr || t_q4s_job.nc != n_tokens || n_tokens < 1 || n_tokens > (w16 ? 16 : 8)) return false;
     static std::mutex mu;
     static std::unordered_map<const int32_t*, int> slot[64];
     static int next[64] = {};
@@ -4025,6 +4028,9 @@ bool q4_route_shared_launch(const float* logits, int n_tokens, int* ids, float* 
         else q4_route_shared_kernel<NC, false><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
         break;
         Q4RS(1) Q4RS(2) Q4RS(3) Q4RS(4) Q4RS(5) Q4RS(6) Q4RS(7) Q4RS(8)
+#if STRATA_W16
+        Q4RS(9) Q4RS(10) Q4RS(11) Q4RS(12) Q4RS(13) Q4RS(14) Q4RS(15) Q4RS(16)
+#endif
 #undef Q4RS
     }
     t_q4s_have = false;
