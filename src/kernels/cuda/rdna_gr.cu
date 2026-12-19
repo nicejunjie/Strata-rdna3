@@ -1844,17 +1844,36 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     static const int only = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();
     // 15-16 rows: fused2<T> needs > 192 VGPRs (4 waves/SIMD) and one pass is slower than two 8-row slices (harness hc_wide:
     // 16 rows 45.5 vs 38.0 us); 9-14 rows win (9: 21.2 vs 32.4, 12: 28.0 vs 41.4, 14: 31.3 vs 37.7 us), bitwise
-    if (half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && n_tok % 2 == 0 &&
+    // [claude 12-19] odd 9..15 rows (STRATA_GR_ODD16, default on): padded to n + 1 with a copy of the last row whose every
+    // output (R_out, mixed, inject_out, lo, rs) is scratch past the partials - rows never combine, so the real rows'
+    // bytes are fused2<(n+1)/2>'s as for an even count (C9 profile: 8 + 1 slices cost +0.46 ms a window)
+    static const bool odd16 = [] { const char* v = std::getenv("STRATA_GR_ODD16"); return !(v && v[0] == '0'); }();
+    const bool odd = odd16 && n_tok % 2 == 1;
+    if (half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && (n_tok % 2 == 0 || odd) &&
         scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
+        const int np = n_tok + (odd ? 1 : 0);
         RdnaGrWide m;
         for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
         m.part = scratch;
-        m.ss = scratch + (size_t) n_tok * 2 * HC * PR;
+        m.ss = scratch + (size_t) np * 2 * HC * PR;
+        if (odd) {   // the caller's scratch holds n_tok * D floats (xn rows); partials np * (2 HC PR + 2 HC), then the dummy's outputs
+            float* dz = m.ss + (size_t) np * 2 * HC;
+            dz = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(dz) + 255) & ~(uintptr_t) 255);
+            static_assert((size_t) 16 * (2 * HC * PR + 2 * HC) + D + N + LR + 2 * HC + 512 <= (size_t) 9 * D, "odd-row scratch");
+            FusedGrArgs z = a[n_tok - 1];
+            z.R_out = dz; dz += D;
+            z.mixed = dz; dz += N;
+            z.lo = dz; dz += LR;
+            z.rs = dz; dz += HC;
+            z.inject_out = z.w_inject != nullptr ? dz : nullptr;
+            z.q8_mixed = nullptr; z.q8_cnt = nullptr;
+            m.a[n_tok] = z;
+        }
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr) {
             m.bar = g_gr_bar[dev];
             cudaStream_t st = (cudaStream_t) stream;
-            switch (n_tok / 2) {
+            switch (np / 2) {
                 case 5: launch_half_wide<5>(m, st); break;
                 case 6: launch_half_wide<6>(m, st); break;
                 case 7: launch_half_wide<7>(m, st); break;
