@@ -17081,6 +17081,11 @@ int main(int argc, char** argv) {
                     WinEvt::get().window_done();
                     if (!dm_ok) {
                         std::fprintf(stderr, "strata batch: the slots' DFlash2 drafts stop: %s\n", de.c_str());
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-19] the draft's error is not the window's: its stale error ended the engine at the next
+                        // adaptive refill check (sg-on); a sticky device fault stays (HIP keeps those) and the window reports it
+                        (void) cudaGetLastError();
+#endif
                         for (int i = 0; i < nd; ++i) bs[(size_t) who[i]].df2_ok = false;
                     } else
                         for (int i = 0; i < nd; ++i) {

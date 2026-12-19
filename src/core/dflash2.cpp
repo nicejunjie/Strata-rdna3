@@ -1533,11 +1533,32 @@ bool Dflash2Drafter::full_head_tail(cudaStream_t cs, std::string& err, bool do_h
     }
     return true;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] attempts a lazily captured drafter graph gets (STRATA_DF2_CAPTURE_RETRIES, default 3; 1 = no retry)
+static int df2_capture_retries() {
+    static const int v = [] { const char* e = std::getenv("STRATA_DF2_CAPTURE_RETRIES"); const int r = e ? std::atoi(e) : 3; return r < 1 ? 1 : r; }();
+    return v;
+}
+#endif
 bool Dflash2Drafter::capture_ctx(int n, std::string& err) {
 #if __has_include("strata/core/geometry_selected.hpp")
     ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
 #endif
     if (ctx_exec_[n]) return true;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-19] a capture another thread's call invalidated mid-serve (1-GPU slot drafts, sg-on: "gemm_kv_ring: operation
+    // failed due to a previous error during capture", then the stale error ended the engine at its next adaptive refill): clear
+    // the error and capture again (df2_capture_retries attempts); a failure leaves no stale error behind
+    for (int attempt = 0;; ++attempt) {
+        std::string e2;
+        if (capture_ctx_once(n, e2)) return true;
+        (void) cudaGetLastError();
+        if (attempt + 1 >= df2_capture_retries()) { err = e2; return false; }
+        std::fprintf(stderr, "strata dflash2: a capture failed (%s) - capturing again (%d)\n", e2.c_str(), attempt + 1);
+    }
+}
+bool Dflash2Drafter::capture_ctx_once(int n, std::string& err) {
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (ctx)"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     const bool ok = record_context(graph_taps_, n, cs_, err);
@@ -1545,6 +1566,9 @@ bool Dflash2Drafter::capture_ctx(int n, std::string& err) {
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok || ce != cudaSuccess || cudaGraphInstantiate(&ctx_exec_[n], graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
+#if __has_include("strata/core/geometry_selected.hpp")
+        ctx_exec_[n] = nullptr;
+#endif
         if (err.empty()) err = std::string("dflash2: capture (ctx): ") + cudaGetErrorString(ce);
         return false;
     }
@@ -1862,6 +1886,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
         if (tsplit) cudaEventRecord(tev[1], cs);
         cudaGraphExec_t& blk = cmask != 0 ? bt->blkm[cmask] : bt->blk[G];
         if (!blk) {
+#if __has_include("strata/core/geometry_selected.hpp")
+          for (int attempt = 0;; ++attempt) {   // [claude 12-19] an invalidated capture is cleared and taken again (capture_ctx)
+#endif
             if (cudaStreamBeginCapture(bt->cap, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (batched)"; return false; }
             const bool ok = record_block_batched(*bt, GB, bt->cap, err);
             cudaGraph_t graph = nullptr;
@@ -1869,9 +1896,22 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
             if (!ok || ce != cudaSuccess || cudaGraphInstantiate(&blk, graph, 0) != cudaSuccess) {
                 if (graph) cudaGraphDestroy(graph);
                 if (err.empty()) err = std::string("dflash2: capture (batched): ") + cudaGetErrorString(ce);
+#if __has_include("strata/core/geometry_selected.hpp")
+                blk = nullptr;
+                (void) cudaGetLastError();
+                if (attempt + 1 < df2_capture_retries()) {
+                    std::fprintf(stderr, "strata dflash2: a capture failed (%s) - capturing again (%d)\n", err.c_str(), attempt + 1);
+                    err.clear();
+                    continue;
+                }
+#endif
                 return false;
             }
             cudaGraphDestroy(graph);
+#if __has_include("strata/core/geometry_selected.hpp")
+            break;
+          }
+#endif
             if (cmask == 0) std::fprintf(stderr, "strata dflash2: captured the batched round over %d slots\n", G);
         }
         if (cudaGraphLaunch(blk, cs) != cudaSuccess) { err = std::string("dflash2 draft (batched): ") + cudaGetErrorString(cudaGetLastError()); return false; }

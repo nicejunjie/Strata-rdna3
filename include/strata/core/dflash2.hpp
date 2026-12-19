@@ -142,6 +142,7 @@ public:
 #if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-19] the batch slots' cache slots are the batch's (true) or the experts' (false): STRATA_DF2_SLOT_GUARD=1 checks slot drafters' writes
     static void set_slots_owned(bool owned);
+    bool capture_ctx_once(int n, std::string& err);   ///< [claude 12-19] one attempt of capture_ctx
 #endif
 #endif
     uint64_t vram_bytes() const { return vram_; }
