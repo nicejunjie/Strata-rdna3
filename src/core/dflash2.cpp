@@ -783,7 +783,24 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] 1-GPU slot-drafter corruption hunt: a slot drafter's ring / wide area lives in the expert cache's first slots, which
+// hold experts again while the batch slots are released (generate's ms_release).  STRATA_DF2_SLOT_GUARD=1 (bench): every GPU write
+// of a slot drafter checks that the slots are the batch's (Dflash2Drafter::set_slots_owned) and says so once per call site if not.
+std::atomic<int> g_df2_slots_owned{1};
+static bool df2_slot_guard_on() { static const bool on = [] { const char* v = std::getenv("STRATA_DF2_SLOT_GUARD"); return v && v[0] == '1'; }(); return on; }
+static void df2_slot_guard(bool slot_drafter, const char* where) {
+    if (!slot_drafter || !df2_slot_guard_on() || g_df2_slots_owned.load()) return;
+    static std::atomic<int> said{0};
+    if (said.fetch_add(1) < 32) std::fprintf(stderr, "strata DF2 SLOT GUARD: a slot drafter wrote its ring area while the batch slots hold experts (%s)\n", where);
+}
+void Dflash2Drafter::set_slots_owned(bool owned) { g_df2_slots_owned.store(owned ? 1 : 0); }
+#define DF2_SLOT_GUARD(where) df2_slot_guard(shared_, where)
+#else
+#define DF2_SLOT_GUARD(where) ((void) 0)
+#endif
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    DF2_SLOT_GUARD("context");
 #if __has_include("strata/core/geometry_selected.hpp")
     ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
 #endif
@@ -803,6 +820,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 
 #if __has_include("strata/core/geometry_selected.hpp")
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, cudaStream_t s, std::string& err) {
+    DF2_SLOT_GUARD("context_async");
     if (n < 1 || n > kRows) { err = "dflash2: context_async takes 1..kRows rows"; return false; }
     ctx_wait();
     const OnDevice on_device(device_);
@@ -822,6 +840,7 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, c
 #endif
 
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    DF2_SLOT_GUARD("draft");
 #if __has_include("strata/core/geometry_selected.hpp")
     ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
 #endif
@@ -1312,6 +1331,7 @@ bool Dflash2Drafter::clone_from(const Dflash2Drafter& parent, uint8_t* ring_mem,
 }
 
 bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
+    DF2_SLOT_GUARD("copy_state_from");
 #if __has_include("strata/core/geometry_selected.hpp")
     ctx_wait();
     src.ctx_wait();   // [claude 12-19] the source slot's pass runs on the tap stream, not src.cs_   // [claude 12-19] a context_async still reading h_meta_ / the taps
@@ -1756,6 +1776,9 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
 }
 bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
                                 const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    for (int q = 0; q < n; ++q) df2_slot_guard(ds[q] != nullptr && ds[q]->shared_, "draft_many");
+#endif
     if (n <= 0) return true;
     if (n == 1 && !ds[0]->wide_) return ds[0]->draft(taps[0], n_new[0], pos0[0], anchor[0], drafts[0], probs[0], err);
     const OnDevice on_device(ds[0]->device_);

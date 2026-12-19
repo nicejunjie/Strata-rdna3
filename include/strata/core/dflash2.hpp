@@ -139,6 +139,10 @@ public:
     /// `max_rows`: an upper bound of the head's rows known before bind (the target's vocabulary); set_wide checks the bound head fits
     uint64_t wide_bytes(int64_t max_rows) const;
     bool set_wide(int idx, uint64_t stride, int64_t max_rows, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-19] the batch slots' cache slots are the batch's (true) or the experts' (false): STRATA_DF2_SLOT_GUARD=1 checks slot drafters' writes
+    static void set_slots_owned(bool owned);
+#endif
 #endif
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }

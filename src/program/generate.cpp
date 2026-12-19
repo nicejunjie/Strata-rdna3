@@ -10851,6 +10851,13 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: --batch: STRATA_BATCH_DF2=1 refused on one GPU (its slot drafters corrupt batched "
                                      "replies; under investigation) - the slots run without drafts\n");
             batch_df2 = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-19] bench only: STRATA_BATCH_DF2_TEST=1 runs them anyway (the corruption hunt, with STRATA_DF2_SLOT_GUARD=1)
+            if (const char* t = std::getenv("STRATA_BATCH_DF2_TEST"); t != nullptr && t[0] == '1') {
+                batch_df2 = true;
+                std::fprintf(stderr, "strata generate: --batch: STRATA_BATCH_DF2_TEST=1 - one-GPU slot drafts ON (known to corrupt replies: test only)\n");
+            }
+#endif
         }
         // [claude 12-15] + the wide head's per-slot rows and logits after the ring (Dflash2Drafter::wide_bytes; STRATA_BATCH_DF2_WIDE=0: none)
         g_ms_slot_stride = (g_ms_slot_bytes + 65535) / 65536 * 65536 +
@@ -10918,6 +10925,9 @@ int main(int argc, char** argv) {
         if (!ms_evict() || !ms_put_image()) return false;
         ms.claimed = true;
         ++ms.claims;
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
+        strata::core::Dflash2Drafter::set_slots_owned(true);   // [claude 12-19] STRATA_DF2_SLOT_GUARD
+#endif
         std::fprintf(stderr, "strata batch: the slot sessions are back on the expert cache's first slots in %.1f ms\n",
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         return true;
@@ -10925,6 +10935,9 @@ int main(int argc, char** argv) {
     auto ms_release = [&]() -> bool {   // the device quiet, no slot running or holding a read
         if (!ms.on || !ms.claimed) return true;
         const auto t0 = Clock::now();
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
+        strata::core::Dflash2Drafter::set_slots_owned(false);   // [claude 12-19] STRATA_DF2_SLOT_GUARD: from the refill on, the slots are the experts'
+#endif
         if (!ms_refill()) return false;
         ms.claimed = false;
         ++ms.releases;
