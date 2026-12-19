@@ -4040,7 +4040,16 @@ void q4_shared_flush(void* stream) {
     switch (j.nc) {
 #define Q4SF(NC) case NC: q4s_launch<NC>(j.xq, j.wg, j.wu, j.wd, j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale, j.xf, j.wgi, s); break;
         Q4SF(1) Q4SF(2) Q4SF(3) Q4SF(4) Q4SF(5) Q4SF(6) Q4SF(7) Q4SF(8)
+#if STRATA_W16
+        // [claude 12-19] the capture takes 9..16 columns (W16) but q4_route_shared_launch only 1..8: these flushed into no
+        // case - the shared expert was never computed (ONE card with a 9..16-row batch window replied garbage since 12-15;
+        // the TP pair never captures)
+        Q4SF(9) Q4SF(10) Q4SF(11) Q4SF(12) Q4SF(13) Q4SF(14) Q4SF(15) Q4SF(16)
+#endif
 #undef Q4SF
+        default:
+            std::fprintf(stderr, "q4_shared_flush: %d columns\n", j.nc);   // never silently skip the shared expert again
+            std::exit(1);
     }
     launch_check();
 }
