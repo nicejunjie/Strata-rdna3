@@ -263,6 +263,9 @@ struct WinEvt {
     // computed ~6 rejected drafts a window (kept ~10 of 16).  C3 keeps 16 (not measured).
     // [claude 12-18] C3 too: 8 rows (3+3+2) beats 16 - interleaved x3 warm C4 768 tok (r8w): 516/521/520 vs 514/516/518 agg,
     // 12.49 vs 12.60 ms/window, 4/4 identical each (3-stream windows are the admission and tail phases)
+    // [claude 12-18] C5 drafts (STRATA_BATCH_DRAFT_SLOTS 5) in a 16-row window: 540.9 vs 12 rows 514.0, plain 507.4 (C4 536) - the
+    // 5th stream no longer lowers the total; C6+ stay plain (C6 plain 571.5 vs drafted 16 rows 560.7)
+    if (A == 5) return batch_rows_max();
     return std::min(batch_rows_max(), 8);
 }
 #endif
@@ -16652,7 +16655,7 @@ int main(int argc, char** argv) {
                 // (TP C4: plain 401 vs drafted 383 tok/s; a draft round costs ~1.75 ms for a stream's 1-2 rows).  Above
                 // STRATA_BATCH_DRAFT_SLOTS active streams (default 3) every stream gets its one row and no draft round runs; the slot
                 // drafters keep the rows (context passes, every few windows) so drafting resumes when streams leave
-                static const int draft_slots = [] { const char* e = std::getenv("STRATA_BATCH_DRAFT_SLOTS"); return e && e[0] ? std::atoi(e) : 4; }();   // [claude 12-15] 3 -> 4 (C4 drafts in a 16-row window)
+                static const int draft_slots = [] { const char* e = std::getenv("STRATA_BATCH_DRAFT_SLOTS"); return e && e[0] ? std::atoi(e) : 5; }();   // [claude 12-15] 3 -> 4 (C4 drafts in a 16-row window); [claude 12-18] 4 -> 5 (C5 541 drafted vs 507 plain)
                 plain_win = draft_slots >= 0 && A > draft_slots;
                 for (int a = 0; a < A; ++a) {
                     const BSlot& sl = bs[(size_t) active[a]];
