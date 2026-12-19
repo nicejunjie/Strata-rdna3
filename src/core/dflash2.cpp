@@ -1482,6 +1482,9 @@ bool Dflash2Drafter::set_wide(int idx, uint64_t stride, int64_t max_rows, std::s
     wide_stride_ = stride;
     wide_ = true;
     if (idx >= 0 && idx < 8) batch_of(device_, true)->slot[idx] = this;   // [claude 12-15] the batched round's slot table
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (idx == 0 && !batch_alloc(batch_of(device_, true), err)) return false;   // [claude 12-19] at startup, not at the first round
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (post)"; return false; }
     try {
         kernels::df2_topk(logits_, (int) n_dvocab_, dvocab_, kDrafts, topscratch_, topval_, toptok_, cs_);
@@ -1519,6 +1522,33 @@ Dflash2Drafter::Batch* Dflash2Drafter::batch_of(int device, bool create) {
     if (tab[device] == nullptr && create) tab[device] = new Batch();
     return tab[device];
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] the batched round's row buffers + its capture stream, once a card (64 rows).  Taken when slot 0's drafter registers
+// (startup, inside the VRAM plan): taken lazily at the first batched round, a nearly full card (TP --batch 16 x 256K, streamed slot
+// K/V) segfaulted inside hipStreamCreateWithFlags (gen-c16-256k, core 3425734) instead of returning an error
+bool Dflash2Drafter::batch_alloc(Batch* bt, std::string& err) {
+    if (bt->alloc_ok) return true;
+    if (bt->slot[0] == nullptr) { err = "dflash2: the batched round has no slot 0"; return false; }
+    {
+        const OnDevice on_device(bt->slot[0]->device_);
+        Dflash2Drafter* c0 = bt->slot[0];
+        const size_t RB = (size_t) 8 * kRows, N = c0->N_, I = c0->I_, A = (size_t) c0->NH_ * c0->HD_, KV = (size_t) c0->NKV_ * c0->HD_;
+        const size_t W = std::max({N, I, A});
+        auto dev = [&](auto** p, size_t cnt) {
+            using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
+            return cudaMalloc((void**) p, cnt * sizeof(T)) == cudaSuccess && cudaMemset(*p, 0, cnt * sizeof(T)) == cudaSuccess;
+        };
+        const bool ok = dev(&bt->h, RB * N) && dev(&bt->xn, RB * N) && dev(&bt->fn, RB * N) && dev(&bt->dyn, RB * (size_t) c0->dyn_stride_) &&
+                    dev(&bt->q, RB * A) && dev(&bt->qn, RB * A) && dev(&bt->k, RB * KV) && dev(&bt->v, RB * KV) && dev(&bt->kblk, RB * KV) &&
+                    dev(&bt->o, RB * N) && dev(&bt->gate, RB * I) && dev(&bt->up, RB * I) && dev(&bt->mlp, RB * N) && dev(&bt->rt, RB * 128) &&
+                    dev(&bt->xq, RB * W + 4096) && dev(&bt->xq2, RB * W + 4096) && dev(&bt->xd, RB * W / 32 + 64) && dev(&bt->xd2, RB * W / 32 + 64) &&
+                    cudaStreamCreateWithFlags(&bt->cap, cudaStreamNonBlocking) == cudaSuccess;
+        if (!ok) { err = "dflash2: the batched round's buffers do not fit"; return false; }
+    }
+    bt->alloc_ok = true;
+    return true;
+}
+#endif
 static bool h_meta_ok(const Dflash2Drafter*) { return true; }
 bool Dflash2Drafter::full_head_tail(cudaStream_t cs, std::string& err, bool do_head) {
     try {   // record_block's tail for this slot's whole-head round (its xq_ / hsel_ written by the batched block)
@@ -1861,6 +1891,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     }
     const int GB = cmask != 0 ? n : G;   // the block's groups
     if (bt != nullptr) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!batch_alloc(bt, err)) return false;
+#else
         if (!bt->alloc_ok) {   // the batched rows' buffers, once (64 rows)
             Dflash2Drafter* c0 = bt->slot[0];
             const size_t RB = (size_t) 8 * kRows, N = c0->N_, I = c0->I_, A = (size_t) c0->NH_ * c0->HD_, KV = (size_t) c0->NKV_ * c0->HD_;
@@ -1877,6 +1910,7 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
             if (!ok) { err = "dflash2: the batched round's buffers do not fit"; return false; }
             bt->alloc_ok = true;
         }
+#endif
         mixed_head = mixed_on && any_full && ds[0]->n_full_ > 0;
         if (tsplit) { cudaEventRecord(tev[0], cs); t_stage += ms_since(t0); }
         for (int i = 0; i < n; ++i) {

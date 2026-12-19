@@ -304,6 +304,9 @@ private:
     // [claude 12-15] the batched round (draft_many, STRATA_DF2_BATCH): every wide slot's block rows through each GEMM once
     struct Batch;
     static Batch* batch_of(int device, bool create);
+#if __has_include("strata/core/geometry_selected.hpp")
+    static bool batch_alloc(Batch* bt, std::string& err);   ///< [claude 12-19] its buffers + capture stream, at startup
+#endif
     cudaGraphExec_t ctx_exec_[kRows + 1] = {};   ///< the round's context part alone (meta copy + record_context), per n_new
     bool capture_ctx(int n, std::string& err);
     bool full_head_tail(cudaStream_t cs, std::string& err, bool do_head);
