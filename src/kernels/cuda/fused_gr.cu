@@ -2215,10 +2215,16 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     // the fused q8_1 image is not written then (false: the caller quantizes the rows itself)
     if (n_tok > kFusedGrMaxT && n_tok <= strata::kernels::kVerifyMaxT && xn_scratch != nullptr) {   // (W32: up to 4 slices)
         FusedGrArgs b[strata::kernels::kVerifyMaxT];
-        for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = nullptr; b[t].q8_cnt = nullptr; }
+        // [claude 12-19] STRATA_GR_Q8W (default on): the one-launch 9..16-row read writes every row's q8_1 image as the 8-row
+        // read does (fused2h's per-block groups, no counters) - true: the caller skips its quantize
+        static const bool q8w = [] { const char* v = std::getenv("STRATA_GR_Q8W"); return !(v && v[0] == '0'); }();
+        bool q8 = q8w && a[0].q8_cnt != nullptr;
+        for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
+        for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = q8 ? a[t].q8_mixed : nullptr; b[t].q8_cnt = nullptr; }
         if (n_tok <= 16 && stamp_buf == nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr &&
             rdna_gr_read_wide(b, n_tok, xn_scratch, stream))   // [claude 12-15] STRATA_GR_WIDE: one pass
-            return false;
+            return q8 && rdna_gr_wide_q8();
+        for (int t = 0; t < n_tok; ++t) b[t].q8_mixed = nullptr;
         for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
             const int nt = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;
             fused_gr_read_multi(b + t0, nt, xn_scratch + (size_t) t0 * (size_t) D, stream, t0 == 0 ? stamp_buf : nullptr, stamp_i0);

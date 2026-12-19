@@ -78,6 +78,7 @@ bool rdna_gr_enabled();
 /// [claude 12-15] STRATA_GR_WIDE=1: a 9..16-row hc read in one rdna_gr_fused2 pass (the production fused path only);
 /// false = not taken. The q8_1 image is never written (the caller quantizes), as with the sliced read.
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream);
+bool rdna_gr_wide_q8();   // [claude 12-19] the last rdna_gr_read_wide that ran wrote the rows' q8_1 images (the half path)
 #endif
 bool rdna_r8_scratch_init(long long elems);
 /// a BF16 image of an hc_r8 matrix (rows x cols, row-major as stored) in this device's scratch for `role` (0 down, 1 up)

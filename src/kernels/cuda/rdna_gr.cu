@@ -1829,7 +1829,10 @@ void gr2_trace_read(unsigned long long* h) { cudaMemcpyFromSymbol(h, g_gr2_tr, s
 #endif
 template <int T>
 static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); }
+static thread_local bool g_wide_q8 = false;
+bool rdna_gr_wide_q8() { return g_wide_q8; }
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {
+    g_wide_q8 = false;
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_WIDE"); return v != nullptr && v[0] == '1'; }();
     // [claude 12-19] STRATA_GR_HALF16 (default on; with STRATA_GR_HALF=1, which --batch sets): an even 10..16-row window's hc read in ONE
     // rdna_gr_fused2h<n/2> launch (two half-grids of fused2<n/2>'s blocks, one ticket barrier on its own counter) instead of two
@@ -1859,20 +1862,23 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
         if (odd) {   // the caller's scratch holds n_tok * D floats (xn rows); partials np * (2 HC PR + 2 HC), then the dummy's outputs
             float* dz = m.ss + (size_t) np * 2 * HC;
             dz = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(dz) + 255) & ~(uintptr_t) 255);
-            static_assert((size_t) 16 * (2 * HC * PR + 2 * HC) + D + N + LR + 2 * HC + 512 <= (size_t) 9 * D, "odd-row scratch");
+            static_assert((size_t) 16 * (2 * HC * PR + 2 * HC) + D + N + LR + 2 * HC + N / 32 * 9 + 1024 <= (size_t) 9 * D, "odd-row scratch");
             FusedGrArgs z = a[n_tok - 1];
             z.R_out = dz; dz += D;
             z.mixed = dz; dz += N;
             z.lo = dz; dz += LR;
             z.rs = dz; dz += HC;
-            z.inject_out = z.w_inject != nullptr ? dz : nullptr;
-            z.q8_mixed = nullptr; z.q8_cnt = nullptr;
+            z.inject_out = z.w_inject != nullptr ? dz : nullptr; dz += HC;
+            dz = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(dz) + 255) & ~(uintptr_t) 255);
+            z.q8_mixed = a[0].q8_mixed != nullptr ? reinterpret_cast<uint8_t*>(dz) : nullptr;   // N / 32 q8_1 groups (36 B), scratch
+            z.q8_cnt = nullptr;
             m.a[n_tok] = z;
         }
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr) {
             m.bar = g_gr_bar[dev];
             cudaStream_t st = (cudaStream_t) stream;
+            g_wide_q8 = a[0].q8_mixed != nullptr;
             switch (np / 2) {
                 case 5: launch_half_wide<5>(m, st); break;
                 case 6: launch_half_wide<6>(m, st); break;
@@ -1885,7 +1891,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     if (!on || !a8 || !inj_up || !fused || !gr2 || only != 0 || n_tok <= kFusedGrMaxT || n_tok > 14 || scratch == nullptr) return false;
     if (a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     RdnaGrWide m;
-    for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
+    for (int t = 0; t < n_tok; ++t) { m.a[t] = a[t]; m.a[t].q8_mixed = nullptr; }   // [claude 12-19] q8 image: the half path only
     m.part = scratch;
     m.ss = scratch + (size_t) n_tok * 2 * HC * PR;
     int dev = 0;
