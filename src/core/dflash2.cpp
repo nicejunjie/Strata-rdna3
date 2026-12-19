@@ -669,6 +669,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
 }
 
 bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+#endif
     if (DF2_EXEC[n]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
@@ -734,6 +737,9 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
 }
 
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+#endif
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
@@ -748,7 +754,30 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    if (n > kRows) return context(taps, n, pos0, err);
+    ctx_wait();
+    const OnDevice on_device(device_);
+    if (ctx_ev_ == nullptr && cudaEventCreateWithFlags(&ctx_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "dflash2: context event"; return false;
+    }
+    const int m = (int) n;
+    for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + i);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+    if (!record_context(taps, m, cs_, err)) return false;
+    if (cudaEventRecord(ctx_ev_, cs_) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    ctx_pending_ = true;
+    have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
+    return true;
+}
+#endif
+
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+#endif
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
@@ -957,6 +986,9 @@ int64_t Dflash2Drafter::begin_request(const int64_t* ids, int64_t n_ids, int64_t
 }
 
 bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+#endif
     rows.resize((size_t) kRows * (size_t) N_);
     if (cudaMemcpy(rows.data(), fn_, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "dflash2: debug copy"; return false; }
     return true;
@@ -1173,6 +1205,9 @@ bool Dflash2Drafter::clone_from(const Dflash2Drafter& parent, uint8_t* ring_mem,
 }
 
 bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+#endif
     if (&src == this) return true;
     if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_ || src.HD_ != HD_) { err = "dflash2: the two drafters are not alike"; return false; }
     const OnDevice on_device(device_);
@@ -1189,6 +1224,9 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
 
 // draft()'s staging, without the head split (never on a clone), the profile or own-packet dispatch
 bool Dflash2Drafter::round_stage(const float* taps, int n_new, int64_t pos0, int32_t anchor, bool& eager, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+#endif
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     if (hs_on_ || prof_ != nullptr) { err = "dflash2: draft_many takes no head split or profile"; return false; }
@@ -1368,6 +1406,9 @@ bool Dflash2Drafter::full_head_tail(cudaStream_t cs, std::string& err, bool do_h
     return true;
 }
 bool Dflash2Drafter::capture_ctx(int n, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_wait();   // [claude 12-19] a context_async still reading h_meta_ / the taps
+#endif
     if (ctx_exec_[n]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (ctx)"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);

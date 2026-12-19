@@ -78,6 +78,14 @@ public:
     int64_t eager_rounds = 0;   ///< rounds run without their graph because the ring's valid rows started above the window's start
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-19] context() without its host wait (n <= kRows): the same kernels on the same stream, then ctx_event() recorded.
+    /// The caller orders whatever next writes `taps_dev` after ctx_event() (a stream wait); this drafter's next call that stages
+    /// h_meta_ waits for it on the host (ctx_wait) - by then long done.  --batch plain windows: the GPU no longer idles for it.
+    bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    cudaEvent_t ctx_event() const { return ctx_ev_; }
+    void ctx_wait() { if (ctx_pending_) { cudaEventSynchronize(ctx_ev_); ctx_pending_ = false; } }
+#endif
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
@@ -224,6 +232,10 @@ private:
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    cudaEvent_t ctx_ev_ = nullptr;   // [claude 12-19] context_async's completion
+    bool ctx_pending_ = false;
+#endif
     bool timing_ = false;
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4tp2: the draft head split (set_head_peer)
