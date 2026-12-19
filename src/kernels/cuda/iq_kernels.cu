@@ -4746,12 +4746,25 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
     static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
                      q4f_max = q4e_env("STRATA_Q4F_MAX", STRATA_Q4F_MAX_DEFAULT), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
                      q4f_q8 = q4e_env("STRATA_Q4F_Q8", 1);   // [claude 12-13] q8port: 0 = Q8_0 experts on the generic kernels
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const bool kQ4fQ4kDown = q4e_env("STRATA_Q4F_Q4KD", 1) != 0;
+#else
+    constexpr bool kQ4fQ4kDown = false;
+#endif
     // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
     // (several entries a group) keep the three launches
     if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
-        (((L.gu_type == 12 || L.gu_type == 13 || (L.gu_type == 23 && q4f_iq)) && (L.d_type == 13 || L.d_type == 14)) ||
+        (((L.gu_type == 12 || L.gu_type == 13 || (L.gu_type == 23 && q4f_iq)) && (L.d_type == 13 || L.d_type == 14 || (L.d_type == 12 && kQ4fQ4kDown))) ||
          (L.gu_type == 8 && L.d_type == 8 && q4f_q8))) {
         bool ok;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-19] Q4_K downs (Qwen4 UD-IQ4_XS: IQ4_XS gate/up + Q4_K down) on the one-launch path too (STRATA_Q4F_Q4KD=0: the
+        // generic kernels, as before)
+        if (L.d_type == 12) ok = L.gu_type == 23 ? q4f_launch<23, 12>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                                 : L.gu_type == 12 ? q4f_launch<12, 12>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                                                   : q4f_launch<13, 12>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else
+#endif
         if (L.gu_type == 8) ok = q4f_launch<8, 8>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);   // [claude 12-13] q8port: Qwen4 Q8_0 experts
         else if (L.gu_type == 23) ok = L.d_type == 13 ? q4f_launch<23, 13>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
                                                  : q4f_launch<23, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
