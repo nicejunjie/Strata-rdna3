@@ -223,6 +223,21 @@ struct WinEvt {
         cudaEventRecord(e[k], s);
     }
     double hb = 0;   // [claude 12-18] host time from the run's return (E1) to the drafts' launch (E2)
+    double hm[2] = {}, big = 0;
+    long n_big = 0;   // [claude 12-18] draft end -> emit end, emit end -> the loop's next batch_step call (host)
+    std::chrono::steady_clock::time_point hx[2];
+    bool hx_ok[2] = {};
+    void mark(int k) {   // 0: emit end, 1: the loop calls batch_step
+        if (!on || n == 0) return;
+        hx[k] = std::chrono::steady_clock::now();
+        hx_ok[k] = true;
+        if (k == 0) hm[0] += std::chrono::duration<double, std::milli>(hx[0] - h[0]).count();
+        if (k == 1 && hx_ok[0]) {
+            const double d = std::chrono::duration<double, std::milli>(hx[1] - hx[0]).count();
+            hm[1] += d; hx_ok[0] = false;
+            if (d > 2.0) { ++n_big; big += d; }
+        }
+    }
     std::chrono::steady_clock::time_point hr1;
     void window_done() {   // after E3: sum the window's intervals, keep E3 for the next window's E0
         if (!on || !made) return;
@@ -236,8 +251,8 @@ struct WinEvt {
         h[0] = std::chrono::steady_clock::now();
         if (++n % 200 == 0)
             std::fprintf(stderr, "strata batch timeline (STRATA_WIN_EVT, head card, %ld windows): run %.3f, host before drafts %.3f, drafts %.3f, "
-                                 "host after drafts + launch %.3f ms/window; host: draft end -> step %.3f, commit wait %.3f, step -> launch %.3f; run return -> drafts launch %.3f\n",
-                         n, sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / (n - 1), hs[0] / (n - 1), hs[1] / (n - 1), hs[2] / (n - 1), hb / n);
+                                 "host after drafts + launch %.3f ms/window; host: draft end -> step %.3f (draft end -> emit end %.3f, emit end -> next call %.3f; %ld gaps > 2 ms: %.1f ms), commit wait %.3f, step -> launch %.3f; run return -> drafts launch %.3f\n",
+                         n, sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / (n - 1), hs[0] / (n - 1), hm[0] / (n - 1), hm[1] / (n - 1), n_big, big, hs[1] / (n - 1), hs[2] / (n - 1), hb / n);
     }
 };
 
@@ -16977,6 +16992,9 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             bt_emit += msd(w2, Clock::now());
 #if __has_include("strata/core/geometry_selected.hpp")
+            WinEvt::get().mark(0);
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
             {
                 static const bool wl2 = [] { const char* e = std::getenv("STRATA_BATCH_WINLOG"); return e && e[0] == '1'; }();
                 static int wn2 = 0;
@@ -17308,6 +17326,9 @@ int main(int argc, char** argv) {
             line_drain_ms = 0.0;
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                    WinEvt::get().mark(1);
+#endif
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -18937,12 +18958,25 @@ int main(int argc, char** argv) {
                     explicit NoHeadSampling(strata::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
                     ~NoHeadSampling() { v.set_head_sampling(true); }
                 } no_head_sampling(dv);
-                std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-18] STRATA_READ_T (default kVerifyPolicyT = 16; 8 = the decode window as before): the prompt's verify
+                // windows this wide.  Every row is read on its own (texts identical at 8 and 16: Q4 TP solo + C4 16/16, Q8 TP 8/8);
+                // a short prompt reads in half the windows (C4 TTFT 273 -> 238 ms, solo 101 -> 95, Q8 C4 183 -> 173)
+                static const int SR = [&] {
+                    const char* v = std::getenv("STRATA_READ_T");
+                    const int r = v ? std::atoi(v) : (int) strata::kernels::kVerifyPolicyT;
+                    return r > 0 ? std::min(r, (int) strata::kernels::kVerifyPolicyT) : S;
+                }();
+#else
+                const int SR = S;
+#endif
+                std::vector<int32_t> win((size_t) std::max(S, SR) + 1), outw((size_t) std::max(S, SR) + 1), nxt((size_t) std::max(S, SR) + 1);
                 pp_exact = true;   // between windows the session is exactly at `a`
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
-                    const int T = (int) std::min<int64_t>(S, b - q);
+                    // (the verifier's windows: 8 rows without --batch; a TP pair's peer as wide - run_tp checks both)
+                    const int T = (int) std::min<int64_t>(std::max(1, std::min(SR, dv.max_t())), b - q);
                     for (int t = 0; t < T; ++t) {
                         win[(size_t) t] = (int32_t) cur[(size_t) (q + t)];
                         nxt[(size_t) t] = (int32_t) cur[(size_t) (q + t + 1)];
