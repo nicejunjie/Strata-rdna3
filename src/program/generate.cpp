@@ -2204,6 +2204,12 @@ private:
         // two-thread core (Windows); STRATA_ADAPT_JOB_CPU=<logical cpu>, or -1 for no pinning.  Without either, --aux-cpus
         // (off by default) puts the thread on the spare CPUs; an explicit STRATA_ADAPT_JOB_CPU is the user's word over it.
         strata::platform::name_this_thread("strata-adapt-job");
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+        // [claude 12-19] relaxed capture mode: this thread's copies / syncs never invalidate a graph capture another thread has
+        // open (one-GPU slot drafts: the drafter's lazy ctx capture on the main thread failed beside the adaptive tier's work,
+        // and the main thread's capture state then failed its event queries - "an adaptive refill failed", engine exit)
+        { hipStreamCaptureMode md = hipStreamCaptureModeRelaxed; (void) hipThreadExchangeStreamCaptureMode(&md); }
+#endif
         const char* c = std::getenv("STRATA_ADAPT_JOB_CPU");
         const int cpu = c != nullptr ? std::atoi(c) : smt_spare_cpu();
         if (cpu >= 0) (void) strata::kernels::cpu::pin_current_thread(cpu);
@@ -10841,6 +10847,17 @@ int main(int argc, char** argv) {
         if (!g_ms_on_cache || bslot_ss.empty()) return;
 #if defined(STRATA_HAVE_DFLASH2)
         // G4b: each slot's DFlash2 ring after its session (STRATA_BATCH_DF2=0: no slot drafts)
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-19] one GPU: slot drafts ON by default again (STRATA_BATCH_DF2=0: off).  The 12-15 "garbling" was a crash:
+        // a drafter graph capture invalidated mid-serve left a stale HIP error that ended the engine at the next adaptive refill,
+        // and the replies in flight were cut short (sg-on: all 4 "different" replies are exact prefixes of the solo reply; the
+        // next round, slot drafts on, 4/4 bitwise identical).  Fixed by the capture retry (61fbd4a60).  C2 279 vs 228 tok/s,
+        // C3 294 vs 288, C4 321 vs 307, every reply identical (cap-on/off, 3 rounds each) + soak (rowcost-20261219/soak.txt)
+        {
+            const char* v = std::getenv("STRATA_BATCH_DF2");
+            batch_df2 = !(v != nullptr && v[0] == '0');
+        }
+#else
         {
             const char* v = std::getenv("STRATA_BATCH_DF2");
             // [claude 12-15] one GPU: opt-in (STRATA_BATCH_DF2=1) - its slot drafts garble batched replies (ld-a 0/4, ld-nodf 4/4) and
@@ -10859,6 +10876,7 @@ int main(int argc, char** argv) {
             }
 #endif
         }
+#endif
         // [claude 12-15] + the wide head's per-slot rows and logits after the ring (Dflash2Drafter::wide_bytes; STRATA_BATCH_DF2_WIDE=0: none)
         g_ms_slot_stride = (g_ms_slot_bytes + 65535) / 65536 * 65536 +
                            (batch_df2 ? (df2.ring_bytes() + (strata::core::Dflash2Drafter::wide_on() ? df2.wide_bytes(g.n_vocab) : 0) + 65535) / 65536 * 65536 : 0);
@@ -12189,6 +12207,28 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!ms_carve() || !ms_release()) {
+                // [claude 12-19] one GPU: too many slots for the expert cache's first quarter (the curve's C12 x 32K run ended the server,
+                // rc 1): say how many slots of this context fit (INFO batch_fit, exit 75) - serve starts the engine again with
+                // --batch N and queues the rest, as the TP autocap does.  STRATA_MS_1G_AUTOCAP=0: the refusal only.
+                static const bool autocap1 = [] { const char* v = std::getenv("STRATA_MS_1G_AUTOCAP"); return v == nullptr || v[0] != '0'; }();
+                const int want_n = (int) bslot_ss[0].size();
+                int fit_n = 0;
+                for (int b = want_n - 1; autocap1 && b >= 1 && fit_n == 0; --b) {
+                    const uint64_t need = g_ms_slot_stride * (uint64_t) b;
+                    int64_t n = 0;
+                    while (n < xcache.slots() && xcache.slot_offset(n) < need) ++n;
+                    if (xcache.slot_offset(n) >= need && n * 4 <= xcache.slots()) fit_n = b;
+                }
+                if (autocap1 && fit_n < want_n) {
+                    (void) cudaDeviceSynchronize();   // nothing in flight when the process goes (the 12-08 class)
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "strata generate: --batch %d x %lld cells does not fit the expert cache's first quarter; %d slot%s do "
+                                         "(INFO batch_fit=%d, exit 75: serve starts the engine again with %s)\n",
+                                 want_n, (long long) STRATA_SLOT_CTX, fit_n, fit_n == 1 ? "" : "s", fit_n, fit_n > 1 ? "fewer slots" : "no --batch");
+                    std::printf("INFO batch_fit=%d\n", fit_n);
+                    std::fflush(stdout);
+                    return 75;
+                }
                 std::fprintf(stderr, "strata serve: --batch: carving the slot sessions on the expert cache failed%s\n", vram_free_note().c_str());
                 return 1;
             }
@@ -14907,6 +14947,15 @@ int main(int argc, char** argv) {
         auto a_ready = [&](bool wait) -> bool {   // the job and its copies are done
             if (wait) ajob->wait();
             else if (!ajob->idle()) return false;
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+            // [claude 12-19] the queries in relaxed capture mode (see JobThread::loop): a capture state another call left on
+            // this thread must not fail them (and with them the engine)
+            struct RelaxQ {
+                hipStreamCaptureMode md = hipStreamCaptureModeRelaxed;
+                RelaxQ() { (void) hipThreadExchangeStreamCaptureMode(&md); }
+                ~RelaxQ() { (void) hipThreadExchangeStreamCaptureMode(&md); }
+            } relax_q;
+#endif
             for (AHome& h : ahomes)
                 if (h.used) {
                     const strata::core::OnDevice on(h.dev);
@@ -19866,8 +19915,55 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                     tp_read_dirty = true;
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude 12-19] STRATA_TP_READ_PIECE=N (tokens, opt-in): with batch slots decoding, the TP read goes N tokens
+                    // at a time (each piece run_tp's own [pos, pos + n)), and between two pieces the slots decode for
+                    // STRATA_BATCH_DECODE_SHARE x the piece's time (the one-GPU read's rule) - a long prompt no longer stops the
+                    // other streams for its whole read (stall test: TP 47K froze 3 streams 4.0 s, 95K 8.3 s).  A later piece
+                    // run_tp declines ends the request (the part read so far is not usable by another path).
+                    // default: one read chunk a piece (12-19 tpp: 47K 3.98 -> 1.53 s worst pause, 95K 8.3 -> 1.64 s, exact);
+                    // STRATA_TP_READ_PIECE=0: one run.  STRATA_TP_DECODE_SHARE (default 0.2): the slots' time between pieces as a
+                    // share of the piece's (0.5 gave the long prompt +41..50% first-token time; 0.2 ~ +20%)
+                    static const int64_t tp_piece = [] { const char* v = std::getenv("STRATA_TP_READ_PIECE"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 1; }();
+                    static const double tp_share = [] { const char* v = std::getenv("STRATA_TP_DECODE_SHARE"); return v ? std::max(0.0, std::atof(v)) : 0.2; }();
+                    bool tp_read_ok = false;
+                    // whole read chunks a piece: the same chunk boundaries as one run (the reply is the solo read's, bitwise)
+                    const int64_t rc = std::max<int64_t>(seg_cur.read_chunk, 1), tp_pc = (tp_piece + rc - 1) / rc * rc;
+                    if (tp_piece > 0 && o.batch > 0 && batch_on() && tn > tp_pc) {
+                        const int64_t p_end = a0 + head + tn;
+                        int64_t q = a0 + head, n_pieces = 0;
+                        double dec_ms = 0;
+                        tp_read_ok = true;
+                        while (q < p_end) {
+                            const int64_t r = std::min(p_end, q + tp_pc);
+                            const auto tq = Clock::now();
+                            if (!strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + q, r - q, q, seg_cur.read_chunk, kDpMinLast, te)) {
+                                if (q == a0 + head) { tp_read_ok = false; break; }   // the first piece declined: the usual paths read it
+                                e = "TP read piece at " + std::to_string((long long) q) + ": " + te;
+                                return false;
+                            }
+                            ++n_pieces;
+                            q = r;
+                            if (q >= p_end || tp_share <= 0.0 || !batch_on()) continue;
+                            const double budget = tp_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                            const auto td = Clock::now();
+                            in_prompt_read = true;
+                            do {
+                                if (!batch_step()) { in_prompt_read = false; batch_fatal = true; e = "a batch window failed"; return false; }
+                            } while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
+                            in_prompt_read = false;
+                            dec_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                        }
+                        if (tp_read_ok)
+                            std::fprintf(stderr, "strata batch: the TP read went in %lld pieces of up to %lld tokens; the slots decoded %.0f ms between them\n",
+                                         (long long) n_pieces, (long long) tp_pc, dec_ms);
+                    } else
+                        tp_read_ok = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
+                                                                      seg_cur.read_chunk, kDpMinLast, te);
+#else
                     const bool tp_read_ok = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
                                                                              seg_cur.read_chunk, kDpMinLast, te);
+#endif
                     sp.on_tp_final = nullptr;
                     if (!tp_read_ok) tp_pre_join();   // (a read that failed or did not run: its precopy is not used)
                     // [claude lctx-20261211] STRATA_PF_HASH=1 (debug, off by default; nothing runs without it): after a TP read, a
