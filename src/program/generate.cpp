@@ -10856,6 +10856,13 @@ int main(int argc, char** argv) {
         {
             const char* v = std::getenv("STRATA_BATCH_DF2");
             batch_df2 = !(v != nullptr && v[0] == '0');
+            // [claude 12-19] ... but only with at most STRATA_BATCH_DRAFT_SLOTS slots (default 5; drafts run only up to that many live
+            // streams): each slot's drafter area is carved from the expert cache, and above it the area cost more than the drafts
+            // gave (19e gate: 1-GPU C9 414 vs 429, IQ4 C12 400 vs 417 - 10% more experts out).  STRATA_BATCH_DF2=1: on at any count
+            const char* e = std::getenv("STRATA_BATCH_DRAFT_SLOTS");
+            const int dsl = e && e[0] ? std::atoi(e) : 5;
+            if (batch_df2 && !tp_on && !(v != nullptr && v[0] == '1') && !bslot_ss.empty() && dsl >= 0 && (int) bslot_ss[0].size() > dsl)
+                batch_df2 = false;
         }
 #else
         {
