@@ -12,7 +12,7 @@
 
 #if __has_include("strata/core/geometry_selected.hpp")
 #define STRATA_W16 1   // [claude 12-15] W16: 9..16-row windows take one 16-column launch (each column bitwise its narrow result)
-#define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false>, __VA_ARGS__); break; }
+#define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { mmvf_wide_launch<N>(n_tok, __VA_ARGS__); break; }
 // [claude 12-15] exact 7/8 (each row's arithmetic is the generic loop's: bitwise); harness route_rows: 7.6 -> ~4 us a layer
 #define STRATA_MMVF_X78(N, ...) case 7: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 7, true>, __VA_ARGS__); break; \
                                 case 8: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, true>, __VA_ARGS__); break;
@@ -152,6 +152,26 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] 9..16 rows at block 256 (the router GEMV): an exact-count launch (EXACT_T: no per-row guards), each row's
+// arithmetic the generic loop's - bitwise; the C9 profile had <256, 16, false> at 9 rows +70% over <256, 8, true> at 8
+template <int N, class... A>
+inline void mmvf_wide_launch(int n_tok, dim3 g, dim3 b, size_t sm, cudaStream_t st, A&&... a) {
+    static const bool exact = [] { const char* v = std::getenv("STRATA_MMVF_X16"); return !(v && v[0] == '0'); }();
+    if constexpr (N == 256) {
+        if (exact) switch (n_tok) {
+            case 9: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 9, true>, g, b, sm, st, a...); return;
+            case 10: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 10, true>, g, b, sm, st, a...); return;
+            case 11: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 11, true>, g, b, sm, st, a...); return;
+            case 12: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 12, true>, g, b, sm, st, a...); return;
+            case 13: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 13, true>, g, b, sm, st, a...); return;
+            case 14: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 14, true>, g, b, sm, st, a...); return;
+            case 15: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 15, true>, g, b, sm, st, a...); return;
+            case 16: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, true>, g, b, sm, st, a...); return;
+            default: break;
+        }
+    }
+    launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false>, g, b, sm, st, a...);
+}
 // [claude 12-16] the multi kernel reading a TP slice in place through a map (WeightRef::map_*, element units; BfMap in
 // pairs): logical row r is full row r + radd[k] (k: the last range with rlo[k] <= r), logical pair p is full pair
 // p + (p >> cws) * cgapp + caddp (range widths a power of two; one range: p + caddp).  Thread t walks the logical pairs t, t + BLOCK_SIZE, ... with the multi
