@@ -33,8 +33,8 @@ This page describes only what the fork adds and how fast it runs. To learn what 
 | **Qwen4-35B-A3B** | **UD-Q4_K_M** | optimized | optimized | 1K - 1M | current focus; [details](docs/rdna3/QWEN4.md) |
 | Qwen4-35B-A3B | **UD-Q8_K_XL** | BF16 projections exact, small-window BF16 kernel | same, BF16 tensor-parallel slices | 1K - 1M | new 12-14; closest to BF16 (first-token KL median 0.037 vs Q8_0 0.054) |
 | Qwen4-35B-A3B | **UD-Q6_K_XL** | Q6_K experts on the fused prefill kernels | same | 1K - 1M | new 12-15; 30 GB, KLD vs BF16 0.032 / 0.022 (wiki / code), about Q8_0 (0.030 / 0.021) |
-| Qwen4-35B-A3B | **UD-IQ4_XS** | fast expert path for its Q4_K downs | same | tested to 32K | new 12-19; decode 365 tok/s (1 GPU), 528 (2 GPUs), batched replies identical to solo; long contexts not swept yet |
-| Qwen4-35B-A3B | **UD-IQ3_XXS** | runs, generic IQ3 kernels | same | tested to 32K | new 12-19; decode 323 (1 GPU), 430 (2 GPUs), batched replies identical to solo |
+| Qwen4-35B-A3B | **UD-IQ4_XS** | fused FP16 prefill experts (incl. its Q4_K downs) | same + tensor-parallel prompt path | swept 1K - 64K | new 12-19; prefill 8K 6.8K tok/s (1 GPU), 11.4K (2 GPUs); decode 365 tok/s (1 GPU), 528 (2 GPUs), batched replies identical to solo |
+| Qwen4-35B-A3B | **UD-IQ3_XXS** | fused FP16 prefill experts (IQ3 / IQ4 / Q4_K mix) | same + tensor-parallel prompt path | swept 1K - 64K | new 12-19; prefill 8K 6.5K (1 GPU), 11.2K (2 GPUs); decode 323 (1 GPU), 430 (2 GPUs), batched replies identical to solo |
 | Qwen4-35B-A3B | Q8_0 | decode + prefill experts tuned | decode + prefill experts tuned | 1K - 1M | in progress; [details](docs/rdna3/QWEN4.md#q8_0) |
 | **Qwen3.8-Flash-Next** | **IQ3_S** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
 | Qwen3.8-Flash-Next | **UD-IQ4_XS** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
