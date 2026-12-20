@@ -221,6 +221,24 @@ bit-identical from run to run; `STRATA_Q6_CPU_Q80=0` gives the GPU-only path.
 A tensor-parallel pair needs 7 or more HIP hardware queues a card. With HIP's default of 4 (`GPU_MAX_HW_QUEUES` unset) the
 first decode window hung; the engine now raises a TP launch below 7 to 8 before HIP starts (the shipped configs set 8).
 
+## Reproducible replies: frozen draft-policy costs (2026-12-20)
+
+The logits of a verify window depend on its size (its kernels' column paths), so which windows are verified decides the reply.
+The server's draft policy chose suffix / lookup windows from measured round times, so CPU load or a slow load state changed the
+reply of the same request (UD-Q8 two cards, 256K: three runs under load, three replies).  Its window costs are now a fixed shape -
+this card's measured round cost by window size, +11..12 % a row on one card and two, code, English and copying
+(`{1, 1.11, 1.23, 1.34, 1.48, 1.62, 1.68, 1.85}`) - and every choice follows the token stream alone: the same requests in the same
+order give the same replies under any load.  Suffix drafts stay (copying a 4K-token file: 500 vs 395 tok/s without them).
+
+| Switch | Default | Meaning |
+|---|---|---|
+| `STRATA_SPEC_FROZEN` | on | `0`: the measured costs (before 2026-12-20) |
+| `STRATA_SPEC_SHAPE` | the shape above | relative round cost of windows of 1..8 rows, comma-separated |
+| `STRATA_SPEC_COST_LOG` | off | `1`: print the measured round ms per window size after each request (data for the shape) |
+
+`benchmarks/` context-sweep: `--warmups N` sends exactly N warm-up requests.  Without it the count follows the measured speed (until
+two agree within 5 %), and the engine learns across requests, so replies of two runs compare only with a fixed count.
+
 ## Vision (2026-12-14)
 
 Image input uses upstream's own vision tower (`strata-vision` with the model's mmproj, resident on the CPU), on every Qwen4
