@@ -2897,6 +2897,22 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+    {   // [claude 12-20] hqunset: a tensor-parallel pair with HIP's default of 4 hardware queues a card (GPU_MAX_HW_QUEUES unset)
+        // or GPU_MAX_HW_QUEUES=4 hangs in its first decode window - card 1's verify window never rings and the watchdog ends
+        // the engine (Qwen4 UD-Q4_K_M and UD-Q8_K_XL, 2 x XTX, 4/4 runs: results/q8vram-20261220 sw6 / sw8).  Every tested TP
+        // config sets 8 (7 under #12 below); a TP launch below 7 is raised to 8 before the HIP runtime starts.
+        bool tp = false;
+        for (int i = 1; i < argc; ++i) tp = tp || std::strcmp(argv[i], "--tensor-parallel") == 0;
+        const char* hq = std::getenv("GPU_MAX_HW_QUEUES");
+        const long long queues = hq != nullptr && *hq ? std::atoll(hq) : 4;
+        if (tp && queues < 7) {
+            setenv("GPU_MAX_HW_QUEUES", "8", 1);
+            std::fprintf(stderr, "strata: GPU_MAX_HW_QUEUES %s -> 8: a tensor-parallel pair needs 7 or more hardware queues a card "
+                                 "(4, HIP's default, hangs the first decode window)\n", hq != nullptr && *hq ? hq : "unset (4)");
+        }
+    }
+#endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     {   // #12 (2 cards): when a verify window's graph does not fit the AQL ring (ROC_AQL_QUEUE_SIZE below its 16384 default,
         // or STRATA_VERIFY_ASYNC_LAUNCH=1), its launch blocks on a launcher thread with the ring full.  With GPU_MAX_HW_QUEUES
@@ -11140,6 +11156,8 @@ int main(int argc, char** argv) {
     bool split_ring_decided = false;
 #if __has_include("strata/core/geometry_selected.hpp")
     int tp_ring_defer = 0;   // [claude 12-20] q8long: the TP pair's ring, applied once the start-up lend regions are sized
+    int tp_ring_default = 0; // [claude 12-20] q8l9: the TP tier's default ring (STRATA_PREFILL_RING before the rule), for a streamed K/V
+    int tp_ring_now = 0;     // the ring the current loans are laid out with
 #endif
     auto decide_split_ring = [&]() {
         if (split_ring_decided || !o.serve || !multi_gpu || host_res.empty()) return;
@@ -11166,7 +11184,10 @@ int main(int argc, char** argv) {
             // [claude 12-20] q8long: applied AFTER the start-up lend regions are sized (tp_ring_defer, below): sized with the
             // TP default ring the region keeps 20a's room for a long prompt's larger buffers (UD-Q8 256K: 1186 slots
             // needed, 1085 with a 96-slot region, 1373 with 384), and each request's loan is still laid out with 96.
-            if (tp2 && !g_prefill_ring_user && std::getenv("STRATA_PREFILL_RING") != nullptr) tp_ring_defer = ring;
+            if (tp2 && !g_prefill_ring_user && std::getenv("STRATA_PREFILL_RING") != nullptr) {
+                tp_ring_defer = ring;
+                tp_ring_default = std::atoi(std::getenv("STRATA_PREFILL_RING"));
+            }
 #endif
             std::fprintf(stderr, "strata serve: layer split: %.0f%% of the experts resident, the prompt path's "
                                  "streamed ring %d slots\n", 100.0 * res_share, ring);
@@ -12025,7 +12046,7 @@ int main(int argc, char** argv) {
         }
         rss_probe("the prompt path set up");
 #if __has_include("strata/core/geometry_selected.hpp")
-        if (tp_ring_defer > 0) setenv("STRATA_PREFILL_RING", std::to_string(tp_ring_defer).c_str(), 1);
+        if (tp_ring_defer > 0) { setenv("STRATA_PREFILL_RING", std::to_string(tp_ring_defer).c_str(), 1); tp_ring_now = tp_ring_defer; }
 #endif
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
         // THE CHUNK STEPS DOWN INSTEAD OF EXITING.  A split's stage caches are sized after the arena is registered, and
@@ -19698,6 +19719,25 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (strata::prefill::Prefill::tp_prefill_env()) strata::prefill::Prefill::set_tp_layout(tp_read);
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-20] q8l9: the 96-slot ring while the request's K/V is resident; the TP tier's default once it streams
+                // from RAM (past STRATA_Q4_STREAM_AT): that stream shares the PCIe link with the expert ring, and the deeper
+                // ring was faster there (UD-Q8 TP, 2 pairs each: 512K -1.1 %, 1M -2.7 % with 96; 128K / 256K equal; 8K +9.5 %).
+                // A change lays every loan out again (ring_moved below).
+                bool ring_moved = false;
+                if (tp_ring_defer > 0 && tp_ring_default > 0 && !o.prefill_head_alias && tp_on &&
+                    g.n_qsa_layers() > 0) {
+                    const bool kv_streams = tp_ss[0].qsa_states[tp_ss[0].qsa_primary()].kv_mode == 1;
+                    const int r = kv_streams ? tp_ring_default : tp_ring_defer;
+                    if (r != tp_ring_now) {
+                        setenv("STRATA_PREFILL_RING", std::to_string(r).c_str(), 1);
+                        tp_ring_now = r;
+                        ring_moved = true;
+                        std::fprintf(stderr, "strata serve: prompt ring %d slots (%s)\n", r,
+                                     kv_streams ? "the K/V streams from RAM" : "the K/V is resident");
+                    }
+                }
+#endif
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
                     {   // [claude] per-context refill parity: this card's DP loan rows - its table's resident pairs in DP's lent slots,
@@ -19725,7 +19765,11 @@ int main(int argc, char** argv) {
                                                 strata::prefill::Prefill::stream_all_min_tokens() != strata::prefill::Prefill::legacy_stream_min_tokens()) &&
                                                p.sp->layout_stream_min() != strata::prefill::Prefill::stream_all_min_tokens();
                     if (!p.lent.empty()) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (want <= p.lent_chunk && !tp_mismatch && !smin_mismatch && !ring_moved) continue;   // q8l9: or another ring
+#else
                         if (want <= p.lent_chunk && !tp_mismatch && !smin_mismatch) continue;   // its current loan already covers this
+#endif   // its current loan already covers this
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
