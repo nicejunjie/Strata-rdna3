@@ -8575,7 +8575,15 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
         C = std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
     }
-    if (n < 1024 || C < 1024 || C < stream_all_min() || a.impl_->ring <= STAGE || b.impl_->ring <= STAGE) {
+    // [claude 12-19] tp1k: geometry builds take parts from 512 tokens (the chunk still >= 1024): a 1,024-token prompt is a 1,023-token
+    // part (its last token goes to the windows), which the old n < 1024 floor declined after the plan chose TP - Q6 / Q8 2-GPU
+    // 1K prompts fell back to the layer pipe streaming every expert (Q6 1.4K tok/s vs 7.8K at 2K)
+#if __has_include("strata/core/geometry_selected.hpp")
+    constexpr int64_t kTpMinN = 512;
+#else
+    constexpr int64_t kTpMinN = 1024;
+#endif
+    if (n < kTpMinN || C < 1024 || C < stream_all_min() || a.impl_->ring <= STAGE || b.impl_->ring <= STAGE) {
         err = "prefill TP: the prompt or the chunk is too short";
         return false;
     }
