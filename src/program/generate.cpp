@@ -2872,6 +2872,11 @@ static void prime_hw_queues() {
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// STRATA_PREFILL_RING was in the environment before the gfx1100 defaults (whose TP pair tier sets 384): the user's
+// value, which the split-ring rule must not replace (decide_split_ring)
+static bool g_prefill_ring_user = false;
+#endif
 int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp") && defined(__linux__)
     // [claude q4reg 12-10] host buffers as kernel-owned GTT memory, not HMM-tracked user mappings the kernel's compaction /
@@ -3548,6 +3553,9 @@ int main(int argc, char** argv) {
             }
             int n_dev_all = 0;
             if (cudaGetDeviceCount(&n_dev_all) != cudaSuccess) { n_dev_all = 0; (void) cudaGetLastError(); }
+#if __has_include("strata/core/geometry_selected.hpp")
+            g_prefill_ring_user = std::getenv("STRATA_PREFILL_RING") != nullptr;   // before the TP pair's default (384) lands
+#endif
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, n_dev_all, o.tensor_parallel != 0);
 #if defined(_WIN32)
             const bool win_host = true;
@@ -11133,12 +11141,28 @@ int main(int argc, char** argv) {
     auto decide_split_ring = [&]() {
         if (split_ring_decided || !o.serve || !multi_gpu || host_res.empty()) return;
         split_ring_decided = true;
+        // a tensor-parallel pair keeps each card's slots in its own table (host_res, host_res1): a pair resident on
+        // either card counts (gpu_held), as a layer split counts any stage's cache.  With card 0's table alone a TP
+        // deal that splits the pairs 5120 + 5120 read 50% and kept the 384-slot ring, whose loan on UD-Q8_K_XL (the
+        // one pack whose TP read borrows) was 732 slots/card at 8K: ring 96 +15% 8K prefill, replies identical.
         int64_t res_n = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        for (size_t i = 0; i < host_res.size(); ++i) res_n += tp2 ? gpu_held(i) : host_res[i] >= 0;
+#else
         for (const int32_t r : host_res) res_n += r >= 0;
+#endif
         const double res_share = (double) res_n / (double) host_res.size();
         const int ring = strata::program::split_ring_slots(std::getenv("STRATA_SPLIT_RING"), res_share);
         if (ring > 0) {
             strata::prefill::Prefill::set_ring_override(ring);
+#if __has_include("strata/core/geometry_selected.hpp")
+            // the gfx1100 TP pair tier sets STRATA_PREFILL_RING=384 as a default, and ring_slots() reads that env before
+            // the override: on a TP pair the rule never took effect.  A default (not the user's value) yields to it.
+            // UD-Q8_K_XL, every pair resident, 384 -> 96: 8K prefill 7,910 -> 9,077 tok/s, 16K +7%, 64K +3%, replies
+            // identical (localLLM results/q8ring-20261220).
+            if (tp2 && !g_prefill_ring_user && std::getenv("STRATA_PREFILL_RING") != nullptr)
+                setenv("STRATA_PREFILL_RING", std::to_string(ring).c_str(), 1);
+#endif
             std::fprintf(stderr, "strata serve: layer split: %.0f%% of the experts resident, the prompt path's "
                                  "streamed ring %d slots\n", 100.0 * res_share, ring);
         }
