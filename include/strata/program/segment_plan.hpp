@@ -89,10 +89,20 @@ inline bool dp_takes(int64_t n, int64_t cap, const Thresholds& t) {
     return full >= 2 && n - (full - 1) * step >= kDpMinLast;
 }
 inline bool tpp_takes(int64_t n, const Thresholds& t) { return t.tp_on && n >= t.tp_lo && n <= t.tp_hi; }
+/// [claude 12-20] q6pipe: the TP read declines a chunk below 1024 (Prefill::run_tp), so a part the plan sent to TP with a smaller
+/// chunk (a 655-token part: 768) ran on the layer pipe instead - geometry builds floor the planned chunk there (cap permitting)
+inline int64_t tpp_chunk_floor(int64_t c, int64_t n, int64_t cap) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    return n <= c ? std::max(c, std::min<int64_t>(cap, 1024)) : c;   // one-chunk parts only: a split part keeps its balanced chunks
+#else
+    (void) n; (void) cap;
+    return c;
+#endif
+}
 inline int64_t tpp_chunk_for(int64_t n, int64_t cap, const Thresholds& t) {
     const int64_t C = std::min(cap, t.tp_chunk);
     const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
-    return std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
+    return tpp_chunk_floor(std::min(C, ((n + k - 1) / k + 255) / 256 * 256), n, cap);
 }
 /// [claude] B-fresh (results/q4tpidle-20261127/bfresh/review-fable-derivation.md): on a pack that runs the big-chunk head policy
 /// (HEAD_BIG > 0), a whole prompt of `req` tokens below HEAD_MIN may read a TP part up to the big-chunk line
@@ -118,7 +128,7 @@ inline bool tpp_takes(int64_t n, int64_t req, int64_t cap, const Thresholds& t) 
 inline int64_t tpp_chunk_for(int64_t n, int64_t cap, int64_t req, const Thresholds& t) {
     const int64_t C = std::min(cap, n > t.tp_hi ? tp_hi_for(req, cap, t) : t.tp_chunk);
     const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
-    return std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
+    return tpp_chunk_floor(std::min(C, ((n + k - 1) / k + 255) / 256 * 256), n, cap);
 }
 inline int64_t pipe_chunk_for(int64_t n, const Thresholds& t) {
     if (n >= t.pipe_half_min && n <= t.pipe_half_max) return ((n + 1) / 2 + 255) / 256 * 256;

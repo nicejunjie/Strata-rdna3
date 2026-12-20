@@ -8573,13 +8573,19 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     }
     {
         int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-20] q6pipe: a short part keeps a 1024-token chunk (the floor below), as the plan sized it (tpp_chunk_floor)
+        const int64_t Cb = std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
+        C = n <= Cb ? std::max(Cb, std::min<int64_t>(C, 1024)) : Cb;   // one-chunk parts only (tpp_chunk_floor)
+#else
         C = std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
+#endif
     }
     // [claude 12-19] tp1k: geometry builds take parts from 512 tokens (the chunk still >= 1024): a 1,024-token prompt is a 1,023-token
     // part (its last token goes to the windows), which the old n < 1024 floor declined after the plan chose TP - Q6 / Q8 2-GPU
     // 1K prompts fell back to the layer pipe streaming every expert (Q6 1.4K tok/s vs 7.8K at 2K)
 #if __has_include("strata/core/geometry_selected.hpp")
-    constexpr int64_t kTpMinN = 512;
+    constexpr int64_t kTpMinN = 256;   // [claude 12-20] q6pipe: parts from 256 (the TP_PREFILL_MIN floor); the planned chunk is >= 1024
 #else
     constexpr int64_t kTpMinN = 1024;
 #endif
