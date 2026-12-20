@@ -210,7 +210,6 @@ unsloth's `UD-Q6_K_XL` (Q6_K experts, Q8_0 dense, 30 GB). KL divergence against 
 |---|---|
 | Q6_K on the gate/up side of the fused FP16 prompt pair kernels (before: Q6 prefill fell back to the pipe path) | TP prefill 4K 3.6K -> 10.0K, 16K 6.4K -> 12.7K, 64K 8.1K -> 12.3K tok/s; 1 GPU 4K 4.2K -> 5.7K, 16K 5.1K -> 6.9K |
 | One card: decode-time cache misses computed by the CPU pool (`STRATA_Q6_CPU_Q80`, default on for an all-Q6_K pack). The CPU kernel multiplies the Q6_K weights by the same Q8_0 activation rows the GPU kernel rounds to (rel. err 5.8e-6 against ggml's dequantized dot) | 1 GPU decode code 230 / 179 / 190 -> 261 / 206 / 218, English 177 / 147 / 153 -> 193 / 168 / 160 at 4K / 256K / 1M; prefill unchanged |
-
 | Two GPUs, prompts of ~800 - 2,000 tokens: the TP prompt read takes parts from 512 tokens, and the Q6 config sets `STRATA_TP_PREFILL_MIN=769` (2026-12-20). A 1,024-token prompt is a 1,023-token part, which the TP read declined; it fell back to the layer pipe, which on this pack streams the experts the two cards do not hold from RAM | 2 GPUs 1K prefill 1.4K -> 5.6K tok/s; replies identical, decode unchanged. Q4 / Q8 keep their paths (TP at 1K is 4% slower there) |
 
 As with `Q8_0` on one card, which expert runs on the CPU depends on the cache's history, so replies are exact but not
