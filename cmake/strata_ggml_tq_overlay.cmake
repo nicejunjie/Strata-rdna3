@@ -141,7 +141,21 @@ function(strata_ggml_tq_overlay LLAMA OUT)
     file(WRITE "${OUT}/${_cn}" "${_t}")
   endforeach()
 
+  # ---- [claude 12-19] mmq-vec-dot.cuh: the Q8_0-layout WMMA dot (IQ4_XS, IQ4_NL, Q8_0) keeps its k01 loop rolled in geometry
+  # builds.  Fully unrolled, clang 22 hoists every A/B/scale load of the 4 iterations and spills on gfx1100 (IQ4_XS J=128: 256
+  # VGPRs + 213 spilled, 856 B scratch/lane -> 41% of a 1-GPU IQ4 prompt); rolled: 237 VGPRs, no spill, no scratch.  The same
+  # FMAs in the same order per thread (bitwise the same sums).  Flash Next (no geometry header) compiles the text unchanged.
+  _tq_read(_v "${_cu}/mmq-vec-dot.cuh")
+  _tq_edit(_v BEFORE "    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {\n        const int k0 = k00 + k01;\n\n        tile_A A[ntx];"
+    "#if __has_include(\"strata/core/geometry_selected.hpp\")\n#pragma unroll 1\n#endif\n")
+  file(WRITE "${OUT}/mmq-vec-dot.cuh" "${_v}")
+
   # ---- template instances -------------------------------------------------------------------------------------------
+  foreach(_ty iq4_xs iq4_nl q8_0)   # [claude 12-19] geometry builds compile these from here (the rolled Q8_0 dot above)
+    string(TOUPPER "${_ty}" _TY)
+    file(WRITE "${OUT}/template-instances/mmq-instance-${_ty}.cu"
+         "// Strata overlay (cmake/strata_ggml_tq_overlay.cmake): the pinned instance against the overlay headers\n\n#include \"../mmq.cuh\"\n\nDECL_MMQ_CASE(GGML_TYPE_${_TY});\n")
+  endforeach()
   foreach(_ty tq2_t tqk6 tqk7)
     string(TOUPPER "${_ty}" _TY)
     file(WRITE "${OUT}/template-instances/mmq-instance-${_ty}.cu"
