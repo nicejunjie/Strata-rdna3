@@ -10085,7 +10085,14 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "strata: K/V plan: CUDA%d's expert cache chunk %lld is not mapped\n", dev, (long long) c); return false; }
         L.c1 = c1;
         L.cache_end = (int64_t) L.donor.size();
-        const std::vector<strata::core::KvPlanPos> pos = strata::core::qsa_kv_elastic_unmapped_dev(dev);
+        std::vector<strata::core::KvPlanPos> pos = strata::core::qsa_kv_elastic_unmapped_dev(dev);
+        // [claude 12-20] q8xover: the MTP drafter's own K/V pool is not a session's - the streaming switch never caps it - so its
+        // K/V arrays are planned as the indexer / RoPE arrays are: live whenever the context reaches them (never an idle donor
+        // for the staging pool; a donor past t_res too).  Before: UD-Q8 TP + MTP, 256K: CUDA1's staging pool took the donors
+        // under the drafter's K/V ("a staging chunk is K/V too") and the request stopped; past t_res it had no donor at all.
+        if (mtp.kv_state().kv_elastic >= 0)
+            for (strata::core::KvPlanPos& q : pos)
+                if (q.pool == mtp.kv_state().kv_elastic) q.kv = false;
         // [claude 12-18] --batch takes no expert-cache donors (cfloor = c1); with no prompt pool either (UD-Q8_K_XL: every expert
         // resident leaves none) the staging pool and the indexer / RoPE tables past t_res had no donor at all, and the solo
         // session reached 0 cells whatever VRAM was free.  They take fresh VRAM chunks instead, reserved out of fresh_n before the
@@ -10128,7 +10135,10 @@ int main(int argc, char** argv) {
             if (d >= L.donor.size()) { L.t_res = q.need - 1; break; }
             if (!strata::core::qsa_kv_elastic_map_pos(q, L.donor[d])) { std::fprintf(stderr, "strata: K/V plan: CUDA%d: a K/V chunk did not map\n", dev); return false; }
             L.pos[KvLedger::key(q.pool, q.arr, q.chunk)] = (int64_t) d;
-            if (q.kv) kv_donors.push_back((int64_t) d);
+            // [claude 12-20] q8xover: a K/V position inside the floor stays live while streamed (qsa_stream_begin caps the K/V
+            // arrays at the floor's pages): not idle then.  Before: with no new VRAM on a card (lazy = 0: UD-Q8 TP + MTP, CUDA1)
+            // those pages sat on donors, the staging pool took them, and a 256K request stopped ("a staging chunk is K/V too").
+            if (q.kv && q.need > g_q4ctx_kv_floor) kv_donors.push_back((int64_t) d);
             ++d;
         }
         while (i < pos.size() && pos[i].need <= t_res) ++i;   // past the donors: a resident K/V stops at L.t_res
@@ -10238,6 +10248,16 @@ int main(int argc, char** argv) {
             for (const int64_t d : L.stage) {
                 if (nown[(size_t) d] != 0) {
                     std::fprintf(stderr, "strata: K/V plan: CUDA%d: a staging chunk is K/V too at %lld cells\n", dev, (long long) cells);
+                    for (const auto& [k, v] : L.pos)   // [claude 12-20] which position holds it (pool, array, chunk; the array's live chunks)
+                        if (v == d) {
+                            int64_t live = -1;
+                            for (const strata::core::KvPlanLive& t : tgt)
+                                if (t.pool == (int32_t) (k >> 40) && t.arr == (int32_t) ((k >> 32) & 0xff)) live = t.chunks;
+                            std::fprintf(stderr, "strata: K/V plan: CUDA%d:   donor %lld (home %d) is pool %lld array %lld chunk %lld (live "
+                                                 "chunks %lld), t_res %lld, %zu staging chunks\n", dev, (long long) d, (int) L.home[(size_t) d],
+                                         (long long) (k >> 40), (long long) ((k >> 32) & 0xff), (long long) (k & 0xffffffffll),
+                                         (long long) live, (long long) L.t_res, L.stage.size());
+                        }
                     return false;
                 }
                 nown[(size_t) d] = 2;
