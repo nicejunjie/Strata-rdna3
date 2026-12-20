@@ -200,6 +200,7 @@ weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers ar
 |---|---|
 | Two cards: the K/V stays resident through 128K (`STRATA_Q4_TP_RESIDENT`, default 139264 cells), borrowing expert-cache slots; before, UD-Q8 streamed it from RAM past 84K | 96K / 128K prefill +11 %, code decode +14 % to +21 %; `Q8_0` and UD-Q4_K_M were already resident there (unchanged) |
 | The lost-expert ring limit (`STRATA_Q8_VIRT_MAX`) applies to every tensor-parallel pair, not only all-Q8_0 packs | Q4 TP 1M the same replies and speed; Q6 TP 1M code 129 -> 238, English 102 -> 191 tok/s |
+| Two cards: the prompt path's streamed ring is 96 slots when the pair holds every expert (it kept the TP default of 384; UD-Q8 is the one pack whose TP read borrows expert slots, 732 -> 503 per card at 8K) | prefill 8K +9..11 %, 16K +4 %, 32K..64K +1..1.5 %; other quants unchanged; same replies (2026-12-20) |
 
 ## UD-Q6_K_XL (2026-12-15)
 
