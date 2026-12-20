@@ -16089,6 +16089,32 @@ int main(int argc, char** argv) {
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
+#if __has_include("strata/core/geometry_selected.hpp")
+        {   // [claude 12-20] tprepro: frozen costs (draft_policy.hpp) - the policy's choices follow the token stream, not the clock.
+            // STRATA_SPEC_FROZEN=0: the measured costs (A/B); STRATA_SPEC_SHAPE="1,1.05,..": the relative round cost of windows of 1..8
+            const char* fz = std::getenv("STRATA_SPEC_FROZEN");
+            if (!(fz != nullptr && fz[0] == '0')) {
+                // the XTX's measured round cost by window size relative to one row, the draft included (STRATA_SPEC_COST_LOG, 12-20:
+                // 1 GPU code / English / copy, TP copy / 256K - within ~0.1 of each other: +11..12 % a row)
+                std::vector<double> shp = {1.0, 1.11, 1.23, 1.34, 1.48, 1.62, 1.68, 1.85};
+                if (const char* sv = std::getenv("STRATA_SPEC_SHAPE"); sv != nullptr && sv[0] != 0) {
+                    shp.clear();
+                    for (const char* q = sv; *q != 0;) {
+                        char* e = nullptr;
+                        const double v = std::strtod(q, &e);
+                        if (e == q) break;
+                        shp.push_back(v);
+                        q = *e == ',' ? e + 1 : e;
+                    }
+                }
+                policy.set_frozen(shp.data(), (int) shp.size());
+                std::string t;
+                for (double v : shp) t += (t.empty() ? "" : ",") + std::to_string(v).substr(0, 4);
+                std::fprintf(stderr, "strata serve: draft policy: frozen window costs %s (replies do not depend on timing; "
+                                     "STRATA_SPEC_FROZEN=0: measured)\n", t.c_str());
+            }
+        }
+#endif
         if (spec_cost && use_mtp)
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
@@ -23100,6 +23126,11 @@ int main(int argc, char** argv) {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-20] STRATA_SPEC_COST_LOG=1: the measured round ms per window size (bucket, T) - the data the frozen shape comes from
+            if (static const bool cl = [] { const char* v = std::getenv("STRATA_SPEC_COST_LOG"); return v != nullptr && v[0] == '1'; }(); cl)
+                std::fprintf(stderr, "strata serve: draft policy measured round ms:%s\n", policy.measured_table_text().c_str());
+#endif
             if (o.lookup_chain > 0)
                 std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);

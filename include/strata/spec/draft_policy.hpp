@@ -56,6 +56,15 @@ public:
     void set_context(long long pos);
     /// The measured round cost of every window size seen: "T1:39.8(n=120) T2:..." for the log / the next process's table.
     std::string cost_table_text() const;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-20] tprepro: FROZEN COSTS.  The measured round times made every choice here depend on the clock: a busy CPU or a
+    /// slow load state changed which window was verified, and the logits depend on the window (its kernels' column paths), so the
+    /// same request gave other replies run to run.  Frozen: cost(t) = shape[t] (relative; only ratios are compared), every decision
+    /// a function of the token stream (acceptance counts) alone.  Round times still go to a shadow table, for the log only.
+    void set_frozen(const double* shape, int n);
+    bool frozen() const { return frozen_; }
+    std::string measured_table_text() const;   // the shadow table (frozen) or the live one
+#endif
     /// STRATA_SPEC_COST: a round time far above what is known for that width (the first use of a width captures its graph; a stalled
     /// round) counts as a tenth of a sample, so one capture cannot price a width out of use.  Off: the cost EMA as it always was.
     void set_robust(bool on) { robust_ = on; }
@@ -102,6 +111,12 @@ private:
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool frozen_ = false;
+    std::array<double, kMaxT + 1> shape_{};
+    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> meas_{}, meas_n_{};   // frozen: the measured round ms (log only)
+    void observe_cost(int t, double round_ms);
+#endif
 };
 
 }  // namespace strata::spec

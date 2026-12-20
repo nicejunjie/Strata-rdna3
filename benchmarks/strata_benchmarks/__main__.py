@@ -26,6 +26,8 @@ def main(argv=None):
     c.add_argument('--arg', action='append', default=[], help='extra engine argument "--flag value"')
     c.add_argument('--dry-run', action='store_true', help='load the frozen prompts, write meta.json, start nothing')
     c.add_argument('--prompt-set', default='v1', choices=['v1', 'v2'], help='frozen prompt wording (v2: no "secret codes", see prompts.py)')
+    c.add_argument('--warmups', type=int, default=0, help='exactly this many warm-up requests (default 0: until two decode speeds agree within 5 %%, '
+                   'at most 6 - a count that follows timing, so replies of two runs are comparable only with --warmups N)')
     c.add_argument('--rotate-repeats', action='store_true', help='length i reads repeats (i + r) %% 3 (one trial per length: no two lengths in a row share a prompt prefix)')
     s = sub.add_parser('strata-bench', help='tools/strata_bench.py with the pinned nonce and agent corpus')
     s.add_argument('rest', nargs=argparse.REMAINDER)
@@ -67,7 +69,7 @@ def main(argv=None):
         context_sweep.run(family=args.family, text=args.text, out=args.out, lengths=[int(x) for x in args.lengths.split(',')] if args.lengths else None,
                           repeats=args.repeats, output_tokens=args.output_tokens, config=args.config, exe=args.exe, port=args.port, url=args.url,
                           key=args.key, model=args.model, quant=args.quant, model_label=args.model_label, python=args.python, server_src=args.server_src,
-                          extra_args=args.arg, dry_run=args.dry_run, rotate_repeats=args.rotate_repeats, prompt_set=args.prompt_set)
+                          extra_args=args.arg, dry_run=args.dry_run, rotate_repeats=args.rotate_repeats, prompt_set=args.prompt_set, warmups=args.warmups)
     elif args.suite == 'strata-bench':
         from . import strata_bench
         return strata_bench.main(args.rest)

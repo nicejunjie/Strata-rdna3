@@ -23,7 +23,7 @@ def summary(r):
 
 
 def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config=None, exe=None, port=None, url=None, key='', model='strata',
-        quant='', model_label='', python=None, server_src=None, extra_args=(), reasoning_effort_none=None, dry_run=False, rotate_repeats=False, prompt_set='v1', log=print):
+        quant='', model_label='', python=None, server_src=None, extra_args=(), reasoning_effort_none=None, dry_run=False, rotate_repeats=False, prompt_set='v1', log=print, warmups=0):
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     lengths = lengths or LENGTHS[family]
     if reasoning_effort_none is None:
@@ -56,10 +56,12 @@ def run(*, family, text, out, lengths=None, repeats=3, output_tokens=256, config
         if ctx:
             log(f'loaded in {ctx.load_s:.0f}s')
         prev = None
-        for _ in range(6):
+        # [claude 12-20] the engine learns across requests (draft policy, expert usage): a timing-paced warm-up count made two runs'
+        # replies differ under load (5 vs 7 warm-ups); --warmups N sends exactly N
+        for i in range(warmups if warmups > 0 else 6):
             w = runner.stream_chat(base, body('Write a short paragraph about warehouse inventory checks.', 128), key)
             tps = w['timings'].get('predicted_per_second')
-            if prev and tps and abs(tps / prev - 1) < .05:
+            if warmups <= 0 and prev and tps and abs(tps / prev - 1) < .05:
                 break
             prev = tps
         r = runner.stream_chat(base, body(warm, 32), key); t = r['timings']

@@ -42,6 +42,9 @@ double DraftPolicy::lookup_rate(int match) const {
 
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (frozen_) return shape_[t];
+#endif
     if (cost_n_[bk_][t] > 0) return cost_[bk_][t];
     // scale from the measured sizes, weighting each by how often it was seen
     double num = 0.0, den = 0.0;
@@ -97,6 +100,34 @@ void DraftPolicy::set_context(long long pos) {
     bk_ = nb;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+void DraftPolicy::set_frozen(const double* shape, int n) {
+    frozen_ = shape != nullptr && n > 0;
+    if (!frozen_) return;
+    for (int t = 1; t <= kMaxT; ++t) shape_[t] = t <= n && shape[t - 1] > 0.0 ? shape[t - 1] : kShape[t] / kShape[1] * shape[0];
+}
+// frozen: the counts that the probe / stale rules read advance with the rounds (token-stream facts), the cost stays the shape
+void DraftPolicy::observe_cost(int t, double round_ms) {
+    if (round_ms <= 0) return;   // an untimed round (the first window) counts as in the live mode: not at all
+    meas_[bk_][t] = meas_n_[bk_][t] > 0 ? (1.0 - kCostAlpha) * meas_[bk_][t] + kCostAlpha * round_ms : round_ms;
+    meas_n_[bk_][t] += 1.0;
+    cost_[bk_][t] = shape_[t];
+    cost_n_[bk_][t] += 1.0;
+    last_[bk_][t] = rounds_;
+}
+std::string DraftPolicy::measured_table_text() const {
+    if (!frozen_) return cost_table_text();
+    std::string out;
+    char b[64];
+    for (int k = 0; k < kCtxBuckets; ++k)
+        for (int t = 1; t <= kMaxT; ++t)
+            if (meas_n_[k][t] > 0) {
+                std::snprintf(b, sizeof b, " b%d.T%d:%.2f(n=%.0f)", k, t, meas_[k][t], meas_n_[k][t]);
+                out += b;
+            }
+    return out;
+}
+#endif
 std::string DraftPolicy::cost_table_text() const {
     std::string out;
     char b[64];
@@ -155,6 +186,9 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (frozen_) observe_cost(t, round_ms); else
+#endif
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
@@ -259,6 +293,9 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (frozen_) observe_cost(t, round_ms); else
+#endif
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
