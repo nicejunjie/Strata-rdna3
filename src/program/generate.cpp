@@ -11138,6 +11138,9 @@ int main(int argc, char** argv) {
     // sized with the default ring and the override applied afterwards, so a ring of 384 borrowed 5396 slots and the RAM
     // copy kept 4662 (the rest streamed from the GGUF mmap on every chunk).  Called once; later calls do nothing.
     bool split_ring_decided = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    int tp_ring_defer = 0;   // [claude 12-20] q8long: the TP pair's ring, applied once the start-up lend regions are sized
+#endif
     auto decide_split_ring = [&]() {
         if (split_ring_decided || !o.serve || !multi_gpu || host_res.empty()) return;
         split_ring_decided = true;
@@ -11160,8 +11163,10 @@ int main(int argc, char** argv) {
             // the override: on a TP pair the rule never took effect.  A default (not the user's value) yields to it.
             // UD-Q8_K_XL, every pair resident, 384 -> 96: 8K prefill 7,910 -> 9,077 tok/s, 16K +7%, 64K +3%, replies
             // identical (localLLM results/q8ring-20261220).
-            if (tp2 && !g_prefill_ring_user && std::getenv("STRATA_PREFILL_RING") != nullptr)
-                setenv("STRATA_PREFILL_RING", std::to_string(ring).c_str(), 1);
+            // [claude 12-20] q8long: applied AFTER the start-up lend regions are sized (tp_ring_defer, below): sized with the
+            // TP default ring the region keeps 20a's room for a long prompt's larger buffers (UD-Q8 256K: 1186 slots
+            // needed, 1085 with a 96-slot region, 1373 with 384), and each request's loan is still laid out with 96.
+            if (tp2 && !g_prefill_ring_user && std::getenv("STRATA_PREFILL_RING") != nullptr) tp_ring_defer = ring;
 #endif
             std::fprintf(stderr, "strata serve: layer split: %.0f%% of the experts resident, the prompt path's "
                                  "streamed ring %d slots\n", 100.0 * res_share, ring);
@@ -12019,6 +12024,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         }
         rss_probe("the prompt path set up");
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (tp_ring_defer > 0) setenv("STRATA_PREFILL_RING", std::to_string(tp_ring_defer).c_str(), 1);
+#endif
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
         // THE CHUNK STEPS DOWN INSTEAD OF EXITING.  A split's stage caches are sized after the arena is registered, and
         // the prompt path's own buffers (no loan) are not priced into them: with the whole arena pinned (#253) a
@@ -19738,6 +19746,34 @@ int main(int argc, char** argv) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             need_p = part_slots(p, want_p);
                         }
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-20] q8long: a TP pair's elastic K/V owns this cache's slots below its region (KvCard
+                        // top: "expert cache below slot N gives the K/V room") - the loan may not start below it.  At
+                        // 256K a 16384-token chunk's buffers (they grow with the context) needed 1186 slots of a 1085-slot
+                        // region; the #2090 path below started the loan 101 slots early, inside the K/V's donor chunks,
+                        // and the first decode window read non-finite logits (UD-Q8_K_XL, ring 96).  Halve the chunk instead.
+                        {
+                            int64_t kv_top = 0;
+                            for (const KvCard& c : kvc)
+                                if (c.cache == p.cache && c.top > 0) kv_top = std::max<int64_t>(kv_top, c.top);
+                            if (kv_top > 0) {
+                                const int64_t room = p.cache->slots() - kv_top;
+                                const int64_t want0 = want_p;
+                                while (need_p > room && want_p > 256) {
+                                    want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                    need_p = part_slots(p, want_p);
+                                }
+                                if (want_p != want0)
+                                    std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens: its buffers stay above the "
+                                                 "K/V's slots (%lld slots of %lld lendable)\n", (long long) want0, (long long) want_p,
+                                                 (long long) need_p, (long long) room);
+                                if (need_p > room) {
+                                    e = "prefill: no chunk of this request fits above the K/V's expert-cache slots";
+                                    return false;
+                                }
+                            }
+                        }
+#endif
                         if (need_p <= 0 || need_p + 128 > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
