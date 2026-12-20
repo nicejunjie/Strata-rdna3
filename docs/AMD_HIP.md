@@ -445,7 +445,8 @@ echo 'vm.compact_unevictable_allowed = 0' | sudo tee /etc/sysctl.d/60-strata-com
 ```
 
   and a memlock limit at least the arena's size for the process that starts the engine (`LimitMEMLOCK=infinity` in a
-  systemd unit, or `ulimit -l unlimited`). The engine prints a `WARNING` at start when either is missing.
+  systemd unit, or `ulimit -l unlimited`). The engine prints a `WARNING` at start when either is missing. All OS settings in one place:
+  [SYSTEM_SETUP.md](SYSTEM_SETUP.md).
 
 ## RDNA4 (gfx1201)
 

@@ -141,17 +141,33 @@ function(strata_ggml_tq_overlay LLAMA OUT)
     file(WRITE "${OUT}/${_cn}" "${_t}")
   endforeach()
 
-  # ---- [claude 12-19] mmq-vec-dot.cuh: the Q8_0-layout WMMA dot (IQ4_XS, IQ4_NL, Q8_0) keeps its k01 loop rolled in geometry
-  # builds.  Fully unrolled, clang 22 hoists every A/B/scale load of the 4 iterations and spills on gfx1100 (IQ4_XS J=128: 256
-  # VGPRs + 213 spilled, 856 B scratch/lane -> 41% of a 1-GPU IQ4 prompt); rolled: 237 VGPRs, no spill, no scratch.  The same
-  # FMAs in the same order per thread (bitwise the same sums).  Flash Next (no geometry header) compiles the text unchanged.
+  # ---- [claude 12-19] mmq-vec-dot.cuh: the AMD WMMA Q8_0-layout dot keeps its k01 loop rolled in geometry builds (the anchor
+  # matches the five WMMA dots; the count guards the pinned text).  Fully unrolled, clang 22 hoists every A/B/scale load of the loop and spills on gfx1100: IQ4_XS
+  # J=128 256 VGPRs + 213 spilled (856 B scratch/lane, 41% of a 1-GPU IQ4 prompt), IQ3_S J=128 +225, Q6_K J=32 +132, Q5_K J=48
+  # +120, Q4_K J=32 +30; rolled: no spill at those tiles.  The same FMAs in the same order per thread (bitwise the same sums).
+  # Flash Next (no geometry header) compiles the text unchanged.
   _tq_read(_v "${_cu}/mmq-vec-dot.cuh")
-  _tq_edit(_v BEFORE "    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {\n        const int k0 = k00 + k01;\n\n        tile_A A[ntx];"
-    "#if __has_include(\"strata/core/geometry_selected.hpp\")\n#pragma unroll 1\n#endif\n")
+  set(_k01 "    const int i0 = (threadIdx.y / ntx) * rows_per_warp;\n\n    for (int k01")
+  string(REPLACE "\\n" "\n" _k01 "${_k01}")
+  string(REPLACE "${_k01}" "@K01@" _vx "${_v}")
+  string(REGEX MATCHALL "@K01@" _k01n "${_vx}")
+  list(LENGTH _k01n _k01c)
+  if(NOT _k01c EQUAL 5)
+    set(_tq_fail "mmq-vec-dot.cuh: ${_k01c} WMMA k01 loops (the overlay knows 5)")
+  endif()
+  # only the first one (the Q8_0-layout dot: IQ4_XS, IQ4_NL, IQ3_XXS, IQ3_S, Q8_0) is rolled: the others (Q8_1 / Q8_0_16 / Q2_K /
+  # Q6_K layouts) spill only at small tiles, and rolled they lost 0.4-2% TP Q6 prefill at 4K-16K (rel19h gate) - left as pinned
+  string(FIND "${_vx}" "@K01@" _k01p)
+  string(SUBSTRING "${_vx}" 0 ${_k01p} _vh)
+  math(EXPR _k01q "${_k01p} + 5")
+  string(SUBSTRING "${_vx}" ${_k01q} -1 _vt)
+  string(REPLACE "@K01@" "${_k01}" _vt "${_vt}")
+  set(_v "${_vh}    const int i0 = (threadIdx.y / ntx) * rows_per_warp;\n\n#if __has_include(\"strata/core/geometry_selected.hpp\")\n#pragma unroll 1\n#endif\n    for (int k01${_vt}")
   file(WRITE "${OUT}/mmq-vec-dot.cuh" "${_v}")
 
   # ---- template instances -------------------------------------------------------------------------------------------
-  foreach(_ty iq4_xs iq4_nl q8_0)   # [claude 12-19] geometry builds compile these from here (the rolled Q8_0 dot above)
+  # [claude 12-19] geometry builds compile every pinned MMQ instance from here (the rolled WMMA dots above)
+  foreach(_ty q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 q4_k q5_k q5_1 q5_0 q6_k)
     string(TOUPPER "${_ty}" _TY)
     file(WRITE "${OUT}/template-instances/mmq-instance-${_ty}.cu"
          "// Strata overlay (cmake/strata_ggml_tq_overlay.cmake): the pinned instance against the overlay headers\n\n#include \"../mmq.cuh\"\n\nDECL_MMQ_CASE(GGML_TYPE_${_TY});\n")

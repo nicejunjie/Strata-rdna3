@@ -15,11 +15,13 @@ This page describes only what the fork adds and how fast it runs. To learn what 
 > it goes from a clean Linux install to a working setup (pinned versions, engine build for gfx1100 with rocWMMA,
 > ready configs in rdna3/configs/ launched with rdna3/run.py). Check my GPUs (RX 7900 XTX count), RAM and disk and
 > pick the config that fits; the full command lines are in docs/RDNA3_SETTINGS.md, model download and server details
-> in docs/AI_SETUP.md. Then measure with rdna3/bench.py against rdna3/reference.json (or the suite in benchmarks/),
+> in docs/AI_SETUP.md, the recommended OS settings (memlock limit, compaction sysctls) in docs/SYSTEM_SETUP.md. Then measure with rdna3/bench.py against rdna3/reference.json (or the suite in benchmarks/),
 > and tune the context window and switches until my numbers match. Tell me what you changed and the final speeds.
 > ```
 >
-> To build by hand, see [`rdna3/README.md`](rdna3/README.md). The Qwen4 build and run configs are in [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md#qwen4-35b-a3b-ud-q4_k_m-on-one-or-two-rx-7900-xtx-1k-to-1m-tokens---2026-12-11).
+> To build by hand, see [`rdna3/README.md`](rdna3/README.md). **System setup:** set the OS settings in
+> [docs/SYSTEM_SETUP.md](docs/SYSTEM_SETUP.md) first (memlock limit + two compaction sysctls: without them the engine can
+> stall 0.4-1.4 s at random while the kernel moves its expert memory). The Qwen4 build and run configs are in [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md#qwen4-35b-a3b-ud-q4_k_m-on-one-or-two-rx-7900-xtx-1k-to-1m-tokens---2026-12-11).
 
 > [!WARNING]
 > **Known issue.** On a few long one-card runs (prompts over about 500K), the host kernel reported a corrupted free page. It has not been reproduced since and is still being investigated. On one card, prefer prompts under about 500K ([details](docs/rdna3/QWEN4.md)).
@@ -145,6 +147,7 @@ Two cases are not reproducible yet:
 | Qwen4: full numbers, how they were measured, every optimization, exactness, how to reproduce | [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md) |
 | Flash-Next: full numbers, two-card paths, VRAM, RTX 4090 comparison, what the fork adds, manual build | [docs/rdna3/FLASH_NEXT.md](docs/rdna3/FLASH_NEXT.md) |
 | Command lines, environment and planner tables of each setup | [docs/RDNA3_SETTINGS.md](docs/RDNA3_SETTINGS.md) |
+| Recommended OS settings (memlock, compaction, GPU power management) and what not to change | [docs/SYSTEM_SETUP.md](docs/SYSTEM_SETUP.md) |
 | The benchmark package (frozen prompts, protocols) | [benchmarks/README.md](benchmarks/README.md) |
 | Upstream Strata (install, models, app, agents) | [UPSTREAM_README.md](UPSTREAM_README.md) |
 
