@@ -25,7 +25,7 @@ def main(argv=None):
     c.add_argument('--server-src', help='Strata source checkout whose serve/server.py runs the config (default: this repo)')
     c.add_argument('--arg', action='append', default=[], help='extra engine argument "--flag value"')
     c.add_argument('--dry-run', action='store_true', help='load the frozen prompts, write meta.json, start nothing')
-    c.add_argument('--prompt-set', default='v1', choices=['v1', 'v2'], help='frozen prompt wording (v2: no "secret codes", see prompts.py)')
+    c.add_argument('--prompt-set', default='v2', choices=['v1', 'v2'], help='frozen prompt wording (default v2, the published sweeps: no "secret codes" refusals; v1 for old comparisons, see prompts.py)')
     c.add_argument('--warmups', type=int, default=0, help='exactly this many warm-up requests (default 0: until two decode speeds agree within 5 %%, '
                    'at most 6 - a count that follows timing, so replies of two runs are comparable only with --warmups N)')
     c.add_argument('--rotate-repeats', action='store_true', help='length i reads repeats (i + r) %% 3 (one trial per length: no two lengths in a row share a prompt prefix)')
