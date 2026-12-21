@@ -930,8 +930,15 @@ void mtp_top2(const float* logits, int64_t nv, const int32_t* row_dev, const int
 }
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
-    mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
-                                                            probs, out_p);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-20] mtpport: the row copy (HC x n_embd floats) over up to 16 blocks instead of one (9 -> ~2 us a step); R_dst
+    // is read only by later kernels on this stream, the host only the token block 0 writes after its own part - the same bytes
+    const int nb = (int) std::min<int64_t>(16, std::max<int64_t>(1, R_stride / 1024));
+#else
+    const int nb = 1;
+#endif
+    mtp_select_kernel<<<nb, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
+                                                             probs, out_p);
     check("mtp_select");
 }
 
@@ -1076,6 +1083,80 @@ bool q4_head_argmax_part_nf(const float* logits, int n_rows, int n, int base, in
     q4f_argmax_nf_kernel<<<dim3((unsigned) kQ4ArgBlocks, (unsigned) n_rows), kQ4ArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, (Q4ArgRow*) scratch, nullptr, flags, vi, base, sentinel);
     check("q4_head_argmax_part_nf");
+    return true;
+}
+// [claude 12-20] mtpport: q4f_argmax_nf's pick (bitwise: the same blocks, slices and merge) and row_top_prob's 1 / sum exp(l - max)
+// in the same launch: each block also sums exp(l - its max) over its slice (still in cache) and leaves it in Q4ArgRow::bad;
+// the last block merges sum_b s_b * exp(m_b - m).  Another summation order than the one-block row_top_prob (the drafter's
+// min-p cut may round differently: exact, deterministic).
+__device__ __forceinline__ float q4_block_sum0(float s) {   // the block's sum in thread 0
+    __shared__ float ps[32];
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) ps[threadIdx.x >> 5] = s;
+    __syncthreads();
+    float t = 0.0f;
+    if (threadIdx.x == 0) for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += ps[w];
+    return t;
+}
+__global__ void __launch_bounds__(kQ4ArgThreads) q4f_argmax_prob_kernel(const float* __restrict__ logits, int n, Q4ArgRow* __restrict__ rows,
+                                                                      int32_t* __restrict__ out, float* __restrict__ probs) { STRATA_KACQ();
+    const int row = (int) blockIdx.y, b = (int) blockIdx.x;
+    Q4ArgRow* r = rows + row;
+    const float* l = logits + (size_t) row * n;
+    const int per = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks, sub = (per + kQ4Sub - 1) / kQ4Sub;
+    const int c0 = (b / kQ4Sub) * per, cend = min(n, c0 + per);
+    const int lo = min(cend, c0 + (b % kQ4Sub) * sub), hi = min(cend, lo + sub);
+    float bv = __int_as_float(0xff800000);
+    int bi = n;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += kQ4ArgThreads) {
+        const float x = l[v];
+        if (x > bv) { bv = x; bi = v; }
+    }
+    q4_arg_block(bv, bi, n);
+    __shared__ float bm;
+    if (threadIdx.x == 0) bm = bv;
+    __syncthreads();
+    const float m = bm;
+    float se = 0.0f;
+    if (m > __int_as_float(0xff800000))
+        for (int v = lo + (int) threadIdx.x; v < hi; v += kQ4ArgThreads) se += __expf(l[v] - m);
+    se = q4_block_sum0(se);
+    __shared__ bool last;
+    if (threadIdx.x == 0) {
+        r->v[b] = bv;
+        r->i[b] = bi;
+        r->bad[b] = __float_as_int(se);
+        __threadfence();
+        last = atomicAdd(&r->counter, 1u) == (unsigned) (kQ4ArgBlocks - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    bv = __int_as_float(0xff800000);
+    bi = n;
+    float vb = __int_as_float(0xff800000), sb = 0.0f;
+    if ((int) threadIdx.x < kQ4ArgBlocks) {
+        vb = bv = ((volatile const float*) r->v)[threadIdx.x];
+        bi = ((volatile const int*) r->i)[threadIdx.x];
+        sb = __int_as_float(((volatile const int*) r->bad)[threadIdx.x]);
+    }
+    q4_arg_block(bv, bi, n);
+    __shared__ float gm;
+    if (threadIdx.x == 0) gm = bv;
+    __syncthreads();
+    const float tot = q4_block_sum0(vb > __int_as_float(0xff800000) ? sb * __expf(vb - gm) : 0.0f);
+    if (threadIdx.x == 0) {
+        out[row] = bi < n ? bi : 0;
+        probs[row] = 1.0f / tot;
+        r->counter = 0;
+    }
+}
+bool q4_argmax_prob_nf(const float* logits, int n_rows, int n, void* scratch, int32_t* out, float* probs, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_ARGPROB"); return v == nullptr || v[0] != '0'; }();
+    if (!on || n_rows <= 0 || n < kQ4ArgBlocks || !logits || !scratch || !out || !probs || !stream) return false;
+    q4f_argmax_prob_kernel<<<dim3((unsigned) kQ4ArgBlocks, (unsigned) n_rows), kQ4ArgThreads, 0, (cudaStream_t) stream>>>(
+        logits, n, (Q4ArgRow*) scratch, out, probs);
+    check("q4_argmax_prob_nf");
     return true;
 }
 namespace {

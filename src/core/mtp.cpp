@@ -1335,6 +1335,20 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             sh_cs = side_;
         }
         auto shared_rows = [&]() {
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-20] mtpport: a one-row step's shared expert through shared_expert_multi - Q8_0 gate / up / down take the
+            // trunk's two-launch q4_shared_q80 (scalar gate in the gate/up launch, sigmoid in the down) instead of six launches.
+            // Exact (the drafts may round differently from the single-row kernels; verification decides).  STRATA_MTP_SHMULTI=0: off.
+            static const bool shm = [] { const char* v = std::getenv("STRATA_MTP_SHMULTI"); return v == nullptr || std::atoi(v) != 0; }();
+            if (shm && T == 1 && shared_expert_native_bf16_enabled() && nsw.gate_type == 8 && nsw.up_type == 8 && nsw.down_type == 8) {
+                const uint64_t a = ((uint64_t) g.n_ff * 4 + 15) & ~15ull, q0 = ((uint64_t) (g.n_ff / 32) * 34 + 15) & ~15ull,
+                               qk = ((uint64_t) (g.n_ff / 256) * 292 + 15) & ~15ull;   // shared_expert_scratch_bytes' layout
+                uint8_t* s = (uint8_t*) sh_scratch_;
+                shared_expert_multi(1, mixed_, nullptr, nsw, bf16("mlp.shared_expert_gate.weight"), (float*) s, (float*) (s + a),
+                                    (float*) (s + 2 * a + q0 + qk), shared_, N, g.n_ff, sh_cs, q8_mlp ? (const void*) xq_ : nullptr, 0);
+                return;
+            }
+#endif
             for (int t = 0; t < T; ++t) {
                 if (need_bf16_x) f32_to_bf16_bulk(mixed_ + t * N, x_bf16_, N, sh_cs);
                 shared_expert(nullptr, nullptr, x_bf16_, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr,
@@ -1465,7 +1479,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         // [claude 12-20] mtpfast: the window's multi-block greedy pick (q4_argmax_nf, bitwise sample_tokens' greedy rule: the
         // lowest index of the largest non-NaN value above -inf) instead of the one-block sampler; HIP geometry builds only
         // (false elsewhere / STRATA_Q4_ARGMAX=0). arg_scratch_ is argmax_rows_scratch_bytes(T) = Q4ArgRow slots there, zeroed.
-        if (!argmax_rows_wanted() && strata::kernels::q4_argmax_nf(head_logits_, T, (int) nv, arg_scratch_, out_ids_, nullptr, cs)) {
+        // [claude 12-20] mtpport: the pick and its probability in one launch (q4_argmax_prob_nf); probbed skips row_top_prob below
+        bool probbed = false;
+        if (!argmax_rows_wanted() && !multi_block_head_ops() &&
+            strata::kernels::q4_argmax_prob_nf(head_logits_, T, (int) nv, arg_scratch_, out_ids_, probs_, cs)) {
+            probbed = true;
+        } else if (!argmax_rows_wanted() && strata::kernels::q4_argmax_nf(head_logits_, T, (int) nv, arg_scratch_, out_ids_, nullptr, cs)) {
         } else
 #endif
         if (argmax_rows_wanted()) {
@@ -1476,6 +1495,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             sp.temperature = 0.0f;
             sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (probbed) {
+        } else
+#endif
         if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
         if (sub) map_ids(out_ids_, dvocab_, T, cs);

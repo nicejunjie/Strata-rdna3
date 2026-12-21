@@ -248,6 +248,9 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
 /// argmax_rows_scratch_bytes(n_rows), zero before the first launch (each launch leaves it zero).  False: not run
 /// (STRATA_Q4_ARGMAX=0, CUDA, shapes).
 bool q4_argmax_nf(const float* logits, int n_rows, int n, void* scratch, int32_t* out, uint32_t* flags, void* stream);
+/// [claude 12-20] mtpport (HIP geometry builds): q4_argmax_nf's pick plus row_top_prob's probability of it in one launch
+/// (the probability in another summation order).  Same scratch.  False: not run (STRATA_MTP_ARGPROB=0, shapes).
+bool q4_argmax_prob_nf(const float* logits, int n_rows, int n, void* scratch, int32_t* out, float* probs, void* stream);
 /// [claude] q4fuse: head_argmax_part(logits, n_rows, n, base, sentinel, vi) and, when `flags` is given, the
 /// logits_nonfinite_rows(logits, n_rows, n, flags) before it, in ONE multi-block launch - bitwise both.
 bool q4_head_argmax_part_nf(const float* logits, int n_rows, int n, int base, int sentinel, float* vi, uint32_t* flags,
