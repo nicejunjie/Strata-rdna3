@@ -17,11 +17,13 @@ namespace strata::kernels::cpu {
 /// x (n values, n % 32 == 0) -> Q8_0 blocks, the GPU's q8_1_store arithmetic
 void q8g_quant(const float* x, void* dst, int n);
 /// rows r0..r1 of a Q8_0 matrix (row stride `row_bytes`, n values) . nt Q8_0 activations -> out[t][r] (n % 256 == 0)
-void q8g_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1);
+void q8g_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int type = 8);
+/// [claude 12-21] Q6G: type 14 = Q6_K rows (n % 256 == 0) in the GPU's row_dot<14> order, same Q8_0 activations
+inline int q8g_type(int gu_type, int d_type) { return gu_type == d_type && (gu_type == 8 || gu_type == 14) ? gu_type : 0; }
 /// gate/up rows r0..r1 of a Q8_0 expert -> h[t][r] = silu(g) * u with exp2 = exp2f_ref (flushed), and the two
 /// candidates the GPU's exp2 may give instead: hl (one ulp below), hh (above), and t = g * -log2(e) for the table
 void q8g_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* h,
-                 float* const* hl, float* const* hh, float* const* tt, int r0, int r1);
+                 float* const* hl, float* const* hh, float* const* tt, int r0, int r1, int type = 8);
 /// h -> Q8_0 blocks as the GPU's q8_1_store; where a candidate would change an int8 or the block scale, the exception
 /// table decides which value the GPU had (needs q8g_table_ready() for such blocks)
 // skip (optional, n / 32 bytes): blocks already quantized (non-zero) are left as they are

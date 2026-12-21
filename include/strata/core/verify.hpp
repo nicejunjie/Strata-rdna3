@@ -688,6 +688,11 @@ private:
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
     unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
     int64_t rs_win_[strata::kernels::kVerifyMaxT + 1] = {};
+#if __has_include("strata/core/geometry_selected.hpp")
+    double rs_ms_[strata::kernels::kVerifyMaxT + 1] = {};   // [claude 12-21] H2(ii): stage-to-stage ms of each T's windows
+    int rs_prev_t_ = 0;
+    std::chrono::steady_clock::time_point rs_prev_at_{};
+#endif
 
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;

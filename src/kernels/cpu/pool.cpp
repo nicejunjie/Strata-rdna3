@@ -1414,11 +1414,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
 #if __has_include("strata/core/geometry_selected.hpp")
-                    if (q8g_active() && nfmt->gu_type == 8 && nfmt->d_type == 8) {   // [claude 12-16] the GPU's order
+                    if (q8g_active() && q8g_type(nfmt->gu_type, nfmt->d_type) != 0) {   // [claude 12-16] the GPU's order (12-21: + Q6_K)
                         float *hl[MAXT], *hh[MAXT], *tt[MAXT];
                         for (int t = 0; t < mjobs_[e].nt; ++t) { hl[t] = sb.hl[t]; hh[t] = sb.hh[t]; tt[t] = sb.tt[t]; }
                         q8g_gu_rows(mjobs_[e].blob, nfmt->gu_row, nfmt->up_off, (int) nfmt->n_embd, mjobs_[e].nact, mjobs_[e].nt,
-                                    ff, hl, hh, tt, r0, r1);
+                                    ff, hl, hh, tt, r0, r1, q8g_type(nfmt->gu_type, nfmt->d_type));
                         // the whole 32-row blocks of this range: quantized here, in parallel (the host takes the blocks split
                         // between two workers).  Same function, same bytes.
                         // a block split between two workers goes to the one that completes it (acq_rel: it sees the other's rows)
@@ -1443,8 +1443,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     const void* hq[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
 #if __has_include("strata/core/geometry_selected.hpp")
-                    if (q8g_active() && nfmt->gu_type == 8 && nfmt->d_type == 8)   // [claude 12-16] the GPU's order
-                        q8g_rows(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) nfmt->n_ff, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    if (q8g_active() && q8g_type(nfmt->gu_type, nfmt->d_type) != 0)   // [claude 12-16] the GPU's order (12-21: + Q6_K)
+                        q8g_rows(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) nfmt->n_ff, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1,
+                                 q8g_type(nfmt->gu_type, nfmt->d_type));
                     else
 #endif
                     native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
@@ -1668,7 +1669,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
 #if __has_include("strata/core/geometry_selected.hpp")
-                else if (q8g_active() && f.gu_type == 8 && f.d_type == 8) {   // [claude 12-16] the GPU's q8_1_store + exp2 table
+                else if (q8g_active() && q8g_type(f.gu_type, f.d_type) != 0) {   // [claude 12-16] the GPU's q8_1_store + exp2 table
                     SplitBufMulti& sb = split_multi_[(size_t) e];
                     q8g_quant_h(sb.ff[t], sb.hl[t], sb.hh[t], sb.tt[t], split_multi_[(size_t) e].hq[t], (int) f.n_ff, sb.qdone[t]);
                     std::memset(split_multi_[(size_t) e].qdone[t], 0, sizeof(sb.qdone[t]));

@@ -692,7 +692,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
-    strata_streams::mark_critical(cs_);   // [claude 12-21] rel21b: the host waits on it mid-window (hazard rule, hip_compat)
+    strata_streams::mark_critical(cs_, "mtp");   // [claude 12-21] rel21b: the host waits on it mid-window (hazard rule, hip_compat)
 #endif
 #if !defined(STRATA_USE_HIP)
     if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||

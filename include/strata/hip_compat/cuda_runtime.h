@@ -115,6 +115,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 // stall report (strata_streams::report).  The probe comes from the kernel library (g_probe; null in binaries without it).
 #include <cstdio>
 #include <ctime>
+#include <hsa/amd_hsa_queue.h>
 #include <mutex>
 #include <vector>
 namespace strata_streams {
@@ -129,9 +130,18 @@ inline unsigned long long probe_one(hipStream_t s) {
     unsigned long long q = 0;
     if (g_probe != nullptr) {
         unsigned long long* buf = nullptr;
-        if (hipHostMalloc((void**) &buf, 64, hipHostMallocMapped) == hipSuccess) {
+        // portable: the stream may belong to another card than the current one (TP: card 1's streams were probed from card 0)
+        if (hipHostMalloc((void**) &buf, 64, hipHostMallocMapped | hipHostMallocPortable) == hipSuccess) {
             for (int i = 0; i < 8; ++i) buf[i] = 0;
+            // launch from the stream's own card (TP: card 1's 12 streams did not probe from card 0's context)
+            int cur = -1, dev = -1;
+            (void) hipGetDevice(&cur);
+            if (s != nullptr && hipStreamGetDevice(s, &dev) == hipSuccess && dev >= 0 && dev != cur) (void) hipSetDevice(dev);
+            (void) hipGetLastError();
             g_probe(buf, s);
+            const bool launched = hipGetLastError() == hipSuccess;
+            if (dev >= 0 && dev != cur && cur >= 0) (void) hipSetDevice(cur);
+            if (!launched) { (void) hipHostFree(buf); return 2; }   // 2 = the probe could not be launched on this stream
             // poll, never block: a stream created while a window spins on the queue it landed on would wait forever
             bool done = false;
             for (int i = 0; i < 2000 && !done; ++i) {
@@ -165,13 +175,19 @@ inline unsigned long long queue_of(hipStream_t s) {
 inline unsigned long long g_spin_q = 0;
 inline hipStream_t g_spin_s = nullptr;
 inline void mark_spin(hipStream_t s) { g_spin_s = s; }
-// The streams the host waits on mid-window (the MTP draft stream): both known hangs had it on a shared queue (21a IQ4:
-// with the verify windows' queue; one-card Q4 at 4 queues: with the expert-adapt stream).  Its queue shared with any
-// stream = WARNING (Fable K1 hazard rule); other sharing is production-normal (one-card DFlash2) and only listed.
+// The critical streams (Fable K1 rule H*): the verify windows' main stream, the expert-adapt stream and the MTP draft stream
+// - the three whose work runs WHILE a window spins - must sit on pairwise-distinct hardware queues.  All three known hangs had
+// two of them on one queue (main + MTP, MTP + adapt, main + adapt) with every queue drained (AQL write == read at the stall):
+// a kernel at the head of a shared queue waits for CUs the spinning window holds, and the work behind it (what the host
+// waits for) never starts.  DFlash2's draft streams are not critical: their rounds run between windows, and production
+// one-card DFlash2 has shared df2b + adapt for months.  Two critical streams on one queue = WARNING + the stall report's
+// first line; other sharing is listed only.
 inline std::vector<hipStream_t> g_crit;
-inline void mark_critical(hipStream_t s) {
+inline std::vector<const char*> g_crit_name;
+inline void mark_critical(hipStream_t s, const char* name = "drafter") {
     std::lock_guard<std::mutex> lk(g_mu);
     g_crit.push_back(s);
+    g_crit_name.push_back(name);
 }
 // at READY: probe every stream recorded during the load, then probe (and heal) each later stream at its creation
 inline void probe_all() {
@@ -203,7 +219,7 @@ inline hipError_t create_healed(hipStream_t* s, Make make, const char* file, int
     if (e != hipSuccess) return e;
     note(*s, file, line);
     std::vector<hipStream_t> held;
-    while (g_spin_q > 1 && queue_of(*s) == g_spin_q && held.size() < 3) {
+    while (g_spin_q > 2 && queue_of(*s) == g_spin_q && held.size() < 3) {
         hipStream_t t = nullptr;
         if (make(&t) != hipSuccess) { (void) hipGetLastError(); break; }
         note(t, file, line);
@@ -224,41 +240,45 @@ inline hipError_t destroy(hipStream_t s) { drop(s); return hipStreamDestroy(s); 
 inline hipError_t create_prio(hipStream_t* s, unsigned flags, int prio, const char* file, int line) {
     return create_healed(s, [flags, prio](hipStream_t* t) { return hipStreamCreateWithPriority(t, flags, prio); }, file, line);
 }
-inline bool critical_shared() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (hipStream_t c : g_crit) {
-        unsigned long long cq = 0;
-        for (const Rec& r : g_recs) if (r.s == c) cq = r.queue;
-        int n = 0;
-        for (const Rec& r : g_recs) n += cq > 1 && r.queue == cq;
-        if (n > 1) return true;
-    }
+inline bool critical_shared_locked() {
+    for (size_t i = 0; i < g_crit.size(); ++i)
+        for (size_t j = i + 1; j < g_crit.size(); ++j) {
+            unsigned long long qi = 0, qj = 0;
+            for (const Rec& r : g_recs) { if (r.s == g_crit[i]) qi = r.queue; if (r.s == g_crit[j]) qj = r.queue; }
+            if (qi > 2 && qi == qj) return true;
+        }
     return false;
 }
+inline bool critical_shared() { std::lock_guard<std::mutex> lk(g_mu); return critical_shared_locked(); }
 // every hardware queue with more than one live stream, with the streams' creation sites (no GPU work)
 inline void report(std::FILE* f, const char* when) {
     std::lock_guard<std::mutex> lk(g_mu);
     std::vector<unsigned long long> qs;
     for (const Rec& r : g_recs) { bool seen = false; for (auto q : qs) seen |= q == r.queue; if (!seen) qs.push_back(r.queue); }
-    bool crit_shared = false;
-    for (hipStream_t c : g_crit) {
-        unsigned long long cq = 0;
-        for (const Rec& r : g_recs) if (r.s == c) cq = r.queue;
-        int n = 0;
-        for (const Rec& r : g_recs) n += cq > 1 && r.queue == cq;
-        crit_shared |= n > 1;
-    }
-    std::fprintf(f, "strata streams (%s): %zu streams on %zu hardware queues%s (0 = not probed)\n", when, g_recs.size(), qs.size(),
-                 crit_shared ? " - WARNING: the MTP draft stream shares its hardware queue; a verify window can then wait "
-                 "forever for work queued behind it (raise GPU_MAX_HW_QUEUES to the card's slots)" : "");
+    const bool crit_shared = critical_shared_locked();
+    size_t nq = 0;
+    for (auto q : qs) nq += q > 2;
+    std::fprintf(f, "strata streams (%s): %zu streams on %zu hardware queues%s\n", when, g_recs.size(), nq,
+                 crit_shared ? " - WARNING: two of the main / expert-adapt / MTP draft streams share a hardware queue; a verify "
+                 "window can then wait forever (raise GPU_MAX_HW_QUEUES to the card's slots)" : "");
+    int unk = 0;
+    for (const Rec& r : g_recs) unk += r.queue <= 2;
+    if (unk > 0) std::fprintf(f, "  %d stream(s) not identified (not probed yet, the probe did not run within 200 ms, or could not launch)\n", unk);
     for (auto q : qs) {
+        if (q <= 2) continue;
         int n = 0;
         for (const Rec& r : g_recs) n += r.queue == q;
-        if (n < 2 && q != 0) continue;
+        if (n < 2) continue;
         std::fprintf(f, "  queue %#llx shared by %d:", q, n);
         for (const Rec& r : g_recs) if (r.queue == q) {
             const char* b = r.file; for (const char* c = r.file; *c; ++c) if (*c == '/') b = c + 1;
-            std::fprintf(f, " %s:%d", b, r.line);
+            const char* cn = nullptr;
+            for (size_t i = 0; i < g_crit.size(); ++i) if (g_crit[i] == r.s) cn = g_crit_name[i];
+            std::fprintf(f, " %s:%d%s%s%s", b, r.line, cn ? " [" : "", cn ? cn : "", cn ? "]" : "");
+        }
+        if (q > 2) {   // Fable: which stream is stuck behind which - the queue's AQL write / read indexes
+            const amd_queue_t* aq = (const amd_queue_t*) (uintptr_t) q;
+            std::fprintf(f, " (write %llu read %llu)", (unsigned long long) aq->write_dispatch_id, (unsigned long long) aq->read_dispatch_id);
         }
         std::fprintf(f, "\n");
     }

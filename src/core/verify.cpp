@@ -3856,7 +3856,12 @@ std::string Verifier::route_stats_report() {
         const double denom = (double) rs_win_[T] * (double) L;
         double sum = 0;
         for (int r = 0; r < T; ++r) sum += row[r] / denom;
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::snprintf(b, sizeof b, "T%d (n=%lld): %.3f ms/window; distinct experts per layer %.2f; new per row:", T, (long long) rs_win_[T],
+                      rs_ms_[T] / (double) rs_win_[T], sum);
+#else
         std::snprintf(b, sizeof b, "T%d (n=%lld): distinct experts per layer %.2f; new per row:", T, (long long) rs_win_[T], sum);
+#endif
         out += b;
         for (int r = 0; r < T; ++r) {
             std::snprintf(b, sizeof b, " %.2f", row[r] / denom);
@@ -3866,6 +3871,10 @@ std::string Verifier::route_stats_report() {
     }
     cudaMemset(rs_dev_, 0, h.size() * 8);
     std::memset(rs_win_, 0, sizeof rs_win_);
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::memset(rs_ms_, 0, sizeof rs_ms_);
+    rs_prev_t_ = 0;
+#endif
     return out;
 }
 
@@ -4285,7 +4294,23 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     last_t_ = T;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (rs_on_ && T >= 1 && T <= kRsRows) {
+        ++rs_win_[T];
+        // [claude 12-21] H2(ii) (Fable): the window time from the same run as the expert counts - the interval from the previous
+        // window's stage to this one's (its draft, verify and commit), booked to the previous window's T; a gap > 1 s is a
+        // pause between requests and is not booked
+        const auto now = std::chrono::steady_clock::now();
+        if (rs_prev_t_ >= 1) {
+            const double ms = std::chrono::duration<double, std::milli>(now - rs_prev_at_).count();
+            if (ms < 1000.0) rs_ms_[rs_prev_t_] += ms;
+        }
+        rs_prev_t_ = T;
+        rs_prev_at_ = now;
+    }
+#else
     if (rs_on_ && T >= 1 && T <= kRsRows) ++rs_win_[T];
+#endif
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     staged_ = true;

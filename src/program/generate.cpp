@@ -1982,7 +1982,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     strata::core::Progress& p = strata::core::progress();
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (strata_streams::critical_shared())   // [claude 12-21] Fable 21b: lead with the cause the READY check named
-        std::fprintf(f, "strata serve: stall report: the MTP draft stream shares a hardware queue (see \"strata streams\" below): "
+        std::fprintf(f, "strata serve: stall report: two of the main / expert-adapt / MTP draft streams share a hardware queue (see \"strata streams\" below): "
                         "GPU_MAX_HW_QUEUES below the engine's stream count is not supported with one-card MTP\n");
     strata_streams::report(f, "at the stall");
 #endif
@@ -3100,6 +3100,8 @@ int main(int argc, char** argv) {
         } else {
             for (size_t i = 0; i < nodes.size(); ++i) take(i);
         }
+        // (12-21: one card with MTP keeps every slot: 6 queues decode 0.3-1.6 % slower than 8, 7 = 8 on decode but its Q8
+        // 192K prefill is bimodal 4499-4602; main / adapt / drafter are pairwise distinct at 8 - the stream registry checks it)
         if (slots > 4) {
             char buf[16]; std::snprintf(buf, sizeof buf, "%d", slots);
             setenv("GPU_MAX_HW_QUEUES", buf, 0);
@@ -5048,6 +5050,7 @@ int main(int argc, char** argv) {
     }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     strata_streams::mark_spin(main_stream);   // [claude 12-21] rel21b K1: later streams keep off the verify windows' queue
+    strata_streams::mark_critical(main_stream, "main");
 #endif
     void* const main_cs = (void*) main_stream;
 
@@ -7630,9 +7633,20 @@ int main(int argc, char** argv) {
         namespace kc = strata::kernels::cpu;
         const auto& lay = kc::expert_layout();
         bool all8 = !lay.fmt.empty();
+        // [claude 12-21] Q6G: an all-Q6_K pack too (q8_gpu_order type 14 = row_dot<14>'s order; harness rel21b q6g/q6exact: 0
+        // mismatches over the chain), with the Q8_0 activation rows STRATA_Q6_CPU_Q80 gives it; one kind per pack
+        int q8g_kind = lay.fmt.empty() ? 0 : strata::kernels::cpu::q8g_type(lay.fmt[0].gu_type, lay.fmt[0].d_type);
+        if (q8g_kind == 14) { const char* q6v = std::getenv("STRATA_Q6_CPU_Q80"); if (q6v != nullptr && q6v[0] == '0') q8g_kind = 0; }
+        // q8_gpu_order.cpp is AVX-512 F/BW/VL/DQ + VNNI (its own translation unit): a CPU without them keeps the old rows
+        // (not bitwise, as before 12-16) instead of an illegal instruction in the first miss
+        if (q8g_kind != 0 && !strata::kernels::cpu::cpu_avx512_ok()) {
+            std::fprintf(stderr, "strata generate: this CPU has no AVX-512 VNNI: %s CPU miss rows are not in the GPU's order (replies "
+                                 "can depend on which experts miss)\n", q8g_kind == 14 ? "Q6_K" : "Q8");
+            q8g_kind = 0;
+        }
         for (const auto& f : lay.fmt)
-            if (f.gu_type != 8 || f.d_type != 8 || f.had_gu || f.had_d || f.n_embd % 256 != 0 || f.n_ff % 256 != 0 ||
-                f.tail_off != 0) all8 = false;
+            if (strata::kernels::cpu::q8g_type(f.gu_type, f.d_type) != q8g_kind || q8g_kind == 0 || f.had_gu || f.had_d ||
+                f.n_embd % 256 != 0 || f.n_ff % 256 != 0 || f.tail_off != 0) all8 = false;
         const char* ev = std::getenv("STRATA_Q8_GPU_ORDER");
         // one card only for now: a TP pair's long-context windows switch between the AR and the doorbell graph, whose MoE combines
         // sum in different orders (verify.cpp refresh_ar) - order-matched rows alone do not make those replies reproducible
@@ -7687,8 +7701,8 @@ int main(int argc, char** argv) {
             if (why.empty() && stamped) {
                 kc::q8g_set_active(true);
                 const double ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                std::fprintf(stderr, "strata generate: Q8 CPU miss rows in the GPU's order (bitwise the GPU's rows: replies do not depend on "
-                                     "which experts miss); exp2 table %s (validated earlier: %s) in %.1f ms\n", path.c_str(), stamp_path.c_str(), ms0);
+                std::fprintf(stderr, "strata generate: %s CPU miss rows in the GPU's order (bitwise the GPU's rows: replies do not depend on "
+                                     "which experts miss); exp2 table %s (validated earlier: %s) in %.1f ms\n", q8g_kind == 14 ? "Q6_K" : "Q8", path.c_str(), stamp_path.c_str(), ms0);
                 goto q8g_done;
             }
             // validation per card: 64K random g (normal + wide scales) and 4K g whose g * -log2(e) is a table entry's neighbourhood
@@ -7737,8 +7751,8 @@ int main(int argc, char** argv) {
             if (why.empty()) {
                 kc::q8g_set_active(true);
                 if (FILE* sf = std::fopen(stamp_path.c_str(), "w")) { std::fputs((stamp_key + "\n").c_str(), sf); std::fclose(sf); }
-                std::fprintf(stderr, "strata generate: Q8 CPU miss rows in the GPU's order (bitwise the GPU's rows: replies do not depend on "
-                                     "which experts miss); exp2 table %s checked on %d card(s) in %.0f ms\n", path.c_str(), checked, ms);
+                std::fprintf(stderr, "strata generate: %s CPU miss rows in the GPU's order (bitwise the GPU's rows: replies do not depend on "
+                                     "which experts miss); exp2 table %s checked on %d card(s) in %.0f ms\n", q8g_kind == 14 ? "Q6_K" : "Q8", path.c_str(), checked, ms);
             } else {
                 std::fprintf(stderr, "strata generate: WARNING: Q8 CPU miss rows are NOT in the GPU's order (%s) - replies that compute "
                                      "misses on the CPU are not reproducible run to run.  Write the table with exp2tab (see docs) or set "
@@ -14118,6 +14132,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
             return 1;
         }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+        strata_streams::mark_critical(adapt_stream, "adapt");
+#endif
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
         std::vector<int> pending_card;   // tp2: the card whose cache each pending swap went into (its table takes the slot)
@@ -22752,6 +22769,12 @@ int main(int argc, char** argv) {
                     if (!pr.empty()) std::fprintf(stderr, "strata decode GPU stages, TP card %d (ms/window):%s\n", r, pr.c_str());
                 }
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            {   // [claude 12-21] H2(ii): STRATA_ROUTE_STATS=1 on one serve request - ms/window and distinct experts per window width
+                const std::string rs = (tp_on ? tpv[0] : stage_ver(0)).route_stats_report();
+                if (!rs.empty()) std::fprintf(stderr, "strata decode routed experts per window width%s:\n%s", tp_on ? " (TP card 0)" : "", rs.c_str());
+            }
+#endif
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from

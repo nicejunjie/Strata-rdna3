@@ -94,6 +94,107 @@ void rows_any(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     }
 }
 
+// ---- [claude 12-21] Q6G: Q6_K rows in the GPU's order (row_dot<14> = vec_dot_q6_K_q8_1, results/rel21b-20261221/q6g/q6exact:
+// 0 mismatches over the whole chain, normal + wide ranges).  Lane l of 32 takes iqs = l of every 256-block; per block and lane
+// two 4-value integer dots i = 0, 1 (weights (ql >> 4i & 15 | qh bits << 4) - 32 at ql int l / qh int 8(l/16) + l%8 >> 2((l%16)/8),
+// activations q8 block 8b + 4(l/16) + (l%16)/8 + 2i, int 4(l%8)), times scale sc[8(l/16) + (l%16)/4 + 4i];
+//   sumf = d8_0 * f(I0 sc0); sumf = fma(d8_1, f(I1 sc1), sumf); a_l = fma(d, sumf, a_l)   then the lane tree.
+// Group g = 32 i + l holds 4 bytes; the activations are put in group order once per call, the weights per row.
+inline int q6_bq8(int l) { return 4 * (l / 16) + (l % 16) / 8; }
+inline int q6_so(int l) { return 8 * (l / 16) + (l % 16) / 4; }
+constexpr int kQ6MaxB = kMaxBlocks / 8;   // 256-blocks per row
+struct Q6Act { alignas(64) int8_t x[kQ6MaxB][256]; alignas(64) int32_t sx[kQ6MaxB][64]; alignas(64) float d8[kQ6MaxB][64]; };
+void q6_prep_act(const uint8_t* a, int nb, Q6Act& p) {   // a: Q8_0 blocks (34 bytes)
+    for (int b = 0; b < nb; ++b)
+        for (int g = 0; g < 64; ++g) {
+            const int i = g / 32, l = g % 32;
+            const uint8_t* xb = a + (size_t) (8 * b + q6_bq8(l) + 2 * i) * 34;
+            const int8_t* q = (const int8_t*) (xb + 2 + 4 * (l % 8));
+            int sx = 0;
+            for (int j = 0; j < 4; ++j) { p.x[b][4 * g + j] = q[j]; sx += q[j]; }
+            p.sx[b][g] = sx;
+            p.d8[b][g] = h2f(xb);
+        }
+}
+// one 210-byte block -> 256 unsigned weights (0..63, = value + 32) in group order, the 64 groups' scales, d.  Group order is
+// 32-byte runs: bytes 32s + k (s = 0..3) of half i take ql[32s + k] (low nibble i = 0, high i = 1) and qh[32 (s/2) + k] bits
+// 2 (s%2) + 4i .. +1 (derived from row_dot<14>'s ql int l / qh int 8(l/16) + l%8 >> 2((l%16)/8); the scalar form was the
+// harness's c3 emulation, 0 mismatches)
+inline void q6_decode_w(const uint8_t* blk, uint8_t* w, int32_t* sc, float& d) {
+    const uint8_t* ql = blk; const uint8_t* qh = blk + 128;
+    d = h2f(blk + 208);
+    const __m256i m4 = _mm256_set1_epi8(15), m3 = _mm256_set1_epi8(3);
+    const __m256i h0 = _mm256_loadu_si256((const __m256i*) qh), h1 = _mm256_loadu_si256((const __m256i*) (qh + 32));
+    for (int sg = 0; sg < 4; ++sg) {
+        const __m256i l = _mm256_loadu_si256((const __m256i*) (ql + 32 * sg));
+        const __m256i h = (sg / 2) ? h1 : h0;
+        const int sh = 2 * (sg % 2);
+        const __m256i hb0 = _mm256_and_si256(_mm256_srli_epi16(h, sh), m3), hb1 = _mm256_and_si256(_mm256_srli_epi16(h, sh + 4), m3);
+        const __m256i w0 = _mm256_or_si256(_mm256_and_si256(l, m4), _mm256_slli_epi16(hb0, 4));                       // < 64: no carry
+        const __m256i w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l, 4), m4), _mm256_slli_epi16(hb1, 4));
+        _mm256_store_si256((__m256i*) (w + 32 * sg), w0);
+        _mm256_store_si256((__m256i*) (w + 128 + 32 * sg), w1);
+    }
+    // sc[g] = scales[8 (l/16) + (l%16)/4 + 4i], g = 32 i + l
+    static const __m512i ix[4] = {
+        _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0),
+        _mm512_set_epi32(11, 11, 11, 11, 10, 10, 10, 10, 9, 9, 9, 9, 8, 8, 8, 8),
+        _mm512_set_epi32(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4),
+        _mm512_set_epi32(15, 15, 15, 15, 14, 14, 14, 14, 13, 13, 13, 13, 12, 12, 12, 12)};
+    const __m512i s32 = _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*) (blk + 192)));
+    for (int k = 0; k < 4; ++k) _mm512_store_si512(sc + 16 * k, _mm512_permutexvar_epi32(ix[k], s32));
+}
+template<int NT>
+void q6_rows_nt(const uint8_t* w, size_t row_bytes, int nb, const Q6Act* const* ac, float* const* out, int r0, int r1, int out_off) {
+    alignas(64) uint8_t wq[256]; alignas(64) int32_t sc[64];
+    const __m512i z = _mm512_setzero_si512();
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* wr = w + (size_t) r * row_bytes;
+        __m512 a0[NT], a1[NT];
+        for (int t = 0; t < NT; ++t) { a0[t] = _mm512_setzero_ps(); a1[t] = _mm512_setzero_ps(); }
+        for (int b = 0; b < nb; ++b) {
+            float d;
+            q6_decode_w(wr + (size_t) b * 210, wq, sc, d);
+            const __m512 dv = _mm512_set1_ps(d);
+            __m512i W[4], S[4];
+            for (int k = 0; k < 4; ++k) { W[k] = _mm512_load_si512(wq + 64 * k); S[k] = _mm512_load_si512(sc + 16 * k); }
+            for (int t = 0; t < NT; ++t) {
+                __m512 T[4];
+                for (int k = 0; k < 4; ++k) {
+                    __m512i I = _mm512_dpbusd_epi32(z, W[k], _mm512_load_si512(ac[t]->x[b] + 64 * k));   // sum (w + 32) x
+                    I = _mm512_sub_epi32(I, _mm512_slli_epi32(_mm512_load_si512(ac[t]->sx[b] + 16 * k), 5));  // - 32 sum x: exact
+                    T[k] = _mm512_cvtepi32_ps(_mm512_mullo_epi32(I, S[k]));
+                }
+                const __m512 s0 = _mm512_fmadd_ps(_mm512_load_ps(ac[t]->d8[b] + 32), T[2], _mm512_mul_ps(_mm512_load_ps(ac[t]->d8[b]), T[0]));
+                const __m512 s1 = _mm512_fmadd_ps(_mm512_load_ps(ac[t]->d8[b] + 48), T[3], _mm512_mul_ps(_mm512_load_ps(ac[t]->d8[b] + 16), T[1]));
+                a0[t] = _mm512_fmadd_ps(dv, s0, a0[t]);
+                a1[t] = _mm512_fmadd_ps(dv, s1, a1[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - out_off] = lane_tree(a0[t], a1[t]);
+    }
+}
+void q6_rows_any(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int out_off) {
+    const int nb = n / 256;
+    static thread_local Q6Act acts[kMaxT];
+    const Q6Act* ac[kMaxT];
+    for (int t = 0; t < nt; ++t) { q6_prep_act((const uint8_t*) act[t], nb, acts[t]); ac[t] = &acts[t]; }
+    switch (nt) {
+        case 1: q6_rows_nt<1>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+        case 2: q6_rows_nt<2>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+        case 3: q6_rows_nt<3>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+        case 4: q6_rows_nt<4>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+        case 5: q6_rows_nt<5>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+        case 6: q6_rows_nt<6>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+        case 7: q6_rows_nt<7>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+        default: q6_rows_nt<8>(w, row_bytes, nb, ac, out, r0, r1, out_off); break;
+    }
+}
+inline void rows_type(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int out_off) {
+    if (type == 14) q6_rows_any(w, row_bytes, n, act, nt, out, r0, r1, out_off);
+    else rows_any(w, row_bytes, n, act, nt, out, r0, r1, out_off);
+}
+
 // exp2f_ref for 8 values at once: the same double operations in the same order (floor, f, u, Horner, exact 2^n
 // scaling, one rounding to float) -> the same bits as the scalar reference
 inline __m256 exp2_ref8(__m256 xf) {
@@ -162,21 +263,21 @@ void q8g_quant(const float* x, void* dst, int n) {
     for (int b = 0; b < n / 32; ++b) quant_block(x + (size_t) b * 32, o + (size_t) b * 34);
 }
 
-void q8g_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
-    rows_any(w, row_bytes, n, act, nt, out, r0, r1, 0);
+void q8g_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int type) {
+    rows_type(type, w, row_bytes, n, act, nt, out, r0, r1, 0);
 }
 
 float q8g_gpu_exp2(float t) { return apply_delta(gpu_exp2_flush(exp2f_ref(t)), table_delta(t)); }
 
 void q8g_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* h,
-                 float* const* hl, float* const* hh, float* const* tt, int r0, int r1) {
+                 float* const* hl, float* const* hh, float* const* tt, int r0, int r1, int type) {
     const int R = r1 - r0;
     static thread_local std::vector<float> gb, ub;
     gb.resize((size_t) kMaxT * R + 8); ub.resize((size_t) kMaxT * R + 8);
     float* gp[kMaxT]; float* up[kMaxT];
     for (int t = 0; t < nt; ++t) { gp[t] = gb.data() + (size_t) t * R; up[t] = ub.data() + (size_t) t * R; }
-    rows_any(blob, gu_row, n, act, nt, gp, r0, r1, r0);
-    rows_any(blob + up_off, gu_row, n, act, nt, up, r0, r1, r0);
+    rows_type(type, blob, gu_row, n, act, nt, gp, r0, r1, r0);
+    rows_type(type, blob + up_off, gu_row, n, act, nt, up, r0, r1, r0);
     const __m256 c = _mm256_set1_ps(bitsf(0xbfb8aa3bu));
     for (int t = 0; t < nt; ++t) {
         int i = 0;
