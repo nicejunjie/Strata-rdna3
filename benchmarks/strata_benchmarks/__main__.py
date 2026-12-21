@@ -98,4 +98,8 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    import signal
+    # a SIGTERM (timeout, a killed job) unwinds like Ctrl-C: the server context's __exit__ stops the server and its engine
+    # (the default action ended the tool and left the engine holding the GPU)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(main())

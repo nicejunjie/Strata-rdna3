@@ -153,10 +153,11 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
     tr = sorted({c['trials'] for v in cells.values() for c in v.values()}, reverse=True)
     one = sorted({n for v in cells.values() for n, c in v.items() if c['trials'] < tr[0]})
     trials = f'medians of {tr[0]} trials' + (f' ({", ".join(klabel(n) for n in one)}: {"/".join(map(str, tr[1:]))} trial{"s" if tr[-1] > 1 else ""})' if one else '')
+    thing = 'audit reference numbers' if meta.get('prompt_set') == 'v2' else 'codes'   # [claude 12-20] the footer names the prompt set's task
     notes = [f'Strata-rdna3 {release} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · {trials} · band: trial range · '
              f'{meta["output_tokens"]} output tokens · speculative drafting (DFlash2)',
-             f'{n_req} requests: all exact-length{short_note(cells)}; {footer_retrieval(cells)}; a refusal is the model declining to repeat the codes, not an engine error',
-             'Prompts: N tokens of synthetic warehouse records + 3 hidden codes. Task: return the codes, then write an inventory-auditing guide (English prose) or a Python module (code).',
+             f'{n_req} requests: all exact-length{short_note(cells)}; {footer_retrieval(cells)}; a refusal is the model declining to repeat the {thing}, not an engine error',
+             f'Prompts: N tokens of synthetic warehouse records + 3 hidden {thing}. Task: return the {thing}, then write an inventory-auditing guide (English prose) or a Python module (code).',
              'Prefill = mean of the two prompt types. Draft acceptance = accepted / proposed over 1 and 2 GPUs and all lengths; code is more predictable, so decode is faster · '
              + source_note]
     if note:   # a long note wraps; each line of it is one footer line

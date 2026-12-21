@@ -25,11 +25,12 @@ def render(rows, out, name, title, subtitle, hardware, notes_extra, date):
     out_tokens = rows[0][3]['output_tokens']
     rel = ' · '.join(f'{label}: {release}' for label, release, _, _ in rows)
     retr = ' · '.join(f'{label} {ch.footer_retrieval(cells)}' for label, _, cells, _ in rows)
+    thing = 'audit reference numbers' if rows[0][3].get('prompt_set') == 'v2' else 'codes'   # [claude 12-20] the footer names the prompt set's task
     notes = [f'Strata-rdna3 · {rel} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · medians of {tr[0]} trials · '
              f'band: trial range · {out_tokens} output tokens · speculative drafting (DFlash2)',
-             f'{retr}; a refusal is the model declining to repeat the codes, not an engine error']
+             f'{retr}; a refusal is the model declining to repeat the {thing}, not an engine error']
     notes += list(notes_extra)
-    notes += ['Prompts: N tokens of synthetic warehouse records + 3 hidden codes. Task: return the codes, then write an inventory-auditing guide '
+    notes += [f'Prompts: N tokens of synthetic warehouse records + 3 hidden {thing}. Task: return the {thing}, then write an inventory-auditing guide '
               '(English prose) or a Python module (code).',
               'Prefill = mean of the two prompt types. Draft acceptance = accepted / proposed over 1 and 2 GPUs and all lengths; code is more '
               'predictable, so decode is faster · github.com/nicejunjie/Strata-rdna3']
