@@ -666,14 +666,29 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     {
         static const bool hip_prio = [] {
             if (const char* v = std::getenv("STRATA_MTP_HIP_PRIO"); v != nullptr && *v != 0) return std::atoi(v) != 0;
+            // [claude 12-21] rel20i: on by default on every HIP card (was gfx12 only).  A drafter stream that shared a
+            // hardware queue with the verifier's zero-doorbell graph (a device-side spin on a host flag) waited behind it
+            // forever: one card, HIP's default queue count, every request stalled at "mtp draft: waiting for the GPU"
+            // (results/rel20g-20261220/rp: default queues FAIL, GPU_MAX_HW_QUEUES=8 OK, STRATA_MTP_HIP_PRIO=1 OK).  The
+            // highest-priority level gets its own queue.  TP english 16K 310.8 vs 310.6 (neutral).  Geometry builds (Qwen4); the
+            // Flash-Next build keeps gfx12 only.
+#if __has_include("strata/core/geometry_selected.hpp")
+            return true;
+#else
             int dev = 0;
             cudaDeviceProp prop{};
             return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                    strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
+#endif
         }();
         int lo = 0, hi = 0;
         if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
             prio = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi) == hipSuccess;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (hip_prio && !prio)
+            std::fprintf(stderr, "strata mtp: WARNING the draft stream could not get the highest priority: it may share a hardware "
+                                 "queue with the verifier (a hang risk with zero-doorbell windows; GPU_MAX_HW_QUEUES=8 avoids it)\n");
+#endif
         (void) cudaGetLastError();
     }
 #endif
@@ -1568,7 +1583,9 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 // [claude 12-20] mtpfast: a draft graph as own packets (own_dispatch.hpp) once its replay is verified, else hipGraphLaunch
 cudaError_t MtpDrafter::glaunch(cudaGraphExec_t x) {
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
-    if (strata::core::own_dispatch_enabled() && x != nullptr) {
+    // STRATA_MTP_OWN_DISPATCH=0: plain graph launches for the draft graphs (default: own packets)
+    static const bool mtp_od = [] { const char* v = std::getenv("STRATA_MTP_OWN_DISPATCH"); return v == nullptr || v[0] != '0'; }();
+    if (mtp_od && strata::core::own_dispatch_enabled() && x != nullptr) {
         if (od_ == nullptr) od_ = new strata::core::OwnDispatch(device_, cs_);
         auto& reg = mtp_od_nodes();
         auto it = reg.find(x);
