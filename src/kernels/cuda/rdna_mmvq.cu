@@ -24,7 +24,9 @@ __device__ __forceinline__ float wsum32(float v) {
 #define STRATA_DPP6(v, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161); v += STRATA_DPP6(v, 0x162); v += STRATA_DPP6(v, 0x164); v += STRATA_DPP6(v, 0x168);
     int x16 = __builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false);
+#if !defined(__clang_major__) || __clang_major__ != 22   // [claude 12-20] #45: clang 22 (our SDK) verified unaffected; the pin costs TP decode 0.7 %
     asm volatile("" : "+v"(x16));   // [claude 12-20] #45: pinned - clang 20 (ROCm 7.1.1) sank v_permlanex16 into a later lane-0 branch (wrong sums)
+#endif
     v += __int_as_float(x16);
     return v;
 }

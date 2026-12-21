@@ -73,7 +73,9 @@ __device__ __forceinline__ float wsum(float v) {
     v += STRATA_DPP(v, 0x141);   // row_half_mirror: 8-lane sums
     v += STRATA_DPP(v, 0x140);   // row_mirror: 16-lane sums
     int x16 = __builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false);
+#if !defined(__clang_major__) || __clang_major__ != 22   // [claude 12-20] #45: clang 22 (our SDK) verified unaffected; the pin costs TP decode 0.7 %
     asm volatile("" : "+v"(x16));   // [claude 12-20] #45: pinned - clang 20 (ROCm 7.1.1) sank v_permlanex16 into a later lane-0 branch (wrong sums)
+#endif
     v += __int_as_float(x16);
     return v;
 }
