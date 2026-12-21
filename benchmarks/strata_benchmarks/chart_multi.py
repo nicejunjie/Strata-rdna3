@@ -15,6 +15,37 @@ from .chart_style import BG, FG, MUTED, BLUE, GREEN, plt, Line2D
 GPUS = ch.GPUS
 
 
+def drafter(folder):
+    """[claude 12-21] the drafter a sweep folder really ran: the engine's own start line in engine.log (the server rewrites the
+    config's args - a profile's drafting key replaced --mtp --spec 3 with DFlash2 spec 8), else meta.json's args."""
+    a = []
+    log = Path(folder) / 'engine.log'
+    if log.exists():
+        for line in log.read_text(errors='replace').splitlines():
+            if 'engine started:' in line:
+                a = line.split('engine started:', 1)[1].split(); break
+    if not a:
+        c = __import__('json').loads((Path(folder) / 'meta.json').read_text()).get('config') or {}
+        a = (c.get('args') or []) + (c.get('user_args') or [])
+    val = lambda k: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else None
+    spec, d = val('--spec'), val('--draft')
+    name = 'DFlash2' if d == 'dflash2' else 'MTP' if '--mtp' in a else (d or 'none')
+    return f'{name} ({spec} draft tokens)' if spec else name
+
+
+def drafting(rows):
+    per = []
+    for _, _, _, meta in rows:
+        root = meta.get('_root')
+        per.append(tuple(drafter(Path(root) / f'{k}-english') for k, *_ in GPUS) if root else None)
+    if not per or None in per:
+        return 'see release notes'
+    one = lambda t: t[0] if len(set(t)) == 1 else ', '.join(f'{n} GPU{"s" if n > 1 else ""} {d}' for (_, n, *_), d in zip(GPUS, t))
+    if len(set(per)) == 1:
+        return one(per[0])
+    return ' · '.join(f'{label}: {one(t)}' for (label, *_), t in zip(rows, per))
+
+
 def render(rows, out, name, title, subtitle, hardware, notes_extra, date):
     """rows: [(label, release, cells, meta)]"""
     lengths = sorted(set.intersection(*(set(c[('english', '1gpu')]) for _, _, c, _ in rows)))
@@ -27,7 +58,7 @@ def render(rows, out, name, title, subtitle, hardware, notes_extra, date):
     retr = ' · '.join(f'{label} {ch.footer_retrieval(cells)}' for label, _, cells, _ in rows)
     thing = 'audit reference numbers' if rows[0][3].get('prompt_set') == 'v2' else 'codes'   # [claude 12-20] the footer names the prompt set's task
     notes = [f'Strata-rdna3 · {rel} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · medians of {tr[0]} trials · '
-             f'band: trial range · {out_tokens} output tokens · speculative drafting (DFlash2)',
+             f'band: trial range · {out_tokens} output tokens · speculative drafting: {drafting(rows)}',
              f'{retr}; a refusal is the model declining to repeat the {thing}, not an engine error']
     notes += list(notes_extra)
     notes += [f'Prompts: N tokens of synthetic warehouse records + 3 hidden {thing}. Task: return the {thing}, then write an inventory-auditing guide '
@@ -99,7 +130,7 @@ def main(rest):
     rows = []
     for spec in a.row:
         parts = spec.split('=')
-        cells, meta = ch.load(parts[0])
+        cells, meta = ch.load(parts[0]); meta = dict(meta, _root=parts[0])
         rows.append((parts[1] if len(parts) > 1 and parts[1] else (meta.get('quant') or meta['model']),
                      parts[2] if len(parts) > 2 else 'unknown', cells, meta))
     lengths = sorted(set.intersection(*(set(c[('english', '1gpu')]) for _, _, c, _ in rows)))

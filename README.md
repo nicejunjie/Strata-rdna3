@@ -57,32 +57,55 @@ Other upstream models and quantizations still run, but with upstream's untuned k
 
 ## Speed
 
-### Qwen4-35B-A3B UD-Q4_K_M and Q8_0 (2026-12-14)
+### Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL and UD-IQ4_XS (2026-12-21)
 
-<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-q4-q8.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M and Q8_0: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-q4-q8-iq4.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL and UD-IQ4_XS: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
 
-| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | Q8_0 1 GPU | Q8_0 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs |
+| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs | UD-IQ4_XS 1 GPU | UD-IQ4_XS 2 GPUs |
 |---|---|---|---|---|---|---|
-| Prefill 16K / 256K / ≈1M | 7,146 / 6,239 / 4,092 | 12,766 / 11,160 / 7,898 | 5,766 / 4,596 / 3,147 | 9,624 / 9,288 / 6,750 | 5,485 / 4,399 / 3,045 | 9,676 / 9,052 / 6,591 |
-| Decode, Python code, at 4K / 256K / ≈1M | 321 / 256 / 245 | 417 / 339 / 331 | 236 / 195 / 199 | 378 / 267 / 258 | 189 / 173 / 183 | 297 / 232 / 231 |
-| Decode, English, at 4K / 256K / ≈1M | 234 / 197 / 187 | 289 / 256 / 242 | 187 / 160 / 161 | 263 / 200 / 198 | 146 / 127 / 133 | 222 / 165 / 172 |
-| Time to first token, 4K / ≈1M prompt | 0.64 s / 256 s | 0.41 s / 133 s | 1.29 s / 333 s | 0.60 s / 156 s | 1.37 s / 345 s | 0.60 s / 159 s |
+| Prefill 16K / 256K / ≈1M | 7,053 / 6,298 / 4,068 | 11,945 / 11,106 / 8,097 | 5,439 / 4,385 / 3,049 | 9,708 / 9,232 / 6,802 | 7,066 / 6,217 / 4,011 | 11,971 / 11,116 / 8,088 |
+| Decode, Python code, at 4K / 256K / ≈1M | 333 / 268 / 253 | 423 / 347 / 354 | 200 / 172 / 174 | 322 / 244 / 243 | 370 / 278 / 260 | 433 / 368 / 319 |
+| Decode, English, at 4K / 256K / ≈1M | 243 / 209 / 193 | 307 / 280 / 256 | 146 / 128 / 130 | 230 / 183 / 182 | 253 / 214 / 203 | 324 / 270 / 264 |
+| Time to first token, 4K / ≈1M prompt | 0.64 s / 258 s | 0.43 s / 130 s | 1.37 s / 344 s | 0.60 s / 154 s | 0.64 s / 262 s | 0.43 s / 130 s |
 
 How these were measured:
+- Release claude-20261221d-main, the same build the profiles run.
 - Median of 3 trials at every length.
 - 256 output tokens, temperature 0, no prompt cache.
-- The standard [`benchmarks/`](benchmarks/README.md) context sweep, prompt set v2.
+- Speculative drafting with DFlash2 (8 draft tokens) on 1 and 2 GPUs.
+- The standard [`benchmarks/`](benchmarks/README.md) context sweep, prompt set v2. All 504 trials return the 3 audit numbers.
 
-Prompt set v2 asks for "audit reference numbers" instead of "secret codes". With v1 the model refused some English prompts, and the
-refusal text drafts worse, which put dips in the decode curves. With v2, all 336 trials pass with no refusals. Decode speed depends
-on the text, so some points differ from the 2026-12-11 (v1) chart in either direction. Where they are lower, the engine's time per
-decode step is the same or shorter: for example, 2 GPUs at 256K takes 8.54 ms vs 9.18 ms before.
+Changes since the 2026-12-14 chart:
+- **Q8 is now UD-Q8_K_XL.** The earlier chart showed Q8_0. UD-Q8_K_XL (unsloth) keeps 250 dense projections in BF16. They run as BF16
+  weights times FP32 activations (exact), so its dense layers read about twice the bytes of Q8_0's: decode is about 20% slower.
+- **UD-IQ4_XS is new.** On one card it is the fastest quant for code.
+- **Decode is faster on most cells.** The main gains came from 8-column GEMV kernels that the compiler had slowed down (release 21d) and from
+  experts that never fit getting a GPU path on one card (release 20f). Every reply is bitwise the same as before those changes.
+- **2-GPU Q4 prefill at 16K reads 11,945 instead of 12,766.** The engine is not slower. The earlier figure came from a fast load; over many
+  loads of the 12-14 build the median is about 11,950. 2-GPU UD-Q8_K_XL prefill also varies by up to 10% from load to load.
 
-UD-Q8_K_XL (unsloth) keeps 250 dense projections in BF16. They run as BF16 weights times FP32 activations (exact), so its
-dense layers read about twice the bytes of Q8_0's: decode is about 20% slower, prefill about the same. Its columns are the
-same sweep, measured 2026-12-14 on release claude-20261214c-main. Between 96K and 192K on 2 GPUs its K/V streams from RAM
-(the BF16 weights leave less VRAM). Since release claude-20261214d-main the K/V stays resident through 128K on 2 GPUs, borrowing
-expert-cache slots: 96K / 128K prefill +11%, code decode +14% to +21%.
+On 2 GPUs, UD-Q8_K_XL steps down between 128K and 192K. Above 128K its K/V no longer fits next to the BF16 weights and the experts, so some
+experts are read from RAM.
+
+On one GPU, UD-Q8_K_XL reads short prompts slowly: 822 tokens/s at 1K, rising to about 5,400 from 8K. The fix is planned.
+
+### Several conversations at once (2 GPUs, 2026-12-21)
+
+<p align="center"><img src="docs/media/rdna3/qwen4/multistream.png" width="100%" alt="Qwen4-35B-A3B on 2 RX 7900 XTX: total output tokens/s and speedup for 1 to 16 conversations at once"></p>
+
+Two cards can serve several conversations at the same time. The streams share one K/V pool, and each stream can use up to 256K tokens.
+- UD-Q4_K_M: 346 tokens/s with one conversation, and 823 tokens/s in total with 16. That is 2.37 times the speed of the same requests run one
+  at a time.
+- UD-Q8_K_XL: 389 tokens/s in total with 4 conversations, 1.54 times as fast.
+- Every reply is identical to the same request run alone.
+- One card serves one conversation at a time; extra requests wait in a queue.
+
+How these were measured:
+- A multi-stream harness (chart: `python -m strata_benchmarks chart-multistream`), 512 output tokens per conversation, 2 rounds of
+  different requests at each count, temperature 0.
+- The right panel compares with exactly those requests run one at a time, so a slow mix of requests does not look like a slowdown.
+
+### Qwen4-35B-A3B UD-Q6_K_XL (2026-12-15)
 
 UD-Q6_K_XL (unsloth, 30 GB) keeps Q6_K experts and Q8_0 dense layers. Its quality is close to Q8_0's at 18% less size.
 Measured 2026-12-15, same sweep: 1 GPU on release claude-20261215a-main, 2 GPUs on claude-20261214d-main.

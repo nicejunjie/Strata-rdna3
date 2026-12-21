@@ -59,6 +59,18 @@ python -m strata_benchmarks chart --dir <folder with 1gpu-english 1gpu-code tp-e
 ```
 writes `context-sweep-combined.png/.svg`, `source-data.csv`, `summary.md`. Needs matplotlib. Model, quant, lengths come from the results' `meta.json`.
 
+Several quants in one image (a row per sweep folder; the drafter in the footer is read from each folder's `engine.log` start line):
+
+```
+python -m strata_benchmarks chart-multi --row <sweeps>=<label>=<release> [--row ...] --out <folder> --title "..." [--date YYYY-MM-DD]
+```
+
+Several conversations at once (total tok/s and speedup against the same requests run one at a time; exits 1 if any concurrent reply differs):
+
+```
+python -m strata_benchmarks chart-multistream --run <ms result .json>=<label> [--run ...] --out <folder> --title "..." [--date YYYY-MM-DD]
+```
+
 ## strata-bench (`stdbench-v1`)
 
 ```

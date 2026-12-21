@@ -49,11 +49,16 @@ def main(argv=None):
     ch.add_argument('rest', nargs=argparse.REMAINDER)
     cm = sub.add_parser('chart-multi', help='one chart, a row per quantization (several context-sweep folders)')
     cm.add_argument('rest', nargs=argparse.REMAINDER)
+    cs = sub.add_parser('chart-multistream', help='total tok/s and same-work speedup vs concurrent conversations (ms.py results)')
+    cs.add_argument('rest', nargs=argparse.REMAINDER)
     f = sub.add_parser('freeze-prompts', help='generate a frozen prompt set with a tokenizer dir')
     f.add_argument('--family', required=True); f.add_argument('--tokenizer', type=Path, required=True)
     f.add_argument('--lengths', required=True); f.add_argument('--repeats', type=int, default=3)
     f.add_argument('--prompt-set', default='v1', choices=['v1', 'v2'])
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['chart-multistream']:
+        from . import chart_multistream
+        return chart_multistream.main(argv[1:])
     if argv[:1] == ['chart-multi']:   # its options start with '--', which argparse.REMAINDER does not take
         from . import chart_multi
         return chart_multi.main(argv[1:])
