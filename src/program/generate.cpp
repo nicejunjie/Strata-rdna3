@@ -21968,6 +21968,18 @@ int main(int argc, char** argv) {
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    {   // [claude 12-21] chooser sim: STRATA_TEST_WIN_TRACE=1 on the pipelined path too (position = tokens produced)
+                        static const bool wtr = [] { const char* v = std::getenv("STRATA_TEST_WIN_TRACE"); return v != nullptr && v[0] == '1'; }();
+                        static Clock::time_point wtr_prev{};
+                        if (wtr) {
+                            const Clock::time_point now = Clock::now();
+                            const double ms = produced_n == 0 ? -1.0 : std::chrono::duration<double, std::milli>(now - wtr_prev).count();
+                            std::fprintf(stderr, "strata wtrace: n %lld T %d a %d pl 1 ms %.3f\n", (long long) produced_n, A.T, a, ms);
+                            wtr_prev = now;
+                        }
+                    }
+#endif
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -22583,6 +22595,19 @@ int main(int argc, char** argv) {
                     draft_offered += T - 1;
                     draft_accepted += a;
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                {   // [claude 12-21] chooser sim (Fable): STRATA_TEST_WIN_TRACE=1 - one line per decode window: position, rows,
+                    // accepted drafts, wall ms since the previous window's commit (its draft + verify + commit); tests only
+                    static const bool wtr = [] { const char* v = std::getenv("STRATA_TEST_WIN_TRACE"); return v != nullptr && v[0] == '1'; }();
+                    static Clock::time_point wtr_prev{};
+                    if (wtr) {
+                        const Clock::time_point now = Clock::now();
+                        const double ms = first_window ? -1.0 : std::chrono::duration<double, std::milli>(now - wtr_prev).count();
+                        std::fprintf(stderr, "strata wtrace: p %lld T %d a %d m %d ms %.3f\n", (long long) p, T, a, merged ? 1 : 0, ms);
+                        wtr_prev = now;
+                    }
+                }
+#endif
                 if (first_window) tr("first window done", p, T);
                 first_window = false;
                 bool eos = false;

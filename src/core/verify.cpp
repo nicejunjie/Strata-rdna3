@@ -3373,6 +3373,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-21] STRATA_TEST_NOEXP=1 (timing only, the output is wrong): every path's expert kernel off (was TP-only)
+            static const bool test_noexp_all = [] {
+                const char* v = std::getenv("STRATA_TEST_NOEXP"); const bool on = v != nullptr && v[0] == '1';
+                if (on) std::fprintf(stderr, "strata verify: WARNING STRATA_TEST_NOEXP=1: the routed-expert kernel is OFF - replies are WRONG (timing test only)\n");
+                return on; }();
+            if (test_noexp_all) return;
+#endif
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
@@ -3400,12 +3408,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
             stamp(l, 19, grp);
-#if __has_include("strata/core/geometry_selected.hpp")
-            // [claude 12-15] STRATA_TEST_NOEXP=1 (timing only, the output is wrong): no expert kernel - its wall cost by A/B
-            static const bool test_noexp = [] { const char* v = std::getenv("STRATA_TEST_NOEXP"); return v != nullptr && v[0] == '1'; }();
-            if (!test_noexp)
-#endif
-            grouped(p_ptr, p_start, p_counts, 0, parts_out);
+            grouped(p_ptr, p_start, p_counts, 0, parts_out);   // (STRATA_TEST_NOEXP=1: skipped inside)
             stamp(l, 20, grp);
             if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
                 cudaStreamWaitEvent(cs, ev_join_, 0);
