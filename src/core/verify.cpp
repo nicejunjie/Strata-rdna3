@@ -1414,6 +1414,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 }
             }
             all_resident_ = all_ok;
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-20] q41g: one card whose missing experts all have virtual slots (their host blobs, planned as hits by the
+            // same expert kernel) runs the zero-doorbell graph too - 4 of 10240 missing kept the doorbell graph on every window
+            if (!all_ok && !tp_ && hits.virt_off != nullptr && hits.n_virt >= g.n_layers * g.n_expert) all_resident_ = true;
+#endif
         }
     }
     if (g_side_mixer() > 0 &&

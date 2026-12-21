@@ -12392,14 +12392,17 @@ int main(int argc, char** argv) {
                                      "STRATA_Q4_VIRT_MISS=1: always virtual)\n", (long long) virt_max);
             }
             const size_t N = host_res.size();
+            // [claude 12-20] q41g: every_expert (one card): an expert the cache never held gets its virtual slot too - a card
+            // short of a handful of experts (UD-Q4_K_M 10236 of 10240 since ~20 MB less VRAM) kept the doorbell graph on
+            // EVERY window (+7 % ms/window at a 100 % hit rate); its misses are computed by the same expert kernel either way
             auto build = [&](const std::vector<int32_t>& tbl, const strata::core::ExpertCache& c, std::vector<char>& own,
-                             std::vector<uint64_t>& off) -> bool {
+                             std::vector<uint64_t>& off, bool every_expert = false) -> bool {
                 if (c.slot_offsets() == nullptr || tbl.size() != N) return false;
                 own.assign(N, 0);
                 off.assign(N, 0);
                 const uint64_t base = (uint64_t) (uintptr_t) c.device_slot(0);
                 for (size_t i = 0; i < N; ++i) {
-                    if (tbl[i] < 0) continue;
+                    if (tbl[i] < 0 && !every_expert) continue;
                     const uint8_t* p = srcp->device_alias((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
                     if (p == nullptr) return false;
                     own[i] = 1;
@@ -12408,9 +12411,11 @@ int main(int argc, char** argv) {
                 return true;
             };
             bool on = virt_env && strata::core::qsa_kv_elastic() && srcp != nullptr && N > 0 && d_res != nullptr;
-            if (on && !tp2 && stages.empty())
-                on = std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }) &&
-                     build(host_res, xcache, virt_own0, virt_off0);
+            if (on && !tp2 && stages.empty()) {   // [claude 12-20] q41g: also when the cache starts a few experts short (every_expert);
+                // a card far short (one-card Q8: thousands) keeps its measured miss path (the host rings, the CPU rows)
+                const int64_t short_n = std::count_if(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; });
+                on = short_n <= 64 && build(host_res, xcache, virt_own0, virt_off0, true);
+            }
             else if (on && tp2 && stages.size() == 1 && host_res1.size() == N && stages[0]->d_res != nullptr) {
                 for (size_t i = 0; i < N && on; ++i) on = host_res[i] >= 0 || host_res1[i] >= 0;
                 on = on && build(host_res, xcache, virt_own0, virt_off0) && build(host_res1, stages[0]->cache, virt_own1, virt_off1);
@@ -12421,6 +12426,10 @@ int main(int argc, char** argv) {
                 virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0, 0});
                 if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1, 1});
                 vh.virt_rings = &virt_rings0;
+                if (!tp2 && virt_upload(virt_tbls[0], host_res, false) != cudaSuccess) {   // [claude 12-20] q41g: experts the cache
+                    std::fprintf(stderr, "strata serve: the virtual-slot table upload failed\n");   // never held: at their virtual
+                    return 1;                                                                    // slots from the first window
+                }
                 std::fprintf(stderr, "strata serve: an expert the K/V's growth takes out of %s cache is read over PCIe by the "
                                      "expert kernel at its virtual slot, as a hit (STRATA_Q4_VIRT_MISS=0: the host rings)\n",
                              tp2 ? "a card's" : "the");
