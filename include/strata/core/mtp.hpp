@@ -275,6 +275,10 @@ private:
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     cudaGraphExec_t round_exec_[9] = {};
     cudaGraphExec_t all_exec_[2][9][9] = {};   ///< STRATA_MTP_DRAFT_ALL: [coupled][T][max_steps] the round and its steps as one graph
+#if __has_include("strata/core/geometry_selected.hpp")
+    class OwnDispatch* od_ = nullptr;   ///< [claude 12-20] mtpfast: own-packet dispatch of the draft graphs (geometry HIP builds); ~MtpDrafter deletes it
+    cudaError_t glaunch(cudaGraphExec_t x);   ///< [claude 12-20] mtpfast: a draft graph through od_ when verified, else cudaGraphLaunch
+#endif
     bool capture_all(int T, int max_steps, bool coupled, std::string& err);
     bool record_round_graph(int T, bool coupled, std::string& err);
     bool record_step_graph(int j, bool coupled, std::string& err);

@@ -31,6 +31,11 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#include "strata/core/own_dispatch.hpp"   // [claude 12-20] mtpfast: the draft graphs' own-packet dispatch (as dflash2 / verify)
+#include <unordered_map>
+namespace { std::unordered_map<cudaGraphExec_t, size_t>& mtp_od_nodes() { static std::unordered_map<cudaGraphExec_t, size_t> m; return m; } }
+#endif
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -185,6 +190,10 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    delete od_;   // [claude 12-20] mtpfast (the stream is synchronized)
+    od_ = nullptr;
+#endif
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
@@ -1452,6 +1461,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-20] mtpfast: the window's multi-block greedy pick (q4_argmax_nf, bitwise sample_tokens' greedy rule: the
+        // lowest index of the largest non-NaN value above -inf) instead of the one-block sampler; HIP geometry builds only
+        // (false elsewhere / STRATA_Q4_ARGMAX=0). arg_scratch_ is argmax_rows_scratch_bytes(T) = Q4ArgRow slots there, zeroed.
+        if (!argmax_rows_wanted() && strata::kernels::q4_argmax_nf(head_logits_, T, (int) nv, arg_scratch_, out_ids_, nullptr, cs)) {
+        } else
+#endif
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
         } else {
@@ -1510,6 +1526,13 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         return false;
     }
     mtp_list_nodes(graph, what);
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    if (strata::core::own_dispatch_enabled()) {   // [claude 12-20] mtpfast: the exec's node count for MtpDrafter::glaunch's note
+        size_t nodes = 0;
+        if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
+        mtp_od_nodes()[exec] = nodes;
+    }
+#endif
     cudaGraphDestroy(graph);
     // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp)
     cudaGraphUpload(exec, cs);
@@ -1517,6 +1540,30 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
     return true;
 }
 }  // namespace
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-20] mtpfast: a draft graph as own packets (own_dispatch.hpp) once its replay is verified, else hipGraphLaunch
+cudaError_t MtpDrafter::glaunch(cudaGraphExec_t x) {
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    if (strata::core::own_dispatch_enabled() && x != nullptr) {
+        if (od_ == nullptr) od_ = new strata::core::OwnDispatch(device_, cs_);
+        auto& reg = mtp_od_nodes();
+        auto it = reg.find(x);
+        if (it != reg.end()) { od_->note(x, it->second); reg.erase(it); }
+        cudaError_t oe = cudaSuccess;
+        if (od_->launch(x, 0, oe, [this](cudaGraphExec_t e) {
+                for (int i = 0; i < 9; ++i) if (round_exec_[i] == e || step_exec_[i] == e || round_exec_c_[i] == e || step_exec_c_[i] == e) return true;
+                for (auto& a : all_exec_) for (auto& b : a) for (cudaGraphExec_t c : b) if (c == e) return true;
+                return false; }))
+            return oe;
+    }
+#endif
+    return cudaGraphLaunch(x, cs_);
+}
+#define MTP_GLAUNCH(x) glaunch(x)
+#else
+#define MTP_GLAUNCH(x) cudaGraphLaunch((x), cs_)
+#endif
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
@@ -1943,16 +1990,18 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if ((min_p <= 0.0f || draft_all) && !chain_rule_ && max_steps > 0) {
         if (draft_all) {   // one graph: the round and every step
             if (!capture_all(T, max_steps, cp, err)) return false;
-            if (cudaGraphLaunch(all_exec_[cp ? 1 : 0][T][max_steps], cs_) != cudaSuccess) {
+            if (MTP_GLAUNCH(all_exec_[cp ? 1 : 0][T][max_steps]) != cudaSuccess) {
                 err = std::string("mtp draft (round+steps): ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
         } else {
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+        if (MTP_GLAUNCH(cp ? round_exec_c_[T] : round_exec_[T]) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         for (int j = 1; j < max_steps; ++j) {
+            // (cudaGraphLaunch, not MTP_GLAUNCH: one own-packet replay a stream at a time, then a HIP launch - verify.cpp's order;
+            // two replays back to back would rest on the first stream-wait being queued before the second tape decrements)
             if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
