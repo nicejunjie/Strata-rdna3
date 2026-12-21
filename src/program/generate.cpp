@@ -1980,6 +1980,12 @@ constexpr int64_t kVramSafeMib =
 
 void stall_report(std::FILE* f, uint64_t layers_during) {
     strata::core::Progress& p = strata::core::progress();
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    if (strata_streams::critical_shared())   // [claude 12-21] Fable 21b: lead with the cause the READY check named
+        std::fprintf(f, "strata serve: stall report: the MTP draft stream shares a hardware queue (see \"strata streams\" below): "
+                        "GPU_MAX_HW_QUEUES below the engine's stream count is not supported with one-card MTP\n");
+    strata_streams::report(f, "at the stall");
+#endif
     std::fprintf(f, "strata serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
                     "last finished step (0 = stopped, more = slow)\n", STRATA_VERSION, stage_text().c_str(),
                  (long long) ((strata::core::progress_now_ms() - p.since_ms.load()) / 1000),
@@ -3035,6 +3041,72 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    // [claude 12-21] rel21b (Fable K1): HIP opens 4 hardware queues per priority by default, fewer than the engine's
+    // streams, so streams share queues - and a verify window that spins on a host flag deadlocks when the work the host
+    // waits for sits behind it on the same queue (one-card Q4 MTP: the drafter shared the expert-adapt stream's queue;
+    // CLI 64K).  Open as many as the SELECTED cards have KFD compute-queue slots (topology num_cp_queues, the smallest;
+    // XTX 8), as aibox already did for the TP pair: one-card decode/prefill unchanged (results/adapt-20261221/hq).  The
+    // cards: GPU nodes in PCI order (--gpu's numbering, applied just above), the ones HIP_VISIBLE_DEVICES names, else
+    // all.  An explicit value wins; strata_streams names any queue still shared (at creation, READY and stalls).
+    // N1 (Fable 12-21): only where it is needed - the MTP drafter (--mtp without another --draft) or several cards.  8 queues
+    // cost one-card Q8 192K prefill 2.2 % (21a + 8 queues 4634-4642 vs 4736-4742: the primed pipe placement assumes 4) and
+    // move one-card Q6 replies (CPU Q6_K misses round differently and the queues' VRAM shifts the miss set), so one-card
+    // DFlash2 keeps HIP's default - 21a's behaviour exactly.
+    bool hwq_need = false;
+    {
+        // the cards the engine USES (Fable 21b): --tensor-parallel, a --layer-split, or a --gpu list naming several - not
+        // how many are visible (a one-card "gpu":[0] config runs with both cards visible)
+        bool mtp = false, other_draft = false, multi = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--mtp") mtp = true;
+            if (a == "--draft" && i + 1 < argc && std::string(argv[i + 1]) != "mtp") other_draft = true;
+            if (a == "--tensor-parallel" || a == "--layer-split") multi = true;
+            if (a == "--gpu" && i + 1 < argc && std::strchr(argv[i + 1], ',') != nullptr) multi = true;
+        }
+        hwq_need = (mtp && !other_draft) || multi;
+    }
+    if (hwq_need && std::getenv("GPU_MAX_HW_QUEUES") == nullptr) {
+        struct Node { long long dom, loc; int cpq; };
+        std::vector<Node> nodes;
+        for (int n = 0; n < 64; ++n) {
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+            std::FILE* f = std::fopen(path, "r");
+            if (f == nullptr) { if (n > 0) break; continue; }
+            char key[64]; long long v = 0; bool gfx = false; Node nd{0, 0, 0};
+            while (std::fscanf(f, "%63s %lld", key, &v) == 2) {
+                if (std::strcmp(key, "gfx_target_version") == 0) gfx = v != 0;
+                else if (std::strcmp(key, "num_cp_queues") == 0) nd.cpq = (int) v;
+                else if (std::strcmp(key, "location_id") == 0) nd.loc = v;
+                else if (std::strcmp(key, "domain") == 0) nd.dom = v;
+            }
+            std::fclose(f);
+            if (gfx && nd.cpq > 0) nodes.push_back(nd);
+        }
+        std::sort(nodes.begin(), nodes.end(), [](const Node& x, const Node& y) { return x.dom != y.dom ? x.dom < y.dom : x.loc < y.loc; });
+        int slots = 0;
+        const char* vis = std::getenv("HIP_VISIBLE_DEVICES");
+        auto take = [&](size_t i) { if (i < nodes.size() && (slots == 0 || nodes[i].cpq < slots)) slots = nodes[i].cpq; };
+        if (vis != nullptr && vis[0] != 0) {
+            for (const char* c = vis; *c != 0;) {
+                char* e = nullptr; const long i = std::strtol(c, &e, 10);
+                if (e == c) { slots = 0; break; }   // a UUID or other form: not mapped, leave HIP's default
+                take((size_t) i);
+                c = *e == ',' ? e + 1 : e;
+                if (*e != ',' && *e != 0) { slots = 0; break; }
+            }
+        } else {
+            for (size_t i = 0; i < nodes.size(); ++i) take(i);
+        }
+        if (slots > 4) {
+            char buf[16]; std::snprintf(buf, sizeof buf, "%d", slots);
+            setenv("GPU_MAX_HW_QUEUES", buf, 0);
+            std::fprintf(stderr, "strata generate: GPU_MAX_HW_QUEUES=%s (the selected cards' KFD compute-queue slots; set it to override)\n", buf);
+        }
+    }
+#endif
     // [claude] phase 3 Deploy A (results/planner-20261112/phase3, review-fable-phase3 sections 1 and 5): the --planner table's
     // two-card threshold rows (`row2 STRATA_<KEY> <integer>`, planner_rows.hpp).  Applied here, before the option loop and
     // before any parse site reads a key, with the arch defaults' rule: an explicit environment value wins, else the row,
@@ -4974,6 +5046,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: cannot create the main stream\n");
         return 1;
     }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    strata_streams::mark_spin(main_stream);   // [claude 12-21] rel21b K1: later streams keep off the verify windows' queue
+#endif
     void* const main_cs = (void*) main_stream;
 
     // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
@@ -15807,6 +15882,10 @@ int main(int argc, char** argv) {
                 }).detach();
         }
         strata::core::pin_sim_report("at READY");
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+        strata_streams::probe_all();
+        strata_streams::report(stderr, "at READY");   // [claude 12-21] rel21b K1: queues shared by more than one stream
+#endif
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
 #if defined(STRATA_USE_HIP)
         // (d) exitfix-20261121 (council-20261121 "Final design, topic 2"): what the first save and the first restore made on

@@ -63,6 +63,14 @@ class Server:
 
     def __enter__(self):
         self.cfg.setdefault('log', str(self.out / 'engine.log'))   # the engine's own log next to the results
+        # [claude 12-21] the config's "gpu" becomes the engine's --gpu, which overrides the caller's HIP/CUDA_VISIBLE_DEVICES: a
+        # one-card run started on card 1 (a GPU lock exporting HIP_VISIBLE_DEVICES=1) silently ran on card 0 next to
+        # another job.  One visible card named by the caller wins over a one-card "gpu" in the config.
+        vis = os.environ.get('HIP_VISIBLE_DEVICES') or os.environ.get('CUDA_VISIBLE_DEVICES') or ''
+        g = self.cfg.get('gpu')
+        if vis.strip().isdigit() and isinstance(g, list) and len(g) == 1 and g[0] != int(vis):
+            print(f'runner: config gpu {g} -> [{int(vis)}] (the caller made only card {int(vis)} visible)', flush=True)
+            self.cfg['gpu'] = [int(vis)]
         path = self.out / 'resolved-config.json'
         path.write_text(json.dumps(self.cfg, indent=1) + '\n')
         with (self.out / 'server.log').open('w') as log:

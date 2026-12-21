@@ -670,16 +670,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             // hardware queue with the verifier's zero-doorbell graph (a device-side spin on a host flag) waited behind it
             // forever: one card, HIP's default queue count, every request stalled at "mtp draft: waiting for the GPU"
             // (results/rel20g-20261220/rp: default queues FAIL, GPU_MAX_HW_QUEUES=8 OK, STRATA_MTP_HIP_PRIO=1 OK).  The
-            // highest-priority level gets its own queue.  TP english 16K 310.8 vs 310.6 (neutral).  Geometry builds (Qwen4); the
-            // Flash-Next build keeps gfx12 only.
-#if __has_include("strata/core/geometry_selected.hpp")
-            return true;
-#else
+            // highest-priority level gets its own queue.  [claude 12-21] rel21b: back to gfx12 only (Fable K1) - it moved only
+            // the drafter's stream (other streams still met the spinning verify queue when experts streamed: one-card Q4 MTP,
+            // CLI 64K), and with GPU_MAX_HW_QUEUES=8 the extra priority queue went over the card's slots (one-card Q4 60.8
+            // tok/s).  The queue count and a startup queue-sharing check are the fix; =1 still opts in.
             int dev = 0;
             cudaDeviceProp prop{};
             return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                    strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
-#endif
         }();
         int lo = 0, hi = 0;
         if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
@@ -693,6 +691,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
 #endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    strata_streams::mark_critical(cs_);   // [claude 12-21] rel21b: the host waits on it mid-window (hazard rule, hip_compat)
+#endif
 #if !defined(STRATA_USE_HIP)
     if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||

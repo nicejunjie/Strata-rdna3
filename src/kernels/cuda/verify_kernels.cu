@@ -2478,5 +2478,10 @@ __global__ void own_dispatch_probe_kernel(unsigned long long* out) {
 }
 }  // namespace
 void own_dispatch_probe(unsigned long long* out, cudaStream_t stream) { own_dispatch_probe_kernel<<<1, 32, 0, stream>>>(out); }
+namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
+struct StreamProbeReg {
+    StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }
+} g_stream_probe_reg;
+}  // namespace
 }  // namespace strata::kernels
 #endif
