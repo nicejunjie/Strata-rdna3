@@ -488,6 +488,9 @@ template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
 #if defined(__HIPCC__)
     if constexpr (DPP) {
         const int x = __float_as_int(v);
+        // (#45) not pinned, unlike the other permlanex16 sites: here it is always the FIRST step of a reduction and its result
+        // feeds DPP steps, so no compiler can sink it into a later lane-conditional block.  Keep it that way: a permlanex16
+        // whose result goes straight to an `if (lane == 0)` store needs the asm pin (see rdna_gr.cu wsum).
         if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
         else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
     }

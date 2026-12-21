@@ -1749,7 +1749,8 @@ __device__ __forceinline__ gw_h16 gw_acc_to_b(gw_f8 x, GwSel ps) {
         const gw_h2 p = {(_Float16) x[2 * m], (_Float16) x[2 * m + 1]};
         const unsigned own = __builtin_bit_cast(unsigned, p);
 #if defined(STRATA_GDN_WMMA)
-        const unsigned other = __builtin_amdgcn_permlanex16(own, own, 0x76543210u, 0xfedcba98u, false, false);
+        unsigned other = __builtin_amdgcn_permlanex16(own, own, 0x76543210u, 0xfedcba98u, false, false);
+        asm volatile("" : "+v"(other));   // [claude 12-20] #45: pinned - clang 20 (ROCm 7.1.1) sank v_permlanex16 into a later lane-0 branch (wrong sums)
 #else
         const unsigned other = own;
 #endif
@@ -3036,7 +3037,8 @@ __device__ __forceinline__ gw_f8 gwr_mma(gw_h16 a, gw_h16 b, gw_f8 c) {
 // the value of lane l ^ 16 (v_permlanex16: a VALU op, no LDS round trip as __shfl_xor's ds_bpermute)
 __device__ __forceinline__ float gw_x16(float v) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    const int r = __builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210, 0xfedcba98, false, false);
+    int r = __builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210, 0xfedcba98, false, false);
+    asm volatile("" : "+v"(r));   // [claude 12-20] #45: pinned - clang 20 (ROCm 7.1.1) sank v_permlanex16 into a later lane-0 branch (wrong sums)
     return __int_as_float(r);
 #else
     return v;

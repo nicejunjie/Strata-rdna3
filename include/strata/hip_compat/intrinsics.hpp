@@ -124,7 +124,11 @@ __device__ __forceinline__ int dpp_xor32(int v, int m) {
         case 2: return __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false);
         case 4: return __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false);
         case 8: return __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false);
-        case 16: return __builtin_amdgcn_permlanex16(0, v, 0x76543210, 0xfedcba98, false, false);
+        case 16: {
+            int x16 = __builtin_amdgcn_permlanex16(0, v, 0x76543210, 0xfedcba98, false, false);
+            asm volatile("" : "+v"(x16));   // [claude 12-20] #45: pinned - clang 20 (ROCm 7.1.1) sank v_permlanex16 into a later lane-0 branch (wrong sums)
+            return x16;
+        }
         default: return __shfl_xor(v, m, 32);
     }
 }

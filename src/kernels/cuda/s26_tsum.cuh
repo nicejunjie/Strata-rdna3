@@ -13,8 +13,9 @@ namespace strata::kernels::s26ts {
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)   // (permlanex16 / DPP row_xmask: gfx10+ only)
 __device__ __forceinline__ float xmov16(float v) {
-    return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u,
-                                                       false, false));
+    int x16 = __builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false);
+    asm volatile("" : "+v"(x16));   // [claude 12-20] #45: pinned - clang 20 (ROCm 7.1.1) sank v_permlanex16 into a later lane-0 branch (wrong sums)
+    return __int_as_float(x16);
 }
 template <int O>
 __device__ __forceinline__ float xmov(float v) {
