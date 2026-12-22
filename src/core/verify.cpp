@@ -6598,6 +6598,16 @@ bool Verifier::copy_logits(int t, float* host) const {
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+int64_t Verifier::copy_fresh_logits(int t, float* host) const {
+    if (next_ != nullptr) return next_->copy_fresh_logits(t, host);
+    if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return 0;
+    const int64_t stride = tp_ && tp_head_row0_ > 0 ? tp_head_row0_ : (int64_t) n_vocab_;       // the last window's layout
+    const int64_t n = hs_avail_ && hs_row0_ > 0 ? hs_row0_ : stride;
+    return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) stride, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess ? n : 0;
+}
+#endif
+
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
 //

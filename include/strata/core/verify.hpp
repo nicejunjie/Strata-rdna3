@@ -120,6 +120,12 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] row t's logits over the vocabulary rows EVERY window computes on the head card, for digests: with the TP head
+    /// split a greedy window writes rows of [0, row0) packed at row0 floats each (a sampled one whole rows), and copy_logits reads
+    /// whole rows - another row's or an earlier window's values.  Returns the count copied (0: failed).
+    int64_t copy_fresh_logits(int t, float* host) const;
+#endif
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph

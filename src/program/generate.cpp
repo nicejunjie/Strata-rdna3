@@ -17226,10 +17226,11 @@ int main(int argc, char** argv) {
                     std::vector<float> row((size_t) g.n_vocab);
                     if (std::FILE* f = std::fopen(blh, "a")) {
                         for (int j = 0; j < keep[b]; ++j) {
-                            if (!(tp_on ? tpv[0] : ver).copy_logits(first[t] + j, row.data())) break;
+                            const int64_t fresh = (tp_on ? tpv[0] : ver).copy_fresh_logits(first[t] + j, row.data());
+                            if (fresh <= 0) break;
                             uint64_t h = 1469598103934665603ull;
                             const unsigned char* bb = (const unsigned char*) row.data();
-                            for (size_t q = 0; q < row.size() * sizeof(float); ++q) { h ^= bb[q]; h *= 1099511628211ull; }
+                            for (size_t q = 0; q < (size_t) fresh * sizeof(float); ++q) { h ^= bb[q]; h *= 1099511628211ull; }
                             std::fprintf(f, "B %d %lld %016llx S %d A %d read %d\n", b, (long long) (sl.p + j),
                                          (unsigned long long) h, S, A, in_prompt_read ? 1 : 0);
                         }
@@ -22601,10 +22602,11 @@ int main(int argc, char** argv) {
                     std::vector<float> row((size_t) dv.vocab());
                     if (std::FILE* f = std::fopen(lh, "a")) {
                         for (int i = merged ? T - 1 : 0; i <= a; ++i) {
-                            if (!dv.copy_logits(i, row.data())) break;
+                            const int64_t fresh = dv.copy_fresh_logits(i, row.data());
+                            if (fresh <= 0) break;
                             uint64_t h = 1469598103934665603ull;
                             const unsigned char* b = (const unsigned char*) row.data();
-                            for (size_t j = 0; j < row.size() * sizeof(float); ++j) { h ^= b[j]; h *= 1099511628211ull; }
+                            for (size_t j = 0; j < (size_t) fresh * sizeof(float); ++j) { h ^= b[j]; h *= 1099511628211ull; }
                             std::fprintf(f, "%d %lld %016llx %d %d\n", lh_req, (long long) (p + i), (unsigned long long) h, T, i);
                             // [claude 12-16] STRATA_DUMP_LOGIT_ROWS=<prefix>: also the raw rows of each request's first 16 positions
                             static const char* lr = std::getenv("STRATA_DUMP_LOGIT_ROWS");
