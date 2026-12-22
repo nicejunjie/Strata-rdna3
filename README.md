@@ -89,22 +89,6 @@ experts are read from RAM.
 
 On one GPU, UD-Q8_K_XL reads short prompts slowly: 822 tokens/s at 1K, rising to about 5,400 from 8K. The fix is planned.
 
-### Several conversations at once (2 GPUs, 2026-12-21)
-
-<p align="center"><img src="docs/media/rdna3/qwen4/multistream.png" width="100%" alt="Qwen4-35B-A3B on 2 RX 7900 XTX: total output tokens/s for 1 to 16 conversations at once"></p>
-
-Two cards can serve several conversations at the same time. The streams share one K/V pool, and each stream can use up to 256K tokens.
-- UD-Q4_K_M: 346 tokens/s with one conversation, and 823 tokens/s in total with 16. That is 2.37 times the speed of the same requests run one
-  at a time.
-- UD-Q8_K_XL: 389 tokens/s in total with 4 conversations, 1.54 times as fast.
-- Every reply is identical to the same request run alone.
-- One card serves one conversation at a time; extra requests wait in a queue.
-
-How these were measured:
-- A multi-stream harness (chart: `python -m strata_benchmarks chart-multistream`), 512 output tokens per conversation, 2 rounds of
-  different requests at each count, temperature 0.
-- The speedups above compare with exactly those requests run one at a time, so a slow mix of requests does not look like a slowdown.
-
 ### Qwen4-35B-A3B UD-Q6_K_XL (2026-12-15)
 
 UD-Q6_K_XL (unsloth, 30 GB) keeps Q6_K experts and Q8_0 dense layers. Its quality is close to Q8_0's at 18% less size.
