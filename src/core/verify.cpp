@@ -2670,7 +2670,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 stamp(l, 7, grp);
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (!mm2(wk, kcur_ + tb * NKV * HD, (int) (NKV * HD), wv, vcur_ + tb * NKV * HD, (int) (NKV * HD), (int) N))
+                const bool qkv3_fused = q4nr && !q8_attn &&
+                    wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
+                    wq->map_pitch == 0 && wk->map_pitch == 0 && wv->map_pitch == 0 &&
+                    strata::kernels::q4_q80_wmma_triple(
+                        wq->native_data, wk->native_data, wv->native_data, xq_,
+                        qfull_ + tb * NH * 2 * HD, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
+                        (int) N, (int) (NH * 2 * HD), (int) (NKV * HD), (int) (NKV * HD), n, cs);
+                if (!qkv3_fused && !mm2(wk, kcur_ + tb * NKV * HD, (int) (NKV * HD), wv, vcur_ + tb * NKV * HD, (int) (NKV * HD), (int) N))
 #endif
                 {
                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
@@ -2678,7 +2685,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (q4nr) {
-                    mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    if (!qkv3_fused) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                     if (q4ik) {
                     } else if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                                              IQ * ID, N, IQ * ID, n, cs);

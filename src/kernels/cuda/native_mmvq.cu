@@ -3659,7 +3659,7 @@ void native_mmvq_il_tune(int) {}
 
 bool rdna_mmvq_pair(int type, const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in,
                     int n_out1, int n_out2, int ncols, void* stream) {
-    static const bool on = [] { const char* v = std::getenv("STRATA_RDNA_PAIR"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = std::getenv("STRATA_RDNA_PAIR"); return !(v != nullptr && v[0] == '0'); }();
     if (!on || !rdna_q6k_enabled() || !w1 || !w2 || !xq || !y1 || !y2) return false;
     // only where each matrix's own native_mmvq call would take these same rdna kernels
     switch (type) {
@@ -4150,8 +4150,27 @@ bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1,
     launch_check();
     return true;
 }
+bool q4_q80_wmma_triple(const void* w1, const void* w2, const void* w3, const void* xq,
+                        float* y1, float* y2, float* y3, int n_in, int n1, int n2, int n3,
+                        int ncols, void* stream) {
+#if defined(STRATA_USE_HIP)
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q80_TRIPLE"); return !(v != nullptr && v[0] == '0'); }();
+    if (!on || !w1 || !w2 || !w3 || !xq || !y1 || !y2 || !y3 || !stream) return false;
+    const auto& reg = q8_packed_registry();
+    if (reg.count(w1) || reg.count(w2) || reg.count(w3)) return false;
+    if (!q80w::launch3(w1, y1, n1, w2, y2, n2, w3, y3, n3, xq, n_in, ncols, static_cast<cudaStream_t>(stream)))
+        return false;
+    launch_check();
+    return true;
+#else
+    (void) w1; (void) w2; (void) w3; (void) xq; (void) y1; (void) y2; (void) y3;
+    (void) n_in; (void) n1; (void) n2; (void) n3; (void) ncols; (void) stream;
+    return false;
+#endif
+}
 #else
 bool q4_q80_wave_pair(const void*, const void*, const void*, float*, float*, int, int, int, int, void*) { return false; }
+bool q4_q80_wmma_triple(const void*, const void*, const void*, const void*, float*, float*, float*, int, int, int, int, int, void*) { return false; }
 #endif
 
 // [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): the QSA output gate (native_qsa_gate_apply's

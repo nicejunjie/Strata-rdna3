@@ -202,6 +202,10 @@ void q4_shared_flush(void* stream);
 /// (STRATA_Q4_PAIR=0 turns it off).  Not compiled into the Flash-Next shape.
 bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in, int n1, int n2,
                       int ncols, void* stream);
+/// gfx11 Q8_0 WMMA fused 3-matrix launch (e.g., QSA attn_q + attn_k + attn_v on the same q8_1 input).
+bool q4_q80_wmma_triple(const void* w1, const void* w2, const void* w3, const void* xq,
+                        float* y1, float* y2, float* y3, int n_in, int n1, int n2, int n3,
+                        int ncols, void* stream);
 /// [claude] q4fuse: native_qsa_gate_apply(attn, q_full -> out, n_head_rows, head_dim) and native_quantize_q8_1(out -> x_q8_1)
 /// in ONE launch, bitwise the two.  attn == nullptr: only whether it applies (STRATA_Q4_GQ=0 turns it off).
 bool q4_gate_quantize_q8_1(const float* attn, const float* q_full, float* out, void* x_q8_1, int n_head_rows, int head_dim,
