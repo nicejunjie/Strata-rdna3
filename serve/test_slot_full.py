@@ -1,0 +1,87 @@
+"""[claude 12-22] --batch slots smaller than the context: a request whose max_tokens (often: the rest of the context) does not fit
+its slot is admitted when its prompt leaves room, and goes on on the solo path when the slot is full - the same tokens as alone."""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.test_parallel import ParallelService as FakeEngineCase  # noqa: E402
+
+REPLY = list(b"ok, " + b"la " * 15 + b"done.") + [257]
+
+
+class SlotFull(FakeEngineCase):
+    def run_all(self, texts, max_new=4000, gap=0.1):
+        got = [None] * len(texts)
+
+        def one(i):
+            got[i] = [t for t in self.engine.generate(list(texts[i].encode()), max_new, {}, threading.Event()) if t is not None]
+        ts = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(len(texts))]
+        for t in ts:
+            t.start()
+            time.sleep(gap)
+        for t in ts:
+            t.join(30)
+        self.assertFalse(any(t.is_alive() for t in ts), "a request hangs")
+        self.assertFalse(any(self.engine.slot_busy) or getattr(self.engine, "slot_full", None) or self.engine.slot_claims)
+        return got
+
+    def heads(self):
+        return [ln.split()[0] for ln in self.log.read_text().splitlines()]
+
+    def test_full_slots_continue_alone(self):
+        for n in (2, 4):
+            with self.subTest(n=n):
+                self.start(4, slot_cache=True)
+                self.engine.slot_ctx = 60
+                self.assertEqual(self.run_all([f"LONGREPLY number {i}" for i in range(n)]), [REPLY] * n)
+                self.assertIn("BGEN", self.heads())
+                self.assertGreaterEqual(self.heads().count("GEN"), 2)      # the first alone, and a full slot's rest
+                self.doCleanups()
+                self.setUp()
+
+    def test_more_requests_than_slots(self):
+        self.start(2, slot_cache=True)
+        self.engine.slot_ctx = 60
+        self.assertEqual(self.run_all([f"LONGREPLY number {i}" for i in range(6)], gap=0.03), [REPLY] * 6)
+
+    def test_a_slot_that_holds_the_reply_is_not_left(self):
+        self.start(2, slot_cache=True)
+        self.engine.slot_ctx = 200
+        self.assertEqual(self.run_all(["LONGREPLY a", "LONGREPLY b"]), [REPLY] * 2)
+
+    def test_without_the_slot_cache_the_limit_is_reserved(self):
+        self.start(2)
+        self.engine.slot_ctx = 60
+        self.assertEqual(self.run_all(["LONGREPLY a", "LONGREPLY b"]), [REPLY] * 2)
+        self.assertNotIn("BGEN", self.heads())
+
+    def test_a_prompt_longer_than_a_slot_never_gives_way_into_one(self):
+        """Its read was parked in the slot, then the slot refused the rest: the request failed (live Q8 -multi, 64K slots)."""
+        self.start(2, slot_cache=True)
+        self.engine.slot_ctx = 200
+        got = self.run_all(["LONGREPLY " + "x" * 900, "LONGREPLY b"], max_new=100, gap=0.05)
+        self.assertEqual(got, [REPLY] * 2)
+        self.assertEqual(self.heads()[0], "GEN")
+        rows = [ln.split() for ln in self.log.read_text().splitlines()]
+        self.assertFalse([r for r in rows if r[0] == "BGEN" and int(r[2]) > 200], "a slot was given a prompt it cannot hold")
+
+    def test_room(self):
+        self.start(2, slot_cache=True)
+        e = self.engine
+        e.slot_ctx = 40960
+        self.assertEqual(e._slot_room(1000, 512, None), 512)
+        self.assertEqual(e._slot_room(1000, 200000, None), 40960 - 8 - 1000)
+        self.assertEqual(e._slot_room(35000, 200000, None), 0)
+        self.assertEqual(e._slot_room(35000, 512, None), 512)
+        self.assertEqual(e._slot_room(1000, 200000, "x.bin"), 0)
+        e.slot_ctx = 0
+        self.assertEqual(e._slot_room(1000, 200000, None), 200000)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1283,6 +1283,7 @@ class StrataEngine:
         self.slot_gs = gs if groups > 1 and groups_run > 1 else 0
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
+        self.slot_full: set[int] = set()    # [claude 12-22] filled slots kept for a request that waits for the solo path
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
         # (its flag leaked) and would keep every later request waiting for a slot that nothing will free.
@@ -2053,6 +2054,28 @@ class StrataEngine:
         ctx = getattr(self, "slot_ctx", 0) or 0
         return ctx <= 0 or plen + left + 8 <= ctx
 
+    def _slot_room(self, plen: int, left: int, embeddings) -> int:
+        """[claude 12-22] the tokens a request may generate in a slot: `left` when prompt + `left` fit; else, when the prompt leaves
+        STRATA_SLOT_ROOM tokens (default: a quarter of the slot), what the slot has left - a request that fills it goes on on the
+        solo path from the slot's state (a client that sends no max_tokens asks for the rest of the context: reserving that would
+        keep it out of every slot).  0: solo only.  Needs the engine's slot cache; an image request's slot is never cached."""
+        if self._fits_slot(plen, left):
+            return left
+        if embeddings or not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0":
+            return 0
+        room = self.slot_ctx - 8 - plen
+        try:
+            want = int(os.environ.get("STRATA_SLOT_ROOM") or 0)
+        except ValueError:
+            want = 0
+        return room if room >= max(2, want if want > 0 else self.slot_ctx // 4) else 0
+
+    def _others_busy(self) -> bool:
+        """[claude 12-22] a slot is in use, the full ones whose request waits for the solo path not counted (two of them would wait
+        for each other).  The caller holds slot_cv."""
+        full = getattr(self, "slot_full", ())
+        return any(v and b not in full for b, v in enumerate(self.slot_busy))
+
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
@@ -2094,6 +2117,19 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
+        full = None               # [claude 12-22] the slot this request filled: kept for it until the solo path has its state
+
+        def drop_full():
+            nonlocal full
+            if full is not None:
+                with self.slot_cv:
+                    if full in self.slot_full:          # (an engine restarted meanwhile starts with every slot free)
+                        self.slot_full.discard(full)
+                        self.slot_busy[full] = False
+                        self.slot_claims.discard(full)
+                        self.slot_used[full] = time.time()
+                    self.slot_cv.notify_all()
+                full = None
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -2102,11 +2138,9 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                fits = self._fits_slot(len(prompt), left)
+                fits = full is None and self._slot_room(len(prompt), left, embeddings) > 0
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
-                    if not fits:   # [claude ms-20261214] solo only: once the slots are idle, whoever else waits
-                        alone = not any(self.slot_busy)
+                    alone = not self._others_busy() and (self.waiting == 0 or not fits)   # (solo only: whoever else waits)
                 if not fits and not alone:
                     # wait for the slots to empty, without the control lines (a slot's read may need them), then run solo
                     if holding:
@@ -2118,7 +2152,7 @@ class StrataEngine:
                         beat = time.monotonic()
                         while not cancel.is_set():
                             with self.slot_cv:
-                                if not any(self.slot_busy):
+                                if not self._others_busy():
                                     break
                                 self.slot_cv.wait(timeout=0.5)
                             if time.monotonic() - beat >= 10.0:
@@ -2152,7 +2186,7 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (fits and reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
@@ -2161,7 +2195,9 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others if fits else None, on_quiet=give_way):
+                    def promotable():     # [claude 12-22] still fits a slot with what it generated since
+                        return others() and self._slot_room(len(ids) + len(out), int(max_new) - len(out), embeddings) > 0
+                    for x in self._control(cancel, pending.append, stop_when=promotable if fits else None, on_quiet=give_way):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -2170,6 +2206,7 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
+                    drop_full()
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2258,7 +2295,8 @@ class StrataEngine:
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()
-                    head = f"BGENI {slot} {left}{leg_keys()} {embeddings}" if embeddings else f"BGEN {slot} {left}{leg_keys()}"
+                    room = self._slot_room(len(prompt), left, embeddings) or left   # (0: the engine's own check answers)
+                    head = f"BGENI {slot} {room}{leg_keys()} {embeddings}" if embeddings else f"BGEN {slot} {room}{leg_keys()}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": time.time(), "first_token": None}
@@ -2390,10 +2428,29 @@ class StrataEngine:
                             solo_again += 1
                             btrace("back to the solo path")
                             break
+                        if (f[3:4] == ["length"] and len(out) < int(max_new) and not cancel.is_set() and not stop_sent
+                                and not (out and out[-1] in EOS_IDS)):
+                            # [claude 12-22] the slot is full, the request is not done: the slot stays its own until the other
+                            # slots are idle, then the solo path goes on from the slot's state
+                            carry_leg(carry, self.last)
+                            self.slot_live[slot] = None
+                            with self.slot_cv:
+                                full = slot
+                                self.slot_full.add(slot)
+                                self.slot_cv.notify_all()
+                            slot, gen0 = None, None
+                            if reused0 is None:
+                                reused0 = (self.last or {}).get("reused")
+                            prompt, left = list(ids) + out, int(max_new) - len(out)
+                            print(f"[strata] parallel: slot {full} is full ({len(prompt)} tokens); its request goes on alone "
+                                  "once the other slots are idle", flush=True)
+                            break
                         return
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
+            if phase != "solo":
+                drop_full()
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
                     phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
@@ -2408,6 +2465,7 @@ class StrataEngine:
                         phase = "slot"
             except EngineDied:
                 pass
+            drop_full()
             bdone_in = False
             if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
                 bd = self._bdone_after_eos(slot)            # (#1869) the slot's figures, not the admission's
