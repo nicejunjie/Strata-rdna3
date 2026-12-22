@@ -654,6 +654,7 @@ START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
 
 
 # [claude 12-16] --batch auto-cap memory: {key: N} - a configuration whose --batch did not fit starts with the N it fit
+SELFTEST_TOKEN = 13   # [claude 12-21] the --batch self-test's synthetic prompt: one ordinary token, repeated
 BATCH_FIT_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "strata", "batch_fit.json")
 
 
@@ -1038,11 +1039,16 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
+        if _attempt == 0 and "--batch" in args:
+            self._fit_key0 = batch_fit_key(exe, args, env)   # [claude 12-21] the self-test remembers its answer for the asked config
+            self._asked0 = (int(args[args.index("--batch") + 1]) if args[args.index("--batch") + 1].isdigit() else 0,
+                            int(args[args.index("--batch-context") + 1]) if "--batch-context" in args else 0)
         if _attempt == 0 and "--batch" in args:   # [claude 12-16] a configuration that fit fewer slots before starts with them
             fit = batch_fit_load().get(batch_fit_key(exe, args, env))
             i = args.index("--batch")
             # [claude 12-17] a negative entry: it fit with the slots' K/V streamed past -fit cells (INFO batch_stream)
-            if isinstance(fit, int) and fit < 0 and "STRATA_MS_SLOT_RESIDENT" not in (env if env is not None else os.environ):
+            if isinstance(fit, int) and fit < 0 and "STRATA_MS_SLOT_RESIDENT" not in (env if env is not None else os.environ) \
+                    and self._may_stream():
                 env = dict(env if env is not None else os.environ)
                 env["STRATA_MS_SLOT_RESIDENT"] = str(-fit)
                 print(f"[strata] parallel requests: the slots' K/V did not fit in VRAM before; streaming it past {-fit} cells "
@@ -1171,12 +1177,16 @@ class StrataEngine:
                 pass
             # [claude 12-16] --batch auto-cap: the engine found its slots leave experts out of a tensor-parallel pair's caches, said how
             # many fit (INFO batch_fit=N) and exited 75 - start it again with --batch N (fewer parallel requests, the same context each;
-            # N <= 1: no --batch).  Only on exit 75 with the fact; up to 3 restarts.  The answer is remembered per configuration
+            # N <= 1: no --batch).  Only on exit 75 with the fact; up to 6 restarts ([claude 12-21] was 3: streamed 32768 -> 16384 -> 8192 -> fewer slots).  The answer is remembered per configuration
             # (batch_fit_remember) so the next start takes N at once - one second load per configuration, not per start.
             # [claude 12-17] INFO batch_stream=R: the slots fit only with their K/V streamed past R cells - the same slots and context,
             # STRATA_MS_SLOT_RESIDENT=R (remembered as -R for this configuration)
             sr = self.info.get("batch_stream")
-            if not timed_out and self.proc.returncode == 75 and isinstance(sr, int) and sr > 0 and _attempt < 3 and "--batch" in args:
+            if not timed_out and self.proc.returncode == 75 and isinstance(sr, int) and sr > 0 and _attempt < 6 and "--batch" in args \
+                    and not self._may_stream():                 # [claude 12-22] no streaming without --force: half the slots instead
+                i = args.index("--batch")
+                self.info["batch_fit"] = int(args[i + 1]) // 2 if args[i + 1].isdigit() else 1
+            elif not timed_out and self.proc.returncode == 75 and isinstance(sr, int) and sr > 0 and _attempt < 6 and "--batch" in args:
                 batch_fit_remember(batch_fit_key(exe, args, env), -sr)
                 env = dict(env if env is not None else os.environ)
                 env["STRATA_MS_SLOT_RESIDENT"] = str(sr)
@@ -1185,7 +1195,7 @@ class StrataEngine:
                 StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
                 return
             fit = self.info.get("batch_fit")
-            if not timed_out and self.proc.returncode == 75 and isinstance(fit, int) and _attempt < 3 and "--batch" in args:
+            if not timed_out and self.proc.returncode == 75 and isinstance(fit, int) and _attempt < 6 and "--batch" in args:
                 i = args.index("--batch")
                 asked = args[i + 1]
                 if fit < int(asked):
@@ -1301,6 +1311,116 @@ class StrataEngine:
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+        # [claude 12-21] the --batch start-up self-test (owner 12-21: "startup self test is perfect"): see _selftest
+        if self.batch and _attempt < 6 and os.environ.get("STRATA_SELFTEST", "1") != "0":
+            why = self._selftest()
+            if why:
+                env2 = dict(env if env is not None else os.environ)
+                args2 = list(args)
+                r = env2.get("STRATA_MS_SLOT_RESIDENT")
+                key = getattr(self, "_fit_key0", None) or batch_fit_key(exe, args, env)
+                if self._may_stream() and (r is None or (r.isdigit() and int(r) > 8192)):
+                    r2 = 32768 if r is None else max(8192, int(r) // 2)
+                    env2["STRATA_MS_SLOT_RESIDENT"] = str(r2)
+                    batch_fit_remember(key, -r2)
+                    what = f"the slots' K/V streamed past {r2} cells"
+                else:
+                    i = args2.index("--batch")
+                    fit = int(args2[i + 1]) // 2
+                    batch_fit_remember(key, fit)
+                    if fit > 1:
+                        args2[i + 1] = str(fit)
+                    else:
+                        del args2[i:i + 2]
+                        if "--batch-context" in args2:
+                            j = args2.index("--batch-context")
+                            del args2[j:j + 2]
+                    what = f"--batch {fit}" if fit > 1 else "no --batch (one request at a time)"
+                print(f"[strata] parallel requests: the start-up self-test failed ({why}); starting the engine again with {what}",
+                      flush=True)
+                try:
+                    self.close()
+                except Exception:                       # noqa: BLE001 - the restart below starts a new process either way
+                    pass
+                StrataEngine.__init__(self, exe, args2, cwd, log, env2, lazy, cpus, _attempt + 1)
+                return
+        if "--batch" in args or getattr(self, "_asked0", (0, 0))[0] >= 2:
+            if not self.__dict__.get("_verdict_done"):
+                self._verdict_done = True
+                v = self._parallel_verdict(env)
+                if v:
+                    print(f"[strata] parallel requests: {v}", flush=True)
+                    try:
+                        self.close()
+                    except Exception:                   # noqa: BLE001
+                        pass
+                    raise SystemExit(78)
+
+    @staticmethod
+    def _may_stream() -> bool:
+        """[claude 12-22] Fable 12-22: the slots' K/V streamed from RAM measured slower than queueing (Q4 256K: 15.7 vs 18.2 tok/s)
+        and is the least-tested path, so a start steps down to fewer slots / one at a time instead, unless --force."""
+        return os.environ.get("STRATA_PARALLEL_FORCE") == "1"
+
+    def _parallel_verdict(self, env) -> str:
+        """[claude 12-21] owner 12-21: after the self-test, fewer slots (or one at a time) start with a notice - the slots that run keep
+        their full speed and the rest queue.  Only a setup that slows EVERY request (the slots' K/V streamed from RAM) stops with what
+        it measured and a suggestion; --force (or "force_parallel": true) starts it anyway.  '' = start."""
+        asked, ctx = getattr(self, "_asked0", (0, 0))
+        if asked < 2:
+            return ""
+        got = int(self.batch or 0)
+        streamed = (env or {}).get("STRATA_MS_SLOT_RESIDENT")
+        c = f" of {ctx // 1024}K tokens" if ctx else ""
+        if got < asked:
+            print(f"[strata] parallel requests: asked {asked}{c}; this machine runs "
+                  f"{'one at a time' if got <= 1 else f'{got} at once'} (the start-up self-test measured it), the rest queue",
+                  flush=True)
+        if got <= 1 or not streamed or os.environ.get("STRATA_PARALLEL_FORCE") == "1":
+            return ""
+        return (f"{asked} parallel requests{c} would run slower each: to fit, each slot keeps only {streamed} cells of its K/V in VRAM "
+                f"and reads the rest from RAM (the start-up self-test measured it). Ask for fewer parallel requests or a smaller "
+                f"context per request, or start with --force to run it like this anyway.")
+
+    def _selftest(self) -> str:
+        """[claude 12-21] --batch: one synthetic request of the whole context (minus 1024 tokens), cancelled once its first prompt
+        chunk is read.  By then the engine has done everything a request that long needs - the K/V's switch to streaming and its
+        growth to that context, the windows captured again, the prompt ring, the TP read's streams and one chunk - which the
+        load-time plan only estimated (256K x 16 streamed slots: the plan said the solo session reached 262144 cells; the first
+        256K request crashed the engine).  '' when it passed, else why not; a few seconds a start.  Contexts below 64K skip it."""
+        n = int(self.max_context or 0) - 1024
+        if n < 65536:
+            return ""
+        t0 = time.monotonic()
+        cancel = threading.Event()
+        def watch():
+            while not cancel.is_set():
+                p = self.progress
+                if (p and p[0] > 0) or time.monotonic() - t0 > 600:
+                    cancel.set()
+                    return
+                time.sleep(0.05)
+        threading.Thread(target=watch, daemon=True).start()
+        gen = None
+        try:
+            gen = self.generate([SELFTEST_TOKEN] * n, 1, {"temperature": 0}, cancel)
+            for _ in gen:
+                if cancel.is_set():
+                    break
+        except Exception as e:                          # noqa: BLE001 - any failure is the answer
+            return str(e) or type(e).__name__
+        finally:
+            cancel.set()
+            if gen is not None:
+                try:
+                    gen.close()
+                except Exception:                       # noqa: BLE001
+                    pass
+        if not self.alive():
+            return f"the engine stopped (exit code {self.exit_code()})"
+        print(f"[strata] parallel requests: start-up self-test passed ({n} tokens: the K/V grew to the whole context) in "
+              f"{time.monotonic() - t0:.1f} s", flush=True)
+        return ""
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
@@ -2011,7 +2131,7 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     continue
-                if alone and left > 1:
+                if alone and (left > 1 or not fits):   # [claude 12-22] longer than a slot with max_new 1: the solo path too (the slot refused it)
                     head = f"GENI {left}{leg_keys()} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -8532,6 +8652,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     ap.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--shutdown-timeout", type=float, default=None,
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
+    ap.add_argument("--force", action="store_true",
+                    help="[claude 12-21] start even when the start-up self-test finds that the asked parallel requests only run much "
+                         "slower on this machine (fewer slots, one at a time, or the slots' K/V streamed from RAM); also "
+                         "\"force_parallel\": true in the config")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
     ap.add_argument("--batch-groups", default=None,
@@ -8646,6 +8770,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         if "--batch" in cfg.get("args", []) or "--slots" in cfg.get("args", []):
             ap.error("--parallel conflicts with an explicit --batch/--slots in the saved engine args")
         cfg["parallel"] = a.parallel
+    if a.force or (cfg or {}).get("force_parallel"):
+        os.environ["STRATA_PARALLEL_FORCE"] = "1"   # [claude 12-21] read by StrataEngine after its start-up self-test
     if a.batch_groups is not None:
         if a.batch_groups != "auto" and (not a.batch_groups.isdecimal() or int(a.batch_groups) < 1):
             ap.error("--batch-groups must be auto or a positive integer")

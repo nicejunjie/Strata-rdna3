@@ -351,6 +351,10 @@ public:
     /// (the caller reads the prompt another way).
     static bool run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                        int64_t min_last, std::string& err);
+    /// [claude 12-21] the TP read's exchange stream and its events, made now (run_tp made them at the first read: a first
+    /// read at 256K with streamed batch slots came after the K/V switch had taken the VRAM, and hipStreamCreate
+    /// crashed inside the runtime, SIGSEGV).  Called once at serve start-up, on the card's device.
+    bool tp_warm(std::string& err);
     /// STRATA_TP_PREFILL=1 (default off)
     static bool tp_prefill_env();
     /// [claude] STRATA_TP_PREFILL_OWNROWS=1: a TP layout holds only its own rows (no other read may use it)

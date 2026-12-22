@@ -5753,11 +5753,12 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             std::vector<std::pair<int, int>> grp_rows;
             for (int t = 0; t < S;) { const int first = t; while (t < S && rows[t] == rows[first]) ++t; grp_rows.emplace_back(first, t - first); }
             std::vector<QsaIndexerLayers> ils(grp_rows.size());
+            std::string kerr;
             int nq = 0;
             int64_t mc = -1;
             for (int64_t l = lb_, qi = qsa_index; l < le_ && fits; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
-                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", kerr);
                 if (!wikn || nq >= QsaIndexerLayers::kMax) { fits = false; break; }
                 for (size_t k = 0; k < grp_rows.size() && fits; ++k) {
                     const int row = rows[grp_rows[k].first];
@@ -5772,7 +5773,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 ++nq;
                 ++qi;
             }
-            if (!err.empty()) { ok = false; fits = false; }
+            // [claude 12-22] this capture's own error only: `err` is the caller's and may still hold an earlier request's text (a prompt
+            // read cancelled between windows left "cancelled"; the next new slot layout then failed here and the engine exited)
+            if (!kerr.empty()) { err = kerr; ok = false; fits = false; }
             if (fits && nq > 0) {
                 for (size_t k = 0; k < grp_rows.size(); ++k) {
                     const int first = grp_rows[k].first, row = rows[first];

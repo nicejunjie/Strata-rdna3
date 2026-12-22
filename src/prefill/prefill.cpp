@@ -8548,6 +8548,19 @@ bool Prefill::tp_gdn_back(std::string& err) {
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Prefill::tp_warm(std::string& err) {   // [claude 12-21] see prefill.hpp
+    Impl& xm = *impl_;
+    if (std::getenv("STRATA_TP_PREFILL_XPRIO") || std::getenv("STRATA_TP_PREFILL_XQ")) return true;   // (experiments: their own streams)
+    bool ok = true;
+    if (xm.tp_cs == nullptr) ok = cudaStreamCreateWithFlags(&xm.tp_cs, cudaStreamNonBlocking) == cudaSuccess;
+    if (ok && xm.tp_rdy == nullptr) ok = cudaEventCreateWithFlags(&xm.tp_rdy, cudaEventDisableTiming) == cudaSuccess;
+    if (ok && xm.tp_done == nullptr) ok = cudaEventCreateWithFlags(&xm.tp_done, cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) { (void) cudaGetLastError(); err = "prefill TP: the exchange stream or its events"; }
+    return ok;
+}
+#endif
+
 bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                      int64_t min_last, std::string& err) {
 #if STRATA_PF_POOL

@@ -8525,6 +8525,9 @@ def main() -> int:
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
                          "(\"mtp\": false) and a later setup run does not undo it. on: back to the default")
+    ap.add_argument("--force", action="store_true",
+                    help="with --parallel: start even when the start-up self-test finds every request would run slower at this "
+                         "count and context (the slots K/V read from RAM; fewer slots just queue the rest and need no --force)")
     ap.add_argument("--parallel", type=int, metavar="N",
                     help="up to N requests decode together (batch slots, opt-in; default: one at a time, the others "
                          "wait). Each slot takes VRAM from the expert cache; setup says what it recommends")
@@ -9678,6 +9681,14 @@ def main() -> int:
     if a.parallel is not None:
         if a.parallel >= 2:
             cfg["parallel"] = a.parallel
+            # [claude 12-21] the engine's start-up self-test measures what this machine runs; a start that runs the asked count
+            # much slower (fewer than half the slots, one at a time, slots streamed from RAM) stops with the measurement and a
+            # suggestion unless --force ("force_parallel": true)
+            if a.force:
+                cfg["force_parallel"] = True
+                warn("parallel requests: --force - started even where the start-up self-test finds them much slower than asked")
+            else:
+                cfg.pop("force_parallel", None)
             for i, line in enumerate(parallel_note(a.parallel, [g.get("vram_gb", 0.0) for g in chosen],
                                                    MODELS[model]["arena_gb"], ctx, kv, streaming)):
                 (ok if i == 0 else warn)(line)
