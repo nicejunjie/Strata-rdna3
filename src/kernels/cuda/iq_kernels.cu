@@ -4743,6 +4743,550 @@ bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
 #define STRATA_Q4F_MAX_DEFAULT 64
 #endif
 #endif
+// [opt/iq3s-7900xtx] Persistent single-launch grouped MoE kernel for IQ3/IQ2/IQ1_M/IQ4_XS-down experts
+// (n_embd=2048, n_ff=512, NK_gu=64, NK_down=16).  Stages codebooks once per persistent CTA, uses pure-VALU
+// bytewise sign negation (valid for all IQ2/IQ3 grids since every table byte is >= 1), and splits each warp
+// into two 16-lane half-warps on Down so all 32 lanes stay active with weights prefetched before the hq wait.
+__device__ __forceinline__ int q4fi_apply_sign4(uint32_t g, uint32_t nib) {
+    const uint32_t bits = __umul24(nib, 0x00204081u) & 0x01010101u;
+    const uint32_t m = (bits << 8) - bits;   // bits has bit 24 set, so cannot use __umul24
+    return (int) ((g ^ m) + bits);
+}
+__device__ __forceinline__ uint32_t q4fi_ksign8(uint32_t v7) {
+    const uint32_t s7 = v7 & 0x7fu;
+    return s7 | ((__popc(s7) & 1u) << 7);
+}
+typedef unsigned int q4fi_u2_t __attribute__((ext_vector_type(2)));
+typedef unsigned int q4fi_u4_t __attribute__((ext_vector_type(4)));
+typedef q4fi_u2_t q4fi_u2a2 __attribute__((aligned(2)));
+typedef q4fi_u2_t q4fi_u2a4 __attribute__((aligned(4)));
+typedef q4fi_u4_t q4fi_u4a4 __attribute__((aligned(4)));
+typedef uint32_t  q4fi_u1a2 __attribute__((aligned(2)));
+
+template<int TY> struct Q4fIqGrid {
+    static constexpr int WORDS = 0;
+    __device__ static void stage(uint32_t*, int) {}
+};
+template<> struct Q4fIqGrid<16> {
+    static constexpr int WORDS = 512;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq2xxs_grid;
+        for (int i = tid; i < 256; i += 256) d[i] = src[i];
+    }
+};
+template<> struct Q4fIqGrid<17> {
+    static constexpr int WORDS = 1024;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq2xs_grid;
+        for (int i = tid; i < 512; i += 256) d[i] = src[i];
+    }
+};
+template<> struct Q4fIqGrid<18> {
+    static constexpr int WORDS = 256;
+    __device__ static void stage(uint32_t* s, int tid) {
+        for (int i = tid; i < 256; i += 256) s[i] = iq3xxs_grid[i];
+    }
+};
+template<> struct Q4fIqGrid<21> {
+    static constexpr int WORDS = 512;
+    __device__ static void stage(uint32_t* s, int tid) {
+        for (int i = tid; i < 512; i += 256) s[i] = iq3s_grid[i];
+    }
+};
+template<> struct Q4fIqGrid<22> {
+    static constexpr int WORDS = 2048;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq2s_grid;
+        for (int i = tid; i < 1024; i += 256) d[i] = src[i];
+    }
+};
+template<> struct Q4fIqGrid<29> {
+    static constexpr int WORDS = 2048;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq1s_grid_gpu;
+        for (int i = tid; i < 1024; i += 256) d[i] = src[i];
+    }
+};
+
+template<int TY> struct Q4fIqFmt;
+template<> struct Q4fIqFmt<21> {   // IQ3_S
+    struct Raw { q4fi_u2_t qs_v; uint32_t sg_v; uint8_t qh, sc_b; uint16_t d_bits; };
+    struct W { int g[8]; float dws; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq3_s* bq3 = reinterpret_cast<const block_iq3_s*>(vbq) + kbx;
+        Raw r;
+        r.qs_v   = *reinterpret_cast<const q4fi_u2a2*>(bq3->qs + sb * 8);
+        r.sg_v   = *reinterpret_cast<const q4fi_u1a2*>(bq3->signs + sb * 4);
+        r.qh     = bq3->qh[sb];
+        r.sc_b   = bq3->scales[sb >> 1];
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq3->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&raw.qs_v);
+        const int qh = (int) raw.qh;
+        const int ls = 1 + 2 * (((int) raw.sc_b >> (4 * (sb & 1))) & 0x0F);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t g0 = s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+            const uint32_t g1 = s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+            const uint32_t sb8 = (raw.sg_v >> (4 * l0)) & 0xffu;
+            w.g[l0 + 0] = q4fi_apply_sign4(g0, sb8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(g1, sb8 >> 4);
+        }
+        w.dws = __half2float(__ushort_as_half(raw.d_bits)) * (float) ls;
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        return (r.dws * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<18> {   // IQ3_XXS
+    struct Raw { q4fi_u2_t q3_v; uint32_t aux32; uint16_t d_bits; };
+    struct W { int g[8]; int ls; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq3_xxs* bq3 = reinterpret_cast<const block_iq3_xxs*>(vbq) + kbx;
+        Raw r;
+        r.q3_v   = *reinterpret_cast<const q4fi_u2a2*>(bq3->qs + sb * 8);
+        r.aux32  = *reinterpret_cast<const q4fi_u1a2*>(bq3->qs + 64 + sb * 4);
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq3->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* q3 = reinterpret_cast<const uint8_t*>(&raw.q3_v);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t g0 = s_grid[q3[l0 + 0]];
+            const uint32_t g1 = s_grid[q3[l0 + 1]];
+            const uint32_t s8 = q4fi_ksign8(raw.aux32 >> (7 * l0 / 2));
+            w.g[l0 + 0] = q4fi_apply_sign4(g0, s8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(g1, s8 >> 4);
+        }
+        w.ls = (int) (raw.aux32 >> 28);
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        sumi = (__mul24(r.ls, sumi) + sumi / 2) / 2;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<22> {   // IQ2_S
+    struct Raw { uint32_t qs_v, sg_v; uint8_t qh, sc_b; uint16_t d_bits; };
+    struct W { int g[8]; uint8_t sc_b; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq2_s* bq2 = reinterpret_cast<const block_iq2_s*>(vbq) + kbx;
+        Raw r;
+        r.qs_v   = *reinterpret_cast<const q4fi_u1a2*>(bq2->qs + sb * 4);
+        r.sg_v   = *reinterpret_cast<const q4fi_u1a2*>(bq2->qs + 32 + sb * 4);
+        r.qh     = bq2->qh[sb];
+        r.sc_b   = bq2->scales[sb];
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq2->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint2* grid_lut = reinterpret_cast<const uint2*>(s_grid);
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&raw.qs_v);
+        const int qh = (int) raw.qh;
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 gp = grid_lut[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)];
+            const uint32_t sb8 = (raw.sg_v >> (4 * l0)) & 0xffu;
+            w.g[l0 + 0] = q4fi_apply_sign4(gp.x, sb8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(gp.y, sb8 >> 4);
+        }
+        w.sc_b = raw.sc_b;
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
+#pragma unroll
+        for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], u[j], sumi1);
+        const int sumi = (__mul24(sumi0, (int) (r.sc_b & 0x0F)) + __mul24(sumi1, (int) (r.sc_b >> 4)) + (sumi0 + sumi1) / 2) / 4;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<16> {   // IQ2_XXS
+    struct Raw { q4fi_u2_t qv; uint16_t d_bits; };
+    struct W { int g[8]; int ls; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq2_xxs* bq2 = reinterpret_cast<const block_iq2_xxs*>(vbq) + kbx;
+        Raw r;
+        r.qv     = *reinterpret_cast<const q4fi_u2a2*>(reinterpret_cast<const uint8_t*>(bq2->qs) + sb * 8);
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq2->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint2* grid_lut = reinterpret_cast<const uint2*>(s_grid);
+        const uint32_t q2 = raw.qv.x;
+        const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(&q2);
+        const uint32_t aux32 = raw.qv.y;
+        W w;
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 gp = grid_lut[aux8[k0 >> 1]];
+            const uint32_t s8 = q4fi_ksign8(aux32 >> (7 * k0 / 2));
+            w.g[k0 + 0] = q4fi_apply_sign4(gp.x, s8 & 0xfu);
+            w.g[k0 + 1] = q4fi_apply_sign4(gp.y, s8 >> 4);
+        }
+        w.ls = (int) ((aux32 >> 27) | 1u);
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        sumi = __mul24(sumi, r.ls) / 8;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<17> {   // IQ2_XS
+    struct Raw { q4fi_u2_t qv; uint8_t sc_b; uint16_t d_bits; };
+    struct W { int g[8]; uint8_t sc_b; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq2_xs* bq2 = reinterpret_cast<const block_iq2_xs*>(vbq) + kbx;
+        Raw r;
+        r.qv     = *reinterpret_cast<const q4fi_u2a2*>(reinterpret_cast<const uint8_t*>(bq2->qs) + sb * 8);
+        r.sc_b   = bq2->scales[sb];
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq2->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint2* grid_lut = reinterpret_cast<const uint2*>(s_grid);
+        const uint16_t* q2 = reinterpret_cast<const uint16_t*>(&raw.qv);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 gp = grid_lut[q2[l0 >> 1] & 0x1FF];
+            const uint32_t s8 = q4fi_ksign8(q2[l0 >> 1] >> 9);
+            w.g[l0 + 0] = q4fi_apply_sign4(gp.x, s8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(gp.y, s8 >> 4);
+        }
+        w.sc_b = raw.sc_b;
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
+#pragma unroll
+        for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], u[j], sumi1);
+        const int sumi = (__mul24(sumi0, (int) (r.sc_b & 0x0F)) + __mul24(sumi1, (int) (r.sc_b >> 4)) + (sumi0 + sumi1) / 2) / 4;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<23> {   // IQ4_XS
+    struct Raw { q4fi_u4_t qv; q4fi_u2_t hdr; };
+    struct W { int2 v[4]; float dws; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq4_xs* bq4 = reinterpret_cast<const block_iq4_xs*>(vbq) + kbx;
+        Raw r;
+        r.qv  = *reinterpret_cast<const q4fi_u4a4*>(bq4->qs + sb * 16);
+        r.hdr = *reinterpret_cast<const q4fi_u2a4*>(bq4);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t*) {
+        W w;
+        w.v[0] = get_int_from_table_16((int) raw.qv.x, kvalues_iq4nl);
+        w.v[1] = get_int_from_table_16((int) raw.qv.y, kvalues_iq4nl);
+        w.v[2] = get_int_from_table_16((int) raw.qv.z, kvalues_iq4nl);
+        w.v[3] = get_int_from_table_16((int) raw.qv.w, kvalues_iq4nl);
+        const int sl = (int) ((raw.hdr.y >> (8 * (sb >> 1))) & 0xffu);
+        const int sh = (int) (raw.hdr.x >> 16);
+        const int ls = ((sl >> (4 * (sb & 1))) & 0x0F) | (((sh >> (2 * sb)) & 0x03) << 4);
+        w.dws = __half2float(__ushort_as_half((uint16_t) (raw.hdr.x & 0xffffu))) * (float) (ls - 32);
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = ggml_cuda_dp4a(r.v[j].x, u[j + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[j].y, u[j + 4], sumi);
+        }
+        return (r.dws * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<29> {   // IQ1_M
+    struct Raw { uint32_t qs_v; uint16_t qh_v; q4fi_u2_t sc_v; };
+    struct W { int g[8]; float delta[4]; int sc0, sc1; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq1_m* bq1 = reinterpret_cast<const block_iq1_m*>(vbq) + kbx;
+        Raw r;
+        r.qs_v = *reinterpret_cast<const q4fi_u1a2*>(bq1->qs + sb * 4);
+        r.qh_v = *reinterpret_cast<const uint16_t*>(bq1->qh + sb * 2);
+        r.sc_v = *reinterpret_cast<const q4fi_u2a2*>(bq1->scales);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&raw.qs_v);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int qhl = (raw.qh_v >> (2 * l0)) & 0x0F;
+            const int grid = (int) s_grid[qs[l0 >> 1] | ((qhl & 0x07) << 8)];
+            w.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
+            w.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
+            w.delta[l0 >> 1] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+        }
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(&raw.sc_v);
+        iq1m_scale_t scale;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        w.dw = __half2float(scale.f16);
+        const int tmp = sc[sb >> 1] >> (6 * (sb & 1));
+        w.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+        w.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi[2] = {0, 0};
+        float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            sumi[l0 >> 2] = ggml_cuda_dp4a(r.g[l0 + 0], u[l0 + 0], sumi[l0 >> 2]);
+            sumi[l0 >> 2] = ggml_cuda_dp4a(r.g[l0 + 1], u[l0 + 1], sumi[l0 >> 2]);
+            int sumy = ggml_cuda_dp4a(u[l0 + 0], 0x01010101, 0);
+            sumy = ggml_cuda_dp4a(u[l0 + 1], 0x01010101, sumy);
+            sumf[l0 >> 2] += r.delta[l0 >> 1] * (float) sumy;
+        }
+        return (r.dw * d8) * ((sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1);
+    }
+};
+
+template<int TG, int RG, int NC>
+__device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[RG], const block_q8_1* __restrict__ s_b,
+                                            int kbx, int sb, float (&s)[RG][GRP_NC]) {
+#pragma unroll
+    for (int cc = 0; cc < NC; ++cc) {
+        const block_q8_1* b8 = s_b + cc * 64 + kbx * 8 + sb;
+        const int* qp = reinterpret_cast<const int*>(b8->qs);
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = qp[j];
+        const float d8 = __low2float(b8->ds);
+#pragma unroll
+        for (int q = 0; q < RG; ++q) s[q][cc] += Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+    }
+}
+
+template<int TD, int RD, int NC>
+__device__ __forceinline__ void q4fi_dn_acc_store(const typename Q4fIqFmt<TD>::W (&w)[RD], const block_q8_1* __restrict__ s_b,
+                                                  int kbx, int sb, int k, int r0, int e,
+                                                  const int32_t* __restrict__ ent_dst, float* __restrict__ out) {
+    float s[RD][GRP_NC];
+#pragma unroll
+    for (int q = 0; q < RD; ++q)
+#pragma unroll
+        for (int cc = 0; cc < GRP_NC; ++cc) s[q][cc] = 0.0f;
+#pragma unroll
+    for (int cc = 0; cc < NC; ++cc) {
+        const block_q8_1* b8 = s_b + cc * 16 + kbx * 8 + sb;
+        const int* qp = reinterpret_cast<const int*>(b8->qs);
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = qp[j];
+        const float d8 = __low2float(b8->ds);
+#pragma unroll
+        for (int q = 0; q < RD; ++q) s[q][cc] = Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+    }
+    static_assert(RD == 4, "q4fi_dn_acc_store expects RD == 4");
+    float v[16];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+#pragma unroll
+        for (int cc = 0; cc < 4; ++cc) v[q * 4 + cc] = s[q][cc];
+    const float sum = s26ts::tsum<16, 8>(v, k);
+    const int q = k >> 2, cc = k & 3;
+    if (cc < NC) out[(size_t) ent_dst[e + cc] * Q4F_H + r0 + 16 * q] = sum;
+}
+
+template<int TG, int TD, int RG, int RD>
+__global__ void __launch_bounds__(256) q4f_iq_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
+    NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up, float* __restrict__ h, block_q8_1* __restrict__ hq,
+    float* __restrict__ out, Q4fCtr* __restrict__ c) {
+    constexpr int WG = Q4fIqGrid<TG>::WORDS;
+    constexpr int WD = (TG == TD) ? 0 : Q4fIqGrid<TD>::WORDS;
+    __shared__ uint32_t s_grid_g[WG > 0 ? WG : 1] __attribute__((aligned(16)));
+    __shared__ uint32_t s_grid_d[WD > 0 ? WD : 1] __attribute__((aligned(16)));
+    __shared__ block_q8_1 s_b[GRP_NC * 64];
+    __shared__ int s_t, s_last;
+    if constexpr (WG > 0) Q4fIqGrid<TG>::stage(s_grid_g, (int) threadIdx.x);
+    if constexpr (WD > 0) Q4fIqGrid<TD>::stage(s_grid_d, (int) threadIdx.x);
+    if constexpr (WG > 0 || WD > 0) __syncthreads();
+    const uint32_t* gg = WG > 0 ? s_grid_g : nullptr;
+    const uint32_t* gd = (TG == TD) ? gg : (WD > 0 ? s_grid_d : nullptr);
+
+    const int G = *n_groups;
+    constexpr int ngu = (2 * Q4F_FF) / (GU_ROWS * RG);
+    constexpr int nd  = Q4F_H / (16 * RD);
+    const int tot_gu = G * ngu, tot = tot_gu + G * nd;
+    constexpr unsigned U = Q4F_WV;
+    const bool w0 = threadIdx.x < 32;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned nxt = 0;
+    if (w0) nxt = atomicAdd(&c->ticket, 1u);
+    for (;;) {
+        __syncthreads();
+        if (w0) {
+            const int cur = (int) (__builtin_amdgcn_readfirstlane(nxt) / U);
+            s_t = cur;
+            if (cur < tot) nxt = atomicAdd(&c->ticket, 1u);
+        }
+        __syncthreads();
+        const int t = s_t;
+        if (t >= tot) break;
+        if (t < tot_gu) {
+            const int g = t / ngu, bx = t - g * ngu;
+            const int row0 = bx * GU_ROWS * RG + warp;
+            const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+            const uint8_t* wr[RG];
+            int rr[RG];
+            bool upq[RG];
+#pragma unroll
+            for (int q = 0; q < RG; ++q) {
+                const int row = row0 + q * GU_ROWS;
+                upq[q] = row >= Q4F_FF;
+                rr[q] = upq[q] ? row - Q4F_FF : row;
+                wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
+            }
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            const int kbx0 = lane >> 3, kbx1 = (lane + 32) >> 3, sb = lane & 7;
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                typename Q4fIqFmt<TG>::Raw raw0[RG], raw1[RG];
+#pragma unroll
+                for (int q = 0; q < RG; ++q) raw0[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx0, sb);
+                __syncthreads();
+                for (int i = threadIdx.x; i < n * 64; i += 256) {
+                    const int cc = i >> 6, jj = i & 63;
+                    memcpy(&s_b[cc * 64 + jj], &X[(size_t) ent_tok[e + cc] * 64 + jj], sizeof(block_q8_1));
+                }
+                __syncthreads();
+                float s[RG][GRP_NC];
+#pragma unroll
+                for (int q = 0; q < RG; ++q)
+#pragma unroll
+                    for (int cc = 0; cc < GRP_NC; ++cc) s[q][cc] = 0.0f;
+                typename Q4fIqFmt<TG>::W w[RG];
+#pragma unroll
+                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFmt<TG>::decode(raw0[q], sb, gg);
+#pragma unroll
+                for (int q = 0; q < RG; ++q) raw1[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx1, sb);
+                switch (n) {
+                    case 1: q4fi_gu_acc<TG, RG, 1>(w, s_b, kbx0, sb, s); break;
+                    case 2: q4fi_gu_acc<TG, RG, 2>(w, s_b, kbx0, sb, s); break;
+                    case 3: q4fi_gu_acc<TG, RG, 3>(w, s_b, kbx0, sb, s); break;
+                    default: q4fi_gu_acc<TG, RG, 4>(w, s_b, kbx0, sb, s); break;
+                }
+#pragma unroll
+                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFmt<TG>::decode(raw1[q], sb, gg);
+                switch (n) {
+                    case 1: q4fi_gu_acc<TG, RG, 1>(w, s_b, kbx1, sb, s); break;
+                    case 2: q4fi_gu_acc<TG, RG, 2>(w, s_b, kbx1, sb, s); break;
+                    case 3: q4fi_gu_acc<TG, RG, 3>(w, s_b, kbx1, sb, s); break;
+                    default: q4fi_gu_acc<TG, RG, 4>(w, s_b, kbx1, sb, s); break;
+                }
+                int j;
+                const float sum = q4x_tsum<RG>(s, lane, j);
+                if (j >= 0) {
+                    const int cc = j % GRP_NC;
+#pragma unroll
+                    for (int q = 0; q < RG; ++q)
+                        if (j / GRP_NC == q && cc < n) (upq[q] ? up : gate)[(size_t) (e + cc) * Q4F_FF + rr[q]] = sum;
+                }
+            }
+            __threadfence();
+            __syncthreads();
+            if (w0) s_last = __builtin_amdgcn_readfirstlane(atomicAdd(&c->grp[g], 1u)) / U == (unsigned) (ngu - 1);
+            __syncthreads();
+            if (s_last) {
+                __threadfence();
+                q4f_swiglu_group(gate, up, h, hq, (long long) e0 * Q4F_FF, (long long) e1 * Q4F_FF);
+                __threadfence();
+                __syncthreads();
+                if (w0) atomicAdd(&c->grp[g], 1u);
+            }
+        } else {
+            const int u = t - tot_gu, g = u / nd, bx = u - g * nd;
+            const int half = lane >> 4, k = lane & 15;
+            const int kbx = k >> 3, sb = k & 7;
+            const int r0 = bx * (16 * RD) + warp * 2 + half;
+            const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+            typename Q4fIqFmt<TD>::Raw raw[RD];
+#pragma unroll
+            for (int q = 0; q < RD; ++q) {
+                const uint8_t* wr = blob + L.down_off + (size_t) (r0 + 16 * q) * L.d_row;
+                raw[q] = Q4fIqFmt<TD>::fetch(wr, kbx, sb);
+            }
+            typename Q4fIqFmt<TD>::W w[RD];
+#pragma unroll
+            for (int q = 0; q < RD; ++q) w[q] = Q4fIqFmt<TD>::decode(raw[q], sb, gd);
+            if (w0)
+                while ((unsigned) __builtin_amdgcn_readfirstlane(__hip_atomic_load(&c->grp[g], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) <
+                       (unsigned) (ngu + 1) * U)
+                    __builtin_amdgcn_s_sleep(1);
+            __syncthreads();
+            __threadfence();
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                if (e != e0) __syncthreads();
+                for (int i = threadIdx.x; i < n * 16; i += 256) {
+                    const int cc = i >> 4, jj = i & 15;
+                    memcpy(&s_b[cc * 16 + jj], &hq[(size_t) (e + cc) * 16 + jj], sizeof(block_q8_1));
+                }
+                __syncthreads();
+                switch (n) {
+                    case 1: q4fi_dn_acc_store<TD, RD, 1>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                    case 2: q4fi_dn_acc_store<TD, RD, 2>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                    case 3: q4fi_dn_acc_store<TD, RD, 3>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                    default: q4fi_dn_acc_store<TD, RD, 4>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                }
+            }
+        }
+    }
+    if (w0) {
+        __threadfence();
+        if (__builtin_amdgcn_readfirstlane(atomicAdd(&c->done, 1u)) / U == gridDim.x - 1) {
+            for (int g = (int) threadIdx.x; g < G; g += 32) atomicExch(&c->grp[g], 0u);
+            __threadfence();
+            if (threadIdx.x == 0) {
+                atomicExch(&c->ticket, 0u);
+                atomicExch(&c->done, 0u);
+            }
+        }
+    }
+}
+
+template<int TG, int TD, int RG = (TG == 29 ? 2 : 4), int RD = 4>
+bool q4f_iq_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    if (cap_groups > Q4F_GMAX) return false;
+    Q4fCtr* c = q4f_slot(s);
+    if (c == nullptr) return false;
+    const int64_t tiles = cap_groups * ((2 * L.n_ff) / (GU_ROWS * RG) + L.n_embd / (16 * RD));
+    const unsigned nb = (unsigned) std::min<int64_t>(blocks, tiles);
+    q4f_iq_kernel<TG, TD, RG, RD><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c);
+    return true;
+}
+
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
@@ -4750,12 +5294,29 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
                      lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
     static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
                      q4f_max = q4e_env("STRATA_Q4F_MAX", STRATA_Q4F_MAX_DEFAULT), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
+                     q4f_iq3 = q4e_env("STRATA_Q4F_IQ3", 1), q4f_iq3_rg = q4e_env("STRATA_Q4F_IQ3_RG", 4),
                      q4f_q8 = q4e_env("STRATA_Q4F_Q8", 1);   // [claude 12-13] q8port: 0 = Q8_0 experts on the generic kernels
 #if __has_include("strata/core/geometry_selected.hpp")
     static const bool kQ4fQ4kDown = q4e_env("STRATA_Q4F_Q4KD", 1) != 0;
 #else
     constexpr bool kQ4fQ4kDown = false;
 #endif
+    // IQ3/IQ2/IQ1_M/IQ4_XS-down persistent single-launch path (all 40/40 layers of Heretic-v2/v3 & 30/40 IQ3_S/IQ4_XS layers of AD3)
+    if (on && q4f && q4f_iq3 && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
+        bool ok = false;
+        if (L.gu_type == 21 && L.d_type == 21)
+            ok = q4f_iq3_rg == 2 ? q4f_iq_launch<21, 21, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
+                                 : q4f_iq_launch<21, 21, 4, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 18 && L.d_type == 21) ok = q4f_iq_launch<18, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 22 && L.d_type == 21) ok = q4f_iq_launch<22, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 18) ok = q4f_iq_launch<21, 18>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 16 && L.d_type == 21) ok = q4f_iq_launch<16, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 17 && L.d_type == 21) ok = q4f_iq_launch<17, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 16 && L.d_type == 22) ok = q4f_iq_launch<16, 22>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 29 && L.d_type == 21) ok = q4f_iq_launch<29, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 23) ok = q4f_iq_launch<21, 23>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (ok) return true;
+    }
     // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
     // (several entries a group) keep the three launches
     if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
