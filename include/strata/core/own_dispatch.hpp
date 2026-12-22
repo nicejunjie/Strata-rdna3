@@ -305,11 +305,16 @@ private:
     }
 
     // the packets HIP wrote into the queue for one inline hipGraphLaunch
-    bool snap(cudaGraphExec_t graph, std::vector<hsa_kernel_dispatch_packet_t>& out, cudaError_t& err) {
+    bool snap(cudaGraphExec_t graph, std::vector<hsa_kernel_dispatch_packet_t>& out, cudaError_t& err,
+              uint64_t* w0_out = nullptr, uint64_t* w1_out = nullptr) {
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
+        (void) cudaStreamQuery(stream_);
         const uint64_t w0 = h.load_write_index(q_);
         err = cudaGraphLaunch(graph, stream_);
+        if (err == cudaSuccess) (void) cudaStreamQuery(stream_);
         const uint64_t w1 = h.load_write_index(q_);
+        if (w0_out) *w0_out = w0;
+        if (w1_out) *w1_out = w1;
         out.clear();
         if (err != cudaSuccess || w1 <= w0 || w1 - w0 > q_->size) return false;
         const auto* ring = (const hsa_kernel_dispatch_packet_t*) q_->base_address;
@@ -379,22 +384,30 @@ private:
     // (The CP overwrites the whole first dword, header AND setup, so a consumed packet's dimension count is lost: it is
     // taken from the other capture when that one still had it, else 3 - the extents of the unused dimensions are 1.)
     static bool is_kernel(const hsa_kernel_dispatch_packet_t& p) { return p.kernel_object != 0 && p.workgroup_size_x != 0; }
-    static int kernel_prefix(const std::vector<hsa_kernel_dispatch_packet_t>& p) {
-        size_t nk = 0;
-        while (nk < p.size() && is_kernel(p[nk])) ++nk;
-        if (nk == p.size() || p.size() - nk > 2) return -1;
-        for (size_t i = nk; i < p.size(); ++i) {
+    static bool kernel_slice(const std::vector<hsa_kernel_dispatch_packet_t>& p, size_t nodes, size_t& lead, size_t& nk) {
+        // Allow up to 2 leading non-kernel sync/barrier packets (e.g. from prior hipStreamWaitValue64/hipStreamWaitEvent
+        // on this stream) before the contiguous run of `nodes` kernel packets, followed by 1-2 dependency-free barrier-ANDs.
+        lead = 0;
+        while (lead < p.size() && lead < 4 && !is_kernel(p[lead])) ++lead;
+        nk = 0;
+        while (lead + nk < p.size() && is_kernel(p[lead + nk])) ++nk;
+        if (nk != nodes) return false;
+        const size_t tail = p.size() - (lead + nk);
+        if (tail == 0 || tail > 3) return false;
+        for (size_t i = lead + nk; i < p.size(); ++i) {
             const auto* b = (const hsa_barrier_and_packet_t*) &p[i];
-            if (b->reserved0 != 0) return -1;
-            for (int d = 0; d < 5; ++d) if (b->dep_signal[d].handle != 0) return -1;
+            if (b->reserved0 != 0) return false;
+            for (int d = 0; d < 5; ++d) if (b->dep_signal[d].handle != 0) return false;
         }
-        return (int) nk;
+        return true;
     }
     bool capture(cudaGraphExec_t graph, Tape& t, size_t nodes, cudaError_t& err) {
         std::vector<hsa_kernel_dispatch_packet_t> p;
-        const bool got = snap(graph, p, err);
+        uint64_t w0 = 0, w1 = 0;
+        const bool got = snap(graph, p, err, &w0, &w1);
         if (err != cudaSuccess) return true;   // the launch itself failed: the caller reports it
-        const int nk = got ? kernel_prefix(p) : -1;
+        size_t lead = 0, nk = 0;
+        const bool ok = got && kernel_slice(p, nodes, lead, nk);
         auto give_up = [&](const char* why) {
             t.dead = true;
             t.cap.clear();
@@ -404,11 +417,19 @@ private:
                              (void*) graph, nodes, why);
             return true;
         };
-        if (nk < 0 || (size_t) nk != nodes) {
-            // another stream's packets in the same queue, or a node HIP does not submit as one kernel packet: try once more
-            if (t.launches < kFirstCapture + 3) return true;
+        if (!ok) {
+            if (own_dispatch_log()) {
+                size_t ktot = 0, kfirst = p.size(), klast = 0;
+                for (size_t i = 0; i < p.size(); ++i)
+                    if (is_kernel(p[i])) { ++ktot; if (kfirst == p.size()) kfirst = i; klast = i; }
+                std::fprintf(stderr, "strata own-dispatch: card %d: exec %p (%zu nodes) capture try %d miss: got=%d w=[%llu..%llu] total=%zu lead=%zu nk=%zu ktot=%zu kspan=[%zu..%zu]\n",
+                             device_, (void*) graph, nodes, t.launches, (int) got, (unsigned long long) w0, (unsigned long long) w1, p.size(), lead, nk, ktot, kfirst, klast);
+            }
+            // another stream's packets in the same queue, or a node HIP does not submit as one kernel packet: retry before giving up
+            if (t.launches < kFirstCapture + 12) return true;
             return give_up("its packets do not map one kernel packet per node");
         }
+        if (lead > 0) p.erase(p.begin(), p.begin() + (std::ptrdiff_t) lead);
         p.resize(nk);
         std::vector<std::vector<uint8_t>> args;
         if (!snap_args(p, args)) return give_up("kernel arguments not readable");

@@ -54,9 +54,9 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__)
     // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
-    // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
+    // of the table are looked up and the index MSB picks between them: 6 perms per 8 values (exact over all 2^32).
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
     const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
@@ -1146,15 +1146,33 @@ template<> struct Split<20> {   // IQ4_NL
 };
 template<> inline constexpr bool kSplit<23> = true;
 template<> struct Split<23> {   // IQ4_XS
-    struct W { int2 v[4]; int ls; float dw; };
+    struct W { int2 v[4]; float dws; };
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r;
+#if defined(__HIPCC__)
+        typedef unsigned int u4_t __attribute__((ext_vector_type(4)));
+        typedef u4_t u4a4 __attribute__((aligned(4)));
+        typedef unsigned int u2_t __attribute__((ext_vector_type(2)));
+        typedef u2_t u2a4 __attribute__((aligned(4)));
+        const u4_t qv = *reinterpret_cast<const u4a4*>(bq4->qs + iqs * 4);
+        r.v[0] = get_int_from_table_16((int) qv.x, kvalues_iq4nl);
+        r.v[1] = get_int_from_table_16((int) qv.y, kvalues_iq4nl);
+        r.v[2] = get_int_from_table_16((int) qv.z, kvalues_iq4nl);
+        r.v[3] = get_int_from_table_16((int) qv.w, kvalues_iq4nl);
+        const u2_t hdr = *reinterpret_cast<const u2a4*>(bq4);
+        const int sb = iqs >> 2;
+        const int sl = (int) ((hdr.y >> (8 * (sb >> 1))) & 0xffu);
+        const int sh = (int) (hdr.x >> 16);
+        const int ls = ((sl >> (4 * (sb & 1))) & 0x0F) | (((sh >> (2 * sb)) & 0x03) << 4);
+        r.dws = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xffffu))) * (float) (ls - 32);
+#else
 #pragma unroll
         for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
-        r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
-        r.dw = __half2float(bq4->d);
+        const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
+        r.dws = __half2float(bq4->d) * (float) (ls - 32);
+#endif
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1166,9 +1184,7 @@ template<> struct Split<23> {   // IQ4_XS
             sumi = ggml_cuda_dp4a(r.v[j].x, u0, sumi);
             sumi = ggml_cuda_dp4a(r.v[j].y, u1, sumi);
         }
-        sumi *= r.ls - 32;
-        const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
-        return d * sumi;
+        return (r.dws * __low2float(bq8_1[iqs / 4].ds)) * (float) sumi;
     }
 };
 template<> inline constexpr bool kSplit<42> = true;
@@ -4291,7 +4307,7 @@ template<int TY, bool MUL24> struct Q4xOp {
 template<> struct Q4xOp<23, false> {
     __device__ static float apply(const Split<23>::W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<23>::apply(r, b, iqs); }
 };
-template<> struct Q4xOp<23, true> {   // IQ4_XS: Split<23>::apply (|sumi| <= 8 x 127 x 127, ls - 32 in [-32, 31])
+template<> struct Q4xOp<23, true> {   // IQ4_XS: pre-scaled dws = dw * (ls - 32)
     __device__ static float apply(const Split<23>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
 #pragma unroll
@@ -4301,9 +4317,7 @@ template<> struct Q4xOp<23, true> {   // IQ4_XS: Split<23>::apply (|sumi| <= 8 x
             sumi = ggml_cuda_dp4a(r.v[j].x, u0, sumi);
             sumi = ggml_cuda_dp4a(r.v[j].y, u1, sumi);
         }
-        sumi = __mul24(sumi, r.ls - 32);
-        const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
-        return d * sumi;
+        return (r.dws * __low2float(bq8_1[iqs / 4].ds)) * (float) sumi;
     }
 };
 template<> struct Q4xOp<12, true> {   // Q4_K: vec_dot_q4_K_q8_1_impl_vmmq
@@ -4487,16 +4501,7 @@ __device__ __forceinline__ void q4x_gu_tile(const int g, const int bx, block_q8_
             for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
         if constexpr (DB) q4x_dots_db<TG, RPW, KI>(w, wr, s_x, off, n, lane, s);
         else q4x_dots<TG, RPW, KI, KP>(w, wr, s_x, off, n, lane, s);
-        if constexpr (TG == 23) {   // q4f_gu_rows / row_dot_multi: warp_sum per (row, entry), lane c stores entry c
-#pragma unroll
-            for (int q = 0; q < RPW; ++q)
-#pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
-                    if (c < n) {
-                        const float v = warp_sum(s[q][c]);
-                        if (lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * Q4F_FF + rr[q]] = v;
-                    }
-        } else {   // q4f_gu_kernel<.., TS = true>: the transposed butterfly
+        {   // transposed butterfly for all TG including IQ4_XS (single shuffle tree vs up to 8 warp_sums)
             int j;
             const float sum = q4x_tsum<RPW>(s, lane, j);
             if (j >= 0) {
@@ -4581,7 +4586,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 
         float* __restrict__ out, Q4fCtr* __restrict__ c) { STRATA_KACQ_IF(TG == 12);   // [claude] q4aql: the other tilings keep the packet acquire (+2.0..2.5 us in-kernel)
     __shared__ block_q8_1 s_b[GRP_NC * S26_XMAX];
     __shared__ int s_t, s_last;
-    constexpr bool QG = V > 0 && TG != 23, QD = V > 0;   // the q4x gate/up and down bodies
+    constexpr bool QG = V > 0, QD = V > 0;   // the q4x gate/up (now including IQ4_XS) and down bodies
     const int G = *n_groups;
     const int ngu = (int) (2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG))), nd = (int) (L.n_embd / (8 * RD));
     const int tot_gu = G * ngu, tot = tot_gu + G * nd;
@@ -4685,7 +4690,7 @@ bool q4f_launch_v(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t 
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
     // V 2: gate/up 2 rows a warp (16 a tile) double-buffered; q4x: the Q5_K down at 8 rows a warp spills
-    constexpr bool QG = V > 0 && TG != 23;   // as in q4f_kernel
+    constexpr bool QG = V > 0;   // as in q4f_kernel
     constexpr int RG = V == 2 && QG ? 2 : 4, RD = TD == 13 && V == 0 ? 8 : 4;
     if (cap_groups > Q4F_GMAX) return false;
     Q4fCtr* c = q4f_slot(s);

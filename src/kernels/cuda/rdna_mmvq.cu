@@ -11,6 +11,7 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"   // iq3s_grid (IQ3_S)
+#include "strata/kernels/kacq.cuh"
 
 namespace strata::kernels {
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
@@ -224,7 +225,7 @@ typedef rdna_u4 rdna_u4a2 __attribute__((aligned(2)));
 template <int UNR = 2>
 __global__ void __launch_bounds__(256) rdna_q5k_wmma_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
-    int n_in, int n_out, int ncols, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+    int n_in, int n_out, int ncols, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) { STRATA_KACQ();
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     __shared__ float V[8][16][8];
     const int lane = threadIdx.x & 31, j = threadIdx.x >> 5;
