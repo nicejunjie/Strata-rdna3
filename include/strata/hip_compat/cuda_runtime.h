@@ -169,6 +169,17 @@ inline unsigned long long queue_of(hipStream_t s) {
     for (const Rec& r : g_recs) if (r.s == s) return r.queue;
     return 0;
 }
+inline std::vector<unsigned long long> known_queues() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::vector<unsigned long long> out;
+    for (const Rec& r : g_recs) {
+        if (r.queue <= 2) continue;
+        bool seen = false;
+        for (auto q : out) seen |= q == r.queue;
+        if (!seen) out.push_back(r.queue);
+    }
+    return out;
+}
 // The stream the verify windows spin on (generate.cpp's main stream): a later stream that lands on its queue is
 // recreated (the runtime hands queues out in turn, so holding the first attempt moves the next one on), at most 3
 // times, and named if it still shares (Fable K1 self-heal).

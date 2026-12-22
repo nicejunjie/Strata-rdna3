@@ -4556,6 +4556,12 @@ int main(int argc, char** argv) {
             o.short_read = 160;
             std::fprintf(stderr, "strata generate: short read 160: Q8_0 experts on one card - a new part of a prompt up to this "
                                  "many tokens goes through the verify windows (--short-read sets it)\n");
+        } else if (!all_q8 && o.tensor_parallel == 0 && !o.short_read_set && o.short_read == 64 &&
+                   !lay.fmt.empty() && o.expert_cache >= (int64_t) lay.fmt.size() * 256) {
+            // 100%-resident non-Q8 single card: batched prefill beats repeated T=8 verify windows from ~41 tokens (~45 ms vs 60..88 ms)
+            o.short_read = 40;
+            std::fprintf(stderr, "strata generate: short read 40: all experts resident on one card - prompts > 40 tokens use "
+                                 "the batched path (--short-read sets it)\n");
         }
     }
     if (q4_pcie_exact && q8_cpu_miss) {
@@ -16271,9 +16277,8 @@ int main(int argc, char** argv) {
             // STRATA_SPEC_FROZEN=0: the measured costs (A/B); STRATA_SPEC_SHAPE="1,1.05,..": the relative round cost of windows of 1..8
             const char* fz = std::getenv("STRATA_SPEC_FROZEN");
             if (!(fz != nullptr && fz[0] == '0')) {
-                // the XTX's measured round cost by window size relative to one row, the draft included (STRATA_SPEC_COST_LOG, 12-20:
-                // 1 GPU code / English / copy, TP copy / 256K - within ~0.1 of each other: +11..12 % a row)
-                std::vector<double> shp = {1.0, 1.11, 1.23, 1.34, 1.48, 1.62, 1.68, 1.85};
+                // RX 7900 XTX measured round cost (verify + DFlash2/commit) by window size relative to T=1 (~7.0..11.3 ms)
+                std::vector<double> shp = {1.0, 1.11, 1.19, 1.26, 1.36, 1.44, 1.52, 1.62};
                 if (const char* sv = std::getenv("STRATA_SPEC_SHAPE"); sv != nullptr && sv[0] != 0) {
                     shp.clear();
                     for (const char* q = sv; *q != 0;) {
@@ -22451,7 +22456,29 @@ int main(int argc, char** argv) {
                         ++T;
                     }
                 }
-                if (df2_round && o.draft_conf > 0.0) {   // DFlash2's own confidence (as in the CLI run): the chance that every draft so far holds
+                static const bool df2_adaptive = [] { const char* v = std::getenv("STRATA_DF2_ADAPTIVE"); return v != nullptr && v[0] == '1'; }();
+                static const bool df2_adapt_cal = [] { const char* v = std::getenv("STRATA_DF2_ADAPT_CAL"); return v != nullptr && v[0] == '1'; }();
+                static const double df2_adapt_gamma = [] { const char* v = std::getenv("STRATA_DF2_ADAPT_GAMMA"); return v != nullptr && v[0] ? std::atof(v) : 1.0; }();
+                static const double df2_adapt_margin = [] { const char* v = std::getenv("STRATA_DF2_ADAPT_MARGIN"); return v != nullptr && v[0] ? std::atof(v) : 0.0; }();
+                if (df2_round && df2_adaptive) {
+                    // Cost-aware DFlash2 window selection: pick T in 1..S_mtp maximizing expected tokens / round_cost(T)
+                    // over all parallel draft probabilities (deterministic with frozen policy costs).
+                    T = 1;
+                    double best_v = 1.0 / policy.cost_ms(1);
+                    double q = 1.0, e = 1.0;
+                    for (int t = 2; t <= S_mtp; ++t) {
+                        double pj = std::clamp((double) dprob[(size_t) (t - 2)], 0.0, 1.0);
+                        if (df2_adapt_cal) pj = policy.draft_rate(pj);
+                        else if (df2_adapt_gamma != 1.0) pj = std::pow(pj, df2_adapt_gamma);
+                        q *= pj;
+                        e += q;
+                        const double v = e / policy.cost_ms(t);
+                        if (v > best_v * (1.0 + df2_adapt_margin)) {
+                            best_v = v;
+                            T = t;
+                        }
+                    }
+                } else if (df2_round && o.draft_conf > 0.0) {   // DFlash2's own confidence (as in the CLI run): the chance that every draft so far holds
                     T = 1;
                     double chain = 1.0;
                     while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
@@ -22978,7 +23005,8 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
+                if (((spec_cost && use_mtp) || (df2_round && df2_adaptive && df2_adapt_cal)) && timed_round && !from_sfx)
+                    policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
                 if (timed_round && !eos && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,
                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());

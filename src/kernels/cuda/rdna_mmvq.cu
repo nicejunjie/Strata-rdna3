@@ -306,7 +306,7 @@ __global__ void __launch_bounds__(256) rdna_q5k_wmma_kernel(
 template <int UNR = 2>
 __global__ void __launch_bounds__(256) rdna_q6k_wmma_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
-    int n_in, int n_out, int ncols, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+    int n_in, int n_out, int ncols, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) { STRATA_KACQ();
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     __shared__ float V[8][16][8];
     const int lane = threadIdx.x & 31, j = threadIdx.x >> 5;
