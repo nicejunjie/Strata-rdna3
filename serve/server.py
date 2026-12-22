@@ -2096,6 +2096,9 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
+        # [claude 12-22] the batch windows sample without the penalties (Verifier::sample_rows) and have one logit bias for all rows:
+        # such a request would get another reply in a slot than alone, so it runs on the solo path
+        solo_only = any(k.startswith("penalty_") or "bias" in k.split("=")[0] for k in keys.split())
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
@@ -2138,7 +2141,7 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                fits = full is None and self._slot_room(len(prompt), left, embeddings) > 0
+                fits = full is None and not solo_only and self._slot_room(len(prompt), left, embeddings) > 0
                 with self.slot_cv:
                     alone = not self._others_busy() and (self.waiting == 0 or not fits)   # (solo only: whoever else waits)
                 if not fits and not alone:

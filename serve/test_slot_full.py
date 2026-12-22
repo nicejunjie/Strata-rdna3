@@ -70,6 +70,28 @@ class SlotFull(FakeEngineCase):
         rows = [ln.split() for ln in self.log.read_text().splitlines()]
         self.assertFalse([r for r in rows if r[0] == "BGEN" and int(r[2]) > 200], "a slot was given a prompt it cannot hold")
 
+    def test_penalties_and_bias_run_alone(self):
+        """The engine's batch windows apply neither: such a request never gets a slot; the others still do."""
+        self.start(4, slot_cache=True)
+        got = {}
+
+        def one(name, sampling):
+            got[name] = [t for t in self.engine.generate(list(f"LONGREPLY {name}".encode()), 100, sampling, threading.Event())
+                         if t is not None]
+        reqs = [("a", {}), ("penalised one", {"temperature": 0.7, "presence_penalty": 1.5}), ("b", {}), ("c", {})]
+        ts = [threading.Thread(target=one, args=r, daemon=True) for r in reqs]
+        for t in ts:
+            t.start()
+            time.sleep(0.1)
+        for t in ts:
+            t.join(30)
+        self.assertEqual([got.get(n) for n, _ in reqs], [REPLY] * 4)
+        rows = [ln.split() for ln in self.log.read_text().splitlines()]
+        n = len(b"LONGREPLY penalised one")
+        self.assertEqual({r[0] for r in rows if int(r[2]) >= n and r[1] == "None"}, {"GEN"})
+        self.assertTrue(any(r[0] == "GEN" and int(r[2]) == n and int(r[3]) == 0 for r in rows), rows)
+        self.assertFalse([r for r in rows if r[0] == "BGEN" and int(r[2]) == n], rows)
+
     def test_room(self):
         self.start(2, slot_cache=True)
         e = self.engine
