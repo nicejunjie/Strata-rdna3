@@ -1351,7 +1351,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + e0);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + e0 / 32;
 #pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) { wq[r][qq] = ntload2(w2 + lane + 32 * qq); wd[r][qq] = h2f(s2[(lane + 32 * qq) >> 2]); }
+            for (int qq = 0; qq < HQ; ++qq) { wq[r][qq] = w2[lane + 32 * qq]; wd[r][qq] = h2f(s2[(lane + 32 * qq) >> 2]); }
         }
         // stage R'[c,h] * w_norm, token k = iteration k (thread t: elements 4t..4t+3); row group 0 also takes the sums of squares
 #pragma unroll
@@ -1380,7 +1380,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const size_t row = (size_t) ui + x * UC;
             const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
 #pragma unroll
-            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + q + 4 * u);
+            for (int u = 0; u < UQ; ++u) w8[x][u] = w2[q + 4 * u];
             s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
         }
     }
