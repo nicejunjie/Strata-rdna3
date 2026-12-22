@@ -68,7 +68,7 @@ python -m strata_benchmarks chart-multi --row <sweeps>=<label>=<release> [--row 
 Several conversations at once (total tok/s and speedup against the same requests run one at a time; exits 1 if any concurrent reply differs):
 
 ```
-python -m strata_benchmarks chart-multistream --run <ms result .json>=<label> [--run ...] --out <folder> --title "..." [--date YYYY-MM-DD]
+python -m strata_benchmarks chart-multistream --run <ms result .json>=<label> [--run ...] --out <folder> --title "..." [--date YYYY-MM-DD] [--no-speedup]
 ```
 
 ## strata-bench (`stdbench-v1`)

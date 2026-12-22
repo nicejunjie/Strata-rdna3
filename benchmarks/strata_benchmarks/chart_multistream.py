@@ -29,22 +29,26 @@ def load(path):
     return pts, d.get('max_tokens'), d.get('ctx_pad', 0)
 
 
-def render(runs, out, name, title, subtitle, hardware, note, date):
+def render(runs, out, name, title, subtitle, hardware, note, date, speedup=True):
     # [claude 12-21] the figure grows with the footer: positions are inches of the 7.6 in base layout, plus room for every footer line
-    nfoot = len(textwrap.wrap('x' * 300, 175)) + (len(textwrap.wrap(note, 175)) if note else 0)
+    W, WR = (16, 175) if speedup else (13, 140)   # [claude 12-21] --no-speedup (owner): one panel, a narrower figure
+    nfoot = len(textwrap.wrap('x' * 300, WR)) + (len(textwrap.wrap(note, WR)) if note else 0)
     extra = max(0, nfoot - 2) * .03 * 7.6
     H = 7.6 + extra
     fy = lambda f: (f * 7.6 + extra) / H   # base-layout fraction, measured from the bottom, to this figure
     ty = lambda f: 1 - (1 - f) * 7.6 / H   # base-layout fraction, measured from the top
-    fig = plt.figure(figsize=(16, H), facecolor=BG)
-    fig.text(.05, ty(.935), title, size=26, weight='bold', va='center')
+    fig = plt.figure(figsize=(W, H), facecolor=BG)
+    fig.text(.05, ty(.935), title, size=26 if speedup else 22, weight='bold', va='center')
     if subtitle:
         fig.text(.05, ty(.875), subtitle, size=14.5, color=MUTED, va='center')
     if hardware:
         fig.text(.05, ty(.832), hardware, size=12.5, color=MUTED, va='center')
     fig.text(.97, ty(.935), f'Measured {date}', size=14, weight='bold', color=FG, ha='right', va='center')
-    axes = [fig.add_axes([.06, fy(.17), .41, .58 * 7.6 / H]), fig.add_axes([.56, fy(.17), .41, .58 * 7.6 / H])]
-    heads = ['Total output tok/s', 'Speedup vs the same requests one at a time']
+    if speedup:
+        axes = [fig.add_axes([.06, fy(.17), .41, .58 * 7.6 / H]), fig.add_axes([.56, fy(.17), .41, .58 * 7.6 / H])]
+    else:
+        axes = [fig.add_axes([.08, fy(.17), .88, .58 * 7.6 / H])]
+    heads = ['Total output tok/s', 'Speedup vs the same requests one at a time'][:len(axes)]
     allx = sorted({p[0] for pts, _, _ in runs.values() for p in pts})
     for ax, head in zip(axes, heads):
         ax.set_facecolor(BG)
@@ -73,8 +77,9 @@ def render(runs, out, name, title, subtitle, hardware, note, date):
             dy, va = pos(0, x, y)
             axes[0].annotate(f'{y:.0f}', (x, y), textcoords='offset points', xytext=(0, dy), ha='center', va=va, size=10.5, color=col)
         xp = [(p[0], p[2]) for p in pts if p[2] is not None]
-        axes[1].plot([a for a, _ in xp], [b for _, b in xp], '-o', color=col, lw=2.6, ms=6.5)
-        for x, y in xp:
+        if speedup:
+            axes[1].plot([a for a, _ in xp], [b for _, b in xp], '-o', color=col, lw=2.6, ms=6.5)
+        for x, y in (xp if speedup else []):
             dy, va = pos(1, x, y)
             axes[1].annotate(f'x{y:.2f}', (x, y), textcoords='offset points', xytext=(0, dy), ha='center', va=va, size=10.5, color=col)
         for p in pts[1:]:
@@ -87,13 +92,13 @@ def render(runs, out, name, title, subtitle, hardware, note, date):
     axes[0].legend(handles=handles, loc='upper left', frameon=False, labelcolor=FG, fontsize=13)
     first = next(iter(runs.values()))
     foot = [f'every concurrent reply {"identical to" if exact_all else "CHECKED against"} the same prompt run alone (greedy) · '
-            f'{first[1]} output tokens a stream · all experts computed (no expert skipping) · x solo = total / the serial solo '
-            f'rate of exactly those requests']
+            f'{first[1]} output tokens a stream · all experts computed (no expert skipping)'
+            + (' · x solo = total / the serial solo rate of exactly those requests' if speedup else '')]
     if note:
         foot.append(note)
     y = fy(.075)
     for line in foot:
-        for w in textwrap.wrap(line, 175):
+        for w in textwrap.wrap(line, WR):
             fig.text(.05, y, w, size=11, color=MUTED, va='center')
             y -= .03 * 7.6 / H
     out.mkdir(parents=True, exist_ok=True)
@@ -122,11 +127,12 @@ def main(argv):
     ap.add_argument('--hardware', default='')
     ap.add_argument('--note', default='')
     ap.add_argument('--date', default=datetime.date.today().isoformat())
+    ap.add_argument('--no-speedup', action='store_true', help='total tok/s panel only')
     a = ap.parse_args(argv)
     runs = {}
     for r in a.run:
         path, _, label = r.partition('=')
         runs[label or Path(path).stem] = load(path)
-    exact = render(runs, a.out, a.name, a.title, a.subtitle, a.hardware, a.note, a.date)
+    exact = render(runs, a.out, a.name, a.title, a.subtitle, a.hardware, a.note, a.date, speedup=not a.no_speedup)
     print(f'wrote {a.out / a.name}.png / .svg / .md (every reply identical: {exact})')
     return 0 if exact else 1

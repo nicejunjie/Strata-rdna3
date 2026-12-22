@@ -91,7 +91,7 @@ On one GPU, UD-Q8_K_XL reads short prompts slowly: 822 tokens/s at 1K, rising to
 
 ### Several conversations at once (2 GPUs, 2026-12-21)
 
-<p align="center"><img src="docs/media/rdna3/qwen4/multistream.png" width="100%" alt="Qwen4-35B-A3B on 2 RX 7900 XTX: total output tokens/s and speedup for 1 to 16 conversations at once"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/multistream.png" width="100%" alt="Qwen4-35B-A3B on 2 RX 7900 XTX: total output tokens/s for 1 to 16 conversations at once"></p>
 
 Two cards can serve several conversations at the same time. The streams share one K/V pool, and each stream can use up to 256K tokens.
 - UD-Q4_K_M: 346 tokens/s with one conversation, and 823 tokens/s in total with 16. That is 2.37 times the speed of the same requests run one
@@ -103,7 +103,7 @@ Two cards can serve several conversations at the same time. The streams share on
 How these were measured:
 - A multi-stream harness (chart: `python -m strata_benchmarks chart-multistream`), 512 output tokens per conversation, 2 rounds of
   different requests at each count, temperature 0.
-- The right panel compares with exactly those requests run one at a time, so a slow mix of requests does not look like a slowdown.
+- The speedups above compare with exactly those requests run one at a time, so a slow mix of requests does not look like a slowdown.
 
 ### Qwen4-35B-A3B UD-Q6_K_XL (2026-12-15)
 

@@ -84,6 +84,7 @@ def render(rows, out, name, title, subtitle, hardware, notes_extra, date):
                loc='center', bbox_to_anchor=(.5, top(2.55)), ncol=2, frameon=False, fontsize=15, labelcolor=FG, handlelength=2.2)
     dmax = max(c['dmax'] for c in allc); pmax = max(c['pmax'] for c in allc)
     dstep = 100 if dmax > 300 else 50 if dmax > 150 else 25
+    dtop = (dstep // 2) * -(-dmax * 1.05 // (dstep // 2))   # [claude 12-21] owner: decode top just above the highest trial (+5 %, half-step grid), not +12 % to a whole step
     pstep = 3000 if pmax > 12000 else 2000 if pmax > 9000 else 1000
     ph = 2.55 / H   # panel height
     for i, (label, release, cells, meta) in enumerate(rows):
@@ -95,7 +96,7 @@ def render(rows, out, name, title, subtitle, hardware, notes_extra, date):
                              lambda v, p: f'{v / 1000:.0f}K' if v else '0')
                 ser = {g: [(cells[('english', gk)][n]['prefill'] + cells[('code', gk)][n]['prefill']) / 2 for n in lengths] for gk, g, *_ in GPUS}
             else:
-                ax = ch.axis(fig, W, x0, y, w, ph, lengths, ch.nice_top(dmax, dstep), dstep, lambda v, p: f'{v:,.0f}')
+                ax = ch.axis(fig, W, x0, y, w, ph, lengths, dtop, dstep, lambda v, p: f'{v:,.0f}')
                 ser = {g: [cells[(key, gk)][n]['decode'] for n in lengths] for gk, g, *_ in GPUS}
                 for gk, g, color, _ in GPUS:
                     ax.fill_between(lengths, [cells[(key, gk)][n]['dmin'] for n in lengths], [cells[(key, gk)][n]['dmax'] for n in lengths],
