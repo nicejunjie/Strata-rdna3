@@ -3897,19 +3897,19 @@ struct Q4sJob {
     const float* xf = nullptr;
     const uint16_t* wgi = nullptr;
 };
-struct Q4rsCtr { unsigned ticket, rows, gu, qdone, done; };
+struct Q4rsCtr { unsigned ticket, rows, gu, done; };
 constexpr int kQ4rsSlots = 64;
 __device__ Q4rsCtr g_q4rs_ctr[kQ4rsSlots];
 #if defined(STRATA_USE_HIP)
-__device__ Q81Block g_q4s_hq[kQ4rsSlots][8 * 16];
 template<int NC>
 __global__ void __launch_bounds__(256) q4_route_shared_wmma_kernel(const float* __restrict__ logits, int* __restrict__ ids,
                                                                    float* __restrict__ weights, RouterPlanArgs pa, Q4sJob j,
-                                                                   Q4rsCtr* __restrict__ c, Q81Block* __restrict__ hq_slot,
-                                                                   int sgu) { STRATA_KACQ();
+                                                                   Q4rsCtr* __restrict__ c, int sgu) { STRATA_KACQ();
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     typedef int q4s_i4 __attribute__((ext_vector_type(4)));
     typedef int q4s_i8 __attribute__((ext_vector_type(8)));
+    typedef _Float16 q4s_h16 __attribute__((ext_vector_type(16)));
+    typedef float q4s_f8 __attribute__((ext_vector_type(8)));
     typedef q4s_i4 q4s_i4u __attribute__((aligned(2)));
     __shared__ unsigned s_tk, s_last;
     __shared__ union {
@@ -4028,29 +4028,13 @@ __global__ void __launch_bounds__(256) q4_route_shared_wmma_kernel(const float* 
         }
         __threadfence();
         __syncthreads();
-        if (tid == 0) s_last = atomicAdd(&c->gu, 1u) == unsigned(sgu - 1) ? 1u : 0u;
-        __syncthreads();
-        if (s_last) {
-            __threadfence();
-            const int lane = tid & 31, w = tid >> 5;
-            for (int b = w; b < NC * 16; b += 8) {
-                const float xi = j.h[std::size_t(b) * Q8K + lane];
-                const float amax = warp_max(fabsf(xi));
-                const float sum = warp_sum(xi);
-                const float d = q8_1_finite(amax / 127.0f);
-                hq_slot[b].qs[lane] = q8_1_quant(xi, d, amax);
-                if (lane == 0) hq_slot[b].ds = q8_1_ds(d, sum);
-            }
-            __threadfence();
-            __syncthreads();
-            if (tid == 0) atomicExch(&c->qdone, 1u);
-        }
+        if (tid == 0) atomicAdd(&c->gu, 1u);
     } else {
         const int dbid = t - NC - sgu;
         const int lane = tid & 31, b0 = tid >> 5, r16 = lane & 15, hi = lane >> 4;
         const bool valid_col = r16 < NC;
         const Q80Block* __restrict__ wdr = static_cast<const Q80Block*>(j.wd) + std::size_t(dbid * 16 + r16) * 16;
-        // Preload both k-halves of down weights BEFORE spinning on hq quantization!
+        // Preload both k-halves of down weights BEFORE spinning on gate/up completion!
         const q4s_i4 A0a = *reinterpret_cast<const q4s_i4u*>(wdr[b0].qs);
         const q4s_i4 A0b = *reinterpret_cast<const q4s_i4u*>(wdr[b0].qs + 16);
         const float d0_me = __half2float(wdr[b0].d);
@@ -4058,35 +4042,59 @@ __global__ void __launch_bounds__(256) q4_route_shared_wmma_kernel(const float* 
         const q4s_i4 A1b = *reinterpret_cast<const q4s_i4u*>(wdr[b0 + 8].qs + 16);
         const float d1_me = __half2float(wdr[b0 + 8].d);
         if (tid == 0)
-            while (__hip_atomic_load(&c->qdone, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u)
+            while (__hip_atomic_load(&c->gu, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < unsigned(sgu))
                 __builtin_amdgcn_s_sleep(1);
         __syncthreads();
         __threadfence();
-        q4s_i4 B0a = {0, 0, 0, 0}, B0b = {0, 0, 0, 0}, B1a = {0, 0, 0, 0}, B1b = {0, 0, 0, 0};
-        float x0d = 0.0f, x1d = 0.0f;
+        auto unpack_i8_h16 = [](q4s_i4 v) -> q4s_h16 {
+            q4s_h16 out;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int w = v[i];
+                out[4 * i + 0] = (_Float16)(int8_t)(w);
+                out[4 * i + 1] = (_Float16)(int8_t)(w >> 8);
+                out[4 * i + 2] = (_Float16)(int8_t)(w >> 16);
+                out[4 * i + 3] = (_Float16)(int8_t)(w >> 24);
+            }
+            return out;
+        };
+        auto load_h_h16 = [](const float* __restrict__ hp, q4s_h16& ba, q4s_h16& bb, float& inv_s) {
+            float4 v[8];
+            float amax = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = reinterpret_cast<const float4*>(hp)[i];
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+            }
+            float sc = 1.0f;
+            inv_s = 1.0f;
+            if (amax > 16384.0f) { sc = 16384.0f / amax; inv_s = amax / 16384.0f; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                ba[4 * i + 0] = (_Float16)(v[i].x * sc); ba[4 * i + 1] = (_Float16)(v[i].y * sc);
+                ba[4 * i + 2] = (_Float16)(v[i].z * sc); ba[4 * i + 3] = (_Float16)(v[i].w * sc);
+                bb[4 * i + 0] = (_Float16)(v[i + 4].x * sc); bb[4 * i + 1] = (_Float16)(v[i + 4].y * sc);
+                bb[4 * i + 2] = (_Float16)(v[i + 4].z * sc); bb[4 * i + 3] = (_Float16)(v[i + 4].w * sc);
+            }
+        };
+        q4s_h16 B0a = {}, B0b = {}, B1a = {}, B1b = {};
+        float inv_s0 = 1.0f, inv_s1 = 1.0f;
         if (valid_col) {
-            const Q81Block* xb0 = hq_slot + std::size_t(r16) * 16 + b0;
-            const int* q0 = reinterpret_cast<const int*>(xb0->qs);
-            B0a = q4s_i4{q0[0], q0[1], q0[2], q0[3]};
-            B0b = q4s_i4{q0[4], q0[5], q0[6], q0[7]};
-            x0d = __low2float(xb0->ds);
-            const Q81Block* xb1 = xb0 + 8;
-            const int* q1 = reinterpret_cast<const int*>(xb1->qs);
-            B1a = q4s_i4{q1[0], q1[1], q1[2], q1[3]};
-            B1b = q4s_i4{q1[4], q1[5], q1[6], q1[7]};
-            x1d = __low2float(xb1->ds);
+            const float* __restrict__ hp = j.h + std::size_t(r16) * 512;
+            load_h_h16(hp + b0 * 32, B0a, B0b, inv_s0);
+            load_h_h16(hp + (b0 + 8) * 32, B1a, B1b, inv_s1);
         }
-        const q4s_i8 z = q4s_i8{0, 0, 0, 0, 0, 0, 0, 0};
-        const q4s_i8 D0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0b, true, B0b,
-                          __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0a, true, B0a, z, false), false);
-        const q4s_i8 D1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1b, true, B1b,
-                          __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1a, true, B1a, z, false), false);
+        const q4s_f8 zf = q4s_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const q4s_f8 D0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(unpack_i8_h16(A0b), B0b,
+                          __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(unpack_i8_h16(A0a), B0a, zf));
+        const q4s_f8 D1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(unpack_i8_h16(A1b), B1b,
+                          __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(unpack_i8_h16(A1a), B1a, zf));
         float acc[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float wd0 = __shfl(d0_me, 2 * i + hi, 32);
             const float wd1 = __shfl(d1_me, 2 * i + hi, 32);
-            acc[i] = fmaf(wd1 * x1d, float(D1[i]), (wd0 * x0d) * float(D0[i]));
+            acc[i] = fmaf(wd1 * inv_s1, D1[i], (wd0 * inv_s0) * D0[i]);
         }
         if (valid_col) {
 #pragma unroll
@@ -4111,7 +4119,6 @@ __global__ void __launch_bounds__(256) q4_route_shared_wmma_kernel(const float* 
             atomicExch(&c->ticket, 0u);
             atomicExch(&c->rows, 0u);
             atomicExch(&c->gu, 0u);
-            atomicExch(&c->qdone, 0u);
             atomicExch(&c->done, 0u);
         }
     }
@@ -4241,21 +4248,16 @@ bool q4_route_shared_launch(const float* logits, int n_tokens, int* ids, float* 
 #if defined(STRATA_USE_HIP)
     static const bool rshared_wmma = [] { const char* v = std::getenv("STRATA_Q4_RSHARED_WMMA"); return !(v && v[0] == '0'); }();
     if (rshared_wmma && q80w::on() && n_tokens >= 1 && n_tokens <= 8 && j.n_embd == 2048 && j.n_ff == 512) {
-        Q81Block* hq_base = nullptr;
-        if (hipGetSymbolAddress((void**) &hq_base, HIP_SYMBOL(g_q4s_hq)) == hipSuccess && hq_base != nullptr) {
-            const int sgu = 32 + (j.xf != nullptr ? 1 : 0);
-            const unsigned nb = unsigned(n_tokens + sgu + 128);
-            Q81Block* hq_slot = hq_base + std::size_t(sl) * (8 * 16);
-            switch (n_tokens) {
-#define Q4RSW(NC) case NC: q4_route_shared_wmma_kernel<NC><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, hq_slot, sgu); break;
-                Q4RSW(1) Q4RSW(2) Q4RSW(3) Q4RSW(4) Q4RSW(5) Q4RSW(6) Q4RSW(7) Q4RSW(8)
+        const int sgu = 32 + (j.xf != nullptr ? 1 : 0);
+        const unsigned nb = unsigned(n_tokens + sgu + 128);
+        switch (n_tokens) {
+#define Q4RSW(NC) case NC: q4_route_shared_wmma_kernel<NC><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); break;
+            Q4RSW(1) Q4RSW(2) Q4RSW(3) Q4RSW(4) Q4RSW(5) Q4RSW(6) Q4RSW(7) Q4RSW(8)
 #undef Q4RSW
-            }
-            t_q4s_have = false;
-            launch_check();
-            return true;
         }
-        (void) cudaGetLastError();
+        t_q4s_have = false;
+        launch_check();
+        return true;
     }
 #endif
     const int sgu = j.n_ff / 4 + (j.xf != nullptr ? 1 : 0), sdn = j.n_embd / 8;
