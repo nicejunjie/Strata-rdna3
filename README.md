@@ -34,7 +34,7 @@ This page describes only what the fork adds and how fast it runs. To learn what 
 | Qwen4-35B-A3B | **UD-Q8_K_XL** | BF16 projections exact, small-window BF16 kernel | same, BF16 tensor-parallel slices | 1K - 1M | new 12-14; closest to BF16 (first-token KL median 0.037 vs Q8_0 0.054) |
 | Qwen4-35B-A3B | **UD-Q6_K_XL** | Q6_K experts on the fused prefill kernels | same | 1K - 1M | new 12-15; 30 GB, KLD vs BF16 0.032 / 0.022 (wiki / code), about Q8_0 (0.030 / 0.021) |
 | Qwen4-35B-A3B | **UD-IQ4_XS** | fused FP16 prefill experts (incl. its Q4_K downs) | same + tensor-parallel prompt path | 1K - 1M | new 12-19; prefill 8K 6.8K tok/s (1 GPU), 11.4K (2 GPUs); decode 365 tok/s (1 GPU), 528 (2 GPUs), batched replies identical to solo |
-| Qwen4-35B-A3B | **UD-IQ3_XXS** | fused FP16 prefill experts (IQ3 / IQ4 / Q4_K mix) | same + tensor-parallel prompt path | swept 1K - 64K | new 12-19; prefill 8K 6.5K (1 GPU), 11.2K (2 GPUs); decode 323 (1 GPU), 430 (2 GPUs), batched replies identical to solo |
+| Qwen4-35B-A3B | **UD-IQ3_XXS** | fused FP16 prefill experts (IQ3 / IQ4 / Q4_K mix) | same + tensor-parallel prompt path | 1K - 1M | new 12-19; prefill 8K 6.5K (1 GPU), 11.2K (2 GPUs); decode 323 (1 GPU), 430 (2 GPUs), batched replies identical to solo |
 | Qwen4-35B-A3B | Q8_0 | decode + prefill experts tuned | decode + prefill experts tuned | 1K - 1M | in progress; [details](docs/rdna3/QWEN4.md#q8_0) |
 | **Qwen3.8-Flash-Next** | **IQ3_S** | optimized | optimized | 1K - 256K (the model's limit) | [details](docs/rdna3/FLASH_NEXT.md) |
 | Qwen3.8-Flash-Next | **UD-IQ4_XS** | optimized | optimized | 1K - 256K (the model's limit) | [details](docs/rdna3/FLASH_NEXT.md) |
@@ -57,28 +57,30 @@ Other upstream models and quantizations still run, but with upstream's untuned k
 
 ## Speed
 
-### Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL and UD-IQ4_XS (2026-12-21)
+### Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL, UD-IQ4_XS and UD-IQ3_XXS (2026-12-21 / 12-22)
 
-<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-q4-q8-iq4.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL and UD-IQ4_XS: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-q4-q8-iq4-iq3.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL, UD-IQ4_XS and UD-IQ3_XXS: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
 
-| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs | UD-IQ4_XS 1 GPU | UD-IQ4_XS 2 GPUs |
-|---|---|---|---|---|---|---|
-| Prefill 16K / 256K / ≈1M | 7,053 / 6,298 / 4,068 | 11,945 / 11,106 / 8,097 | 5,439 / 4,385 / 3,049 | 9,708 / 9,232 / 6,802 | 7,066 / 6,217 / 4,011 | 11,971 / 11,116 / 8,088 |
-| Decode, Python code, at 4K / 256K / ≈1M | 333 / 268 / 253 | 423 / 347 / 354 | 200 / 172 / 174 | 322 / 244 / 243 | 370 / 278 / 260 | 433 / 368 / 319 |
-| Decode, English, at 4K / 256K / ≈1M | 243 / 209 / 193 | 307 / 280 / 256 | 146 / 128 / 130 | 230 / 183 / 182 | 253 / 214 / 203 | 324 / 270 / 264 |
-| Time to first token, 4K / ≈1M prompt | 0.64 s / 258 s | 0.43 s / 130 s | 1.37 s / 344 s | 0.60 s / 154 s | 0.64 s / 262 s | 0.43 s / 130 s |
+| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs | UD-IQ4_XS 1 GPU | UD-IQ4_XS 2 GPUs | UD-IQ3_XXS 1 GPU | UD-IQ3_XXS 2 GPUs |
+|---|---|---|---|---|---|---|---|---|
+| Prefill 16K / 256K / ≈1M | 7,053 / 6,298 / 4,068 | 11,945 / 11,106 / 8,097 | 5,439 / 4,385 / 3,049 | 9,708 / 9,232 / 6,802 | 7,066 / 6,217 / 4,011 | 11,971 / 11,116 / 8,088 | 6,804 / 5,971 / 3,890 | 11,836 / 10,935 / 8,029 |
+| Decode, Python code, at 4K / 256K / ≈1M | 333 / 268 / 253 | 423 / 347 / 354 | 200 / 172 / 174 | 322 / 244 / 243 | 370 / 278 / 260 | 433 / 368 / 319 | 316 / 268 / 246 | 422 / 346 / 309 |
+| Decode, English, at 4K / 256K / ≈1M | 243 / 209 / 193 | 307 / 280 / 256 | 146 / 128 / 130 | 230 / 183 / 182 | 253 / 214 / 203 | 324 / 270 / 264 | 255 / 195 / 193 | 310 / 255 / 252 |
+| Time to first token, 4K / ≈1M prompt | 0.64 s / 258 s | 0.43 s / 130 s | 1.37 s / 344 s | 0.60 s / 154 s | 0.64 s / 262 s | 0.43 s / 130 s | 0.68 s / 270 s | 0.44 s / 131 s |
 
 How these were measured:
-- Release claude-20261221d-main, the same build the profiles run.
+- Release claude-20261221d-main, the same build the single-user profiles run. UD-IQ3_XXS was measured on 2026-12-22 on the same release.
 - Median of 3 trials at every length.
 - 256 output tokens, temperature 0, no prompt cache.
 - Speculative drafting with DFlash2 (8 draft tokens) on 1 and 2 GPUs.
-- The standard [`benchmarks/`](benchmarks/README.md) context sweep, prompt set v2. All 504 trials return the 3 audit numbers.
+- The standard [`benchmarks/`](benchmarks/README.md) context sweep, prompt set v2. All 672 trials return the 3 audit numbers.
 
 Changes since the 2026-12-14 chart:
 - **Q8 is now UD-Q8_K_XL.** The earlier chart showed Q8_0. UD-Q8_K_XL (unsloth) keeps 250 dense projections in BF16. They run as BF16
   weights times FP32 activations (exact), so its dense layers read about twice the bytes of Q8_0's: decode is about 20% slower.
 - **UD-IQ4_XS is new.** On one card it is the fastest quant for code.
+- **UD-IQ3_XXS is new, measured to ≈1M.** It is the smallest file, but its IQ3 weights take more work to unpack,
+  so it decodes a little below UD-IQ4_XS.
 - **Decode is faster on most cells.** The main gains came from 8-column GEMV kernels that the compiler had slowed down (release 21d) and from
   experts that never fit getting a GPU path on one card (release 20f). Every reply is bitwise the same as before those changes.
 - **2-GPU Q4 prefill at 16K reads 11,945 instead of 12,766.** The engine is not slower. The earlier figure came from a fast load; over many
