@@ -5639,7 +5639,13 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    strata::kernels::qsa_topk_set_capture_reach(b_deep_ ? max_blocks_ * shapes_of(*g_).idx_block : strata::kernels::kTopkSmallCells);
+#endif
     const bool ok = record_window(S, cs_, rerr);
+#if __has_include("strata/core/geometry_selected.hpp")
+    strata::kernels::qsa_topk_set_capture_reach(0);
+#endif
     batch_rec_ = false;
     row_base_ = 0;
     cudaGraph_t graph = nullptr;
@@ -6018,6 +6024,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-22] the top-k kernel of a batch window follows its OWN rows' positions.  It followed the solo session's K/V size
+    // (qsa_topk_set_decode_reach): a short prompt read trims that to 64K, and a layout captured after it scanned only the first
+    // 135,168 cells of a longer slot - wrong replies for slots past 135K beside newer requests
+    b_deep_ = false;
+    for (int t = 0; t < S; ++t) b_deep_ = b_deep_ || pos[t] >= kTopkSmallCells;
+#endif
     const auto key = bkey(rows, S, hbase);
     bool evicted = false;
     if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&

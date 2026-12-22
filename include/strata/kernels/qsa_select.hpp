@@ -91,6 +91,8 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 /// [claude] q4ctx: > 0 - no uncounted call's query has more blocks than this (the elastic K/V's mapped indexer rows)
 void qsa_topk_set_decode_reach(int64_t blocks);
 void qsa_topk_set_capture_reach(int64_t cells);   // [claude] q4ctx cycle: a short-window capture's reach (0: off)
+/// [claude 12-22] a query below this position fits the small register kernel (33 x 1,024 blocks of 4 cells = 135,168 cells)
+constexpr int64_t kTopkSmallCells = 135000;
 /// [claude q4reg 12-10] true once a multi-CTA (STRATA_TOPK_SPLIT_MIN) capture's top-k fell back to a kernel the decode reach
 /// picks; while false those graphs read no reach (the split kernels size by the capacity), so a grown K/V keeps them
 bool qsa_topk_split_used_reach();

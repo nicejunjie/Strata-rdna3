@@ -2800,6 +2800,7 @@ void qsa_topk_set_decode_reach(int64_t blocks) { g_decode_reach = blocks; }
 bool qsa_topk_split_used_reach() { return g_split_used_reach.load(std::memory_order_relaxed); }
 // [claude] q4ctx cycle: a verifier's short-window capture (positions below STRATA_TOPK_SPLIT_MIN): the cells it can reach
 void qsa_topk_set_capture_reach(int64_t cells) { g_capture_reach_cells = cells; }
+static_assert(kTopkSmallCells / R + 2 <= (int64_t) TK_T * TK_PER, "kTopkSmallCells: past the small register kernel");
 
 // [claude] qsa-wmma-20261210: the select-batch recorder (diagnostics only; nothing runs unless STRATA_QSA_SELREC is set)
 void qsa_selrec(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
