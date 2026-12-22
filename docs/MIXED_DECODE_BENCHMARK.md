@@ -107,3 +107,16 @@ Long prompts before the mixed pairs affect adaptive estimates and cache
 state. Preserve the order. Repeated prompts are not independent traffic
 samples. This experiment cannot establish tail latency, multi-GPU behavior,
 long-run stability or a recommended default.
+
+## Packaged binary cross-check
+
+A separate smoke run used the extracted Linux binary and the client in
+this contribution. We ran adaptive then off once on one W7900D, each
+after an additional two-request isolation check. Each run completed 37
+requests including warm-ups. All 37 paired output hashes matched and
+there were zero prompt cache hits. Both isolation checks returned the
+expected identifier and JSON fields without crossing identifiers.
+The two 512-token pairs averaged 6.814 s short and 17.235 s long with
+adaptive priority, and 15.246 s short and 16.225 s long with priority off.
+These checks have a different warm-up history and are excluded from
+the three-round means above.
