@@ -2056,19 +2056,19 @@ class StrataEngine:
 
     def _slot_room(self, plen: int, left: int, embeddings) -> int:
         """[claude 12-22] the tokens a request may generate in a slot: `left` when prompt + `left` fit; else, when the prompt leaves
-        STRATA_SLOT_ROOM tokens (default: a quarter of the slot), what the slot has left - a request that fills it goes on on the
+        STRATA_SLOT_ROOM tokens (unset or 0: off, solo only), what the slot has left - a request that fills it goes on on the
         solo path from the slot's state (a client that sends no max_tokens asks for the rest of the context: reserving that would
         keep it out of every slot).  0: solo only.  Needs the engine's slot cache; an image request's slot is never cached."""
         if self._fits_slot(plen, left):
             return left
         if embeddings or not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0":
             return 0
-        room = self.slot_ctx - 8 - plen
         try:
             want = int(os.environ.get("STRATA_SLOT_ROOM") or 0)
         except ValueError:
             want = 0
-        return room if room >= max(2, want if want > 0 else self.slot_ctx // 4) else 0
+        room = self.slot_ctx - 8 - plen
+        return room if want > 0 and room >= max(2, want) else 0
 
     def _others_busy(self) -> bool:
         """[claude 12-22] a slot is in use, the full ones whose request waits for the solo path not counted (two of them would wait

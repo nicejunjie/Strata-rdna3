@@ -2,11 +2,13 @@
 its slot is admitted when its prompt leaves room, and goes on on the solo path when the slot is full - the same tokens as alone."""
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.test_parallel import ParallelService as FakeEngineCase  # noqa: E402
@@ -33,6 +35,7 @@ class SlotFull(FakeEngineCase):
     def heads(self):
         return [ln.split()[0] for ln in self.log.read_text().splitlines()]
 
+    @mock.patch.dict(os.environ, {"STRATA_SLOT_ROOM": "15"})
     def test_full_slots_continue_alone(self):
         for n in (2, 4):
             with self.subTest(n=n):
@@ -44,6 +47,7 @@ class SlotFull(FakeEngineCase):
                 self.doCleanups()
                 self.setUp()
 
+    @mock.patch.dict(os.environ, {"STRATA_SLOT_ROOM": "15"})
     def test_more_requests_than_slots(self):
         self.start(2, slot_cache=True)
         self.engine.slot_ctx = 60
@@ -92,6 +96,15 @@ class SlotFull(FakeEngineCase):
         self.assertTrue(any(r[0] == "GEN" and int(r[2]) == n and int(r[3]) == 0 for r in rows), rows)
         self.assertFalse([r for r in rows if r[0] == "BGEN" and int(r[2]) == n], rows)
 
+    def test_off_unless_asked(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("STRATA_SLOT_ROOM", None)
+            self.start(2, slot_cache=True)
+            self.engine.slot_ctx = 40960
+            self.assertEqual(self.engine._slot_room(1000, 512, None), 512)
+            self.assertEqual(self.engine._slot_room(1000, 200000, None), 0)
+
+    @mock.patch.dict(os.environ, {"STRATA_SLOT_ROOM": "10240"})
     def test_room(self):
         self.start(2, slot_cache=True)
         e = self.engine
