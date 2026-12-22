@@ -98,7 +98,7 @@ static_assert(GU_ROWS_N == 2 * D_ROWS_K && D_ROWS_N == GU_ROWS_K, "native expert
 // the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_XS = GGML_TYPE_IQ4_XS,
-              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0,
+              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ1_M = GGML_TYPE_IQ1_M,
               // Aurora (opt-in, HIP gfx11 only): Unsloth UD-Q4_K_XL's experts - gate/up Q4_K (one layer Q5_K), down Q5_1
               // (five layers Q8_0).  Their weights are w = d_w q + m_w (a minimum), so a sub-block's dot is
               //   sum w x = d_x (d_w sum q a + m_w sum a):
@@ -108,7 +108,7 @@ constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_
               // [claude] q4pf: Qwen4-35B-A3B's down formats (Q5_K, Q6_K; K = n_ff 512 = two super-blocks), FP16 pair kernel only
               T_Q6_K = GGML_TYPE_Q6_K;
 static_assert(sizeof(block_q6_K) == 210, "the Q6_K block this file decodes");
-static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
+static_assert(sizeof(block_iq1_m) == 56 && sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
               sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
               sizeof(block_q5_K) == 176 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34,
@@ -116,22 +116,22 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
-    return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
+    return t == T_IQ1_M ? 56 : t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
          : t == T_Q6_K ? 210 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
-    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
+    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_IQ1_M ? 3 : 5;
 }
 // [claude] q4pf: the formats read a 256-value super-block at a time along K (a down in one of them needs n_ff % 256 == 0)
 __host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; }
 // [claude 12-19] iqd: IQ super-block formats taken as downs on the geometry builds (n_ff % 256 == 0)
-__host__ __device__ constexpr bool iq_sb_down(int t) { return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ4_XS; }
+__host__ __device__ constexpr bool iq_sb_down(int t) { return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ4_XS || t == T_IQ2_S; }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
 __host__ __device__ constexpr int grid_bytes(int t) {
-    return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
+    return t == T_IQ1_M ? 2048 * 4 : t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
          : t == T_IQ3_S ? 512 * 4 : 0;
 }
 __host__ __device__ constexpr size_t smem_bytes(int t, int ww, int astages = ASTAGES) {
@@ -318,17 +318,62 @@ __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
 }
 template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
     static_assert(NW >= raw_words(T), "raw words");
-    if constexpr (T == T_IQ2_XXS) {
+    if constexpr (T == T_IQ1_M) {
+        w[0] = ld32(bp + 4 * ib);
+        w[1] = ld16(bp + 32 + 2 * ib);
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(bp + 48);
+        const uint32_t d16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) | ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u);
+        const uint32_t tmp = sc[ib >> 1] >> (6 * (ib & 1));
+        const uint32_t sc0 = 2u * (tmp & 7u) + 1u;
+        const uint32_t sc1 = 2u * ((tmp >> 3) & 7u) + 1u;
+        w[2] = d16 | (sc0 << 16) | (sc1 << 24);
+    } else if constexpr (T == T_IQ2_XXS) {
+#if defined(__HIPCC__)
+        typedef unsigned int u2_t __attribute__((ext_vector_type(2)));
+        typedef u2_t u2a2 __attribute__((aligned(2)));
+        const u2_t qv = *reinterpret_cast<const u2a2*>(bp + 2 + 8 * ib);
+        w[0] = qv.x; w[1] = qv.y; w[2] = ld16(bp);
+#else
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
+#endif
     } else if constexpr (T == T_IQ2_XS) {
+#if defined(__HIPCC__)
+        typedef unsigned int u2_t __attribute__((ext_vector_type(2)));
+        typedef u2_t u2a2 __attribute__((aligned(2)));
+        const u2_t qv = *reinterpret_cast<const u2a2*>(bp + 2 + 8 * ib);
+        w[0] = qv.x; w[1] = qv.y; w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16);
+#else
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16);
+#endif
     } else if constexpr (T == T_IQ2_S) {
+#if defined(__HIPCC__)
+        typedef uint32_t u1a2 __attribute__((aligned(2)));
+        w[0] = *reinterpret_cast<const u1a2*>(bp + 2 + 4 * ib);
+        w[1] = *reinterpret_cast<const u1a2*>(bp + 34 + 4 * ib);
+#else
         w[0] = ld32(bp + 2 + 4 * ib); w[1] = ld32(bp + 34 + 4 * ib);
+#endif
         w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) bp[74 + ib] << 24);
     } else if constexpr (T == T_IQ3_XXS) {
+#if defined(__HIPCC__)
+        typedef unsigned int u2_t __attribute__((ext_vector_type(2)));
+        typedef u2_t u2a2 __attribute__((aligned(2)));
+        typedef uint32_t u1a2 __attribute__((aligned(2)));
+        const u2_t qv = *reinterpret_cast<const u2a2*>(bp + 2 + 8 * ib);
+        w[0] = qv.x; w[1] = qv.y; w[2] = *reinterpret_cast<const u1a2*>(bp + 66 + 4 * ib); w[3] = ld16(bp);
+#else
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 66 + 4 * ib); w[3] = ld16(bp);
+#endif
     } else if constexpr (T == T_IQ3_S) {
+#if defined(__HIPCC__)
+        typedef unsigned int u2_t __attribute__((ext_vector_type(2)));
+        typedef u2_t u2a2 __attribute__((aligned(2)));
+        typedef uint32_t u1a2 __attribute__((aligned(2)));
+        const u2_t qv = *reinterpret_cast<const u2a2*>(bp + 2 + 8 * ib);
+        w[0] = qv.x; w[1] = qv.y; w[2] = *reinterpret_cast<const u1a2*>(bp + 74 + 4 * ib);
+#else
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 74 + 4 * ib);
+#endif
         w[3] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
     } else if constexpr (T == T_IQ4_XS) {
 #if defined(__HIPCC__)
@@ -559,7 +604,8 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 }
 
 template <int T> __device__ __forceinline__ const void* grid_src() {
-    if constexpr (T == T_IQ2_XXS) return iq2xxs_grid;
+    if constexpr (T == T_IQ1_M) return iq1s_grid_gpu;
+    else if constexpr (T == T_IQ2_XXS) return iq2xxs_grid;
     else if constexpr (T == T_IQ2_XS) return iq2xs_grid;
     else if constexpr (T == T_IQ2_S) return iq2s_grid;
     else if constexpr (T == T_IQ3_XXS) return iq3xxs_grid;
@@ -1514,6 +1560,7 @@ __host__ __device__ constexpr int nh_wpe(int t, bool gu, int nt) {
     return STRATA_NH_WPE && nt == 2 &&
            ((!gu && t == T_Q2_0) ||
             t == T_IQ4_XS || t == T_IQ4_NL || t == T_Q4_K || t == T_Q5_K ||
+            t == T_IQ3_S || t == T_IQ3_XXS ||
             (STRATA_NH_WPE > 1 && gu && (t == T_IQ2_XXS || t == T_IQ2_XS))) ? 6 : 1;
 }
 template <int WT, bool GU, int NT = 2>
@@ -1538,7 +1585,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     // [claude] HG (STRATA_NH_HGRID, NT = 2): the codebook as FP16 values (twice its bytes) and a sign entry as the FP16
     // sign bits of its 8 values, so a code group is one XOR and one packed FMA a value pair: the values are the same
     // (+-g exactly, g a small integer) and so is the one rounding of +-g * scale - bitwise the int8 route's
-    constexpr bool HG = STRATA_NH_HGRID && NT == 2 && grid_bytes(WT) > 0;
+    constexpr bool HG = STRATA_NH_HGRID && NT == 2 && grid_bytes(WT) > 0 && WT != T_IQ1_M;
     __shared__ __align__(16) uint8_t sgrid[HG ? 2 * GB : GB];
     // [claude] the 8-bit sign formats (IQ2_S, IQ3_S) under HG: one 16-entry table of 4-sign masks (two words) indexed by
     // each nibble - 128 B instead of 4 KB, so IQ3_S's item fits three blocks a WGP
@@ -1627,7 +1674,36 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
                 for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
                 return;
-            }
+            } else if constexpr (WT == T_IQ1_M) {
+                const float d = half_at(raw[2]);
+                const float d0 = d * (float) ((raw[2] >> 16) & 255u);
+                const float d1 = d * (float) (raw[2] >> 24);
+                const uint32_t* g = reinterpret_cast<const uint32_t*>(sgrid);
+                uint32_t hw[16];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t qhl = (raw[1] >> (4 * l)) & 0xfu;
+                    const uint32_t g32 = g[((raw[0] >> (8 * l)) & 0xffu) | ((qhl & 7u) << 8)];
+                    const float delta = (qhl & 8u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+                    const float ds = (l < 2) ? d0 : d1;
+                    const float v0 = ds * ((float) (g32 & 0xfu) + delta);
+                    const float v1 = ds * ((float) ((g32 >> 8) & 0xfu) + delta);
+                    const float v2 = ds * ((float) ((g32 >> 16) & 0xfu) + delta);
+                    const float v3 = ds * ((float) ((g32 >> 24) & 0xfu) + delta);
+                    const float v4 = ds * ((float) ((g32 >> 4) & 0xfu) + delta);
+                    const float v5 = ds * ((float) ((g32 >> 12) & 0xfu) + delta);
+                    const float v6 = ds * ((float) ((g32 >> 20) & 0xfu) + delta);
+                    const float v7 = ds * ((float) ((g32 >> 28) & 0xfu) + delta);
+                    hw[4 * l + 0] = nh_pack(v0, v1);
+                    hw[4 * l + 1] = nh_pack(v2, v3);
+                    hw[4 * l + 2] = nh_pack(v4, v5);
+                    hw[4 * l + 3] = nh_pack(v6, v7);
+                }
+                uint4* d4 = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) d4[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+                return;
+            } else {
             uint32_t q[8];
             float s0, s1;
             convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
@@ -1660,6 +1736,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
 #pragma unroll
             for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+            }
         };
         __syncthreads();                                  // the previous item is done with the buffers
         if (tid < TP) {
@@ -2164,8 +2241,8 @@ template <int... Ts> struct KqTypes {
         return ((t == Ts ? (f(std::integral_constant<int, Ts>{}), true) : false) || ...);
     }
 };
-using KqGuTypes = KqTypes<T_Q4_K, T_Q5_K, T_IQ4_XS, T_Q6_K, T_IQ3_XXS, T_IQ3_S>;
-using KqDTypes = KqTypes<T_Q5_K, T_Q6_K, T_Q4_K, T_IQ3_S, T_IQ4_XS>;
+using KqGuTypes = KqTypes<T_Q4_K, T_Q5_K, T_IQ4_XS, T_Q6_K, T_IQ3_XXS, T_IQ3_S, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M>;
+using KqDTypes = KqTypes<T_Q5_K, T_Q6_K, T_Q4_K, T_IQ3_S, T_IQ4_XS, T_IQ3_XXS, T_IQ2_S>;
 #endif
 bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__) && STRATA_FUSED_GEO_SEL
@@ -2493,7 +2570,7 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
 #define STRATA_NH_GU(T) do { bool qd_ = false; \
                              if constexpr (quad_fits(T)) { if (quad && (pair_mask & 1)) { native_h11p_kernel<T, true, 4><<<gq_gu, 512, 0, s>>>(b, g, tb, x, src, h, nullptr); qd_ = true; } } \
                              if (qd_) {} else if (pgu) native_h11p_kernel<T, true><<<STRATA_GP_GU(T), NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); \
-                             else native_h11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); } while (0)
+                             else if constexpr (T != T_IQ1_M) native_h11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); } while (0)
 #if STRATA_FUSED_GEO_SEL
     bool gu_listed = false;
     if constexpr (kKqDown) {
