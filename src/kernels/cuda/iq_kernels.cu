@@ -5297,6 +5297,20 @@ bool q4f_iq_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t
     return true;
 }
 
+template<int TG, int TD>
+bool q4f_iq_launch_rg(int rg_mode, const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                      const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                      const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    // rg_mode: 0 = adaptive (RG=2 for T=1..7 where finer tiles + lower VGPRs win; RG=4 for T=8 where tile count saturates), 2 or 4 = forced
+    const bool use_rg2 = (TG == 29) || (rg_mode == 2) || (rg_mode == 0 && cap_groups <= 56);
+    if constexpr (TG == 29) {
+        return q4f_iq_launch<29, TD, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+    } else {
+        return use_rg2 ? q4f_iq_launch<TG, TD, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
+                       : q4f_iq_launch<TG, TD, 4, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+    }
+}
+
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
@@ -5304,7 +5318,7 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
                      lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
     static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
                      q4f_max = q4e_env("STRATA_Q4F_MAX", STRATA_Q4F_MAX_DEFAULT), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
-                     q4f_iq3 = q4e_env("STRATA_Q4F_IQ3", 1), q4f_iq3_rg = q4e_env("STRATA_Q4F_IQ3_RG", 4),
+                     q4f_iq3 = q4e_env("STRATA_Q4F_IQ3", 1), q4f_iq3_rg = q4e_env("STRATA_Q4F_IQ3_RG", 0),
                      q4f_q8 = q4e_env("STRATA_Q4F_Q8", 1);   // [claude 12-13] q8port: 0 = Q8_0 experts on the generic kernels
 #if __has_include("strata/core/geometry_selected.hpp")
     static const bool kQ4fQ4kDown = q4e_env("STRATA_Q4F_Q4KD", 1) != 0;
@@ -5314,17 +5328,15 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
     // IQ3/IQ2/IQ1_M/IQ4_XS-down persistent single-launch path (all 40/40 layers of Heretic-v2/v3 & 30/40 IQ3_S/IQ4_XS layers of AD3)
     if (on && q4f && q4f_iq3 && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
         bool ok = false;
-        if (L.gu_type == 21 && L.d_type == 21)
-            ok = q4f_iq3_rg == 2 ? q4f_iq_launch<21, 21, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)
-                                 : q4f_iq_launch<21, 21, 4, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 18 && L.d_type == 21) ok = q4f_iq_launch<18, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 22 && L.d_type == 21) ok = q4f_iq_launch<22, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 21 && L.d_type == 18) ok = q4f_iq_launch<21, 18>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 16 && L.d_type == 21) ok = q4f_iq_launch<16, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 17 && L.d_type == 21) ok = q4f_iq_launch<17, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 16 && L.d_type == 22) ok = q4f_iq_launch<16, 22>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 29 && L.d_type == 21) ok = q4f_iq_launch<29, 21>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
-        else if (L.gu_type == 21 && L.d_type == 23) ok = q4f_iq_launch<21, 23>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (L.gu_type == 21 && L.d_type == 21)      ok = q4f_iq_launch_rg<21, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 18 && L.d_type == 21) ok = q4f_iq_launch_rg<18, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 22 && L.d_type == 21) ok = q4f_iq_launch_rg<22, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 18) ok = q4f_iq_launch_rg<21, 18>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 16 && L.d_type == 21) ok = q4f_iq_launch_rg<16, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 17 && L.d_type == 21) ok = q4f_iq_launch_rg<17, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 16 && L.d_type == 22) ok = q4f_iq_launch_rg<16, 22>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 29 && L.d_type == 21) ok = q4f_iq_launch_rg<29, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 23) ok = q4f_iq_launch_rg<21, 23>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
         if (ok) return true;
     }
     // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
