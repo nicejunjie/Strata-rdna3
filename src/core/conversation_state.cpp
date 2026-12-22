@@ -337,6 +337,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         }
     }
     const size_t tokens = c.ids.size();
+    ss.dirty_cells = -1;   // checkpoint restore may populate arbitrary KV range; force full zero on next fresh session
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
     const bool ok = sync(error);

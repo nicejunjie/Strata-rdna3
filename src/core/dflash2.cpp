@@ -752,7 +752,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     if (own_dispatch_enabled()) {   // [claude] q4aql: the round graph's node count, and no tape left at this address
         size_t nodes = 0;
         if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
-        if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_);
+        if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_, /*sync_on_capture=*/true);
         od_->note(DF2_EXEC[n], nodes);
     }
 #endif

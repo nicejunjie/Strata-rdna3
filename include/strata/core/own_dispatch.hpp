@@ -108,7 +108,8 @@ struct OwnDispatchHsa {
 
 class OwnDispatch {
 public:
-    OwnDispatch(int device, cudaStream_t stream) : device_(device), stream_(stream) {}
+    OwnDispatch(int device, cudaStream_t stream, bool sync_on_capture = false)
+        : device_(device), stream_(stream), sync_on_capture_(sync_on_capture) {}
     OwnDispatch(const OwnDispatch&) = delete;
     OwnDispatch& operator=(const OwnDispatch&) = delete;
     ~OwnDispatch() {   // (the verifier synchronized its stream first)
@@ -311,7 +312,10 @@ private:
         (void) cudaStreamQuery(stream_);
         const uint64_t w0 = h.load_write_index(q_);
         err = cudaGraphLaunch(graph, stream_);
-        if (err == cudaSuccess) (void) cudaStreamQuery(stream_);
+        if (err == cudaSuccess) {
+            if (sync_on_capture_) (void) cudaStreamSynchronize(stream_);
+            else (void) cudaStreamQuery(stream_);
+        }
         const uint64_t w1 = h.load_write_index(q_);
         if (w0_out) *w0_out = w0;
         if (w1_out) *w1_out = w1;
@@ -540,6 +544,7 @@ private:
 
     int device_;
     cudaStream_t stream_;
+    bool sync_on_capture_ = false;
     bool broken_ = false;
     hsa_queue_t* q_ = nullptr;
     amd_signal_t* sig_ = nullptr;

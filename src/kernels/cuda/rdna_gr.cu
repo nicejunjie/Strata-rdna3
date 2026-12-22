@@ -1768,6 +1768,29 @@ __global__ void r8_to_bf16_kernel(const int8_t* __restrict__ q, const uint16_t* 
     const uint32_t u = __float_as_uint(v);
     out[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // round to nearest even
 }
+__global__ void r8_to_bf16_vec16_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ sc,
+                                        uint16_t* __restrict__ out, long long n16) {
+    const long long idx = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n16) return;
+    const float s = h2f(sc[idx >> 1]);
+    const uint4 qv = reinterpret_cast<const uint4*>(q)[idx];
+    const uint32_t ws[4] = {qv.x, qv.y, qv.z, qv.w};
+    uint32_t o[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t w = ws[k];
+        auto cvt = [&](int shift) -> uint32_t {
+            const float v = (float) (int8_t) (w >> shift) * s;
+            const uint32_t u = __float_as_uint(v);
+            return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+        };
+        o[2 * k] = cvt(0) | (cvt(8) << 16);
+        o[2 * k + 1] = cvt(16) | (cvt(24) << 16);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(out + idx * 16);
+    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+}
 uint16_t* g_r8_scratch[64][2] = {};
 }  // namespace
 
@@ -1793,7 +1816,12 @@ const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols
     }
     const long long n = rows * cols;
     const uint16_t* sc = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(r8) + r8_soff((size_t) n));
-    r8_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(r8, sc, out, n);
+    if (n > 0 && (n & 15) == 0 && (((uintptr_t) r8 | (uintptr_t) out) & 15) == 0) {
+        const long long n16 = n >> 4;
+        r8_to_bf16_vec16_kernel<<<(unsigned) ((n16 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(r8, sc, out, n16);
+    } else {
+        r8_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(r8, sc, out, n);
+    }
     return out;
 }
 

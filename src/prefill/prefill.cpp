@@ -585,6 +585,18 @@ inline bool pf_hcdown() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] == '1'; }();
     return v;
 }
+inline int64_t pf_hcdown_min_t() {
+    static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 256; }();
+    return v;
+}
+inline int64_t pf_gemm_min_t() {
+    static const int64_t v = [] {
+        if (const char* e = std::getenv("STRATA_PF_GEMM_MIN_T")) return (int64_t) std::atoll(e);
+        if (const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T")) return (int64_t) std::atoll(e);
+        return (int64_t) 256;
+    }();
+    return v;
+}
 constexpr int64_t XN_PAD = 64;
 // S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
 // hipBLASLt's own k order (bitwise: strata_pf_hcdown_exact_bf16), xn16 written with token stride 10240 + 64 (the inject
@@ -3576,7 +3588,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     {
         static const bool on = [] { const char* v = std::getenv("STRATA_PF_BF16W"); return v == nullptr || v[0] != '0'; }();
         const int64_t n = w->ne1 > 0 ? w->ne1 : 1, k = w->ne0;
-        if (on && X_lo == nullptr && !x_f16 && (ldx == 0 || ldx == k) && (ldy == 0 || ldy == n) && T >= 64 && n >= 64 &&
+        if (on && X_lo == nullptr && !x_f16 && (ldx == 0 || ldx == k) && (ldy == 0 || ldy == n) && T >= pf_hcdown_min_t() && n >= 64 &&
             n <= 1024 && k % 64 == 0 && w->q8_scale == nullptr && ((uintptr_t) X % 16) == 0 &&
             strata_pf_hcdown_bf16(X, k, wb, wb, n, 0, Y, Y, T, k, stream ? stream : gm.stream()))   // (ni 0: the second weight / output are never touched)
             return true;
@@ -4034,7 +4046,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                       std::to_string((long long) m.r_cap) + "): STRATA_TP_PREFILL_OWNROWS lays out TP reads only";
                 return false;
             }
-            const int64_t ldx_c = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() && !m.xn16_lo ? D + XN_PAD : D;
+            const int64_t hc_pad_min_t = std::max<int64_t>(pf_hcdown() ? pf_hcdown_min_t() : pf_switch_min_t(), 64);
+            const int64_t ldx_c = hc_pad() && T >= hc_pad_min_t && !gr_unfused() && !m.xn16_lo ? D + XN_PAD : D;
             // (the addresses below the allocation are never read or written: every access is buf + o0 * stride and on)
             m.emb = m.emb_a - o0 * N; m.bo = m.emb; m.R = m.R_a - rb * D; m.grs = m.grs_a - o0 * HC;
             m.xn16 = m.xn16_a - o0 * ldx_c; m.lo = m.lo_a - o0 * LR; m.lo16 = m.lo16_a - o0 * LR; m.inj = m.inj_a - o0 * HC;
@@ -4222,6 +4235,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return true;
         };
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+        ss.mark_dirty(p0 + T + 64);
+        if (dp_foreign_ != nullptr) dp_foreign_->mark_dirty(p0 + T + 64);
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
@@ -4991,7 +5006,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // (strata_pf_hcdown_bf16: X read once; hipBLASLt ran them at ~3 TFLOPS, 25-30 ms a chunk); FP32 sums in
                     // another k order (rounding-level).  STRATA_PF_SKINNY=0: hipBLASLt.
                     static const bool ple_wmma = [] { const char* v = std::getenv("STRATA_PF_SKINNY"); return v == nullptr || v[0] != '0'; }();
-                    if (ple_wmma && pw.key_bf16 != nullptr && e16_lo == nullptr && nb >= 64) {
+                    if (ple_wmma && pw.key_bf16 != nullptr && e16_lo == nullptr && nb >= pf_hcdown_min_t()) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                         if (!strata_pf_hcdown_bf16(e16, N, pw.value_bf16, pw.key_bf16, N, HD, val, key, nb, N, m.cs)) {
                             m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
@@ -5073,7 +5088,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (tp) cudaStreamWaitEvent(cs, m.tp_done, 0);   // [claude] TP prefill: this GPU's last copies have read their buffers
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
-                const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
+                const int64_t hc_pad_min_t = std::max<int64_t>(pf_hcdown() ? pf_hcdown_min_t() : pf_switch_min_t(), 64);
+                const int64_t ldx = hc_pad() && T >= hc_pad_min_t && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 // [claude] TP prefill: the hyper-connection read on this path's rows only (o0, To; the whole chunk otherwise)
@@ -5098,7 +5114,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(xn16_o, ldx, (const uint16_t*) wd->data, lo_o, To, LR, D);
-                } else if (wd->q8_scale == nullptr && ldx != D) {
+                } else if (wd->q8_scale == nullptr && ldx != D && To >= pf_hcdown_min_t()) {
                     if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !strata_pf_hcdown_bf16(xn16_o, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
@@ -5250,7 +5266,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             err = "prefill TP: the GDN conv's head half did not run"; return false;
                         }
                         pt.mark(kPfGdnRec, cs);
-                        const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                        const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                         const int64_t ly = ld_y > 0 ? ld_y : ZV;
                         auto rec = [&](int64_t t0, int64_t nt) -> bool {
                             if (gdn_recurrence_tp(state, hb_o + t0 * CQ, m.gate + t0 * HV, m.beta + t0 * HV, z_o + t0 * ZV,
@@ -5336,7 +5352,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
-                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                    ld_y);
                     pt.mark(kPfGdnOut, cs);
@@ -5553,7 +5569,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(at_o, To * kNHead, m.cs);
                     pt.mark(kPfQsaOut, cs);
-                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                     const int64_t la = ld_a > 0 ? ld_a : ZV;
                     uint16_t* const ah_o = m.attn_h + qb * la;
                     gate_attn(at_o, Qf_o, ah_o, To, m.cs, ld_a);
@@ -5822,7 +5838,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsaOut, cs);
-                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;

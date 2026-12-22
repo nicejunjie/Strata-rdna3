@@ -576,6 +576,78 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
 #endif
 }
 
+// 64x64 fused-inject variant for moderate T (<= 1024): folds ni <= 16 into n0==0 so no wasted tail tile & higher CU occupancy
+__global__ void __launch_bounds__(128) kernel_hcdown_64x64_inj(
+    const uint16_t* __restrict__ X, int ldx, const uint16_t* __restrict__ Wd, const uint16_t* __restrict__ Wi,
+    int nd, int ni, float* __restrict__ lo, float* __restrict__ inj, int M, int K) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BM64 = 64, BN64 = 64, BK64 = 64, LDK64 = BK64 + 8;
+    __shared__ __align__(16) uint16_t sA[BM64][LDK64], sB[BN64][LDK64], sI[16][LDK64];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_n = (nd + BN64 - 1) / BN64;
+    const int m0 = (blockIdx.x / num_n) * BM64, n0 = (blockIdx.x % num_n) * BN64;
+    const bool do_inj = (n0 == 0 && ni > 0);
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) { return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq); };
+    auto ldB = [&](int k0, int r) { return *reinterpret_cast<const uint4*>(Wd + (size_t) min(n0 + r, nd - 1) * K + k0 + 8 * sq); };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, ri0 = {0, 0, 0, 0};
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 16); ra2 = ldA(k0, sr + 32); ra3 = ldA(k0, sr + 48);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 16); rb2 = ldB(k0, sr + 32); rb3 = ldB(k0, sr + 48);
+        if (do_inj) ri0 = *reinterpret_cast<const uint4*>(Wi + (size_t) min(sr, ni - 1) * K + k0 + 8 * sq);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 16][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra2; *reinterpret_cast<uint4*>(&sA[sr + 48][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[sr + 16][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[sr + 48][8 * sq]) = rb3;
+        if (do_inj) *reinterpret_cast<uint4*>(&sI[sr][8 * sq]) = ri0;
+    };
+    f8 acc[2][2], acc_i = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    acc[0][0] = acc[0][1] = acc[1][0] = acc[1][1] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0); store(); __syncthreads();
+    const int ar = 32 * wm + l16, br = 32 * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const hb16 a0 = bfrag(&sA[ar][ks]), a1 = bfrag(&sA[ar + 16][ks]);
+            const hb16 b0 = bfrag(&sB[br][ks]), b1 = bfrag(&sB[br + 16][ks]);
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0][0]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b1, acc[0][1]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc[1][1]);
+            if (do_inj) {
+                const hb16 bi = bfrag(&sI[l16][ks]);
+                acc_i = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wn == 0 ? a0 : a1, bi, acc_i);
+            }
+        }
+        if (more) { __syncthreads(); store(); __syncthreads(); }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int n = n0 + 32 * wn + 16 * j + l16;
+            if (n >= nd) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 32 * wm + 16 * i + 2 * e + hi;
+                if (m < M) lo[(size_t) m * nd + n] = acc[i][j][e];
+            }
+        }
+    if (do_inj && l16 < ni) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int m = m0 + 32 * wm + 16 * wn + 2 * e + hi;
+            if (m < M) inj[(size_t) m * ni + l16] = acc_i[e];
+        }
+    }
+#endif
+}
+
 // S23/S (STRATA_HCD_EXACT=1): the HC down projection (N 320, K 10240, BF16 in, FP32 out) bitwise equal to hipBLASLt
 // solution 1176 / 1177 (MT32x96 / MT96x96, StaggerU 32, stride 256 B): every output is the k tiles of 32 accumulated in
 // order, 16 per WMMA, starting at k tile 4 * (token tile of 96 % 32) and wrapping (hcd_bit / hcd_perm probes: 0 of
@@ -658,6 +730,12 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
     if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
     if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
+    if (T <= 1024 && (nd % 64) == 0 && ni > 0 && ni <= 16) {
+        const unsigned g64 = (unsigned) (((T + 63) / 64) * ((nd + 63) / 64));
+        pfg::kernel_hcdown_64x64_inj<<<g64, 128, 0, static_cast<hipStream_t>(stream)>>>(
+            X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo, inj, (int) T, (int) K);
+        return hipGetLastError() == hipSuccess;
+    }
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
     pfg::kernel_hcdown<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,

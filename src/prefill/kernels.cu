@@ -220,8 +220,8 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs4_kernel(float* __restric
                                                                 float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                                 int64_t ldx) {
     __shared__ float sh[32];
-    __shared__ __align__(16) float xs[N];
-    constexpr int F = N / 4;   // 640 float4 a row
+    constexpr int F = N / 4;
+    constexpr int NJ = (F + 255) / 256;
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
@@ -229,9 +229,10 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs4_kernel(float* __restric
     const float4* b4 = reinterpret_cast<const float4*>(bo + t * N);
     const int64_t xo = t * ldx + (int64_t) c * N;
     const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
-    float4 v[3];
+    float4 v[NJ];
+    float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < NJ; ++j) {
         const int f = threadIdx.x + 256 * j;
         if (f < F) {
             const float4 a = r4[f], b = b4[f];
@@ -239,18 +240,14 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs4_kernel(float* __restric
             x.x = fmaf(b.x, sc, a.x); x.y = fmaf(b.y, sc, a.y); x.z = fmaf(b.z, sc, a.z); x.w = fmaf(b.w, sc, a.w);
             r4[f] = x;
             v[j] = x;
-            *reinterpret_cast<float4*>(&xs[4 * f]) = x;
+            ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
         }
     }
-    __syncthreads();
-    float ss = 0.0f;
-#pragma unroll
-    for (int k = 0; k < GRW_PER; ++k) { const float x = xs[threadIdx.x + 256 * k]; ss = fmaf(x, x, ss); }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
     const float4* w4 = reinterpret_cast<const float4*>(w + c * N);
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < NJ; ++j) {
         const int f = threadIdx.x + 256 * j;
         if (f < F) {
             const float4 g = w4[f];
@@ -2395,6 +2392,60 @@ __global__ void __launch_bounds__(NT) gr_upmix_kernel(const uint16_t* __restrict
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
 }
+// BK=64 K-staged 32-col upmix (18 KB LDS -> 3 blocks/CU + 128B-aligned FP32 epilogue; bit-exact with gr_upmix_kernel)
+__global__ void __launch_bounds__(256) gr_upmix_d32_bk64_kernel(
+    const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+    const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+    float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+    constexpr int UM_D32 = 32, BK = 64, BLD = BK + 8;
+    __shared__ __align__(16) uint16_t sB[HC * UM_D32][BLD];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wn = wave & 1, wt = wave >> 1;
+    const int64_t t0 = (int64_t) blockIdx.y * 64 + 16 * wt;
+    const int d0 = blockIdx.x * UM_D32;
+    const int64_t ta = t0 + l16 < T ? t0 + l16 : T - 1;
+    const uint16_t* arow = lo16 + ta * LR;
+    um_f8 acc[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) acc[c] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int sq = tid & 7, sr = tid >> 3;
+    for (int k0 = 0; k0 < LR; k0 += BK) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int rr = sr + 32 * s;
+            const int c = rr >> 5, dd = rr & 31;
+            *reinterpret_cast<uint4*>(&sB[rr][8 * sq]) = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + k0 + 8 * sq);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const um_b16 a = um_frag(arow + k0 + ks);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) acc[c] = um_wmma(a, um_frag(&sB[c * UM_D32 + 16 * wn + l16][ks]), acc[c]);
+        }
+        if (k0 + BK < LR) __syncthreads();
+    }
+    if (t0 >= T) return;
+    const int d = d0 + 16 * wn + l16;
+    float wc[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) wc[c] = w[c * N + d];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t t = t0 + 2 * i + hi;
+        if (t >= T) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float x = R[t * D + c * N + d] * rs[t * HC + c] * wc[c];
+            s = fmaf(x, sigm(acc[c][i]), s);
+        }
+        s /= (float) HC;
+        mixed[t * N + d] = s;
+        if (mixed16) mixed16[t * N + d] = act16(s);
+        if (mixed_h) mixed_h[t * N + d] = hf(s);
+    }
+}
 #endif
 #if !defined(__HIPCC__)
 // S23 on CUDA (sm_80+; opt-in STRATA_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
@@ -2621,6 +2672,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     }();
     if (!gfx11 || T <= 0) return false;
+    static const bool d32 = [] { const char* e = std::getenv("STRATA_HC_UPMIX_D32"); return !(e && e[0] == '0'); }();
+    if (d32 && LR % 64 == 0 && N % 32 == 0 && T >= 32) {
+        gr_upmix_d32_bk64_kernel<<<dim3(N / 32, (unsigned) ((T + 63) / 64)), 256, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_upmix");
+        return true;
+    }
     static const int nt = [] { const char* e = std::getenv("STRATA_HC_UPMIX_NT"); return e && std::atoi(e) == 256 ? 256 : 512; }();
     if (nt == 256)
         gr_upmix_kernel<256><<<dim3(N / UM_D, (unsigned) ((T + 127) / 128)), 256, 0, (cudaStream_t) stream>>>(

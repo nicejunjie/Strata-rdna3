@@ -30,6 +30,10 @@ namespace strata::core {
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
+    int64_t dirty_cells = -1;       ///< high-water cell written since last session_zero (-1 = full zero required)
+    void mark_dirty(int64_t end_pos) {
+        if (dirty_cells >= 0 && end_pos > dirty_cells) dirty_cells = end_pos;
+    }
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)

@@ -1556,16 +1556,24 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, int64_t dirty_cells) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
+    static const bool force_full = [] { const char* v = std::getenv("STRATA_QSA_ZERO_FULL"); return v && v[0] == '1'; }();
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
 #if STRATA_ELASTIC_IDX
     const int64_t live_slots = st.kv_elastic >= 0 && st.kv_mode == 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
 #else
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
 #endif
-    const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
+    // In identity-page-table mode (kv_mode == 0), pages beyond dirty_cells were already zeroed on the initial full zero
+    // and never written since; zeroing only up to ceil(dirty_cells / page_size) + 2 is bitwise identical and cuts 27.6 ms
+    // of 262K KV memset down to <0.1 ms on short requests.
+    const bool partial = !force_full && dirty_cells >= 0 && st.kv_mode == 0;
+    const int64_t zero_slots = partial
+        ? std::min<int64_t>(live_slots, (dirty_cells > 0 ? (dirty_cells + s.page_size - 1) / s.page_size : 0) + 2)
+        : live_slots;
+    const size_t rows = (size_t) zero_slots * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
@@ -1588,18 +1596,21 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+    const int64_t zero_pooled = partial
+        ? std::min<int64_t>(st.idx_pooled_rows, (dirty_cells > 0 ? dirty_cells / s.idx_block : 0) + 4)
+        : st.idx_pooled_rows;
 #if STRATA_ELASTIC_IDX
     if (st.kv_elastic >= 0) {   // the pooled keys in the elastic range: what is mapped (the rest is zeroed when mapped)
         const ElasticPool& ep = *g_pools[(size_t) st.kv_elastic];
         for (size_t a = 0; a < ep.off.size(); ++a)
             if (ep.range.base() + ep.off[a] == (const uint8_t*) st.idx_pooled) {
-                const uint64_t b = std::min<uint64_t>(pool_array_mapped_bytes(ep, a), (uint64_t) st.idx_pooled_rows * s.idx_dim * 4);
+                const uint64_t b = std::min<uint64_t>(pool_array_mapped_bytes(ep, a), (uint64_t) zero_pooled * s.idx_dim * 4);
                 cudaMemsetAsync(st.idx_pooled, 0, (size_t) b, cs);
                 return;
             }
     }
 #endif
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_pooled, 0, (size_t) zero_pooled * s.idx_dim * 4, cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
