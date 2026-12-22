@@ -1709,8 +1709,8 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
             if (inj_up && fused && m.bar != nullptr) {
                 static const bool gr2 = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
                 if (gr2) {
-                    // [claude 12-15] STRATA_GR_HALF=1: even 4..8 rows as two half-grids of fused2<T/2> (exact; opt-in)
-                    static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return v && v[0] == '1'; }();
+                    // [claude 12-15] STRATA_GR_HALF (default ON on gfx11): even 4..8 rows as two half-grids of fused2<T/2> (exact)
+                    static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return !(v && v[0] == '0'); }();
                     if constexpr (T % 2 == 0 && T >= 4) {
                         if (half) { rdna_gr_fused2h<T / 2><<<gr2_nbx<T / 2>() * 2 * HC * 2, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return; }
                     }
@@ -1806,11 +1806,50 @@ bool rdna_gr_enabled() {
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, unsigned long long* sb, int si) {
     RdnaGr m;
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
-    m.part = scratch;
-    m.ss = scratch + (size_t) n_tok * 2 * HC * PR;
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) m.bar = g_gr_bar[dev];
     cudaStream_t st = (cudaStream_t) stream;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // Odd 3/5/7 rows: pad to n_tok + 1 with a dummy copy of the last row whose outputs go to scratch tail,
+    // enabling the 144-block rdna_gr_fused2h<(n_tok+1)/2> kernel (bitwise identical for all real rows).
+    static const bool half_on = [] { const char* v = std::getenv("STRATA_GR_HALF"); return !(v && v[0] == '0'); }();
+    static const bool odd8_on = [] { const char* v = std::getenv("STRATA_GR_ODD8"); return !(v && v[0] == '0'); }();
+    static const bool a8_on = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
+    static const bool inj_up_on = [] { const char* v = std::getenv("STRATA_GR_INJ_UP"); return v && v[0] == '1'; }();
+    static const bool fused_on = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
+    static const bool gr2_on = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
+    static const int only_mode = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();
+    if (half_on && odd8_on && a8_on && inj_up_on && fused_on && gr2_on && only_mode == 0 &&
+        (n_tok == 3 || n_tok == 5 || n_tok == 7) && scratch != nullptr && m.bar != nullptr &&
+        a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
+        const int np = n_tok + 1;
+        m.part = scratch;
+        m.ss = scratch + (size_t) np * 2 * HC * PR;
+        float* dz = m.ss + (size_t) np * 2 * HC;
+        dz = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(dz) + 255) & ~(uintptr_t) 255);
+        static_assert((size_t) 4 * (2 * HC * PR + 2 * HC) + D + N + LR + 2 * HC + N / 32 * 9 + 256 <= (size_t) 3 * D, "odd3 scratch");
+        FusedGrArgs z = a[n_tok - 1];
+        z.R_out = dz; dz += D;
+        z.mixed = dz; dz += N;
+        z.lo = dz; dz += LR;
+        z.rs = dz; dz += HC;
+        z.inject_out = z.w_inject != nullptr ? dz : nullptr; dz += HC;
+        dz = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(dz) + 255) & ~(uintptr_t) 255);
+        z.q8_mixed = a[0].q8_mixed != nullptr ? reinterpret_cast<uint8_t*>(dz) : nullptr;
+        z.q8_cnt = nullptr;
+        m.a[n_tok] = z;
+        if (sb) gpu_stamp(sb, si, st);
+        switch (np) {
+            case 4: rdna_gr_fused2h<2><<<gr2_nbx<2>() * 2 * HC * 2, TH, 0, st>>>(m); break;
+            case 6: rdna_gr_fused2h<3><<<gr2_nbx<3>() * 2 * HC * 2, TH, 0, st>>>(m); break;
+            default: rdna_gr_fused2h<4><<<gr2_nbx<4>() * 2 * HC * 2, TH, 0, st>>>(m); break;
+        }
+        if (sb) gpu_stamp(sb, si + 1, st);
+        return;
+    }
+#endif
+    m.part = scratch;
+    m.ss = scratch + (size_t) n_tok * 2 * HC * PR;
     switch (n_tok) {
         case 1: launch<1>(m, st, sb, si); break;
         case 2: launch<2>(m, st, sb, si); break;
@@ -1843,7 +1882,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     // 8-row slices of fused2h<4>.  The same 144-block grid as fused2h<4> (gr2_nbx does not depend on T), fused2<T>'s registers and
     // LDS; each row's arithmetic is fused2<T>'s (the same per row at any T): exact.  C16 profile: 110 launches a window, ~16 us each.
     static const bool half16 = [] { const char* v = std::getenv("STRATA_GR_HALF16"); return !(v && v[0] == '0'); }();   // default on: C16 +1.7%, C12 +3.2%, C10 +3.4%, identical
-    static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return v && v[0] == '1'; }();
+    static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return !(v && v[0] == '0'); }();
     static const bool a8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
     static const bool inj_up = [] { const char* v = std::getenv("STRATA_GR_INJ_UP"); return v && v[0] == '1'; }();
     static const bool fused = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
