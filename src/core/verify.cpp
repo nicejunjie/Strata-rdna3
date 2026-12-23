@@ -6261,8 +6261,7 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         const Verifier* hh = tp_head_ ? this : tp_peer_;
         bool want = hsb && hs_avail_ && tp_peer_->hs_avail_;
         for (int t = 0; want && t < S; ++t) {
-            const strata::kernels::SamplerParams& sp = hh->slot_sp_[(size_t) rows[t]];
-            if (!(sp.greedy || sp.temperature <= 0.0f)) want = false;
+            if (hh->slot_draws(rows[t])) want = false;
         }
         for (Verifier* x : v)
             if (x->hs_avail_ && x->hs_mode_ != want) x->tp_hs_mode(want);
@@ -6418,8 +6417,21 @@ bool Verifier::sample_rows(int S, std::string& err) {
     bool any = false;
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!slot_draws(last_rows_[t])) continue;
+        sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
+        if (const SlotHist hs = (size_t) last_rows_[t] < slot_hist_.size() ? slot_hist_[(size_t) last_rows_[t]] : SlotHist{}; hs.h > 0) {
+            int j = 0;   // the row's place among its slot's rows
+            while (j < t && last_rows_[t - j - 1] == last_rows_[t]) ++j;
+            strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hs.rows + (size_t) j * (size_t) hs.h,
+                                           hs.h, sp, m_out_ + t, cs_);
+            any = true;
+            continue;
+        }
+#else
         if (sp.greedy || sp.temperature <= 0.0f) continue;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
+#endif
         sp.penalty_last_n = 0;
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0, sp,
                                        m_out_ + t, cs_);

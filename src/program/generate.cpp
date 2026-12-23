@@ -16128,7 +16128,7 @@ int main(int argc, char** argv) {
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
 #if __has_include("strata/core/geometry_selected.hpp")
                                        " batch_groups=" + std::to_string(o.batch_groups) +   // [claude ms-20261214] the slots' cells (--batch-context)
-                                       " batch_context=" + std::to_string(STRATA_SLOT_CTX) + kvp_info()).c_str() : "");
+                                       " batch_context=" + std::to_string(STRATA_SLOT_CTX) + " slot_sampling=1" + kvp_info()).c_str() : "");
 #else
                                        " batch_groups=" + std::to_string(o.batch_groups)).c_str() : "");
 #endif
@@ -16881,6 +16881,39 @@ int main(int argc, char** argv) {
                         (long long) (free_b >> 20), (long long) o.prefill_chunk);
             return true;
         };
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-22] a slot's own penalties and logit bias in the batch windows: its rows' histories and its bias vector on the head's device
+        int32_t* d_slot_hist = nullptr;
+        float* d_slot_bias = nullptr;
+        std::vector<int> slot_hist_n;      // per slot: the penalty window (0: none)
+        const int slot_hist_rows = strata::kernels::kVerifyMaxT;
+        if (o.batch > 0) {
+            const strata::core::OnDevice on_h(hist_dev);
+            const size_t ns = (size_t) o.batch;
+            if (cudaMalloc(&d_slot_hist, ns * (size_t) slot_hist_rows * (size_t) kPenaltyWindowCap * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_slot_bias, ns * (size_t) n_vocab * sizeof(float)) != cudaSuccess) {
+                std::fprintf(stderr, "strata serve: --batch: the slots' penalty and bias buffers failed\n");
+                return 1;
+            }
+            slot_hist_n.assign(ns, 0);
+        }
+        // the slots' history rows of the window about to start, as the solo loop stages its own (penalty_rows)
+        auto stage_slot_hist = [&](const int* rows, int S, const int32_t* tok, auto&& ids_of) -> bool {
+            for (int t = 0; t < S;) {
+                const int b = rows[t], t0 = t;
+                while (t < S && rows[t] == b) ++t;
+                const int h = (size_t) b < slot_hist_n.size() ? slot_hist_n[(size_t) b] : 0;
+                if (h <= 0) continue;
+                const std::vector<int32_t>& ids = ids_of(b);
+                strata::kernels::penalty_rows(ids.data(), (int64_t) ids.size(), tok + t0, t - t0, h, hist_stage.data());
+                const strata::core::OnDevice on_h(hist_dev);
+                if (cudaMemcpy(d_slot_hist + (size_t) b * (size_t) slot_hist_rows * (size_t) kPenaltyWindowCap, hist_stage.data(),
+                               (size_t) (t - t0) * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                    return false;
+            }
+            return true;
+        };
+#endif
         // ---- --batch: the slots of the batch windows
         struct BSlot {
             bool active = false, stop = false;
@@ -17470,6 +17503,10 @@ int main(int argc, char** argv) {
             if (g_tap_src_pending) {   // [claude 12-19] the last window's slot tap copies have read its taps
                 if (cudaEventSynchronize(g_tap_src_ev) != cudaSuccess) { err = "the slot tap copies failed"; }
                 g_tap_src_pending = false;
+            }
+            if (!stage_slot_hist(rows, S, tok, [&](int b) -> const std::vector<int32_t>& { return bs[(size_t) b].ids; })) {
+                std::printf("ERR the slots' penalty histories did not reach the card\n");
+                return false;
             }
             if (!(tp_on ? tpv[0].run_slot_rows_tp(rows, S, tok, pos, win_pool_fn, dv_pool_user, outb, err)
                         : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err)) || drive.d.failed) {
@@ -18097,6 +18134,16 @@ int main(int argc, char** argv) {
                 PGroup& G = pg[(size_t) pick];
                 strata::core::progress().busy.store(true);
                 if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (k == 0) {   // (a slot is in one group: nothing in flight reads its rows)
+                    int grows[strata::kernels::kVerifyMaxT];
+                    for (int t = 0; t < G.S; ++t) grows[t] = pick * GS + t;
+                    if (!stage_slot_hist(grows, G.S, G.tok, [&](int b) -> const std::vector<int32_t>& { return bs[(size_t) b].ids; })) {
+                        std::printf("ERR the slots' penalty histories did not reach the card\n");
+                        return false;
+                    }
+                }
+#endif
                 if (!stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
@@ -18681,9 +18728,14 @@ int main(int argc, char** argv) {
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
             std::vector<float> req_bias;
             std::string bias_error;
-            if (req_bias_present && (o.batch > 0 ||
+#if __has_include("strata/core/geometry_selected.hpp")
+            constexpr bool batch_bias = true;    // [claude 12-22] a slot has its own bias (Verifier::set_slot_sampling)
+#else
+            constexpr bool batch_bias = false;
+#endif
+            if (req_bias_present && ((o.batch > 0 && !batch_bias) ||
                 !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error))) {
-                std::printf("ERR logit_bias: %s\n", o.batch > 0 ? "continuous batching is not supported" : bias_error.c_str());
+                std::printf("ERR logit_bias: %s\n", o.batch > 0 && !batch_bias ? "continuous batching is not supported" : bias_error.c_str());
                 continue;
             }
             std::string emb_path;
@@ -23503,7 +23555,22 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
 #if __has_include("strata/core/geometry_selected.hpp")
-                    (tp_on ? tpv[0] : ver).set_slot_sampling(admit_slot, req_sp);   // [claude 12-15] TP batch: forwards to the head card
+                    {   // [claude 12-22] with the request's penalties and bias
+                        strata::kernels::SamplerParams ssp = req_sp;
+                        ssp.logit_bias = nullptr;
+                        if (!req_bias.empty()) {
+                            ssp.logit_bias = d_slot_bias + (size_t) admit_slot * (size_t) n_vocab;
+                            const strata::core::OnDevice on_h(hist_dev);
+                            if (cudaMemcpy(d_slot_bias + (size_t) admit_slot * (size_t) n_vocab, req_bias.data(), req_bias.size() * sizeof(float),
+                                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                                std::printf("ERR the slot's logit bias did not reach the card\n");
+                                return 1;
+                            }
+                        }
+                        slot_hist_n[(size_t) admit_slot] = hist_n;
+                        (tp_on ? tpv[0] : ver).set_slot_sampling(admit_slot, ssp);   // [claude 12-15] TP batch: forwards to the head card
+                        (tp_on ? tpv[0] : ver).set_slot_history(admit_slot, d_slot_hist + (size_t) admit_slot * (size_t) slot_hist_rows * (size_t) kPenaltyWindowCap, hist_n);
+                    }
 #else
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
 #endif

@@ -313,6 +313,16 @@ public:
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] a slot's penalty histories: `h` tokens a row at that stride, one row per window row of the slot (penalty_rows: row j follows
+    /// the slot's earlier rows of the window), on the last stage's device.  Null / 0: no penalties.  Set at admission; the caller uploads the
+    /// rows before every window.  A logit bias comes with the slot's SamplerParams (its own device vector).
+    void set_slot_history(int slot, const int32_t* rows, int h) {
+        if (slot_hist_.size() < slot_sp_.size()) slot_hist_.resize(slot_sp_.size());
+        if (slot >= 0 && slot < (int) slot_hist_.size()) slot_hist_[(size_t) slot] = SlotHist{h > 0 ? rows : nullptr, rows != nullptr ? h : 0};
+        if (next_) next_->set_slot_history(slot, rows, h);
+    }
+#endif
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && (tp_ ? tp_head_ : le_ == g_->n_layers); }
 
@@ -579,6 +589,16 @@ private:
     std::chrono::steady_clock::time_point ext_checked_{};   ///< batch_poll's last check with external serving
     int32_t b_out_[strata::kernels::kVerifyMaxT] = {};
     std::vector<strata::kernels::SamplerParams> slot_sp_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    struct SlotHist { const int32_t* rows = nullptr; int h = 0; };
+    std::vector<SlotHist> slot_hist_;      ///< per slot: the penalty histories of its rows in the next window (set_slot_history)
+    /// the row's pick is drawn by the host-launched sampler (sample_rows), as a solo window's is: sampled, penalties or a bias
+    bool slot_draws(int b) const {
+        const strata::kernels::SamplerParams& sp = slot_sp_[(size_t) b];
+        return !(sp.greedy || sp.temperature <= 0.0f) || sp.logit_bias != nullptr ||
+               ((size_t) b < slot_hist_.size() && slot_hist_[(size_t) b].h > 0);
+    }
+#endif
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
