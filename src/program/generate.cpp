@@ -8547,7 +8547,13 @@ int main(int argc, char** argv) {
         const int64_t all = (int64_t) g.n_layers * (int64_t) g.n_expert;
         const int64_t lost0 = std::max<int64_t>(0, (int64_t) tpd.n0 - s0), lost1 = std::max<int64_t>(0, (int64_t) tpd.n1 - s1);
         const int64_t unsel = std::max<int64_t>(0, all - (int64_t) tpd.n0 - (int64_t) tpd.n1);
-        if (lost0 + lost1 + unsel > 0) {
+        // [claude 12-22] pinned owners: an expert that does not fit is computed by its owner from RAM, same sums, any window width - the reason
+        // above is gone.  STRATA_MS_EXPERTS_OUT=1 (a test until the governor prices it, design step 4) starts the slots like that
+        static const bool experts_out = [] { const char* v = std::getenv("STRATA_MS_EXPERTS_OUT"); return v != nullptr && v[0] == '1'; }();
+        if (experts_out && !pin_owner.empty() && lost0 + lost1 + unsel > 0)
+            std::fprintf(stderr, "strata generate: --batch %d with %lld experts out of the caches (STRATA_MS_EXPERTS_OUT=1)\n", o.batch,
+                         (long long) (lost0 + lost1 + unsel));
+        else if (lost0 + lost1 + unsel > 0) {
             const auto& lay = strata::kernels::cpu::expert_layout();
             const double blob = (double) lay.blob_bytes(0), short_b = (double) (std::max(lost0, lost1) + (unsel + 1) / 2) * blob;   // the unselected split over the two cards
             const double per = (double) g_ms_tp_slot_bytes;
