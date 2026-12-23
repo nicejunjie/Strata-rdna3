@@ -1,0 +1,187 @@
+// include/strata/core/kv_turns.hpp - [claude 12-23] who holds the shared K/V pool, and whose turn it is (host only, header only, no clock of its own).
+//
+// Replaces the banker's rule of kv_runs.hpp: that one promises that every stream ends, not when, so one reply without a length limit froze all others
+// for minutes (docs: MULTISTREAM.md B7).  Here a stream takes runs as it needs them, and when none is free the stream furthest above its fair share is
+// PARKED: its exact state moves to host RAM at a window boundary, and it comes back in turn.  The ledger only decides; the caller moves the bytes.
+//   - admitted: the declared maxima of all streams fit the VRAM pool, or fit the host pool (then everybody can be out at once, whoever is to run).
+//     (VRAM + host together is not enough: 64 + 64 runs, three streams of 40 - none can change places.)
+//   - a stream within its fair share (pool / admitted streams) gives way only to one that has been out for `starve` seconds, and then for one turn.
+//   - the places in the decode windows (`lanes`) are shared the same way: more streams than places may be admitted, and when all places are taken a
+//     stream that waited a turn gets the place of the one that has had it longest.
+//   - nobody new goes in while a stream that has been out for `starve` seconds still waits.
+//   - a parked stream comes back when there is room, else after a turn `quantum`, for streams above their share that have had theirs.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <random>
+#include <vector>
+
+namespace strata::core {
+
+struct KvTurns {
+    static constexpr int64_t kRunCells = 1024;
+    enum class At : uint8_t { none, idle, live, parked };   ///< idle: a finished conversation, its runs are free for the taking
+    struct Stream {
+        std::vector<int32_t> runs;   ///< logical run -> physical run (none while parked)
+        At at = At::none;
+        int64_t max = 0, out = 0;    ///< declared maximum; runs its parked state has
+        double since = 0;            ///< live: its turn began; parked: went out; idle: ended
+        int64_t order = 0;
+        bool busy = false;           ///< live, but its prompt is being read or its bytes are on their way: never parked, the caller sets and clears it
+    };
+    struct Move { bool park; size_t s; };   ///< in this order: park (bytes out, its runs are then free), or resume (into its new runs)
+
+    int64_t total = 0, host = 0;
+    int64_t lanes = 0;               ///< streams that may be live at once
+    double quantum = 2.0, starve = 10.0;
+    double run_copy = 0.0;           ///< seconds to move one run out or in (measured by the caller): a turn is at least 10 round trips long
+    std::vector<int32_t> free_runs;
+    std::vector<Stream> s;
+    int64_t tick = 0, evictions = 0, parks = 0;
+
+    static int64_t runs_for(int64_t cells) { return cells <= 0 ? 0 : (cells + kRunCells - 1) / kRunCells; }
+    void init(int32_t first, int64_t n, int64_t host_runs, size_t streams, uint32_t seed = 0) {
+        total = n;
+        host = host_runs;
+        lanes = (int64_t) streams;
+        free_runs.clear();
+        for (int64_t i = n; i-- > 0;) free_runs.push_back(first + (int32_t) i);
+        if (seed != 0) std::shuffle(free_runs.begin(), free_runs.end(), std::mt19937(seed));
+        s.assign(streams, {});
+    }
+    double turn_of(size_t i) const { return std::max(quantum, 20.0 * run_copy * (double) std::max(held(i), s[i].out)); }
+    int64_t held(size_t i) const { return (int64_t) s[i].runs.size(); }
+    bool in(size_t i) const { return s[i].at == At::live || s[i].at == At::parked; }
+    int64_t admitted() const { int64_t n = 0; for (size_t k = 0; k < s.size(); ++k) n += in(k); return n; }
+    int64_t live() const { int64_t n = 0; for (const Stream& x : s) n += x.at == At::live; return n; }
+    int64_t reserved() const { int64_t n = 0; for (size_t k = 0; k < s.size(); ++k) if (in(k)) n += s[k].max; return n; }
+    int64_t host_used() const { int64_t n = 0; for (const Stream& x : s) if (x.at == At::parked) n += x.out; return n; }
+
+    /// A new request in stream `i` with `now` runs, at most `max`; it has waited `waited` seconds.  false: not yet, nothing changed.
+    bool admit(size_t i, int64_t now, int64_t max, double t, double waited, std::vector<size_t>& evicted, std::vector<Move>& moves) {
+        now = std::max<int64_t>({now, 1, s[i].at == At::idle ? held(i) : 0});
+        max = std::max(max, now);
+        if (in(i) || max > total) return false;
+        for (const Stream& x : s) if (x.at == At::parked && t - x.since >= starve) return false;
+        const int64_t sum = reserved() + max;
+        if (sum > total && sum > host) return false;
+        const int64_t share = total / (admitted() + 1);
+        std::vector<size_t> go;
+        if (!room(i, now, share, now <= share || waited >= quantum, now > share && waited >= starve, waited >= quantum, t, go)) return false;
+        for (const size_t v : go) park(v, t, moves);
+        take(i, now, evicted);
+        s[i].at = At::live;
+        s[i].max = max;
+        s[i].since = t;
+        s[i].order = ++tick;
+        return true;
+    }
+    /// Before a window: parked streams whose turn it is come in, then every live stream i gets runs up to need[i] or goes out.
+    void step(const std::vector<int64_t>& need, double t, std::vector<size_t>& evicted, std::vector<Move>& moves) {
+        std::vector<size_t> by;
+        for (size_t k = 0; k < s.size(); ++k) if (s[k].at == At::parked) by.push_back(k);
+        std::sort(by.begin(), by.end(), [&](size_t a, size_t b) { return s[a].since != s[b].since ? s[a].since < s[b].since : s[a].order < s[b].order; });
+        for (const size_t p : by) {
+            const int64_t to = std::min(s[p].max, s[p].out + 1), share = total / std::max<int64_t>(1, admitted());   // + 1: it can work through its turn
+            const double w = t - s[p].since;
+            std::vector<size_t> go;
+            if (!room(p, to, share, w >= quantum, w >= starve, w >= quantum, t, go)) {
+                if (w >= starve) break;   // nobody slips in before one that has waited that long
+                continue;
+            }
+            for (const size_t v : go) park(v, t, moves);
+            take(p, to, evicted);
+            s[p].at = At::live;
+            s[p].since = t;
+            s[p].out = 0;
+            moves.push_back({false, p});
+        }
+        by.clear();
+        for (size_t k = 0; k < s.size(); ++k) if (s[k].at == At::live) by.push_back(k);
+        std::sort(by.begin(), by.end(), [&](size_t a, size_t b) { return s[a].order < s[b].order; });
+        for (const size_t b : by) {
+            if (s[b].at != At::live) continue;   // went out for one before it
+            const int64_t to = std::min(need[b], s[b].max), share = total / std::max<int64_t>(1, admitted());
+            while (to > held(b) && avail(b) < to - held(b)) {
+                size_t v = s.size();
+                for (int pass = 0; pass < 2 && v == s.size(); ++pass)   // first those that have had their turn
+                    for (size_t k = 0; k < s.size(); ++k) {
+                        if (s[k].at != At::live || s[k].busy || (k == b ? to : held(k)) <= share || (pass == 0 && t - s[k].since < turn_of(k))) continue;
+                        if (v == s.size() || held(k) > held(v)) v = k;
+                    }
+                if (v == s.size()) v = b;   // (only after a share shrank by an admission in between: it waits its turn like the others)
+                park(v, t, moves);
+                if (v == b) break;
+            }
+            if (s[b].at == At::live && to > held(b)) take(b, to, evicted);
+        }
+    }
+    void idle(size_t i, double t) {   ///< it ended: a live one's runs stay until someone needs them
+        if (s[i].at == At::parked) { release(i); return; }
+        s[i].at = At::idle;
+        s[i].max = 0;
+        s[i].since = t;
+        s[i].order = ++tick;
+    }
+    void release(size_t i) {
+        for (size_t k = s[i].runs.size(); k-- > 0;) free_runs.push_back(s[i].runs[k]);
+        s[i] = Stream{};
+    }
+
+private:
+    int64_t avail(size_t but) const {
+        int64_t n = (int64_t) free_runs.size();
+        for (size_t k = 0; k < s.size(); ++k) if (k != but && s[k].at == At::idle) n += held(k);
+        return n;
+    }
+    /// Whom to park so that stream `i` can hold `to` runs: `above`: streams above `share` that have had their turn; `anyone`: the others that have too.  false: not enough, `go` is meaningless.
+    bool room(size_t i, int64_t to, int64_t share, bool above, bool anyone, bool lane, double t, std::vector<size_t>& go) const {
+        int64_t have = avail(i) + held(i);
+        if (live() >= lanes) {   // no place free: the one that has had its place longest makes one
+            size_t v = s.size();
+            for (size_t k = 0; lane && k < s.size(); ++k)
+                if (k != i && s[k].at == At::live && !s[k].busy && t - s[k].since >= turn_of(k) &&
+                    (v == s.size() || s[k].since < s[v].since || (s[k].since == s[v].since && s[k].order < s[v].order))) v = k;
+            if (v == s.size()) return false;
+            go.push_back(v);
+            have += held(v);
+        }
+        if (have >= to) return true;
+        std::vector<size_t> c;
+        for (size_t k = 0; k < s.size(); ++k) {
+            if (k == i || s[k].at != At::live || s[k].busy || (!go.empty() && go[0] == k) || t - s[k].since < turn_of(k)) continue;
+            if ((above && held(k) > share) || anyone) c.push_back(k);
+        }
+        std::sort(c.begin(), c.end(), [&](size_t a, size_t b) { return held(a) != held(b) ? held(a) > held(b) : s[a].order < s[b].order; });
+        for (const size_t k : c) {
+            if (have >= to) break;
+            go.push_back(k);
+            have += held(k);
+        }
+        return have >= to;
+    }
+    void park(size_t i, double t, std::vector<Move>& moves) {
+        for (size_t k = s[i].runs.size(); k-- > 0;) free_runs.push_back(s[i].runs[k]);
+        s[i].out = held(i);
+        s[i].runs.clear();
+        s[i].at = At::parked;
+        s[i].since = t;
+        ++parks;
+        moves.push_back({true, i});
+    }
+    void take(size_t i, int64_t to, std::vector<size_t>& evicted) {   // the room is known to be there
+        while ((int64_t) free_runs.size() < to - held(i)) {
+            size_t v = s.size();
+            for (size_t k = 0; k < s.size(); ++k)
+                if (k != i && s[k].at == At::idle && held(k) > 0 && (v == s.size() || s[k].order < s[v].order)) v = k;
+            if (v == s.size()) return;
+            release(v);
+            evicted.push_back(v);
+            ++evictions;
+        }
+        while (held(i) < to) { s[i].runs.push_back(free_runs.back()); free_runs.pop_back(); }
+    }
+};
+
+}  // namespace strata::core
