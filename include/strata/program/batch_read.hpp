@@ -1,8 +1,8 @@
 // include/strata/program/batch_read.hpp - how --batch reads a prompt in pieces (header-only: it is arithmetic).
 //
 // A prompt read with --batch stops between two pieces to (a) let the slots decode and (b) look for a BYIELD (a
-// shorter request is waiting).  The pieces always end on a multiple of the prompt chunk, so they read exactly the
-// chunks a single run would.
+// shorter request is waiting).  By default the pieces use whole chunks. A single-card text read can opt into
+// smaller aligned pieces while the allocation stays the same.
 #pragma once
 
 #include <algorithm>
@@ -79,6 +79,16 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     chunk = std::max<int64_t>(chunk, 1);
     if (!layer_split || beside_slots) return chunk;
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
+}
+
+// Keep a short first scheduling interval for a new long prompt. After that,
+// spend the whole buffer unless a reply is actually streaming. The caller
+// retains the original allocation and the alignment of interior boundaries.
+inline int64_t interactive_piece(int64_t full, int64_t cap, int64_t remaining,
+                                 bool first, bool streaming) {
+    if (!cap || cap >= full || (!streaming && (!first || remaining <= full)))
+        return full;
+    return cap;
 }
 
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.

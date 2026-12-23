@@ -20149,6 +20149,18 @@ int main(int argc, char** argv) {
             bool batch_fatal = false;
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
             double il_ms = 0;
+            static const int interactive_chunk = [] {
+                const char* value = std::getenv("STRATA_INTERACTIVE_CHUNK");
+                if (!value || !std::strcmp(value, "0")) return 0;
+                int cap = 0;
+                auto end = value + std::strlen(value);
+                const auto parsed = std::from_chars(value, end, cap);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && cap >= 1024 &&
+                    cap <= 16384 && cap % 256 == 0) return cap;
+                std::fprintf(stderr, "strata: invalid STRATA_INTERACTIVE_CHUNK (use 0 or 1024..16384 in steps of 256)\n");
+                return 0;
+            }();
+            bool first_piece = true;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
             int yielded_slot = -1;
             // `BYIELD <slot>` (the server: a shorter request is waiting): at the next chunk boundary the part read so
@@ -20969,13 +20981,25 @@ int main(int argc, char** argv) {
                                      now_ms() - start_ms, decode_first_ms);
                 }
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + piece);
+                    const bool interactive = interactive_chunk && o.batch > 0 && stages.empty() &&
+                                             !tp_on && !piped && !planned && req_imgs.empty() &&
+                                             interactive_chunk < piece && piece % 256 == 0;
+                    const int64_t stride = interactive
+                        ? strata::program::interactive_piece(piece, interactive_chunk, b0 - q, first_piece, batch_on())
+                        : piece;
+                    if (interactive && first_piece && b0 - a0 == req_chunk_len)
+                        req_chunk = std::min(stride, b0 - a0);
+                    first_piece = false;
+                    const int64_t r = std::min(b0, q + stride);
                     const auto tq = Clock::now();
                     if (!run(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     if (decode_first_ms < 0 && stages.empty() && !tp_on && !piped && r - q == C)
                         decode_pace.observe(C, piece_ms);
                     if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
+                    if (interactive && trace)
+                        std::fprintf(stderr, "strata trace: interactive prefill %lld tokens in %.1f ms\n",
+                                     (long long) (r - q), piece_ms);
                     const int64_t piece_tokens = r - q;
                     q = r;
                     if (q >= b0) continue;
