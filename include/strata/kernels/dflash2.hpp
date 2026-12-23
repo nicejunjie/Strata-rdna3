@@ -59,6 +59,12 @@ void df2_attention_gqa(int kv_heads, int gqa, const float* q, const float* kring
 bool df2_attention_qwen4_many(int n, const float* q, long long q_st, const float* const* kring, const float* const* vring, const float* kblk,
                               const float* vblk, long long kv_st, const int32_t* const* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd,
                               long long xd_st, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-22] the same with every group's ring addresses read on the device: rings[g] its keys, rings[8 + g] its values (this layer);
+/// anchor + 32 g its position words, part[g] scratch.  One captured launch serves any drafting slots.
+bool df2_attention_qwen4_rings(int n, const float* q, long long q_st, const unsigned long long* rings, const float* kblk, const float* vblk, long long kv_st,
+                               const int32_t* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd, long long xd_st, void* stream);
+#endif
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):

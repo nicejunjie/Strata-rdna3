@@ -465,6 +465,9 @@ struct Df2AttnZ {
     const float* kring[8]; const float* vring[8]; const int32_t* anchor[8]; float* part[8];
     long long q_st, kv_st, xq_st, xd_st;
     int n;
+#if __has_include("strata/core/geometry_selected.hpp")
+    const unsigned long long* rings;   // [claude 12-22] set: the ring addresses are read here ([g] keys, [8 + g] values)
+#endif
 };
 template <int KV, int GQA, int QB, int QPT, int NT>
 __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
@@ -475,6 +478,9 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
         const int i = blockIdx.z;
         q += i * z.q_st; kblk += i * z.kv_st; vblk += i * z.kv_st;
         kring = z.kring[i]; vring = z.vring[i]; anchor_pos = z.anchor[i]; part = z.part[i];
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (z.rings != nullptr) { kring = (const float*) z.rings[i]; vring = (const float*) z.rings[8 + i]; }
+#endif
     }
     constexpr int HD = 128, NQB = GQA * 8 / QB, GS = Df2Log2<GQA>::v, NHQ = KV * GQA, QG = GQA * 8 / 32, CH = kDf2Chunk;
     constexpr int QS = 132, PSS = QB + 1;
@@ -1235,6 +1241,22 @@ bool df2_attention_qwen4_many(int n, const float* q, long long q_st, const float
 #endif
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool df2_attention_qwen4_rings(int n, const float* q, long long q_st, const unsigned long long* rings, const float* kblk, const float* vblk, long long kv_st,
+                               const int32_t* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd, long long xd_st, void* stream) {
+    if (strata::core::kFlashNextShape || g_attn_variant != 0 || n < 2 || n > 8) return false;
+    Df2AttnZ z{};
+    for (int i = 0; i < n; ++i) { z.anchor[i] = anchor + 32 * i; z.part[i] = part[i]; }
+    z.rings = rings;
+    z.q_st = q_st; z.kv_st = kv_st; z.xq_st = xq_st; z.xd_st = xd_st; z.n = n;
+    attn_part_q4_kernel<2, 8, 16, 4, 128><<<dim3(2 * 64 / 16, kDf2MaxChunks, n), 128, 0, (cudaStream_t) stream>>>(q, nullptr, nullptr, kblk, vblk, nullptr, ring_slots, -1,
+                                                                                                                 nullptr, z);
+    check("attn_part_q4 (rings)");
+    attn_merge_gqa_z_kernel<2, 8><<<dim3(2 * 2 * 32, n), HD, 0, (cudaStream_t) stream>>>(z, static_cast<int8_t*>(xq), xd);
+    check("attn_merge_gqa (rings)");
+    return true;
+}
+#endif
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
                 int rows, int64_t n_embd, int hc, void* stream) {
