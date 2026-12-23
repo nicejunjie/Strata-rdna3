@@ -280,7 +280,7 @@ public:
                           int32_t* out, std::string& err);
 #endif
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
-                       int32_t* out, std::string& err);
+                       int32_t* out, std::string& err, bool concurrent_read = false);
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -669,7 +669,7 @@ private:
     OwnDispatch* od_ = nullptr;   ///< [claude] q4aql: the window's own-packet dispatch (own_dispatch.hpp); null until used, ~Verifier deletes it
 #endif
     bool launch_pending() const { return launcher_ != nullptr && launcher_->pending(); }
-    cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr);
+    cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr, bool force_worker = false);
     cudaError_t window_query();
     cudaError_t window_launched();
     cudaError_t window_sync();                       ///< window_launched, then cudaStreamSynchronize(cs_)

@@ -1,14 +1,69 @@
 // include/strata/program/batch_read.hpp - how --batch reads a prompt in pieces (header-only: it is arithmetic).
 //
 // A prompt read with --batch stops between two pieces to (a) let the slots decode and (b) look for a BYIELD (a
-// shorter request is waiting).  The pieces always end on a multiple of the prompt chunk, so they read exactly the
-// chunks a single run would.
+// shorter request is waiting).  By default the pieces use whole chunks. A single-card text read can opt into
+// smaller aligned pieces while the allocation stays the same.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 
 namespace strata::program {
+
+// One observation per full prefill chunk. Keep this on the engine thread:
+// a yielded read resumes in a new admission, but on the same card.
+struct DecodePace {
+    double ms_per_token = 0;
+
+    void observe(int64_t tokens, double ms) {
+        if (tokens <= 0 || ms <= 0) return;
+        const double sample = ms / tokens;
+        ms_per_token = ms_per_token > 0 ? 0.75 * ms_per_token + 0.25 * sample : sample;
+    }
+
+    // Bound the up-front delay to half the predicted prefill time. On a cold
+    // engine a short probe is enough: learn the chunk cost before lending more.
+    double ceiling(int64_t tokens) const {
+        return ms_per_token > 0 ? std::min(4000.0, 0.5 * tokens * ms_per_token) : 125.0;
+    }
+
+    // Re-evaluate at window boundaries using the observed decode rate.
+    double budget(int64_t tokens, int64_t piece, double share, int64_t initial,
+                  int64_t remaining, double elapsed) const {
+        const double limit = ceiling(tokens);
+        if (remaining <= 0 || elapsed >= limit) return elapsed;
+        if (elapsed < 125) return std::min(limit, 125.0);
+        if (remaining >= initial) return elapsed;
+        const double tail = elapsed * remaining / (initial - remaining);
+        const double next = tokens > piece ? piece * ms_per_token * share : 0.0;
+        // A short reply can avoid an entire prefill chunk. Test total time,
+        // not just the tail, so longer streams still yield as they progress.
+        const double total = elapsed + tail;
+        if (total <= std::max(next, 0.5 * limit)) return std::min(limit, total);
+        // A reply that cannot plausibly finish through the next interleave
+        // should progress on the normal schedule, not hold the reader up.
+        if (total > 1.5 * (limit + next)) return elapsed;
+        return std::min(limit, elapsed + std::max(0.0, tail - 0.75 * next));
+    }
+};
+
+// A single-card admission can delay its first large read once. Spend the budget in
+// whole decode windows so we never leave a partially committed slot behind.
+struct DecodeFirst {
+    int milliseconds;
+
+    template<class Ready, class Step, class Now>
+    bool before_read(int64_t tokens, Ready ready, Step step, Now now) {
+        if (milliseconds <= 0 || tokens < 4096 || !ready()) return true;
+        const auto deadline = now() + milliseconds;
+        milliseconds = 0;
+        do {
+            if (!step()) return false;
+        } while (now() < deadline && ready());
+        return true;
+    }
+};
 
 /// Tokens of the next piece of a --batch prompt read, or 0 for "the whole rest in one run".
 ///   beside_slots: some slot is decoding (its windows run between the pieces)
@@ -27,6 +82,10 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
+// The piece with STRATA_INTERACTIVE_CHUNK: the cap on every piece, whether or not a reply is streaming.  Where a prompt is cut
+// changes the rounding, and with it possibly the reply, so the cuts may not depend on what else the card is doing.
+inline int64_t interactive_piece(int64_t full, int64_t cap) { return cap > 0 && cap < full ? cap : full; }
+
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
     bool prefill_help = false;      ///< STRATA_PREFILL_HELP: the idle stage's help allocates on the read's thread
@@ -39,6 +98,21 @@ struct ConcurrentReadSetup {
                                     ///< it recycles the buffers it hands out, one thread at a time
     bool other_source = false;      ///< an expert source that is neither the GGUF source nor the arena
 };
+
+// With swaps and loans disabled, neither reader needs a recycled staging
+// buffer if every GPU miss already has a stable host address.
+template<class Resident>
+inline bool stable_misses(const int32_t* slots, std::size_t count, int64_t layers, int64_t experts, Resident resident) {
+    if (!slots || layers <= 0 || experts <= 0 || count / experts != (std::size_t) layers || count % experts) return false;
+    for (std::size_t i = 0; i < count; ++i)
+        if (slots[i] < 0 && !resident(i / experts, i % experts)) return false;
+    return true;
+}
+
+// Count time already spent advancing slots towards the regular decode slice.
+inline double uncovered_decode_ms(double share, double read_ms, double concurrent_ms) {
+    return std::max(0.0, share * read_ms - concurrent_ms);
+}
 
 /// Why the concurrent read stays off with `s` (the first reason, for the log line), or nullptr when it can run.
 inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {
