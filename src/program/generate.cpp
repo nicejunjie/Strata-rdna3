@@ -358,6 +358,9 @@ const strata::program::segment_plan::Thresholds& legacy_thresholds() { return th
 static int64_t g_q4ctx_kv_floor = 0;
 // [claude ms-20261214] the cells each batch slot's session holds (--batch-context, else --max-context); set where they are carved
 static int64_t g_ms_slot_ctx = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+static int64_t g_cut_changes = 0;   // [claude 12-22] times free VRAM, not the request, chose a prompt chunk since the start
+#endif
 // [claude 12-16] TEST (C4 shared K/V step 3): STRATA_MS_BIG_SLOTS=1 lifts the 64K slot clamp (fixed per-slot sessions)
 static bool ms_big_slots() { static const bool v = [] { const char* e = std::getenv("STRATA_MS_BIG_SLOTS"); return e && e[0] == '1'; }(); return v; }
 // [claude 12-17] POOL v1: STRATA_MS_SLOT_RESIDENT=<cells> streams the TP slot sessions past that many cells (set by hand, or by serve
@@ -12346,6 +12349,11 @@ int main(int argc, char** argv) {
                 if (c < o.prefill_chunk) { next = c; break; }
             if (r == 2 && next > 0) {
                 std::fprintf(stderr, "strata serve: %s: trying a %lld-token chunk\n", err.c_str(), (long long) next);
+#if __has_include("strata/core/geometry_selected.hpp")
+                std::fprintf(stderr, "strata serve: WARNING cut-change #%lld: this start reads prompts in %lld-token chunks, not %lld (too little free "
+                                     "VRAM): long prompts round differently from a start with the full chunk\n", (long long) ++g_cut_changes,
+                             (long long) next, (long long) o.prefill_chunk);
+#endif
                 // start the prompt paths over (a failed init may hold buffers), and consume the failed allocation's
                 // error: it is sticky, and the next launch check would report "out of memory" for a kernel
                 for (auto& stp : stages) {
@@ -20180,6 +20188,11 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: its "
                                          "buffers do not fit the slots that can be lent (#2090)\n", (long long) want,
                                          (long long) want_p);
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (want_p != want)   // [claude 12-22] design 3.4 rule 1: a request's cut follows the request only - every exception is counted
+                            std::fprintf(stderr, "strata serve: WARNING cut-change #%lld: this request is read in %lld-token chunks, not %lld\n",
+                                         (long long) ++g_cut_changes, (long long) want_p, (long long) want);
+#endif
                         if (want_p != want && g_plan_forced)   // [claude] review 4 A2.2: the tool discards this arm (only when halved)
                             std::fprintf(stderr, "strata plan: forced plan INVALID: a chunk was halved (#2090) under it\n");
                         if (need_p > p.cache->slots() - p.first)   // the case that ended the engine before (#2090)

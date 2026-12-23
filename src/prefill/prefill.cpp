@@ -3881,6 +3881,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
                                                   : pipe_chunked_;
     const bool helped = !dp && !tp && single_chunk && bind_stage_helper(n);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-22] MULTISTREAM.md B5: which way a short prompt of a tensor-parallel pair is read still follows the free VRAM of this start
+    if (tp_prefill_env() && !tp && !dp && hand_in_ == nullptr) {
+        static int64_t shorts = 0;
+        std::fprintf(stderr, "strata prefill: short prompt #%lld of a pair (%lld tokens) read %s the idle stage's help\n", (long long) ++shorts,
+                     (long long) n, helped ? "with" : "without");
+    }
+#endif
     if (!helped && !dp && !tp && std::getenv("STRATA_PREFILL_TIMING") != nullptr && helper_ != nullptr)   // [claude]
         std::fprintf(stderr, "strata prefill: not helped: %lld tokens (one chunk %d, layout %lld)\n", (long long) n,
                      (int) single_chunk, (long long) m.T);
