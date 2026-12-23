@@ -230,6 +230,22 @@ pinned by this repository. For an offline build, point `STRATA_GGML_DIR` at a
 checkout of that exact revision; using an arbitrary newer checkout changes the
 dependency being tested.
 
+## HIP expert cache startup (opt-in)
+
+For one GPU with a mapped GGUF and a global expert profile, set `STRATA_BOOT_BATCH=1`
+in the engine environment to test batched startup. Leave it unset for the normal blocking fill.
+The option applies only to profile loading. It does not change how the model routes tokens.
+
+Four CPU workers copy expert data into two alternating banks of 32 slots. The serving thread
+queues each bank on the default stream while workers prepare the next one. This temporarily
+uses 64 times the largest profiled expert size in pinned host memory (at most 256 MiB).
+If that allocation fails, a blob exceeds 4 MiB, or the source is ineligible, the blocking
+path remains in use. A failed transfer or readback stops startup.
+
+Look for `startup pipeline:` and the `pre-filled` timing in the engine log. For comparison,
+repeat with the variable unset and keep the OS file cache state the same. A cold disk can
+dominate this measurement.
+
 ## Opt-in chunked prompt GDN on gfx11
 
 `STRATA_GDN_CHUNKED=1` runs the prompt's gated DeltaNet recurrence in 16-token chunks on the gfx11 matrix cores,
