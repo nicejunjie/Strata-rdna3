@@ -71,12 +71,10 @@ int main() {
     CHECK(batch_read_piece(false, false, false, false, 2048, 8) == 0);
     CHECK(batch_read_piece(true, true, true, false, 2048, 8) == 0);
     using strata::program::interactive_piece;
-    CHECK(interactive_piece(16384, 0, 65536, true, true) == 16384);
-    CHECK(interactive_piece(16384, 4096, 65536, true, false) == 4096);
-    CHECK(interactive_piece(16384, 4096, 61440, false, false) == 16384);
-    CHECK(interactive_piece(16384, 4096, 61440, false, true) == 4096);
-    CHECK(interactive_piece(16384, 4096, 16384, true, false) == 16384);
-    CHECK(interactive_piece(2048, 4096, 8192, true, true) == 2048);
+    CHECK(interactive_piece(16384, 0) == 16384);
+    CHECK(interactive_piece(16384, 4096) == 4096);
+    CHECK(interactive_piece(4096, 4096) == 4096);
+    CHECK(interactive_piece(2048, 4096) == 2048);
     // one GPU: a chunk per piece, whether or not a slot decodes (the yield point is the chunk boundary)
     CHECK(batch_read_piece(true, false, false, false, 2048, 8) == 2048);
     CHECK(batch_read_piece(true, false, false, true, 2048, 8) == 2048);

@@ -21030,7 +21030,7 @@ int main(int argc, char** argv) {
                                              !tp_on && !piped && !planned && req_imgs.empty() &&
                                              interactive_chunk < piece && piece % 256 == 0;
                     const int64_t stride = interactive
-                        ? strata::program::interactive_piece(piece, interactive_chunk, b0 - q, first_piece, batch_on())
+                        ? strata::program::interactive_piece(piece, interactive_chunk)
                         : piece;
                     if (interactive && first_piece && b0 - a0 == req_chunk_len)
                         req_chunk = std::min(stride, b0 - a0);

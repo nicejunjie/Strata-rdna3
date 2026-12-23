@@ -82,15 +82,9 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
-// Keep a short first scheduling interval for a new long prompt. After that,
-// spend the whole buffer unless a reply is actually streaming. The caller
-// retains the original allocation and the alignment of interior boundaries.
-inline int64_t interactive_piece(int64_t full, int64_t cap, int64_t remaining,
-                                 bool first, bool streaming) {
-    if (!cap || cap >= full || (!streaming && (!first || remaining <= full)))
-        return full;
-    return cap;
-}
+// The piece with STRATA_INTERACTIVE_CHUNK: the cap on every piece, whether or not a reply is streaming.  Where a prompt is cut
+// changes the rounding, and with it possibly the reply, so the cuts may not depend on what else the card is doing.
+inline int64_t interactive_piece(int64_t full, int64_t cap) { return cap > 0 && cap < full ? cap : full; }
 
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
