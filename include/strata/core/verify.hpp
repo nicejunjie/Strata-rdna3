@@ -261,6 +261,12 @@ public:
     // Greedy only, no drafts (MTP) in a batch window.  `init_slots` once after `init` (S <= max_t); a layer
     // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] --vision: the slots' own position table on this card (mrope.hpp, int32 [cells][3]), slot b's cells from off[b] on.  The batch
+    /// windows and their commits read it; everything else keeps the request's.  One table for all let an image request turn the positions of every
+    /// stream beside it, and the next text request its own.  Before the first batch window.
+    void set_slot_rope(const int32_t* tab, std::vector<int64_t> off) { slot_rope_tab_ = tab; slot_rope0_ = std::move(off); }
+#endif
     int n_slots() const { return (int) slots_.size(); }
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
@@ -521,6 +527,11 @@ private:
     bool serve_rings(int T, PoolMultiFn pool, void* user, bool do_ple, const uint32_t* ple_rows, Verifier* ple_peer,
                      std::string& err);
     // batch windows (see init_slots)
+#if __has_include("strata/core/geometry_selected.hpp")
+    const int32_t* slot_rope_tab_ = nullptr;
+    std::vector<int64_t> slot_rope0_;
+    int64_t rope0(int b) const { return slot_rope_tab_ != nullptr && (size_t) b < slot_rope0_.size() ? slot_rope0_[(size_t) b] : 0; }
+#endif
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
 #if __has_include("strata/core/geometry_selected.hpp")

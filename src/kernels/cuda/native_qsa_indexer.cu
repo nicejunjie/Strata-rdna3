@@ -603,6 +603,7 @@ struct Q4NrapSlots {
     int n = 0;
     int first[kQ4SlotsMax + 1] = {};   // slot s's rows (steps) [first[s], first[s + 1])
     Q4QsaAppendArgs a[kQ4SlotsMax];    // slot s's arguments, its kv_step / kcur / vcur / raw / pos_dev at its first row
+    int rope0[kQ4SlotsMax] = {};       // [claude 12-22] slot s's cell 0 in the position table: each slot its own (an image request's positions are its own)
 };
 namespace {
 __device__ __forceinline__ int q4nrs_slot(const Q4NrapSlots& sl, int j) {
@@ -681,8 +682,8 @@ __global__ void __launch_bounds__(THREADS) q4f_nr_append_slots_kernel(const Q4Nr
             __syncthreads();
         }
         append_body<false>(a.raw, a.pos_dev, a.pos_stride, a.n_steps, 0, a.gamma, a.eps, a.ib.tail, a.ib.dead, a.ib.pooled,
-                           a.ib.block_pos, a.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab,
-                           RopeTab{});
+                           a.ib.block_pos, a.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                           mtab == nullptr ? mtab : mtab + (size_t) sl.rope0[bx] * 3, RopeTab{});
         return;
     }
     const int vb = bx - sl.n, hk = sl.a[0].kv_heads, gr = sl.a[0].head_dim / KV_Q8_GROUP;
@@ -695,7 +696,7 @@ __global__ void __launch_bounds__(THREADS) q4f_nr_append_slots_kernel(const Q4Nr
 }  // namespace
 
 bool q4_nr_append_slots(const Q4NormRopeGroup* g3, int n_rot, float epsilon, const Q4QsaAppendArgs* as, const int* first,
-                        int n_slots, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
+                        int n_slots, const QsaShapes& s, const RopeScaling& scaling, void* stream, const int64_t* rope0) {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_NRAP_SLOTS"); return v == nullptr || v[0] != '0'; }();
     if (!on || g3 == nullptr || as == nullptr || first == nullptr || n_slots < 1 || n_slots > kQ4SlotsMax || !stream) return false;
     if (n_rot != 64 || !std::isfinite(epsilon) || epsilon < 0.0f || rope_table_for(scaling).cos != nullptr) return false;
@@ -724,6 +725,7 @@ bool q4_nr_append_slots(const Q4NormRopeGroup* g3, int n_rot, float epsilon, con
         for (int x = 0; x < 7; ++x) for (int y = x + 1; y < 7; ++y)
             if (overlaps(spans[x], spans[y])) throw std::invalid_argument("native QSA indexer buffers overlap");
         sl.a[i] = a;
+        sl.rope0[i] = rope0 != nullptr ? (int) rope0[i] : 0;
     }
     Q4NrapArgs r{};
     int rows = 0;

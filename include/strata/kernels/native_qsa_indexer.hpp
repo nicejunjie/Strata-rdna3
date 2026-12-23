@@ -96,6 +96,7 @@ bool q4_nr_append(const Q4NormRopeGroup* groups3, int n_rot, float epsilon, cons
 /// (STRATA_Q4_NRAP_SLOTS=0, more than kQ4SlotsMax slots, other shapes), nothing launched.
 inline constexpr int kQ4SlotsMax = 8;
 bool q4_nr_append_slots(const Q4NormRopeGroup* groups3, int n_rot, float epsilon, const Q4QsaAppendArgs* as, const int* first,
-                        int n_slots, const QsaShapes& s, const RopeScaling& scaling, void* stream);
+                        int n_slots, const QsaShapes& s, const RopeScaling& scaling, void* stream,
+                        const int64_t* rope0 = nullptr);   // rope0[i]: slot i's first cell in the position table (mrope.hpp)
 #endif
 } // namespace strata::kernels

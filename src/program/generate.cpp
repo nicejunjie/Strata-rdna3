@@ -6910,6 +6910,10 @@ int main(int argc, char** argv) {
     strata::core::KvSharedPool kvp_mem[2];
     std::vector<std::vector<int32_t>> kvp_table;
     int64_t kvp_rp = 0;   // pages in a run
+    // [claude 12-22] --vision with --batch on the pair: each slot's own positions (Verifier::set_slot_rope)
+    int32_t* slot_mrope[2] = {nullptr, nullptr};
+    std::vector<int64_t> slot_mrope0;
+    std::vector<char> slot_mrope_text;   // slot b's part is the identity
 #endif
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyPolicyT;
@@ -13161,6 +13165,25 @@ int main(int argc, char** argv) {
             }
 #if __has_include("strata/core/geometry_selected.hpp")
             if (o.batch > 0 && bslot_ss.size() == 2) {   // [claude 12-15] TP batch: each card's verifier, its slot sessions
+                if (o.vision) {
+                    int64_t cells = 0;
+                    slot_mrope0.clear();
+                    for (size_t b = 0; b < bslot_ss[0].size(); ++b) { slot_mrope0.push_back(cells); cells += slot_ctx_of((int) b) + 64; }
+                    slot_mrope_text.assign(slot_mrope0.size(), 1);
+                    std::vector<int32_t> tab((size_t) cells * 3);
+                    for (size_t b = 0; b < slot_mrope0.size(); ++b)
+                        for (int64_t c = 0; c < slot_ctx_of((int) b) + 64; ++c)
+                            for (int k = 0; k < 3; ++k) tab[(size_t) (slot_mrope0[b] + c) * 3 + k] = (int32_t) c;
+                    for (int r = 0; r < 2; ++r) {
+                        const strata::core::OnDevice on_r(tp_dev[r]);
+                        if (cudaMalloc(&slot_mrope[r], tab.size() * 4) != cudaSuccess ||
+                            cudaMemcpy(slot_mrope[r], tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: --batch: no memory for the slots' image position tables (%zu MiB)\n", tab.size() * 4 >> 20);
+                            return 1;
+                        }
+                        tpv[r].set_slot_rope(slot_mrope[r], slot_mrope0);
+                    }
+                }
                 for (int r = 0; r < 2; ++r) {
                     std::vector<strata::core::SessionState*> ptrs;
                     for (auto& u : bslot_ss[(size_t) r]) ptrs.push_back(u.get());
@@ -17109,6 +17132,19 @@ int main(int argc, char** argv) {
                     if (!kvp.admit((size_t) b, want, want, ev)) { e = "the shared K/V pool has no room for it now"; return false; }
                     if (!kvp_evicted(ev) || !kvp_map((size_t) b, 0)) { e = err; return false; }
                 }
+            }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (slot_mrope[0] != nullptr && !(mrope_identity && slot_mrope_text[(size_t) b])) {   // the request's positions go with it
+                const size_t cells = std::min<size_t>((size_t) slot_ctx_of(b) + 64, mrope_host.size() / 3);
+                for (int r = 0; r < 2; ++r) {
+                    const strata::core::OnDevice on_r(tp_dev[r]);
+                    if (cudaMemcpy(slot_mrope[r] + (size_t) slot_mrope0[(size_t) b] * 3, mrope_host.data(), cells * 12, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        e = "the image positions did not reach the slot";
+                        return false;
+                    }
+                }
+                slot_mrope_text[(size_t) b] = mrope_identity;
             }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")

@@ -7,6 +7,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/tap_plan.hpp"
@@ -114,6 +115,19 @@ static constexpr int kRsRows = strata::kernels::kVerifyMaxT;   // [claude 12-15]
 static constexpr int kRsRows = 8;
 #endif
 namespace strata::core {
+#if __has_include("strata/core/geometry_selected.hpp")
+namespace {
+/// [claude 12-22] the position table of the current device (mrope.hpp) while this lives: `tab` + `cells`; a null `tab` changes nothing
+struct RopeTabAs {
+    const int32_t* was = strata::kernels::mrope_table();
+    explicit RopeTabAs(const int32_t* tab, int64_t cells = 0) { if (tab != nullptr && was != nullptr) strata::kernels::mrope_table_set(tab + cells * 3); }
+    ~RopeTabAs() { strata::kernels::mrope_table_set(was); }
+    RopeTabAs(const RopeTabAs&) = delete;
+    RopeTabAs& operator=(const RopeTabAs&) = delete;
+};
+}  // namespace
+#endif
+
 namespace {
 // [claude] WeightRef's TP alias map as the kernels' MkMat (pitch 0: plain)
 strata::kernels::MkMat mkmat_of(const strata::core::WeightRef* w) {
@@ -2464,6 +2478,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int t = tb; t < te; ++t) {
                             const QsaState& sx = slot_ss(t).qsa_states[qi];
                             const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+#if __has_include("strata/core/geometry_selected.hpp")
+                            const RopeTabAs own(batch_rec_ ? slot_rope_tab_ : nullptr, batch_rec_ ? rope0(brow_[t]) : 0);
+#endif
                             native_qsa_indexer_append(idx_raw + t * ID, step_ + t * kStepCount + kStepPos, 0,
                                                       (const float*) wikn->data, EPS, ib, s, sx.max_cells,
                                                       rope_scaling(), ns);
@@ -2602,10 +2619,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 auto q4ap_slots = [&](const strata::kernels::Q4NormRopeGroup* grp3) -> bool {
                     strata::kernels::Q4QsaAppendArgs as[strata::kernels::kGdnSlotsMax];
                     int first[strata::kernels::kGdnSlotsMax + 1];
+                    int64_t r0s[strata::kernels::kGdnSlotsMax] = {};
                     int ns = 0;
                     for (int t = tb; t < te; ++t) {
                         if (t != tb && brow_[t] == brow_[t - 1]) continue;
                         if (ns >= strata::kernels::kGdnSlotsMax) return false;
+                        r0s[ns] = rope0(brow_[t]);
                         int e = t + 1;
                         while (e < te && brow_[e] == brow_[t]) ++e;
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
@@ -2625,7 +2644,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     first[ns] = te - tb;
                     if (ns <= strata::kernels::kQ4SlotsMax)
-                        return strata::kernels::q4_nr_append_slots(grp3, (int) s.n_rot, EPS, as, first, ns, s, rope_scaling(), cs);
+                        return strata::kernels::q4_nr_append_slots(grp3, (int) s.n_rot, EPS, as, first, ns, s, rope_scaling(), cs, r0s);
                     const int per_row[3] = {(int) NKV, (int) NH, (int) IQ};   // the three groups' rows per window row
                     for (int s0 = 0; s0 < ns; s0 += strata::kernels::kQ4SlotsMax) {
                         const int s1 = std::min(ns, s0 + strata::kernels::kQ4SlotsMax);
@@ -2640,7 +2659,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         int fc[strata::kernels::kQ4SlotsMax + 1];
                         for (int i = s0; i <= s1; ++i) fc[i - s0] = first[i] - r0;
-                        if (!strata::kernels::q4_nr_append_slots(g3, (int) s.n_rot, EPS, as + s0, fc, s1 - s0, s, rope_scaling(), cs)) {
+                        if (!strata::kernels::q4_nr_append_slots(g3, (int) s.n_rot, EPS, as + s0, fc, s1 - s0, s, rope_scaling(), cs, r0s + s0)) {
                             if (s0 > 0) throw std::runtime_error("verify: q4_nr_append_slots refused a later slot chunk");
                             return false;
                         }
@@ -5626,6 +5645,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    const RopeTabAs rope_as(slot_rope_tab_);   // [claude 12-22] each slot's own positions
+#endif
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -5703,6 +5725,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 }
 
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    const RopeTabAs rope_as(slot_rope_tab_);   // [claude 12-22] each slot's own positions
+#endif
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
     cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
     if (cex != nullptr) return true;
@@ -5761,7 +5786,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             std::vector<QsaIndexerLayers> ils(grp_rows.size());
             std::string kerr;
             int nq = 0;
-            int64_t mc = -1;
+            std::vector<int64_t> mc(grp_rows.size(), -1);   // (seats of different lengths: each group its own)
             for (int64_t l = lb_, qi = qsa_index; l < le_ && fits; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
                 const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", kerr);
@@ -5769,8 +5794,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 for (size_t k = 0; k < grp_rows.size() && fits; ++k) {
                     const int row = rows[grp_rows[k].first];
                     const QsaState& st = slots_[(size_t) row]->qsa_states[qi];
-                    if (mc >= 0 && st.max_cells != mc) { fits = false; break; }
-                    mc = st.max_cells;
+                    if (mc[k] >= 0 && st.max_cells != mc[k]) { fits = false; break; }
+                    mc[k] = st.max_cells;
                     QsaIndexerLayers& il = ils[k];
                     il.gamma[nq] = (const float*) wikn->data;
                     il.tail_src[nq] = tail_snap_b_ + ((size_t) row * nQ + qi) * TS;
@@ -5785,8 +5810,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             if (fits && nq > 0) {
                 for (size_t k = 0; k < grp_rows.size(); ++k) {
                     const int first = grp_rows[k].first, row = rows[first];
+                    const RopeTabAs own(slot_rope_tab_, rope0(row));
                     native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) (qsa_index * MT + first) * ID, MT * ID, commitb_ + (size_t) row * CB + 2, 1,
-                                                           grp_rows[k].second, 0, EPS, ils[k], nq, s, mc, rope_scaling(), cs_);
+                                                           grp_rows[k].second, 0, EPS, ils[k], nq, s, mc[k], rope_scaling(), cs_);
                 }
                 qsa_slots_done = true;
             }
@@ -5857,6 +5883,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
                                      TS, cs_);
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+#if __has_include("strata/core/geometry_selected.hpp")
+                    const RopeTabAs own(slot_rope_tab_, rope0(rows[first]));
+#endif
                     for (int u = first; u < t; ++u)
                         native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
                                                   commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
@@ -6043,11 +6072,16 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
+#if __has_include("strata/core/geometry_selected.hpp")
+        const int32_t rp = (int32_t) (pos[t] + rope0(rows[t]));   // a rotary position is looked up in the slot's own part of the table
+#else
+        const int32_t rp = (int32_t) pos[t];
+#endif
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rp;
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
-        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
-        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos[t];
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rp;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rp;
     }
     if (ss_->ple.ready() && ple_stage()) {
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
