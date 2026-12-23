@@ -394,7 +394,7 @@ static constexpr int64_t kReuseFloor = 64;   // --batch: a checkpoint of fewer t
 static uint64_t g_kvp_cell_bytes = 0;
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return "";
-    std::string t = " kv_pool_cells=" + std::to_string(g_kvp_cells) + " batch_seats=";
+    std::string t = " slot_move=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
 }
@@ -17354,6 +17354,57 @@ int main(int argc, char** argv) {
 #endif
             return true;
         };
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-23] BMOVE <a> <b>: the conversation idle slot a holds goes to idle slot b (what b held is dropped), so that the running requests can
+        // always take the lowest slots: a window graph is captured per set of slots, and requests spread over sixteen slots made hundreds of sets.
+        // Bit for bit the same state; the cells stay where they are (their runs change hands).  false: err, the engine cannot go on.
+        auto slot_move = [&](int a, int b) -> bool {
+            const auto ok_slot = [&](int s) { return s >= 0 && s < (int) bs.size() && !bs[(size_t) s].active; };
+            if (g_kvp_cells <= 0 || !tp_on || a == b || !ok_slot(a) || !ok_slot(b) || !bs[(size_t) a].cached || bs[(size_t) a].partial ||
+                bs[(size_t) b].partial || (int64_t) bs[(size_t) a].ids.size() > slot_ctx_of(b)) return true;   // (nothing moves: a cache is only a cache)
+            if (!tpv[0].wait_commit(err) || !kvp_sync(-1)) return false;
+            if (!bs[(size_t) a].cached) return true;
+            const auto sync_all = [&] {
+                bool ok = true;
+                for (int r = 0; r < 2; ++r) { const strata::core::OnDevice on_r(tp_dev[r]); ok = cudaDeviceSynchronize() == cudaSuccess && ok; }
+                return ok;
+            };
+            if (!sync_all()) { err = "slot move: device sync failed"; return false; }
+            bs[(size_t) b] = BSlot{};
+            kvp.release((size_t) b);
+            std::swap(kvp.s[(size_t) a].runs, kvp.s[(size_t) b].runs);
+            kvp.s[(size_t) b].since = kvp.s[(size_t) a].since;
+            if (!kvp_map((size_t) b, 0) || !kvp_map((size_t) a, 0)) return false;
+            const std::vector<int32_t>& ids = bs[(size_t) a].ids;
+            std::string e;
+            bool ok = true;
+            for (int r = 0; r < 2 && ok; ++r) {
+                const strata::core::SessionState& from = *bslot_ss[(size_t) r][(size_t) a];
+                strata::core::SessionState& to = *bslot_ss[(size_t) r][(size_t) b];
+                const strata::core::OnDevice on_r(tp_dev[r]);
+                ok = strata::core::conversation_checkpoint_copy(from, to, ids, STRATA_LV_G((size_t) r), e, true);
+                for (int64_t j = 0; j < from.qsa_alloc && ok; ++j)
+                    ok = strata::core::conversation_index_copy(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j], STRATA_LV_G((size_t) r), (int64_t) ids.size(), e);
+            }
+            if (!sync_all()) { err = "slot move: device sync failed"; return false; }
+            bs[(size_t) b] = std::move(bs[(size_t) a]);
+            bs[(size_t) a] = BSlot{};
+            bs[(size_t) b].nd = bs[(size_t) b].pend = 0;
+            if (!ok) {   // a cache lost, not a request
+                std::fprintf(stderr, "strata batch: slot %d's conversation was not moved to slot %d: %s\n", a, b, e.c_str());
+                bs[(size_t) b] = BSlot{};
+                return kvp_sync(-1);
+            }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (bs[(size_t) b].df2_ok && (size_t) std::max(a, b) < slot_df2.size()) {
+                std::string de;
+                bs[(size_t) b].df2_ok = slot_df2[(size_t) b]->copy_state_from(*slot_df2[(size_t) a], de);
+            }
+#endif
+            if (trace) std::fprintf(stderr, "strata trace: slot %d's conversation (%zu tokens) moved to slot %d\n", a, bs[(size_t) b].ids.size(), b);
+            return true;
+        };
+#endif
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
@@ -18317,6 +18368,11 @@ int main(int argc, char** argv) {
             }
             admit_slot = -1;
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (line.rfind("BMOVE ", 0) == 0) {
+                int a = -1, b = -1;
+                if (std::sscanf(line.c_str() + 6, "%d %d", &a, &b) == 2 && !slot_move(a, b)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                continue;
+            }
             if (g_kvp_cells > 0 && (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)) {
                 int b = 0; int64_t now = 0, most = 0;
                 if (kvp_ask(line, b, now, most) && !kvp.s[(size_t) b].live) {   // (a bad line: the checks below answer it)

@@ -294,6 +294,20 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     return refresh_residency(to, g, upto, error, !queued);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool conversation_index_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& error) {
+    struct Paged { Paged() { g_paged_ok = true; } ~Paged() { g_paged_ok = false; } } paged;
+    Layout lf{}, lt{};
+    if (!layout(from, g, upto, true, lf, error) || !valid(from, lf, upto, error) ||
+        !layout(to, g, upto, true, lt, error) || !valid(to, lt, upto, error)) return false;
+    if (from.kv_mode != 0 || to.kv_mode != 0 || lf.pooled != lt.pooled) { error = "conversation snapshot: index copy between different layouts"; return false; }
+    if (lf.pooled == 0) return true;
+    const cudaError_t e = conversation_detail::copy_nonblocking(pools(to)[4], pools(from)[4], lf.pooled, true);
+    if (e != cudaSuccess) { error = std::string("conversation snapshot index copy: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+#endif
+
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;

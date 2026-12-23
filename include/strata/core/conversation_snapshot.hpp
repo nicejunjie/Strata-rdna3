@@ -31,6 +31,11 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 // and the caller synchronizes the device before it reads or writes either state.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error, bool queued = false);
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-23] the indexer's keys of the first `upto` tokens alone: for two sessions of one shared K/V pool, where the cells change hands by their
+// runs.  Queued: the caller synchronizes the device before and after.
+bool conversation_index_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& error);
+#endif
 // The first `upto` tokens of an image captured at `captured` tokens: the leading bytes of each buffer (cells come
 // first in the identity layout, as conversation_kv_save takes them), the image untouched.  Cells and indexer rows
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole
