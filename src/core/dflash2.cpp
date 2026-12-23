@@ -28,9 +28,11 @@
 #include <initializer_list>
 #include <stdexcept>
 
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#include "strata/core/own_dispatch.hpp"   // [claude] q4aql: the round graphs' own-packet dispatch
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4lat: the prefix draft head's whole-head rounds (exec_full_, n_full_ rows); the other shapes read exec_ / n_dvocab_
-#include "strata/core/own_dispatch.hpp"   // [claude] q4aql: the round graphs' own-packet dispatch
 #define DF2_EXEC (use_full_ ? exec_full_ : exec_)
 #define DF2_HEAD_ROWS (use_full_ && n_full_ > 0 ? n_full_ : n_dvocab_)
 #else
@@ -69,7 +71,7 @@ Dflash2Drafter::~Dflash2Drafter() {
 #endif
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     delete od_;   // [claude] q4aql (the stream is synchronized)
     od_ = nullptr;
 #endif
@@ -748,7 +750,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         err = std::string("dflash2: capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (own_dispatch_enabled()) {   // [claude] q4aql: the round graph's node count, and no tape left at this address
         size_t nodes = 0;
         if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
@@ -918,11 +920,16 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         prof_collect();
     } else
     {
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude] q4aql: the round graph as own packets (own_dispatch.hpp); it waits on no host flag
     cudaError_t oe = cudaSuccess;
     if (od_ != nullptr && od_->launch(DF2_EXEC[n_new], 0, oe, [this](cudaGraphExec_t x) {
-            for (int i = 0; i <= kRows; ++i) if (exec_[i] == x || exec_full_[i] == x) return true;
+            for (int i = 0; i <= kRows; ++i) {
+                if (exec_[i] == x) return true;
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (exec_full_[i] == x) return true;
+#endif
+            }
             return false; })) {
         if (oe != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(oe); return false; }
     } else

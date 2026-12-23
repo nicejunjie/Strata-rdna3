@@ -17,7 +17,7 @@
 #define STRATA_KACQ_MAGIC 0x5175616B61637121ull   // own_dispatch.hpp writes it, STRATA_KACQ() tests it ("!qcakauQ")
 #define STRATA_KACQ_MAGIC_OFFSET 24              // its byte offset in the hidden argument block (v5 reserved bytes 24-31)
 
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && \
+#if defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && \
     defined(__GFX11__)
 // Only a launch from an own-dispatch packet pays it: own_dispatch.hpp writes STRATA_KACQ_MAGIC into its own copy of the
 // kernel's arguments at byte 24 of the hidden (implicit) argument block - a reserved field of code object v5's block, that

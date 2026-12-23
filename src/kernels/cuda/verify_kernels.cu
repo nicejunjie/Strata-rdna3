@@ -2466,8 +2466,8 @@ void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, vo
 
 }  // namespace strata::kernels
 
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
-// [claude] q4aql-20261207 (not compiled into the Flash-Next shape): own-packet decode dispatch (strata/core/own_dispatch.hpp)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+// [claude] q4aql-20261207 (enabled on Flash-Next too): own-packet decode dispatch (strata/core/own_dispatch.hpp)
 // finds the HSA queue HIP submits a stream's work to: one wave reports its queue pointer (the AQL queue's hsa_queue_t)
 // and the address of its own dispatch packet (inside that queue's ring, a cross-check), then a ready word.
 namespace strata::kernels {
@@ -2481,10 +2481,12 @@ __global__ void own_dispatch_probe_kernel(unsigned long long* out) {
 }
 }  // namespace
 void own_dispatch_probe(unsigned long long* out, cudaStream_t stream) { own_dispatch_probe_kernel<<<1, 32, 0, stream>>>(out); }
+#if __has_include("strata/core/geometry_selected.hpp")
 namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
 struct StreamProbeReg {
     StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }
 } g_stream_probe_reg;
 }  // namespace
+#endif
 }  // namespace strata::kernels
 #endif

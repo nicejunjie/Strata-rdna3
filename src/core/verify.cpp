@@ -39,6 +39,8 @@
 #include "strata/kernels/native_router.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/router_top10.hpp"   // [claude] q4topk: router_top10_attach_plan
+#endif
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
 #include "strata/core/own_dispatch.hpp"      // [claude] q4aql: own-packet window dispatch
 #endif
 #include "strata/kernels/native_moe.hpp"
@@ -859,7 +861,7 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then,
         return it == graph_nodes_.end() ? 0 : it->second;
     };
     size_t n = nodes(graph);
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude] q4aql: the window's packets written into the stream's own HSA queue, without the packets' acquire fences
     // (the kernels acquire themselves) - own_dispatch.hpp.  Inline launches only; STRATA_OWN_DISPATCH=0: hipGraphLaunch.
     if (!force_worker && own_dispatch_enabled() && n != 0 && !launch_threaded(then != nullptr && nodes(then) != 0 ? n + nodes(then) : n, tp_)) {
@@ -915,7 +917,7 @@ Verifier::~Verifier() {
     }
     if (cs_) window_sync();
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     delete od_;   // [claude] q4aql (the stream is synchronized: no own packet still reads its buffers)
     od_ = nullptr;
 #endif
@@ -6006,7 +6008,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     size_t nodes = 0;   // #12: launch_threaded compares it with the hardware queue
     if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
     graph_nodes_[ex] = nodes;
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (od_ != nullptr) od_->forget(ex);   // [claude] q4aql: a new exec (maybe at a destroyed one's address)
 #endif
     return true;
