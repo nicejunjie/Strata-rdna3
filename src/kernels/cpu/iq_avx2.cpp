@@ -119,27 +119,6 @@ static constexpr EvenSigns even_signs{};
 static_assert(even_signs.v[0] == 0x0101010101010101ull && even_signs.v[1] == 0xFF010101010101FFull,
               "keven_signs_q2xs: byte k = 0xFF when bit k of ksigns_iq2xs[i] is set");
 
-// IQ3_S / IQ2_S grid indices: the high index bits of a 32-value half (one qh byte) spread one index per byte,
-// so a single punpcklbw puts them next to the low index bytes and every grid lookup is a 16-bit load plus the
-// table load - instead of a shift, a mask and an or per index.  IQ3_S: byte k = bit k (the 9th bit of index k).
-// IQ2_S: byte k = bits 2k,2k+1 (bits 8-9 of index k), k < 4.  constexpr for the same reason as EvenSigns.
-struct HiSpread {
-    uint64_t iq3s[256];
-    uint64_t iq2s[256];
-    constexpr HiSpread() : iq3s{}, iq2s{} {
-        for (int h = 0; h < 256; ++h) {
-            uint64_t r3 = 0, r2 = 0;
-            for (int k = 0; k < 8; ++k) r3 |= (uint64_t) ((h >> k) & 1) << (8 * k);
-            for (int k = 0; k < 4; ++k) r2 |= (uint64_t) ((h >> (2 * k)) & 3) << (8 * k);
-            iq3s[h] = r3;
-            iq2s[h] = r2;
-        }
-    }
-};
-static constexpr HiSpread hi_spread{};
-static_assert(hi_spread.iq3s[0x81] == 0x0100000000000001ull && hi_spread.iq2s[0xE4] == 0x0000000003020100ull,
-              "hi_spread: one high-bit group per index byte");
-
 // The (2s+1) scale vectors as tables (IQ3_S: one 4-bit scale per 32-value half; IQ2_S: one scale byte holding
 // the two 16-value scales of the half) - one load instead of the shift/or/broadcast chain of sc32()/sc16().
 struct ScaleVecs {
@@ -160,12 +139,6 @@ static_assert(scale_vecs.s32[15][0] == 31 && scale_vecs.s16[0x2F][7] == 31 && sc
               "scale_vecs: 2s+1, low nibble in lanes 0-7");
 
 inline __m256i scale_vec(const int16_t* lanes) { return _mm256_loadu_si256((const __m256i*) lanes); }
-
-// The low index bytes q[0..7] interleaved with the spread high bits: eight 16-bit grid indices in sp[].
-inline void grid_indices(const uint8_t* q, uint64_t hi, uint16_t* sp) {
-    _mm_storeu_si128((__m128i*) sp, _mm_unpacklo_epi8(_mm_cvtsi64_si128((long long) u64(q)),
-                                                      _mm_cvtsi64_si128((long long) hi)));
-}
 
 inline float hsum8(__m256 v) {
     const __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
@@ -233,11 +206,13 @@ template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign byt
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        // grid_indices reads 8 index bytes; only the first 4 are this half's (the rest stay inside the block)
-        alignas(16) uint16_t sp[8];
-        grid_indices(b + 2 + 8 * j + 4 * half, hi_spread.iq2s[b[66 + 2 * j + half]], sp);
-        g = _mm256_set_epi64x((long long) iq2s_grid[sp[3]], (long long) iq2s_grid[sp[2]],
-                              (long long) iq2s_grid[sp[1]], (long long) iq2s_grid[sp[0]]);
+        // Pure GPR index extraction avoids a 16B stack store -> 2B load store-to-load forwarding stall on Zen 3.
+        const uint32_t q = u32(b + 2 + 8 * j + 4 * half);
+        const uint32_t h = b[66 + 2 * j + half];
+        g = _mm256_set_epi64x((long long) iq2s_grid[((q >> 24) & 0xffu) | ((h & 0xc0u) << 2)],
+                              (long long) iq2s_grid[((q >> 16) & 0xffu) | ((h & 0x30u) << 4)],
+                              (long long) iq2s_grid[((q >>  8) & 0xffu) | ((h & 0x0cu) << 6)],
+                              (long long) iq2s_grid[( q        & 0xffu) | ((h & 0x03u) << 8)]);
         sgn = sgn_vec_at(b + 2 + 32 + 8 * j + 4 * half);
         sc = scale_vec(scale_vecs.s16[b[74 + 2 * j + half]]);
     }
@@ -263,11 +238,22 @@ template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t h = b[66 + 2 * j + half];
-        alignas(16) uint16_t sp[8];
-        grid_indices(q, hi_spread.iq3s[h], sp);
-#define G3(k) (int) iq3s_grid[sp[k]]
-        g = _mm256_set_epi32(G3(7), G3(6), G3(5), G3(4), G3(3), G3(2), G3(1), G3(0));
-#undef G3
+        const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q));
+        const __m256i hb = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h),
+                                                              _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)),
+                                            _mm256_set1_epi32(0x100));
+        const __m256i idx = _mm256_or_si256(lo, hb);
+        const __m128i i_lo = _mm256_castsi256_si128(idx);
+        const __m128i i_hi = _mm256_extracti128_si256(idx, 1);
+        const uint64_t p0 = (uint64_t) _mm_cvtsi128_si64(i_lo);
+        const uint64_t p1 = (uint64_t) _mm_extract_epi64(i_lo, 1);
+        const uint64_t p2 = (uint64_t) _mm_cvtsi128_si64(i_hi);
+        const uint64_t p3 = (uint64_t) _mm_extract_epi64(i_hi, 1);
+        g = _mm256_set_epi32(
+            (int) iq3s_grid[p3 >> 32], (int) iq3s_grid[(uint32_t) p3],
+            (int) iq3s_grid[p2 >> 32], (int) iq3s_grid[(uint32_t) p2],
+            (int) iq3s_grid[p1 >> 32], (int) iq3s_grid[(uint32_t) p1],
+            (int) iq3s_grid[p0 >> 32], (int) iq3s_grid[(uint32_t) p0]);
         sgn = sgn_vec_at(b + 74 + 8 * j + 4 * half);
         const uint8_t s = b[106 + j];
         sc = scale_vec(scale_vecs.s32[half ? s >> 4 : s & 15]);
@@ -525,14 +511,27 @@ void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int
     else plain::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1);
 }
 
+bool amd_iq3s_gather_mt() noexcept {
+    static const bool on = [] {
+        if (iq256_gather_setting() >= 0) return false;
+        const std::string n = cpu_name();
+        return n.find("AMD") != std::string::npos || n.find("Ryzen") != std::string::npos || n.find("EPYC") != std::string::npos;
+    }();
+    return on;
+}
+
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    iq256_gu_rows_v(iq256_variant(), type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    int v = iq256_variant();
+    if (type == 21 && nt >= 2 && amd_iq3s_gather_mt()) v |= kIq256Gather;
+    iq256_gu_rows_v(v, type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
 }
 
 void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    iq256_rows_v(iq256_variant(), type, w, row_bytes, n, act, nt, out, r0, r1);
+    int v = iq256_variant();
+    if (type == 21 && nt >= 2 && amd_iq3s_gather_mt()) v |= kIq256Gather;
+    iq256_rows_v(v, type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
 bool iq256x_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29; }

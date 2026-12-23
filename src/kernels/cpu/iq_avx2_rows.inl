@@ -622,7 +622,7 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int ib = 0; ib < nb; ++ib) {
             const uint8_t* blk = row + (size_t) ib * sizeof(block_iq4_nl);
-            rows_ahead(blk, pf);
+            if ((ib & 3) == 0) rows_ahead(blk, pf);
             const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
             const __m128i lo = _mm_and_si128(bits, m4b);                      // values 0..15
             const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);    // values 16..31
@@ -648,6 +648,8 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const bl
         case 2: iq4nl_rows<2>(w, row_bytes, n, y, out, r0, r1); break;
         case 3: iq4nl_rows<3>(w, row_bytes, n, y, out, r0, r1); break;
         case 4: iq4nl_rows<4>(w, row_bytes, n, y, out, r0, r1); break;
+        case 5: iq4nl_rows<5>(w, row_bytes, n, y, out, r0, r1); break;
+        case 6: iq4nl_rows<6>(w, row_bytes, n, y, out, r0, r1); break;
         default: for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;
             iq4nl_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1);
