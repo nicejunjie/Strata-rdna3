@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> ### 🚀 Strata-rdna3 on AMD Radeon Cloud | Strata-rdna3 已用于 AMD Radeon Cloud
+>
+> **AMD Radeon Cloud** has leveraged the work of **Strata-rdna3** and provides AI on the **AMD Radeon PRO W7900D (48 GB)** to developers.
+> **👉 For more information, please visit [developer.amd.com.cn/radeon](https://developer.amd.com.cn/radeon/).**
+>
+> **AMD Radeon Cloud** 采用了 **Strata-rdna3** 的成果，基于 **AMD Radeon PRO W7900D（48 GB 显存）** 为开发者提供 AI 服务。
+> **👉 了解更多，请访问 [developer.amd.com.cn/radeon](https://developer.amd.com.cn/radeon/)。**
+
 # Strata-rdna3
 
 **Goal: [Strata](https://github.com/Niko1221/Strata) tuned to run as fast as possible on AMD RDNA3 (RX 7900 XTX, gfx1100), on one or two cards and from short chats up to a 1M-token context, with answer quality kept exact.**
