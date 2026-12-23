@@ -16,6 +16,57 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 int main() {
+    strata::program::DecodePace pace;
+    CHECK(pace.ceiling(65536) == 125);  // no observations yet
+    pace.observe(0, 100);
+    pace.observe(16384, 0);
+    CHECK(pace.ms_per_token == 0);
+    pace.observe(16384, 2048);
+    CHECK(pace.ceiling(4096) == 256);
+    CHECK(pace.ceiling(65536) == 4000);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 0) == 125);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 150) == 150);  // stalled
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 0, 150) == 150);  // done
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 480, 200) == 4000);  // hits cap
+    // At the boundary, finish before the read even when only the last window remains.
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 450, 200) == 2000);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 5, 1980) == 2000);
+    // A smaller read can fit a reply through one regular decode interval.
+    CHECK(pace.budget(24576, 16384, 0.5, 100, 80, 200) == 1000);
+    CHECK(pace.budget(24576, 16384, 0.5, 100, 84, 200) == 482);  // 1250 - 768
+    // A long reply with a short tail should still leave time for prefill.
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 100, 2400) == 2400);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 475, 200) == 3232);
+    CHECK(pace.budget(24576, 16384, 1.0, 100, 90, 200) == 1536);  // cap wins
+    CHECK(pace.budget(65536, 16384, 0, 500, 450, 200) == 2000);  // no interleave
+    CHECK(pace.budget(16384, 16384, 0.5, 100, 50, 200) == 400);  // single piece
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 495, 200) == 200);  // long reply
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 400, 4010) == 4010);  // no more steps
+    pace.observe(16384, 4096);
+    CHECK(pace.ceiling(4096) == 320);  // moving average
+
+    // A zero budget, a short read or an idle card must not trigger a window.
+    int t = 0;
+    auto clock_ms = [&] { return t; };
+    auto active = [] { return true; };
+    auto idle = [] { return false; };
+    auto advance = [&] { t += 30; return true; };
+    strata::program::DecodeFirst lead{0};
+    CHECK(lead.before_read(4096, active, advance, clock_ms));
+    lead.milliseconds = 100;
+    CHECK(lead.before_read(4095, active, advance, clock_ms));
+    CHECK(lead.before_read(4096, idle, advance, clock_ms));
+    CHECK(t == 0);
+    CHECK(lead.before_read(4096, active, advance, clock_ms));
+    CHECK(t == 120);  // finish the window crossing the deadline
+    CHECK(lead.before_read(8192, active, advance, clock_ms));
+    CHECK(t == 120);  // no second allowance for another segment
+    lead.milliseconds = 1000;
+    CHECK(lead.before_read(8192, [&] { return t < 150; }, advance, clock_ms));
+    CHECK(t == 150);
+    lead.milliseconds = 1000;
+    CHECK(!lead.before_read(8192, active, [] { return false; }, clock_ms));
+
     // no --batch, or the pipelined groups: one run
     CHECK(batch_read_piece(false, false, false, false, 2048, 8) == 0);
     CHECK(batch_read_piece(true, true, true, false, 2048, 8) == 0);

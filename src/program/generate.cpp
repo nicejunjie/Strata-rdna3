@@ -16739,6 +16739,7 @@ int main(int argc, char** argv) {
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        strata::program::DecodePace decode_pace;
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -20132,6 +20133,19 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_BATCH_DECODE_SHARE");
                 return v != nullptr ? std::max(0.0, std::atof(v)) : 0.5;
             }();
+            static const int decode_first_ms = [] {
+                const char* value = std::getenv("STRATA_DECODE_FIRST_MS");
+                if (!value) return 0;
+                if (std::strcmp(value, "adaptive") == 0) return -1;
+                int ms = 0;
+                const auto parsed = std::from_chars(value, value + std::strlen(value), ms);
+                if (parsed.ec != std::errc{} || *parsed.ptr || ms < 0 || ms > 4000) {
+                    std::fprintf(stderr, "strata: ignoring invalid STRATA_DECODE_FIRST_MS (expected adaptive or 0..4000)\n");
+                    return 0;
+                }
+                return ms;
+            }();
+            strata::program::DecodeFirst lead{decode_first_ms};
             bool batch_fatal = false;
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
             double il_ms = 0;
@@ -20905,11 +20919,62 @@ int main(int argc, char** argv) {
                 }
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
+                if (lead.milliseconds && stages.empty() && !tp_on && !piped && req_imgs.empty()) {
+                    auto now_ms = [] {
+                        return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+                    };
+                    const double start_ms = now_ms();
+                    auto ready = [&] { return !stop_req.load() && batch_on(); };
+                    auto step = [&] {
+                        in_prompt_read = true;
+                        const bool ok = batch_step();
+                        in_prompt_read = false;
+                        return ok;
+                    };
+                    const bool fixed = lead.milliseconds > 0;
+                    if (lead.milliseconds < 0 && b0 - a0 >= 4096 && ready()) {
+                        lead.milliseconds = 0;
+                        // Use the longest active slot since a window advances
+                        // the batch together. Respect holds as well as max_new.
+                        auto remaining = [&] {
+                            int64_t left = 0;
+                            for (const BSlot& sl : bs) if (sl.active && !sl.stop)
+                                left = std::max<int64_t>(left, strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced);
+                            return left;
+                        };
+                        const int64_t initial = remaining();
+                        double elapsed = 0, budget = 0;
+                        while (ready()) {
+                            const double target = decode_pace.budget(b0 - a0, piece, decode_share,
+                                                                      initial, remaining(), elapsed);
+                            if (elapsed >= target) break;
+                            budget = target;
+                            if (!step()) {
+                                batch_fatal = true;
+                                e = "adaptive decode step failed";
+                                return false;
+                            }
+                            elapsed = now_ms() - start_ms;
+                        }
+                        std::fprintf(stderr, "strata batch: adaptive decode %.1f ms (budget %.1f ms, cap %.1f ms, "
+                                             "%lld tokens left of %lld)\n", elapsed, budget, decode_pace.ceiling(b0 - a0),
+                                     (long long) remaining(), (long long) initial);
+                    } else if (!lead.before_read(b0 - a0, ready, step, now_ms)) {
+                        batch_fatal = true;
+                        e = "decode-first batch step failed";
+                        return false;
+                    }
+                    if (fixed && !lead.milliseconds)
+                        std::fprintf(stderr, "strata batch: decode first %.1f ms (budget %d ms)\n",
+                                     now_ms() - start_ms, decode_first_ms);
+                }
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);
                     const auto tq = Clock::now();
                     if (!run(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    if (decode_first_ms < 0 && stages.empty() && !tp_on && !piped && r - q == C)
+                        decode_pace.observe(C, piece_ms);
                     if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
                     const int64_t piece_tokens = r - q;
                     q = r;

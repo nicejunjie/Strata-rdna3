@@ -10,6 +10,60 @@
 
 namespace strata::program {
 
+// One observation per full prefill chunk. Keep this on the engine thread:
+// a yielded read resumes in a new admission, but on the same card.
+struct DecodePace {
+    double ms_per_token = 0;
+
+    void observe(int64_t tokens, double ms) {
+        if (tokens <= 0 || ms <= 0) return;
+        const double sample = ms / tokens;
+        ms_per_token = ms_per_token > 0 ? 0.75 * ms_per_token + 0.25 * sample : sample;
+    }
+
+    // Bound the up-front delay to half the predicted prefill time. On a cold
+    // engine a short probe is enough: learn the chunk cost before lending more.
+    double ceiling(int64_t tokens) const {
+        return ms_per_token > 0 ? std::min(4000.0, 0.5 * tokens * ms_per_token) : 125.0;
+    }
+
+    // Re-evaluate at window boundaries using the observed decode rate.
+    double budget(int64_t tokens, int64_t piece, double share, int64_t initial,
+                  int64_t remaining, double elapsed) const {
+        const double limit = ceiling(tokens);
+        if (remaining <= 0 || elapsed >= limit) return elapsed;
+        if (elapsed < 125) return std::min(limit, 125.0);
+        if (remaining >= initial) return elapsed;
+        const double tail = elapsed * remaining / (initial - remaining);
+        const double next = tokens > piece ? piece * ms_per_token * share : 0.0;
+        // A short reply can avoid an entire prefill chunk. Test total time,
+        // not just the tail, so longer streams still yield as they progress.
+        const double total = elapsed + tail;
+        if (total <= std::max(next, 0.5 * limit)) return std::min(limit, total);
+        // A reply that cannot plausibly finish through the next interleave
+        // should progress on the normal schedule, not hold the reader up.
+        if (total > 1.5 * (limit + next)) return elapsed;
+        return std::min(limit, elapsed + std::max(0.0, tail - 0.75 * next));
+    }
+};
+
+// A single-card admission can delay its first large read once. Spend the budget in
+// whole decode windows so we never leave a partially committed slot behind.
+struct DecodeFirst {
+    int milliseconds;
+
+    template<class Ready, class Step, class Now>
+    bool before_read(int64_t tokens, Ready ready, Step step, Now now) {
+        if (milliseconds <= 0 || tokens < 4096 || !ready()) return true;
+        const auto deadline = now() + milliseconds;
+        milliseconds = 0;
+        do {
+            if (!step()) return false;
+        } while (now() < deadline && ready());
+        return true;
+    }
+};
+
 /// Tokens of the next piece of a --batch prompt read, or 0 for "the whole rest in one run".
 ///   beside_slots: some slot is decoding (its windows run between the pieces)
 ///   layer_split / piped: the read goes through a layer split's stages / the pipelined groups
