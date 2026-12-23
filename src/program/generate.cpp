@@ -1980,7 +1980,7 @@ constexpr int64_t kVramSafeMib =
 
 void stall_report(std::FILE* f, uint64_t layers_during) {
     strata::core::Progress& p = strata::core::progress();
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (strata_streams::critical_shared())   // [claude 12-21] Fable 21b: lead with the cause the READY check named
         std::fprintf(f, "strata serve: stall report: two of the main / expert-adapt / MTP draft streams share a hardware queue (see \"strata streams\" below): "
                         "GPU_MAX_HW_QUEUES below the engine's stream count is not supported with one-card MTP\n");
@@ -3041,7 +3041,7 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude 12-21] rel21b (Fable K1): HIP opens 4 hardware queues per priority by default, fewer than the engine's
     // streams, so streams share queues - and a verify window that spins on a host flag deadlocks when the work the host
     // waits for sits behind it on the same queue (one-card Q4 MTP: the drafter shared the expert-adapt stream's queue;
@@ -5054,7 +5054,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: cannot create the main stream\n");
         return 1;
     }
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     strata_streams::mark_spin(main_stream);   // [claude 12-21] rel21b K1: later streams keep off the verify windows' queue
     strata_streams::mark_critical(main_stream, "main");
 #endif
@@ -14176,7 +14176,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
             return 1;
         }
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
         strata_streams::mark_critical(adapt_stream, "adapt");
 #endif
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -15977,7 +15977,7 @@ int main(int argc, char** argv) {
                 }).detach();
         }
         strata::core::pin_sim_report("at READY");
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
         strata_streams::probe_all();
         strata_streams::report(stderr, "at READY");   // [claude 12-21] rel21b K1: queues shared by more than one stream
 #endif

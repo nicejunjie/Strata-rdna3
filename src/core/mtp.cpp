@@ -682,7 +682,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         int lo = 0, hi = 0;
         if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
             prio = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi) == hipSuccess;
-#if __has_include("strata/core/geometry_selected.hpp")
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
         if (hip_prio && !prio)
             std::fprintf(stderr, "strata mtp: WARNING the draft stream could not get the highest priority: it may share a hardware "
                                  "queue with the verifier (a hang risk with zero-doorbell windows; GPU_MAX_HW_QUEUES=8 avoids it)\n");
@@ -691,7 +691,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
 #endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     strata_streams::mark_critical(cs_, "mtp");   // [claude 12-21] rel21b: the host waits on it mid-window (hazard rule, hip_compat)
 #endif
 #if !defined(STRATA_USE_HIP)
@@ -1586,7 +1586,7 @@ cudaError_t MtpDrafter::glaunch(cudaGraphExec_t x) {
     // STRATA_MTP_OWN_DISPATCH=0: plain graph launches for the draft graphs (default: own packets)
     static const bool mtp_od = [] { const char* v = std::getenv("STRATA_MTP_OWN_DISPATCH"); return v == nullptr || v[0] != '0'; }();
     if (mtp_od && strata::core::own_dispatch_enabled() && x != nullptr) {
-        if (od_ == nullptr) od_ = new strata::core::OwnDispatch(device_, cs_);
+        if (od_ == nullptr) od_ = new strata::core::OwnDispatch(device_, cs_, /*sync_on_capture=*/true);
         auto& reg = mtp_od_nodes();
         auto it = reg.find(x);
         if (it != reg.end()) { od_->note(x, it->second); reg.erase(it); }

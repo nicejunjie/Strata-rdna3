@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/kacq.cuh"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
@@ -43,7 +44,7 @@ __device__ __forceinline__ float warp_max(float value) {
 }
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                      float* __restrict__ weights) {
+                      float* __restrict__ weights) { STRATA_KACQ();
     // Preserve the pinned 32x8 block geometry; only row zero is active here.
     // blockIdx.x = the token (a multi-token launch; 0 for the single one)
     logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
@@ -98,7 +99,7 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
 }
 __launch_bounds__(256, 1)
 __global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                            float* __restrict__ weights, int n_tok) {
+                            float* __restrict__ weights, int n_tok) { STRATA_KACQ();
     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
     if (tk >= n_tok) return;
     logits += (size_t) tk * 512; ids += (size_t) tk * 10; weights += (size_t) tk * 10;
@@ -202,7 +203,7 @@ __device__ __forceinline__ void route_row(const float* __restrict__ logits, int3
 __launch_bounds__(256, 1)
 __global__ void route_publish_res(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                   int n_tok, const float* __restrict__ x, const int32_t* __restrict__ d_res, int n_expert,
-                                  int n, float* x_out, int32_t* ids_out, uint32_t* seq) {
+                                  int n, float* x_out, int32_t* ids_out, uint32_t* seq) { STRATA_KACQ();
     const int tk = (int) threadIdx.y;
     if (tk < n_tok) route_row(logits, ids, weights, tk);
     __syncthreads();
@@ -235,7 +236,7 @@ __global__ void route_publish_res(const float* __restrict__ logits, int32_t* __r
 __launch_bounds__(256, 1)
 __global__ void route_publish_all(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                   int n_tok, const float* __restrict__ x, int n, float* x_out, int32_t* ids_out,
-                                  float* w_out, uint32_t* seq) {
+                                  float* w_out, uint32_t* seq) { STRATA_KACQ();
     const int tk = (int) threadIdx.y;
     if (tk < n_tok) route_row(logits, ids, weights, tk);
     __syncthreads();
@@ -263,7 +264,7 @@ __global__ void route_publish_all(const float* __restrict__ logits, int32_t* __r
 template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                           int n_tok) {
+                           int n_tok) { STRATA_KACQ();
     static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
     constexpr int V = NE / 32;
     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
@@ -373,7 +374,7 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 // and the softmax is the same expression.
 __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                  const int32_t* __restrict__ res, int n_tok, float margin, int lo, int hi,
-                                 unsigned long long* __restrict__ stats) {
+                                 unsigned long long* __restrict__ stats) { STRATA_KACQ();
     const int t = blockIdx.x;
     if (t >= n_tok) return;
     const int lane = (int) threadIdx.x;

@@ -23,6 +23,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/kernels/kacq.cuh"
 
 #include <cuda_runtime.h>
 
@@ -118,7 +119,7 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// SMALLER index - the same total order, so `sampler_parity` and C1 see no change.
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
-                                      int pmin, int plen, int* __restrict__ out) {
+                                      int pmin, int plen, int* __restrict__ out) { STRATA_KACQ();
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
     (void) pmin;
@@ -295,7 +296,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
 /// 1/64 of FP32.  The kernels after this one remove both and select the same list in the same order.
 __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
                                const int* __restrict__ history, int history_len, const SamplerParams p,
-                               int* __restrict__ out) {
+                               int* __restrict__ out) { STRATA_KACQ();
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;

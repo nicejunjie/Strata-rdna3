@@ -132,7 +132,7 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt) { STRATA_KACQ();
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
@@ -142,7 +142,7 @@ template <bool TAB>
 __global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                              float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
+                              float mscale, const int32_t* __restrict__ mtab, RopeTab rt) { STRATA_KACQ();
     const int i = blockIdx.x;
     float* tail = L.tail[i];
     if (L.tail_src[i] != nullptr) {

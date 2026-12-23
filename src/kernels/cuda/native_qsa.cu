@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/kacq.cuh"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -43,7 +44,7 @@ __device__ __forceinline__ float warp_sum(float value) {
 }
 template<int BlockSize>
 __global__ void norm(const float* input, const float* __restrict__ gamma, float* output,
-                     int n_cols, float epsilon) {
+                     int n_cols, float epsilon) { STRATA_KACQ();
     const int tid = threadIdx.x;
     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
     input += row_offset; output += row_offset;
@@ -69,7 +70,7 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
 // As norm, with gamma[groups * n_cols]: row r is group r % groups and reads its own slice of gamma.
 template<int BlockSize>
 __global__ void norm_grouped(const float* input, const float* __restrict__ gamma, float* output,
-                             int n_cols, int groups, float epsilon) {
+                             int n_cols, int groups, float epsilon) { STRATA_KACQ();
     const int tid = threadIdx.x;
     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
     input += row_offset; output += row_offset;
@@ -92,7 +93,7 @@ __global__ void norm_grouped(const float* input, const float* __restrict__ gamma
         output[col] = scale * input[col] * gamma[col];
 }
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
-                     int n_head, int head_dim) {
+                     int n_head, int head_dim) { STRATA_KACQ();
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(n_head) * head_dim) return;
     const std::size_t head = i / head_dim, channel = i % head_dim;

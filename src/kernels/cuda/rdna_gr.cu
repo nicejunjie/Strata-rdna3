@@ -894,7 +894,7 @@ __device__ __forceinline__ void grid_barrier(unsigned* bar, unsigned nblocks) {
     __threadfence();   // every wave: the other blocks' partials and sums
 }
 template <int T>
-__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused(RdnaGr m) {
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused(RdnaGr m) { STRATA_KACQ();
     const int b = (int) blockIdx.x;
     down_a8_any<T, 2, false>(m, b % NBX, b / NBX);
     grid_barrier(m.bar, gridDim.x);

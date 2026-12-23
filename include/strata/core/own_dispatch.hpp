@@ -313,7 +313,6 @@ private:
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
         std::vector<hsa_queue_t*> qs;
         qs.push_back(q_);
-#if __has_include("strata/core/geometry_selected.hpp")
         for (unsigned long long qa : strata_streams::known_queues()) {
             auto* q = (hsa_queue_t*) (uintptr_t) qa;
             if (q == nullptr || q->base_address == nullptr || q->size == 0 || (q->size & (q->size - 1)) != 0) continue;
@@ -321,7 +320,6 @@ private:
             for (auto* e : qs) seen |= e == q;
             if (!seen) qs.push_back(q);
         }
-#endif
         std::vector<uint64_t> w0(qs.size(), 0), w1(qs.size(), 0);
         (void) cudaStreamQuery(stream_);
         for (size_t i = 0; i < qs.size(); ++i) w0[i] = h.load_write_index(qs[i]);

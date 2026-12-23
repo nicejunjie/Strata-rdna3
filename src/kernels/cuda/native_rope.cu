@@ -46,7 +46,7 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
 template <bool TAB>
 __global__ void apply(const float* x, float* out, int rows, int width,
                       int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
-                      float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) {
+                      float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) { STRATA_KACQ();
     const int row = blockIdx.y;
     const int pair = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows || pair >= width / 2) return;
@@ -73,7 +73,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
                                  float ext_factor, float mscale, const int* positions,
-                                 const int32_t* mtab, RopeTab rt) {
+                                 const int32_t* mtab, RopeTab rt) { STRATA_KACQ();
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
     const float* in_row = x + size_t(row) * in_stride;

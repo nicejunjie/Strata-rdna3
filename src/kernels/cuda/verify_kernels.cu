@@ -741,7 +741,7 @@ __global__ void rebase_ptrs_cap_kernel(unsigned long long* ptr, const int32_t* n
 #endif
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
-                                             float* __restrict__ R, int64_t n, int hc) {
+                                             float* __restrict__ R, int64_t n, int hc) { STRATA_KACQ();
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
@@ -766,13 +766,13 @@ __global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, c
     }
 }
 
-__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
+__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) { STRATA_KACQ();
     const int i = threadIdx.x;
     if (i < n) ids[i] = table[ids[i]];
 }
 
 __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                    float* __restrict__ probs) {
+                                    float* __restrict__ probs) { STRATA_KACQ();
     __shared__ float part[32];
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
@@ -791,7 +791,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
 
 __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
-                                  int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
+                                  int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) { STRATA_KACQ();
     const int row = *row_dev;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
         R_dst[i] = R_src[(size_t) row * stride + i];
@@ -867,7 +867,7 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
 
 namespace {
 __global__ void copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
-                                         int64_t b_n, float* c, int64_t c_n) {
+                                         int64_t b_n, float* c, int64_t c_n) { STRATA_KACQ();
     const int64_t row = *row_dev;
     if (row == 0) return;
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
@@ -1247,7 +1247,7 @@ struct TopRow {
 
 // grid (kTopBlocks, rows), 1024 / kTopBlocks threads: thread j of block b is row_top_prob's thread b * blockDim + j
 __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                          float* __restrict__ probs, TopRow* __restrict__ rows) {
+                                          float* __restrict__ probs, TopRow* __restrict__ rows) { STRATA_KACQ();
     const int row = (int) blockIdx.y;
     float* parts = rows[row].parts;
     const float* l = logits + (size_t) row * n_vocab;
@@ -1312,7 +1312,7 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
 // test is on the bits (exponent all ones), so --use_fast_math cannot fold it away.
-__global__ void logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) {
+__global__ void logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) { STRATA_KACQ();
     const int row = (int) blockIdx.y, b = (int) blockIdx.x;
     const float* l = logits + (size_t) row * n;
     const int lo = b * per_block, hi = min(n, lo + per_block);
@@ -1419,7 +1419,7 @@ bool argmax_rows_wanted() {
 }
 
 namespace {
-__global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
+__global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) { STRATA_KACQ();
     const int q = blockIdx.y;
     int32_t* st = steps + q * 4;
     const int n_kv = st[1];
@@ -2236,7 +2236,7 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream) {
 
 namespace {
 __global__ void copy_rows_strided_kernel(float4* __restrict__ dst, const float4* __restrict__ src, long long rows,
-                                         int w4, int src_w4) {
+                                         int w4, int src_w4) { STRATA_KACQ();
     const long long total = rows * w4;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
@@ -2481,12 +2481,10 @@ __global__ void own_dispatch_probe_kernel(unsigned long long* out) {
 }
 }  // namespace
 void own_dispatch_probe(unsigned long long* out, cudaStream_t stream) { own_dispatch_probe_kernel<<<1, 32, 0, stream>>>(out); }
-#if __has_include("strata/core/geometry_selected.hpp")
 namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
 struct StreamProbeReg {
     StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }
 } g_stream_probe_reg;
 }  // namespace
-#endif
 }  // namespace strata::kernels
 #endif

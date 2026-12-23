@@ -109,7 +109,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
-#if __has_include("strata/core/geometry_selected.hpp") && defined(__cplusplus)
+#if !defined(_WIN32) && defined(__cplusplus)
 // [claude 12-21] rel21b (Fable K1): every stream is recorded with its creation site and, probed once while it is still empty,
 // the hardware queue HIP gave it - so a verify window spinning on a queue another stream shares is named at READY and in a
 // stall report (strata_streams::report).  The probe comes from the kernel library (g_probe; null in binaries without it).
