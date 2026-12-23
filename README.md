@@ -1,8 +1,8 @@
 # Strata-rdna3
 
-**This is my personal fun project. The goal: the fastest local AI inference on AMD RDNA3, with a single or dual RX 7900 XTX, and answer quality kept exact. Why RDNA3: there is a vast number of these cards out there, so this work can benefit a large community. This work is not sponsored by AMD.**
+**This is my personal fun project. The goal: the fastest local AI inference on AMD RDNA3, with a single or dual RX 7900 XTX, and answer quality kept exact. Why RDNA3: there is a vast number of these cards out there, so this work can benefit a large community.**
 
-**这是我的个人兴趣项目，目标是用单张或两张 RX 7900 XTX，在 AMD RDNA3 上做到最快的本地 AI 推理，同时不牺牲回答质量。之所以选 RDNA3，是因为这一代显卡存量非常大，这项工作能让很多人受益。本项目未受 AMD 赞助。**
+**这是我的个人兴趣项目，目标是用单张或两张 RX 7900 XTX，在 AMD RDNA3 上做到最快的本地 AI 推理，同时不牺牲回答质量。之所以选 RDNA3，是因为这一代显卡存量非常大，这项工作能让很多人受益。**
 
 > [!IMPORTANT]
 > ### 🚀 RDNA3 on AMD Radeon Cloud
