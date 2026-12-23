@@ -34,6 +34,21 @@ int main() {
     // a piece is always a multiple of the chunk
     for (int64_t c : {256, 1000, 2048, 4096})
         for (int64_t k : {1, 3, 8, 16}) CHECK(batch_read_piece(true, false, true, false, c, k) % c == 0);
+    using strata::program::stable_misses;
+    int32_t slots[] = {0, -1, 1, -1};
+    auto in_ram = [](int64_t layer, int64_t expert) { return layer < 2 && expert == 1; };
+    CHECK(stable_misses(slots, 4, 2, 2, in_ram));
+    CHECK(!stable_misses(slots, 3, 2, 2, in_ram));
+    CHECK(!stable_misses(nullptr, 4, 2, 2, in_ram));
+    CHECK(!stable_misses(slots, 4, 2, 0, in_ram));
+    slots[2] = -1;
+    CHECK(!stable_misses(slots, 4, 2, 2, in_ram));
+    using strata::program::uncovered_decode_ms;
+    CHECK(uncovered_decode_ms(0.5, 600, 0) == 300);
+    CHECK(uncovered_decode_ms(0.5, 600, 210) == 90);
+    CHECK(uncovered_decode_ms(0.5, 600, 650) == 0);
+    CHECK(uncovered_decode_ms(0, 600, 0) == 0);
+
     // concurrent_read_off (STRATA_PIPED_CONCURRENT): runs with nothing set; each setting alone keeps it off, named
     CHECK(concurrent_read_off({}) == nullptr);
     bool ConcurrentReadSetup::*const each[] = {

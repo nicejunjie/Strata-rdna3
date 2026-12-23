@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 
 namespace strata::program {
 
@@ -39,6 +40,21 @@ struct ConcurrentReadSetup {
                                     ///< it recycles the buffers it hands out, one thread at a time
     bool other_source = false;      ///< an expert source that is neither the GGUF source nor the arena
 };
+
+// With swaps and loans disabled, neither reader needs a recycled staging
+// buffer if every GPU miss already has a stable host address.
+template<class Resident>
+inline bool stable_misses(const int32_t* slots, std::size_t count, int64_t layers, int64_t experts, Resident resident) {
+    if (!slots || layers <= 0 || experts <= 0 || count / experts != (std::size_t) layers || count % experts) return false;
+    for (std::size_t i = 0; i < count; ++i)
+        if (slots[i] < 0 && !resident(i / experts, i % experts)) return false;
+    return true;
+}
+
+// Count time already spent advancing slots towards the regular decode slice.
+inline double uncovered_decode_ms(double share, double read_ms, double concurrent_ms) {
+    return std::max(0.0, share * read_ms - concurrent_ms);
+}
 
 /// Why the concurrent read stays off with `s` (the first reason, for the log line), or nullptr when it can run.
 inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {
