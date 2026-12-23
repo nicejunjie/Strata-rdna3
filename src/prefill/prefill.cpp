@@ -4399,6 +4399,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.pp->p_issued = m.pp->pk = 0;
             }
             double ps_acc = 0.0;
+#if __has_include("strata/core/geometry_selected.hpp")
+            const uint8_t* const owner = expert_owner_.size() == (size_t) (g.n_layers * m.g->n_expert) ? expert_owner_.data() : nullptr;
+#endif
             // [claude] DP share: the experts neither path holds (the peer's residency view is its dp_res_), on layers
             // that run the fused kernels, alternate between the two paths: 2 = this one streams it and computes it for
             // both chunks, 1 = the other one does
@@ -4483,6 +4486,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (ps_on && m.src->pinned(l, e) &&   // multi-GPU: every ps_frac-th one goes to the peer's ring
                             (!m.pp->fused || ((size_t) l < m.pp->fh_layer.size() && m.pp->fh_layer[(size_t) l]))) {
                             ps_acc += m.pp->ps_frac;
+#if __has_include("strata/core/geometry_selected.hpp")
+                            if (owner != nullptr) ps_acc = owner[(size_t) l * m.g->n_expert + e] != owner_me_ ? 1.0 : 0.0;
+#endif
                             if (ps_acc >= 1.0) {
                                 ps_acc -= 1.0;
                                 m.pp->pseq.push_back({(int32_t) l, e, b});
@@ -4664,6 +4670,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             static const int cmaxt = [] { const char* v = std::getenv("STRATA_FUSED_CPU_MAXT"); return v ? std::max(1, std::atoi(v)) : 8; }();
             pool_retry();
             bool cpu_on = pool_hold.held && cfrac > 0.0 && cpu_pool_ != nullptr && !m.cpu_dead && lay0.native;
+#if __has_include("strata/core/geometry_selected.hpp")
+            const uint8_t* const owner = expert_owner_.size() == (size_t) (m.g->n_layers * E) ? expert_owner_.data() : nullptr;
+            if (owner != nullptr) cpu_on = false;   // (the CPU rounds its own way)
+#endif
             const size_t tn = (size_t) T * N, tk = (size_t) T * K;
             auto host_buf = [&](float*& b, size_t& cap, size_t want, const char* what) -> bool {
                 if (cap >= want) return true;
@@ -4744,6 +4754,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const uint8_t* b = m.src->blob_stable(l, e);
                 if (b == nullptr) { err = "prefill: expert source has no blob"; return false; }
                 r_acc += P.ps_frac;
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (owner != nullptr) r_acc = owner[(size_t) (l * E + e)] != owner_me_ ? 1.0 : 0.0;
+#endif
                 if (r_acc >= 1.0) {
                     r_acc -= 1.0;
                     P.pseq.push_back({(int32_t) l, e, b});
@@ -4766,6 +4779,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (b == nullptr) continue;
                     m.ra_mark[i] = 1;
                     r_acc += P.ps_frac;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (owner != nullptr) r_acc = owner[i] != owner_me_ ? 1.0 : 0.0;
+#endif
                     if (r_acc >= 1.0) {
                         r_acc -= 1.0;
                         P.pseq.push_back({(int32_t) l1, e, b});

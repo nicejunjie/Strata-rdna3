@@ -332,6 +332,11 @@ public:
     /// layers' hot experts in its cache (its table maps its own cache for every layer): a helped one-chunk prompt has
     /// the helper compute those experts from its cache instead of this card streaming them (STRATA_HELP_PEER_RES=0: off)
     void set_help_peer_residency(bool on) { help_peer_res_ = on; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-23] pinned owners: the card that computes each expert ([layer * n_expert + e], this path's card = `me`), also in a helped read: an
+    // expert no card holds is streamed to its owner.  By turns, as before, the split followed what was in VRAM, and with it the rounding.
+    void set_expert_owner(std::vector<uint8_t> own, uint8_t me) { expert_owner_ = std::move(own); owner_me_ = me; }
+#endif
     void set_dp(Prefill* peer, core::SessionState* foreign, int64_t own_lb, int64_t own_le, std::shared_ptr<DpLink> link,
                 int index);
     bool dp_ready() const { return dp_link_ != nullptr; }
@@ -411,6 +416,10 @@ private:
     int64_t dp_own_lb_ = 0, dp_own_le_ = 0;
     bool dp_full_res_ = false;   // [claude] this card's table maps its own cache for every layer (TP by id)
     bool help_peer_res_ = false; // [claude] set_help_peer_residency
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::vector<uint8_t> expert_owner_;   // set_expert_owner; empty: off
+    uint8_t owner_me_ = 0;
+#endif
     bool dp_foreign_shared_ = false;   // [claude] set_dp_foreign_shared
     std::shared_ptr<DpLink> dp_link_;
     int dp_index_ = 0;

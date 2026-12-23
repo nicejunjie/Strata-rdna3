@@ -385,6 +385,9 @@ static std::vector<int64_t> g_ms_seat_ctx;
 static int64_t slot_ctx_of(int b) { return b >= 0 && (size_t) b < g_ms_seat_ctx.size() ? g_ms_seat_ctx[(size_t) b] : g_ms_slot_ctx; }
 #define STRATA_SLOT_CTX_OF(b) slot_ctx_of(b)
 static int64_t g_kvp_cells = 0;   // the pool's cells (0: off)
+// [claude 12-23] the configuration asks for the pool, whether or not this start had the VRAM for it (a full card steps down to fewer slots, to none in
+// the end): how a prompt is read follows this
+static const bool g_kvp_asked = [] { const char* v = std::getenv("STRATA_KV_POOL"); return v != nullptr && std::atoll(v) == 1; }();
 static int64_t g_kvp_most = 0;    // the cells it has addresses for
 // [claude 12-22] The pool is filled last, from what is left; so what takes "the free VRAM" before it has a measure of its own while a pool is on: the
 // prompt path borrows cache slots (never buffers of its own), the prompt's expert pool and the solo session together take what 128K cells of
@@ -12209,7 +12212,7 @@ int main(int argc, char** argv) {
                 }();
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (pf_parts.size() == 2 && own_ok && !pin_owner.empty()) {   // [claude 12-22] the same rule on the cards' own capacity
-                    pin_no_help = g_kvp_cells <= 0;   // (a shared K/V pool takes that room)
+                    pin_no_help = !g_kvp_asked;   // (a shared K/V pool takes that room; asked for, not had: a full card steps down to fewer slots without one)
                     for (size_t c = 0; c < 2; ++c) {
                         const PfPart& p = pf_parts[c];
                         const strata::core::OnDevice on(p.dev);
@@ -12228,7 +12231,7 @@ int main(int argc, char** argv) {
                 }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (pf_parts.size() > 1 && own_ok && g_kvp_cells <= 0) {
+                if (pf_parts.size() > 1 && own_ok && !g_kvp_asked) {
 #else
                 if (pf_parts.size() > 1 && own_ok) {
 #endif
@@ -12509,6 +12512,10 @@ int main(int argc, char** argv) {
             static const bool help_res = [] { const char* v = std::getenv("STRATA_HELP_PEER_RES"); return v == nullptr || v[0] != '0'; }();
             if (tp2 && help_res && paths.size() == 2) {
                 for (auto& p : paths) p.first->set_help_peer_residency(true);
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (!pin_owner.empty())
+                    for (size_t i = 0; i < 2; ++i) paths[i].first->set_expert_owner(pin_owner, (uint8_t) i);
+#endif
                 std::fprintf(stderr, "strata serve: tensor parallel: a helped prompt's stage helper computes its own card's "
                                      "experts of the stage's layers (STRATA_HELP_PEER_RES=0: off)\n");
             }
