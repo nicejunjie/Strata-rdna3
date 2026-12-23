@@ -385,6 +385,7 @@ static std::vector<int64_t> g_ms_seat_ctx;
 static int64_t slot_ctx_of(int b) { return b >= 0 && (size_t) b < g_ms_seat_ctx.size() ? g_ms_seat_ctx[(size_t) b] : g_ms_slot_ctx; }
 #define STRATA_SLOT_CTX_OF(b) slot_ctx_of(b)
 static int64_t g_kvp_cells = 0;   // the pool's cells (0: off)
+static constexpr int64_t kReuseFloor = 64;   // --batch: a checkpoint of fewer tokens is not gone on from (a read's smallest chunk)
 static uint64_t g_kvp_cell_bytes = 0;
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return "";
@@ -15575,6 +15576,9 @@ int main(int argc, char** argv) {
         // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
         struct StdinShared {
             std::atomic<bool> stop_req{false};
+#if __has_include("strata/core/geometry_selected.hpp")
+            std::atomic<bool> stop_own{false};   // [claude 12-22] a STOP came after the last GEN / BGEN line: it is that request's, not a stale one
+#endif
             std::mutex mu;
             std::condition_variable cv;
             std::deque<std::string> lines;
@@ -15619,6 +15623,10 @@ int main(int argc, char** argv) {
             };
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0) st->stop_own.store(false);
+                if (l == "STOP") st->stop_own.store(true);
+#endif
                 if (l == "STOP") { st->stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
                 st->lines.push_back(l);
@@ -16968,13 +16976,14 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        auto kvp_sync = [&](int busy) {   // slots that ended since: their runs wait for the next turn, or go back at once
+        auto kvp_sync = [&](int busy) -> bool {   // slots that ended since: their runs wait for the next turn, or go back at once
             for (size_t b = 0; b < bs.size(); ++b) {
                 if ((int) b == busy || bs[b].active) continue;
                 kvp_wait[b] = 0;
                 if (kvp.s[b].live) kvp.idle(b);
-                if (!bs[b].cached && kvp.held(b) > 0) kvp.release(b);   // (its table is written again before its next use)
+                if (!bs[b].cached && kvp.held(b) > 0) { kvp.release(b); if (!kvp_map(b, 0)) return false; }   // no table names a run it does not own
             }
+            return true;
         };
         auto kvp_note = [&] {
             int64_t used = 0;
@@ -16984,7 +16993,7 @@ int main(int argc, char** argv) {
         // slot b takes a request of `cells` cells now and at most `most`; 0: it waits; -1: err
         auto kvp_admit = [&](int b, int64_t cells, int64_t most) -> int {
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }   // the last window's commit has landed
-            kvp_sync(-1);
+            if (!kvp_sync(-1)) return -1;
             const int64_t had = kvp.held((size_t) b);
             std::vector<size_t> ev;
             if (!kvp.admit((size_t) b, strata::core::KvRunLedger::runs_for(cells), strata::core::KvRunLedger::runs_for(most), ev)) return 0;
@@ -16993,7 +17002,7 @@ int main(int argc, char** argv) {
             return 1;
         };
         auto kvp_grow = [&]() -> bool {   // before a window: every live slot holds the cells its rows may write, or waits (oldest first)
-            kvp_sync(admit_slot);
+            if (!kvp_sync(admit_slot)) return false;
             std::vector<size_t> by;
             for (size_t b = 0; b < bs.size(); ++b) if (bs[b].active) by.push_back(b);
             std::sort(by.begin(), by.end(), [&](size_t x, size_t y) { return kvp.s[x].since < kvp.s[y].since; });
@@ -17007,6 +17016,15 @@ int main(int argc, char** argv) {
                 }
                 kvp_wait[b] = ok ? 0 : 1;
                 if (!kvp_evicted(ev) || (kvp.held(b) > had && !kvp_map(b, had))) return false;
+                if (ok && kvp.held(b) * strata::core::KvRunLedger::kRunCells <= bs[b].p) {   // its declared maximum was too small: it ends here, never on cells it does not own
+                    std::fprintf(stderr, "strata batch: WARNING: K/V pool: slot %zu is past its declared maximum at %lld cells (%lld runs): ended\n", b,
+                                 (long long) bs[b].p, (long long) kvp.held(b));
+                    std::printf("BDONE %d %lld length %.1f\n", (int) b, (long long) bs[b].produced,
+                                std::chrono::duration<double, std::milli>(Clock::now() - bs[b].t0).count());
+                    std::fflush(stdout);
+                    bs[b].active = false;
+                    bs[b].cached = false;
+                }
             }
             kvp_note();
             return true;
@@ -17087,7 +17105,7 @@ int main(int argc, char** argv) {
                 if (upto > slot_ctx_of(b)) { e = "longer than the slot's seat"; return false; }
                 if (had < want) {   // a read that gives way into a slot nobody admitted: idle runs, or not at all
                     std::vector<size_t> ev;
-                    kvp_sync(b);
+                    if (!kvp_sync(b)) { e = err; return false; }
                     if (!kvp.admit((size_t) b, want, want, ev)) { e = "the shared K/V pool has no room for it now"; return false; }
                     if (!kvp_evicted(ev) || !kvp_map((size_t) b, 0)) { e = err; return false; }
                 }
@@ -18105,13 +18123,17 @@ int main(int argc, char** argv) {
             line_drain_ms = 0.0;
 #if __has_include("strata/core/geometry_selected.hpp")
             if (!kvp_held.empty()) {
+                bool leave = false;
+                { std::lock_guard<std::mutex> lk(in_mu); leave = in_eof && in_lines.empty(); }
                 for (std::string l; try_next_line(l);) {
+                    if (l == "QUIT") { leave = true; break; }
                     if (l.rfind("BSTOP ", 0) != 0) { kvp_behind.push_back(std::move(l)); continue; }
                     const int b = std::atoi(l.c_str() + 6);
                     if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                 }
+                if (leave) break;
                 int b = 0; int64_t now = 0, most = 0;
-                const int r = stop_req.load() || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)));
+                const int r = in_shared->stop_own.load() || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)));
                 if (r == -1) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 if (r == -2 || (r == 0 && !batch_on())) {
                     std::printf("ERR %s\n", r == -2 ? "cancelled while it waited for the K/V pool" : "the request is larger than the K/V pool");
@@ -18193,7 +18215,6 @@ int main(int argc, char** argv) {
                     if (r == 0) {
                         std::fprintf(stderr, "strata batch: K/V pool: a request of %lld cells (at most %lld) waits, %zu runs free\n", (long long) now,
                                      (long long) most, kvp.free_runs.size());
-                        stop_req.store(false);
                         kvp_held = std::move(line);
                         continue;
                     }
@@ -18267,7 +18288,11 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            stop_req.store(g_kvp_cells > 0 && in_shared->stop_own.load());   // (one behind this request's own line is not: it may have waited for the pool)
+#else
             stop_req.store(false);   // a STOP that arrived between requests is stale
+#endif
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -19183,7 +19208,16 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-22] a start this short is the chat template's, not the conversation's: going on from it saves nothing (its own chunk costs a
+            // window) and moves every cut of the read, so the reply depended on who had asked before (chaos: 13 tokens of somebody else's prompt)
+            if (o.batch > 0 && !from_live && resume > 0 && resume < kReuseFloor) resume = 0;
+            if (o.batch > 0 && slot_ck != nullptr && slot_tokens < kReuseFloor) { slot_source = -1; slot_tokens = 0; slot_ck = nullptr; }
+            auto parked = conversations.best(ids, req_imgs, want_cvec);
+            if (o.batch > 0 && !parked.live && parked.tokens < kReuseFloor) parked.tokens = 0;
+#else
             const auto parked = conversations.best(ids, req_imgs, want_cvec);
+#endif
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
