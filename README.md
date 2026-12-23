@@ -1,3 +1,9 @@
+# Strata-rdna3
+
+**This is my personal fun project. The goal: the fastest local AI inference on AMD RDNA3, with a single or dual RX 7900 XTX, and answer quality kept exact. This work is not sponsored by AMD.**
+
+**这是我的个人兴趣项目，目标是用单张或两张 RX 7900 XTX，在 AMD RDNA3 上做到最快的本地 AI 推理，同时不牺牲回答质量。本项目未受 AMD 赞助。**
+
 > [!IMPORTANT]
 > ### 🚀 RDNA3 on AMD Radeon Cloud
 >
@@ -9,11 +15,7 @@
 >
 > **👉 欢迎开发者使用 AMD Radeon Cloud：[developer.amd.com.cn/radeon](https://developer.amd.com.cn/radeon/)**
 
-# Strata-rdna3
-
-**Goal: [Strata](https://github.com/Niko1221/Strata) tuned to run as fast as possible on AMD RDNA3 (RX 7900 XTX, gfx1100), on one or two cards and from short chats up to a 1M-token context, with answer quality kept exact.**
-
-This page describes only what the fork adds and how fast it runs. To learn what Strata is and how to install, use the app or use agents, see **[UPSTREAM_README.md](UPSTREAM_README.md)**. That file is the upstream README, unchanged.
+Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for RDNA3 (gfx1100), from short chats up to a 1M-token context. This page describes only what the fork adds and how fast it runs. To learn what Strata is and how to install, use the app or use agents, see **[UPSTREAM_README.md](UPSTREAM_README.md)**. That file is the upstream README, unchanged.
 
 > [!NOTE]
 > **Thank you, [Niko1221/Strata](https://github.com/Niko1221/Strata).** This fork is built on upstream Strata's work. We will give back by sending our improvements upstream as much as we can.
