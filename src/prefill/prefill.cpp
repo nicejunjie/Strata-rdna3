@@ -1197,7 +1197,7 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
-    cudaStream_t cs = nullptr, copy = nullptr;
+    cudaStream_t cs = nullptr, copy = nullptr, copy2 = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
@@ -1706,6 +1706,7 @@ void Prefill::release() {
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->copy2) cudaStreamSynchronize(impl_->copy2);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->hist_dev) { cudaFree(impl_->hist_dev); impl_->hist_dev = nullptr; }   // [claude] route_hist
     if (impl_->tp_cs) { cudaStreamSynchronize(impl_->tp_cs); cudaStreamDestroy(impl_->tp_cs); impl_->tp_cs = nullptr; }   // [claude] TP prefill
@@ -1725,6 +1726,7 @@ void Prefill::release() {
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
     }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    if (impl_->copy2) cudaStreamDestroy(impl_->copy2);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
@@ -2131,6 +2133,15 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.tok_up.init((size_t) chunk);
     }
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    {
+        static const bool dual_copy_on = [] {
+            const char* v = std::getenv("STRATA_PREFILL_DUAL_COPY");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (dual_copy_on && cudaStreamCreateWithFlags(&m.copy2, cudaStreamNonBlocking) != cudaSuccess) m.copy2 = nullptr;
+    }
+#endif
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
@@ -2554,6 +2565,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         return false;
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
+        (m.copy2 && cudaStreamSynchronize(m.copy2) != cudaSuccess) ||
         (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
@@ -4525,18 +4537,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             while (issued < limit) {
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
+                const cudaStream_t cp = (m.copy2 && !tp && (sl & 1)) ? m.copy2 : m.copy;
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                if (m.stage_live[sl]) cudaStreamWaitEvent(cp, m.used[m.used_of[sl]], 0);
                 if (en.job < 0) {
-                    cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
+                    cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, cp);
                     ++stats_.experts_dma;
                 } else {
                     const uint8_t* hb = m.stager->wait(en.job);
-                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                    m.stager->issued_one(en.job, m.copy);
+                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, cp);
+                    m.stager->issued_one(en.job, cp);
                 }
-                cudaEventRecord(m.copied[sl], m.copy);
+                cudaEventRecord(m.copied[sl], cp);
                 m.stage_live[sl] = true;
                 stats_.ms_experts_host += ms_since(th);
                 ++stats_.experts_streamed;
@@ -4593,6 +4606,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
+                    const cudaStream_t cp = (m.copy2 && !tp && (sl & 1)) ? m.copy2 : m.copy;
                     const auto th = Clock::now();
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                     static const bool trc = std::getenv("STRATA_PF_TRACE") != nullptr;
@@ -4601,22 +4615,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     Clock::time_point tt = Clock::now();
                     if (m.stage_live[sl]) {
                         const int ev = m.used_of[sl];
-                        if (!(p1w && tp && ev == last_ev)) cudaStreamWaitEvent(m.copy, m.used[ev], 0);
+                        if (!(p1w && tp && ev == last_ev)) cudaStreamWaitEvent(cp, m.used[ev], 0);
                         last_ev = ev;
                     } else last_ev = -1;
                     lap(t_w, tt);
                     if (en.job < 0) {
-                        cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
+                        cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, cp);
                         lap(t_m, tt);
                         ++iss_dma;
                     } else {
                         const uint8_t* hb = m.stager->wait(en.job);
                         lap(t_s, tt);
-                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
+                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, cp);
                         lap(t_m, tt);
-                        m.stager->issued_one(en.job, m.copy);
+                        m.stager->issued_one(en.job, cp);
                     }
-                    cudaEventRecord(m.copied[sl], m.copy);
+                    cudaEventRecord(m.copied[sl], cp);
                     lap(t_r, tt);
                     if (trc && t_w + t_s + t_m + t_r > 500)
                         std::fprintf(stderr, "PFTRACE issuer idx=%zu job=%d dma=%d: waitev %.0f stager %.0f memcpy %.0f record %.0f ms (consumed %zu)\n",
@@ -7936,6 +7950,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
+    }
+    if (m.copy2) {
+        if (const cudaError_t cst = cudaStreamSynchronize(m.copy2); cst != cudaSuccess) {
+            err = std::string("prefill: expert copy2 stream: ") + cudaGetErrorString(cst);
+            return false;
+        }
     }
     if (kv_prefetch) {
         if (const cudaError_t cst = cudaStreamSynchronize(m.kv_copy); cst != cudaSuccess) {

@@ -70,7 +70,7 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
-                                                              int C, int qk_heads, float eps, int t_begin, bool commit) {
+                                                              int C, int qk_heads, float eps, int t_begin, bool commit) { STRATA_KACQ();
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
@@ -147,7 +147,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T) {
+                                                          float* __restrict__ beta, int n, int h_v, int T) { STRATA_KACQ();
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
 }
 
@@ -681,7 +681,7 @@ __global__ void hc_mean_streams_kernel(const float* __restrict__ R, float* __res
     out[i] = s / (float) hc;
 }
 
-__global__ void route_marginal_stats_kernel(const int32_t* __restrict__ ids, int n, int k, unsigned long long* acc) {
+__global__ void route_marginal_stats_kernel(const int32_t* __restrict__ ids, int n, int k, unsigned long long* acc) { STRATA_KACQ();
     const int r = threadIdx.x;
     if (r >= n) return;
     int fresh = 0;

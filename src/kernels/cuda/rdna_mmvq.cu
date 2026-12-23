@@ -39,7 +39,7 @@ __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {   // gfx11: unalig
 // [claude 12-21] NC 8: unroll 1 - with 2 the compiler drops the unroll at 8 columns (49 VGPRs vs 91 at 7) and the kernel runs
 // latency-bound, 2.5x the 4-column time on a 248320-row head (1975 -> 813 us; 8192 rows 112 -> 55 us; eh/rk.cu, rkb).  The
 // per-column sum order is unchanged (bitwise: 0 differ vs 4 + 4).  5-7 columns stay at 2 (1 is 0-5 % slower there)
-template <int NC, int UNR = (NC == 8 ? 1 : NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+template <int NC, int UNR = (NC == 8 ? 1 : NC == 1 ? 5 : NC <= 4 ? 3 : 2)>
 __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                        float* __restrict__ y, int n_in, int n_out, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) { STRATA_KACQ();
     const int lane = threadIdx.x & 31;
@@ -112,7 +112,7 @@ template <> struct KFmt<23> { static constexpr int B = 136; };
 template <> struct KFmt<21> { static constexpr int B = 110; };   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
 
 // [claude 12-21] NC 8: unroll 1, as rdna_q6k_kernel (IQ4_XS 248320 rows 1521 -> 857 us, bitwise the same)
-template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : NC == 8 ? 1 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
+template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : NC == 8 ? 1 : (NC == 1 ? 5 : NC <= 4 ? 3 : 2))>
 __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                       float* __restrict__ y, int n_in, int n_out, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) { STRATA_KACQ();
     constexpr int BB_ = KFmt<FMT>::B;
@@ -641,8 +641,9 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
     const auto* x = static_cast<const Q81*>(xq);
     cudaStream_t s = (cudaStream_t) stream;
 #if defined(STRATA_USE_HIP)
-    if ((ncols == 8 || (ncols >= 2 && (n_out + n_out2) >= 8192 && n_out < 100000)) &&
-        rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0)) {
+    // Scalar rdna_q6k_kernel hits 665-802 GB/s across T=1..6 on gfx1100 vs 517-576 GB/s for WMMA;
+    // keep WMMA for ncols >= 8 (and q4_lite's multi-stream windows).
+    if (ncols == 8 && rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0)) {
         const unsigned wblocks = (unsigned) ((n_out + 15) / 16 + (w2 ? (n_out2 + 15) / 16 : 0));
         rdna_q6k_wmma_kernel<2><<<wblocks, 256, 0, s>>>(wb, x, y, n_in, n_out, ncols, w2, y2, n_out2);
         return true;
