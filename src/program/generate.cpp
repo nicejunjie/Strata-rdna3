@@ -13727,6 +13727,9 @@ int main(int argc, char** argv) {
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
+#if __has_include("strata/core/geometry_selected.hpp")
+        bool live_stub = false;   // the main session's conversation went on in a batch slot (SavedConversation::live_stub)
+#endif
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
@@ -13866,6 +13869,9 @@ int main(int argc, char** argv) {
                 size_t reused_bytes = 0;
                 if (!strata::core::conversation_snapshot_save(image, view, ss, g, draft0, err,
                         std::move(reuse), &reused_bytes)) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                image.live_stub = live_stub;
+#endif
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
@@ -17298,7 +17304,9 @@ int main(int argc, char** argv) {
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
 #if __has_include("strata/core/geometry_selected.hpp")
-            if (tp_on && at != nullptr) { e = "a TP batch slot resumes from its last state only (not a checkpoint)"; return false; }
+            // [claude 12-23] a turn checkpoint is in the stages' layout: the K/V below it comes back like the slot's last state does, then its running
+            // state goes into the stages (below), as a checkpoint of the main session is mounted
+            if (tp_on && at != nullptr && !slot_copy_direct) { e = "a TP batch slot's checkpoint needs the direct copy"; return false; }
             if (tp_on) {   // [claude 12-15] TP batch: the slot's state lands in the TP sessions (moved on to the stages below)
                 tp_pre_join();
                 tp_state_tp = true;
@@ -17313,6 +17321,11 @@ int main(int argc, char** argv) {
             // [claude 12-16] TEST STRATA_MS_BIG_SLOTS: a slot larger than the solo session's mapped cells - grow it first
 #if __has_include("strata/core/geometry_selected.hpp")
             if (ms_past_floor() && !kvg_ensure(upto + 256, [&] { adapt_quiesce(); late_apply(true); })) { e = "batch slot restore: K/V growth failed"; return false; }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (tp_on && at != nullptr) {
+                if (!direct_slot_copy(false, b, at->ids, e)) return false;
+            } else
 #endif
             if (slot_copy_direct && at == nullptr) {
                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
@@ -17344,6 +17357,14 @@ int main(int argc, char** argv) {
             }
 #if __has_include("strata/core/geometry_selected.hpp")
             if (tp_on && !tp_to(false, upto, e)) return false;   // the stages are where a conversation waits between requests
+            if (tp_on && at != nullptr) {
+                bool ok = checkpoint_restore(*at, ss, g);
+                for (size_t i = 0; ok && i < stages.size(); ++i) {
+                    const strata::core::OnDevice on(stages[i]->dev);
+                    ok = checkpoint_restore(at->stage_parts[i], stages[i]->ss, g);
+                }
+                if (!ok) { e = "the slot's turn checkpoint did not restore"; return false; }
+            }
 #endif
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
@@ -19302,6 +19323,11 @@ int main(int argc, char** argv) {
             live_promo = false;
 #endif
             if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-23] a turn that went on in a slot left its state here at the prompt's end: alone the reply follows it, and the next turn
+                // goes on from the turn's checkpoint a few tokens earlier.  The same point here, or the cut (and the reply) depends on the load
+                if (!live_stub)
+#endif
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
@@ -19679,6 +19705,9 @@ int main(int argc, char** argv) {
             else
                 checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
             live_ok = false;   // until this request has finished, the session is in between
+#if __has_include("strata/core/geometry_selected.hpp")
+            live_stub = false;
+#endif
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
@@ -23760,6 +23789,9 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                live_stub = cont;
+#endif
                 if (!read_failed) std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);   // (todo 7: its ERR ended it)
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
