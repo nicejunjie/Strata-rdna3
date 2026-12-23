@@ -16,9 +16,7 @@
 #include <cstring>
 #include <thread>
 #include <chrono>
-#if __has_include("strata/core/geometry_selected.hpp")
 #include <type_traits>   // [claude 12-15] GrArgT
-#endif
 
 #ifndef STRATA_GR_WPE
 #define STRATA_GR_WPE 8
@@ -50,13 +48,11 @@ static_assert((size_t) kFusedGrMaxT * 2 * HC * PR + (size_t) kFusedGrMaxT * 2 * 
 
 unsigned* g_gr_bar[64] = {};   // STRATA_GR_FUSED: per device {arrived, generation}, zeroed at load (rdna_r8_scratch_init)
 struct RdnaGr { FusedGrArgs a[kFusedGrMaxT]; float* part; float* ss; unsigned* bar = nullptr; };   // bar: STRATA_GR_FUSED grid barrier   // part [T][2*HC][PR], ss [T][2*HC]
-#if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-15] hc one pass at 9..16 rows (STRATA_GR_WIDE): rdna_gr_fused2<T> for T > kFusedGrMaxT takes this wider
 // argument block; T <= kFusedGrMaxT keep RdnaGr (the same type, so their code objects are unchanged)
 constexpr int kGrWideT = 16;
 struct RdnaGrWide { FusedGrArgs a[kGrWideT]; float* part; float* ss; unsigned* bar = nullptr; };
 template <int T> using GrArgT = typename std::conditional<(T > kFusedGrMaxT), RdnaGrWide, RdnaGr>::type;
-#endif
 
 typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ uint4 ntload(const uint4* p) {
@@ -901,16 +897,15 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     if (b < UB) up_any<T, true, true>(m, b);
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4gr2-20261206: STRATA_Q4_GR2 (default on; q4 shape only - Flash-Next keeps rdna_gr_fused): the same arithmetic
-// per element as rdna_gr_fused (down_a8_body<T, 2, false> + up_body<T, true, true>, bitwise), rescheduled:
+// [claude] q4gr2-20261206: STRATA_Q4_GR2 (default on for q4_lite & Flash-Next): the same arithmetic
+// per element as rdna_gr_fused (down_a8_body<T, 2, false> + up_body<T, true, true>), rescheduled:
 //  - the up pass's int8 rows (and R, w_norm, bo_prev at its columns) are issued before the down pass's dot, so their
 //    DRAM time overlaps the down pass and the grid barrier instead of following them;
-//  - the stream sums of squares come from the staging loop's own R' values (H / 4 == TH: one float4 a thread a token),
+//  - the stream sums of squares come from the staging loop's own R' values (H / 4 == TH on q4_lite, TH + 64 on Flash-Next),
 //    not from a second pass over R that row group 0 ran token after token;
 //  - the up pass loads every partial it folds as float4 at once (no per-row-chunk round trip to L2 per token);
 //  - the grid barrier is one atomic: a 64-bit ticket counter that only grows (target = the next multiple of the grid).
-static_assert(H / 4 == TH, "rdna_gr_fused2: one float4 of a token's half-stream slice per thread");
+static_assert(H / 4 >= TH && H / 4 <= 2 * TH && (H / 4) % 32 == 0, "rdna_gr_fused2: one or two wave-aligned float4 passes per half-stream slice");
 static_assert(PR % 4 == 0 && LR % 4 == 0, "rdna_gr_fused2: the fold reads float4 groups of partial rows");
 static_assert(PR - LR == 4 && WV == 8, "rdna_gr_fused2: the inject group runs its 4 rows x 2 tokens on the 8 waves");
 constexpr int PR4 = PR / 4;
@@ -978,8 +973,10 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const bool up = !inj_blk && ub < UB2;
     const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
     uint2 w8[2][UQ];
-    uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
-    static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
+    uint4 s8[2];   // the row's first 8 fp16 scales (lane quarter q reads chunk q + 4u: scale u)
+    uint32_t s8hi[2];   // scales 8..9 when UQ == 10 (Flash-Next LR=320)
+    static_assert(UQ == 8 || UQ == 10, "rdna_gr_fused2: UQ must be 8 (LR=256) or 10 (LR=320)");
+    constexpr int XTRA = H / 4 - TH;
     uint2 wq[RW2][HQ];
     float wd[RW2][HQ];
     if (!inj_blk) {
@@ -997,6 +994,19 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             sg[k] = (a.apply ? a.inj_prev : a.R)[c];
             sb[k] = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
         }
+        float4 gn2{};
+        float4 sr2[T], sb2[T];
+        if constexpr (XTRA > 0) {
+            if (t < XTRA) {
+                gn2 = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * (t + TH));
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const FusedGrArgs& a = m.a[k];
+                    sr2[k] = *reinterpret_cast<const float4*>(a.R + e0 + 4 * (t + TH));
+                    sb2[k] = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * (t + TH));
+                }
+            }
+        }
         const int8_t* qd = m.a[0].r8_down;
         const uint16_t* sd = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qd) + r8_soff((size_t) LR * D));
 #pragma unroll
@@ -1012,15 +1022,27 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         for (int k = 0; k < T; ++k) {
             const FusedGrArgs& a = m.a[k];
             float4 r = sr[k];
+            const float gw = a.apply ? 2.0f * sigm(sg[k] / (float) HC) : 0.0f;
             if (a.apply) {
-                const float gw = 2.0f * sigm(sg[k] / (float) HC);
                 const float4 bb = sb[k];
                 r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
             }
             const float4 v = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
             quant4(v, &xq[k][t], &xd[k][t >> 3], (t & 7) == 0);
+            float s = rg == 0 ? fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f)))) : 0.0f;
+            if constexpr (XTRA > 0) {
+                if (t < XTRA) {
+                    float4 r2 = sr2[k];
+                    if (a.apply) {
+                        const float4 bb2 = sb2[k];
+                        r2.x = fmaf(bb2.x, gw, r2.x); r2.y = fmaf(bb2.y, gw, r2.y); r2.z = fmaf(bb2.z, gw, r2.z); r2.w = fmaf(bb2.w, gw, r2.w);
+                    }
+                    const float4 v2 = make_float4(r2.x * gn2.x, r2.y * gn2.y, r2.z * gn2.z, r2.w * gn2.w);
+                    quant4(v2, &xq[k][t + TH], &xd[k][(t + TH) >> 3], ((t + TH) & 7) == 0);
+                    if (rg == 0) s = fmaf(r2.w, r2.w, fmaf(r2.z, r2.z, fmaf(r2.y, r2.y, fmaf(r2.x, r2.x, s))));
+                }
+            }
             if (rg == 0) {
-                const float s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f))));
                 const float ws = wsum(s);
                 if (lane == 0) sq[wv][k] = ws;
             }
@@ -1036,6 +1058,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
             for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + q + 4 * u);
             s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
+            if constexpr (UQ == 10) s8hi[x] = *reinterpret_cast<const uint32_t*>(su + row * (LR / 32) + 8);
         }
     }
     if (inj_blk) {
@@ -1048,6 +1071,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
+            float4 gn2{};
+            if constexpr (XTRA > 0) if (t < XTRA) gn2 = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * (t + TH));
 #pragma unroll 1
             for (int k0 = 0; k0 < T; k0 += 2) {
 #pragma unroll
@@ -1058,11 +1083,21 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                         float4 r = *reinterpret_cast<const float4*>(a.R + e0 + 4 * t);
                         const float ip = (a.apply ? a.inj_prev : a.R)[c];
                         const float4 bb = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
+                        const float gw = a.apply ? 2.0f * sigm(ip / (float) HC) : 0.0f;
                         if (a.apply) {
-                            const float gw = 2.0f * sigm(ip / (float) HC);
                             r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
                         }
                         *reinterpret_cast<float4*>(&xsi[u][4 * t]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+                        if constexpr (XTRA > 0) {
+                            if (t < XTRA) {
+                                float4 r2 = *reinterpret_cast<const float4*>(a.R + e0 + 4 * (t + TH));
+                                const float4 bb2 = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * (t + TH));
+                                if (a.apply) {
+                                    r2.x = fmaf(bb2.x, gw, r2.x); r2.y = fmaf(bb2.y, gw, r2.y); r2.z = fmaf(bb2.z, gw, r2.z); r2.w = fmaf(bb2.w, gw, r2.w);
+                                }
+                                *reinterpret_cast<float4*>(&xsi[u][4 * (t + TH)]) = make_float4(r2.x * gn2.x, r2.y * gn2.y, r2.z * gn2.z, r2.w * gn2.w);
+                            }
+                        }
                     }
                 }
                 lds_barrier();
@@ -1202,8 +1237,15 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     for (int x = 0; x < 2; ++x)
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const unsigned w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
-                             : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
+            unsigned w;
+            if constexpr (UQ == 10) {
+                w = u == 8 ? (s8hi[x] & 0xffffu) : u == 9 ? (s8hi[x] >> 16)
+                  : u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
+                  : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
+            } else {
+                w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
+                  : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
+            }
             d8[x][u] = h2f((uint16_t) w);
         }
     float acc[2][T];
@@ -1292,7 +1334,6 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     GR2_ST(4);
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-15] STRATA_GR_HALF=1: an even 2T-row hc read as two half-grids of rdna_gr_fused2<T>'s blocks, rows [0, T) and
 // [T, 2T), one grid barrier over both (gridDim.x = 2 x fused2<T>'s).  GENERATED from rdna_gr_fused2's body (block -> half +
 // block, every m.a[k] / part / ss row shifted by the half's first row): each row's arithmetic is fused2<T>'s, which is the
@@ -1324,8 +1365,10 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const bool up = !inj_blk && ub < UB2;
     const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
     uint2 w8[2][UQ];
-    uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
-    static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
+    uint4 s8[2];   // the row's first 8 fp16 scales (lane quarter q reads chunk q + 4u: scale u)
+    uint32_t s8hi[2];   // scales 8..9 when UQ == 10 (Flash-Next LR=320)
+    static_assert(UQ == 8 || UQ == 10, "rdna_gr_fused2h: UQ must be 8 (LR=256) or 10 (LR=320)");
+    constexpr int XTRA = H / 4 - TH;
     uint2 wq[RW2][HQ];
     float wd[RW2][HQ];
     if (!inj_blk) {
@@ -1343,6 +1386,19 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             sg[k] = (a.apply ? a.inj_prev : a.R)[c];
             sb[k] = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
         }
+        float4 gn2{};
+        float4 sr2[T], sb2[T];
+        if constexpr (XTRA > 0) {
+            if (t < XTRA) {
+                gn2 = *reinterpret_cast<const float4*>(m.a[to + 0].w_norm + e0 + 4 * (t + TH));
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const FusedGrArgs& a = m.a[to + k];
+                    sr2[k] = *reinterpret_cast<const float4*>(a.R + e0 + 4 * (t + TH));
+                    sb2[k] = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * (t + TH));
+                }
+            }
+        }
         const int8_t* qd = m.a[to + 0].r8_down;
         const uint16_t* sd = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qd) + r8_soff((size_t) LR * D));
 #pragma unroll
@@ -1358,15 +1414,27 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         for (int k = 0; k < T; ++k) {
             const FusedGrArgs& a = m.a[to + k];
             float4 r = sr[k];
+            const float gw = a.apply ? 2.0f * sigm(sg[k] / (float) HC) : 0.0f;
             if (a.apply) {
-                const float gw = 2.0f * sigm(sg[k] / (float) HC);
                 const float4 bb = sb[k];
                 r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
             }
             const float4 v = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
             quant4(v, &xq[k][t], &xd[k][t >> 3], (t & 7) == 0);
+            float s = rg == 0 ? fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f)))) : 0.0f;
+            if constexpr (XTRA > 0) {
+                if (t < XTRA) {
+                    float4 r2 = sr2[k];
+                    if (a.apply) {
+                        const float4 bb2 = sb2[k];
+                        r2.x = fmaf(bb2.x, gw, r2.x); r2.y = fmaf(bb2.y, gw, r2.y); r2.z = fmaf(bb2.z, gw, r2.z); r2.w = fmaf(bb2.w, gw, r2.w);
+                    }
+                    const float4 v2 = make_float4(r2.x * gn2.x, r2.y * gn2.y, r2.z * gn2.z, r2.w * gn2.w);
+                    quant4(v2, &xq[k][t + TH], &xd[k][(t + TH) >> 3], ((t + TH) & 7) == 0);
+                    if (rg == 0) s = fmaf(r2.w, r2.w, fmaf(r2.z, r2.z, fmaf(r2.y, r2.y, fmaf(r2.x, r2.x, s))));
+                }
+            }
             if (rg == 0) {
-                const float s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f))));
                 const float ws = wsum(s);
                 if (lane == 0) sq[wv][k] = ws;
             }
@@ -1382,6 +1450,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
             for (int u = 0; u < UQ; ++u) w8[x][u] = w2[q + 4 * u];
             s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
+            if constexpr (UQ == 10) s8hi[x] = *reinterpret_cast<const uint32_t*>(su + row * (LR / 32) + 8);
         }
     }
     if (inj_blk) {
@@ -1394,6 +1463,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[to + 0].w_norm + e0 + 4 * t);
+            float4 gn2{};
+            if constexpr (XTRA > 0) if (t < XTRA) gn2 = *reinterpret_cast<const float4*>(m.a[to + 0].w_norm + e0 + 4 * (t + TH));
 #pragma unroll 1
             for (int k0 = 0; k0 < T; k0 += 2) {
 #pragma unroll
@@ -1404,11 +1475,21 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                         float4 r = *reinterpret_cast<const float4*>(a.R + e0 + 4 * t);
                         const float ip = (a.apply ? a.inj_prev : a.R)[c];
                         const float4 bb = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
+                        const float gw = a.apply ? 2.0f * sigm(ip / (float) HC) : 0.0f;
                         if (a.apply) {
-                            const float gw = 2.0f * sigm(ip / (float) HC);
                             r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
                         }
                         *reinterpret_cast<float4*>(&xsi[u][4 * t]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+                        if constexpr (XTRA > 0) {
+                            if (t < XTRA) {
+                                float4 r2 = *reinterpret_cast<const float4*>(a.R + e0 + 4 * (t + TH));
+                                const float4 bb2 = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * (t + TH));
+                                if (a.apply) {
+                                    r2.x = fmaf(bb2.x, gw, r2.x); r2.y = fmaf(bb2.y, gw, r2.y); r2.z = fmaf(bb2.z, gw, r2.z); r2.w = fmaf(bb2.w, gw, r2.w);
+                                }
+                                *reinterpret_cast<float4*>(&xsi[u][4 * (t + TH)]) = make_float4(r2.x * gn2.x, r2.y * gn2.y, r2.z * gn2.z, r2.w * gn2.w);
+                            }
+                        }
                     }
                 }
                 lds_barrier();
@@ -1548,8 +1629,15 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     for (int x = 0; x < 2; ++x)
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const unsigned w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
-                             : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
+            unsigned w;
+            if constexpr (UQ == 10) {
+                w = u == 8 ? (s8hi[x] & 0xffffu) : u == 9 ? (s8hi[x] >> 16)
+                  : u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
+                  : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
+            } else {
+                w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
+                  : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
+            }
             d8[x][u] = h2f((uint16_t) w);
         }
     float acc[2][T];
@@ -1637,8 +1725,6 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     }
     GR2_STH(4);
 }
-#endif
-#endif
 
 __global__ void inj_check(const float* a, const float* b, const float* sa, const float* sb, int T, int apply, int inj, volatile float* rec) {
     if (threadIdx.x == 0) atomicAdd((int*) rec + 62, 1);
@@ -1703,21 +1789,21 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
         if (a8) {
             static const bool inj_up = [] { const char* v = std::getenv("STRATA_GR_INJ_UP"); return v && v[0] == '1'; }();
             static const bool fused = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
-#if __has_include("strata/core/geometry_selected.hpp")
             // [claude 12-15] profiled too: the production kernel, its time in the "down" stamp ("up" ~0) - the profiler no longer
             // switches to the two-kernel read
             if (inj_up && fused && m.bar != nullptr) {
                 static const bool gr2 = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
                 if (gr2) {
-                    // [claude 12-15] STRATA_GR_HALF (default ON on gfx11): even 4..8 rows as two half-grids of fused2<T/2> (exact)
+                    // [claude 12-15] STRATA_GR_HALF (default ON on gfx11): even rows as two half-grids of fused2<T/2> (exact).
+                    // On Flash-Next (H/4 > TH, 88 blocks already fill 92% of 96 CUs), single-grid fused2 wins for T=3..5; fused2h wins at T>=6.
                     static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return !(v && v[0] == '0'); }();
-                    if constexpr (T % 2 == 0 && T >= 4) {
+                    constexpr int kHalfMinT = (H / 4 > TH) ? 6 : 4;
+                    if constexpr (T % 2 == 0 && T >= kHalfMinT) {
                         if (half) { rdna_gr_fused2h<T / 2><<<gr2_nbx<T / 2>() * 2 * HC * 2, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return; }
                     }
                     rdna_gr_fused2<T><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return;
                 }
             }
-#endif
             if (inj_up && fused && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
                 rdna_gr_fused<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
                 return;
@@ -1837,9 +1923,8 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) m.bar = g_gr_bar[dev];
     cudaStream_t st = (cudaStream_t) stream;
-#if __has_include("strata/core/geometry_selected.hpp")
     // Odd 3/5/7 rows: pad to n_tok + 1 with a dummy copy of the last row whose outputs go to scratch tail,
-    // enabling the 144-block rdna_gr_fused2h<(n_tok+1)/2> kernel (bitwise identical for all real rows).
+    // enabling the 2-half-grid rdna_gr_fused2h<(n_tok+1)/2> kernel (bitwise identical for all real rows).
     static const bool half_on = [] { const char* v = std::getenv("STRATA_GR_HALF"); return !(v && v[0] == '0'); }();
     static const bool odd8_on = [] { const char* v = std::getenv("STRATA_GR_ODD8"); return !(v && v[0] == '0'); }();
     static const bool a8_on = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
@@ -1847,8 +1932,9 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     static const bool fused_on = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
     static const bool gr2_on = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
     static const int only_mode = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();
+    constexpr int kOddMinT = (H / 4 > TH) ? 7 : 3;
     if (half_on && odd8_on && a8_on && inj_up_on && fused_on && gr2_on && only_mode == 0 &&
-        (n_tok == 3 || n_tok == 5 || n_tok == 7) && scratch != nullptr && m.bar != nullptr &&
+        (n_tok == 3 || n_tok == 5 || n_tok == 7) && n_tok >= kOddMinT && scratch != nullptr && m.bar != nullptr &&
         a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
         const int np = n_tok + 1;
         m.part = scratch;
@@ -1875,7 +1961,6 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
         if (sb) gpu_stamp(sb, si + 1, st);
         return;
     }
-#endif
     m.part = scratch;
     m.ss = scratch + (size_t) n_tok * 2 * HC * PR;
     switch (n_tok) {
