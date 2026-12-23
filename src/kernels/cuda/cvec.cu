@@ -1,5 +1,6 @@
 // src/kernels/cuda/cvec.cu - see include/strata/kernels/cvec.hpp.
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/kacq.cuh"
 
 #include <cuda_runtime.h>
 
@@ -46,7 +47,7 @@ __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __ex
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
-                            int64_t inj_ld, int write) {
+                            int64_t inj_ld, int write) { STRATA_KACQ();
     const int c = blockIdx.x;
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
