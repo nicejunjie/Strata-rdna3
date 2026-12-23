@@ -2584,14 +2584,9 @@ int64_t pa_pair_min_q() {
     static const int64_t v = [] { const char* e = std::getenv("STRATA_PA_PAIR"); return e ? (int64_t) std::atoll(e) : (int64_t) 512; }();
     return v;
 }
-bool launch_wmma_pair(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                      const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
-    const int64_t pmin = pa_pair_min_q();
-    if (pmin <= 0 || n_q < pmin || 2 * G > 16) return false;
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+// the scratch of the current device for `pairs` query pairs of `cap` cells, grown if it is smaller
+bool pair_scratch(int dev, int64_t pairs, int64_t cap) {
     PairScratch& ps = g_pair[dev];
-    const int64_t pairs = (n_q + 1) / 2;
     if (ps.pairs < pairs || ps.cap < cap) {
         if (ps.uid) { hipFree(ps.uid); hipFree(ps.ufl); hipFree(ps.un); ps = PairScratch{}; }
         const int64_t np = std::max<int64_t>(pairs, 2048), nc = cap;
@@ -2605,6 +2600,17 @@ bool launch_wmma_pair(const float* q, const QsaAttnPools& pools, const int32_t* 
         }
         ps.pairs = np; ps.cap = nc;
     }
+    return true;
+}
+bool launch_wmma_pair(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                      const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    const int64_t pmin = pa_pair_min_q();
+    if (pmin <= 0 || n_q < pmin || 2 * G > 16) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+    const int64_t pairs = (n_q + 1) / 2;
+    if (!pair_scratch(dev, pairs, cap)) return false;
+    PairScratch& ps = g_pair[dev];
     static bool told = false;
     if (!told) {
         told = true;
@@ -2750,7 +2756,11 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #if __has_include("strata/core/geometry_selected.hpp")
         static bool pair_failed = false;   // [claude] q4pf2: query pairs (G <= 8), else the one-query kernel
         if (!pair_failed && launch_wmma_pair(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream)) return true;
-        if (pa_pair_min_q() > 0 && n_q >= pa_pair_min_q()) pair_failed = true;
+        if (!pair_failed && pa_pair_min_q() > 0 && n_q >= pa_pair_min_q()) {
+            pair_failed = true;   // [claude 12-22] never in silence: the one-query kernel rounds differently
+            std::fprintf(stderr, "strata: WARNING: the prompt attention's query-pair kernel could not run (its scratch did not fit?): the "
+                                 "one-query kernel reads prompts from now on, whose results differ in rounding\n");
+        }
 #endif
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     }
@@ -2808,4 +2818,13 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 
+#if defined(__HIPCC__) && __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-22] qsa_prompt_attn.hpp
+bool qsa_prompt_attn_reserve(int64_t n_q, int64_t cap) {
+    int dev = 0;
+    if (pa_pair_min_q() <= 0 || 2 * G > 16 || !qsa_prompt_attn_matrix_cores_requested()) return true;   // the pair kernel never runs
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+    return pair_scratch(dev, (n_q + 1) / 2, cap);
+}
+#endif
 }  // namespace strata::kernels

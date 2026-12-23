@@ -46,5 +46,11 @@ void qsa_prompt_attn_set_imma(int on);
 /// HIP: STRATA_HIP_WMMA asks for the matrix-core prompt attention (=1 or =auto) and this device is a gfx11 / gfx12 matrix-core part
 /// that has not switched it off after a failed launch.  The prompt path's 96-slot expert ring follows it.  False off HIP.
 bool qsa_prompt_attn_matrix_cores_requested();
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-22] HIP: the query-pair kernel's scratch on the current device for calls of up to `n_q` queries of `cap` cells, allocated at
+/// start - before the expert cache is sized, so that a full card gives up expert slots and not this kernel (allocated by the first
+/// prompt it could fail, and the one-query kernel then read every prompt with other rounding).  True: there, or the kernel is off.
+bool qsa_prompt_attn_reserve(int64_t n_q, int64_t cap);
+#endif
 
 }  // namespace strata::kernels

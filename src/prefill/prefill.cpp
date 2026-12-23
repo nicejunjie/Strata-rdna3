@@ -188,7 +188,11 @@ inline bool tp_prefill_on() {
 // [claude] TP prefill: prompts of STRATA_TP_PREFILL_MIN (default 4096) .. STRATA_TP_PREFILL_MAX (default 32768) tokens;
 // a layout for chunks of at least the minimum carves the exchange buffers (tp_bytes) outside the shared region
 inline int64_t tp_min_tokens() {
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const int64_t v = [] { const char* e = std::getenv("STRATA_TP_PREFILL_MIN"); return e ? std::max<int64_t>(64, std::atoll(e)) : (int64_t) 4096; }();   // [claude 12-22] generate.cpp's floor
+#else
     static const int64_t v = [] { const char* e = std::getenv("STRATA_TP_PREFILL_MIN"); return e ? std::max<int64_t>(1024, std::atoll(e)) : (int64_t) 4096; }();
+#endif
     return v;
 }
 std::atomic<bool> g_tp_layout_next{false};   // Prefill::set_tp_layout: the layouts made from here are for TP reads
@@ -8432,6 +8436,9 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
 
 
 // ---- [claude] TP prefill (docs/STRATA_TP_PREFILL_DESIGN_20261101.txt)
+#if __has_include("strata/core/geometry_selected.hpp")
+int64_t Prefill::tp_rows(int64_t chunk) { return (int64_t) tp_half_rows((size_t) chunk); }
+#endif
 bool Prefill::tp_prefill_env() { return tp_prefill_on(); }
 bool Prefill::tp_ownrows_env() { return tp_prefill_on() && tp_ownrows_on(); }
 #if STRATA_PF_POOL

@@ -79,6 +79,7 @@
 #include "strata/kernels/qsa.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/qsa_select.hpp"   // [claude] q4ctx: qsa_topk_set_decode_reach
+#include "strata/kernels/qsa_prompt_attn.hpp"   // [claude 12-22] qsa_prompt_attn_reserve
 #endif
 #if !__has_include("strata/core/geometry_selected.hpp")
 #define STRATA_SLOT_CTX o.max_context   // [claude ms-20261214] (flash_next: the slots hold --max-context, the same tokens as before)
@@ -316,7 +317,7 @@ strata::program::segment_plan::Thresholds legacy_base_thresholds() {
         t.tp_on = strata::prefill::Prefill::tp_prefill_env();
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude 12-15] test floor 256 (was 1024): a 1K prompt's TP read under --batch (whose slots shrink the pipe's prompt pool)
-        if (const char* e = env("STRATA_TP_PREFILL_MIN")) t.tp_lo = std::max<int64_t>(256, std::atoll(e));
+        if (const char* e = env("STRATA_TP_PREFILL_MIN")) t.tp_lo = std::max<int64_t>(64, std::atoll(e));   // [claude 12-22] 64 (was 256): the windows' limit
 #else
         if (const char* e = env("STRATA_TP_PREFILL_MIN")) t.tp_lo = std::max<int64_t>(1024, std::atoll(e));
 #endif
@@ -3965,6 +3966,19 @@ int main(int argc, char** argv) {
     // the helper-GPU expert caches (--expert-cache-remote, docs/SECOND_GPU.md): CUDA1..3 on one GPU; with a layer
     // split, the visible GPUs no stage runs on, in order
     int remote_dev[3] = {1, 2, 3};
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-22] pinned owners: the VRAM others hold on each card before this engine allocates.  A choice that changes a prompt's bits is
+    // made on the card's own capacity (total - what this engine uses), never on what another process left free
+    int64_t foreign_vram[2] = {0, 0};
+    bool pin_no_help = false;   // with the cards to itself this entry would read short prompts without the idle stage's help: then never with it
+    if (multi_gpu && split_devs.size() == 1)
+        for (int c = 0; c < 2; ++c) {
+            const strata::core::OnDevice on(c == 0 ? primary_device : split_devs[0]);
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) foreign_vram[c] = (int64_t) tb - (int64_t) fb;
+            else (void) cudaGetLastError();
+        }
+#endif
     if (primary_device != 0) {
         // STRATA_PRIMARY_DEVICE: the helpers are the visible devices except the primary, in order
         int n_vis = 1;
@@ -6258,6 +6272,14 @@ int main(int argc, char** argv) {
     // the experts no GPU holds over ALL the layers (with CUDA0's share alone, a copy that did not fit kept only layers
     // 0..K-1's experts and read every later layer's from the files)
     std::vector<std::pair<int32_t, int32_t>> profile_all;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-22] step 1 (docs MULTISTREAM-DESIGN: ownership depends on the request only): every expert has ONE owner card, dealt from
+    // the whole ranking (never from the cache rooms, so not from the VRAM that happened to be free at start).  The owner computes it
+    // always: from its cache, or - it did not fit - from its mapped host blob at its virtual slot, the same kernel and the same order of
+    // the sums.  STRATA_TP_PIN_OWNER=1: on (0, the default until gated: owners follow residency)
+    static const bool pin_owner_env = [] { const char* v = std::getenv("STRATA_TP_PIN_OWNER"); return v != nullptr && v[0] == '1'; }();
+    std::vector<uint8_t> pin_owner;   // [n_layers * n_expert]: 0 / 1 = the card; empty: off
+#endif
     // [claude] dealb-20261201: the deal's budget when nothing sets it - b*, computed once both cards' cache rooms are known
     // (CUDA0's sizing below reads CUDA1's room first), before either cache is filled.  `tpd` carries the deal's settings there.
     struct TpDealState {
@@ -6295,14 +6317,19 @@ int main(int argc, char** argv) {
             // compute every layer) or per layer ("layer") holds that back.  STRATA_TP_DEAL_BUDGET: the pairs selected for
             // each half (default 6800, about a card's cache); the rest of the ranking follows in rank order.
             static const std::string deal = [] { const char* v = std::getenv("STRATA_TP_DEAL"); return std::string(v ? v : "half"); }();
-            static const int64_t budget = [] { const char* v = std::getenv("STRATA_TP_DEAL_BUDGET"); return v ? std::atoll(v) : 6800; }();
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_PIN_NAME(a, b) b
+#else
+#define STRATA_PIN_NAME(a, b) a
+#endif
+            static const int64_t STRATA_PIN_NAME(budget, budget_set) = [] { const char* v = std::getenv("STRATA_TP_DEAL_BUDGET"); return v ? std::atoll(v) : 6800; }();
             // [claude] dealb-20261201 (rule-D.md sec. 5, review-fable-batch8.md X1-X3): no env value and no table row -> the
             // budget is b* (the largest with every selected pair resident on both cards), computed at CUDA0's sizing below;
             // until then the lists hold the deal at the compiled 6800 (read before that only for their length, which no cache
             // size reaches).  An env value or a table row wins as before.  STRATA_TEST_DEAL_BSTAR (a test knob): =1 b* even then;
             // =0 never b* (no value set: the compiled 6800, as before this build).
             static const int test_bstar = [] { const char* v = std::getenv("STRATA_TEST_DEAL_BSTAR"); return v == nullptr || v[0] == '\0' ? -1 : v[0] == '1' ? 1 : 0; }();
-            const bool set_b = std::getenv("STRATA_TP_DEAL_BUDGET") != nullptr;
+            const bool STRATA_PIN_NAME(set_b, set_b_env) = std::getenv("STRATA_TP_DEAL_BUDGET") != nullptr;
             // STRATA_TP_DEAL_RATIO: card 1's share of each layer's selected pairs (default 0.5).  Card 0 also waits for the
             // CPU rows and rings the host, so a little more of the GPU expert work on card 1 balances the pair.
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -6321,7 +6348,19 @@ int main(int argc, char** argv) {
 #else
             static const double ratio = [] { const char* v = std::getenv("STRATA_TP_DEAL_RATIO"); return v ? std::atof(v) : 0.5; }();
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            const int64_t budget = pin_owner_env ? (int64_t) profile.size() : budget_set;   // the whole ranking is selected
+            const bool set_b = pin_owner_env || set_b_env;
+#endif
             const strata::program::tp_deal::Deal dl = strata::program::tp_deal::deal(profile, split_at[0], g.n_layers, deal, budget, ratio);
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (pin_owner_env) {
+                pin_owner.resize((size_t) (g.n_layers * g.n_expert));
+                for (int64_t i = 0; i < (int64_t) pin_owner.size(); ++i) pin_owner[(size_t) i] = (uint8_t) ((i / g.n_expert + i % g.n_expert) & 1);   // unranked
+                for (const auto& pr : dl.sel[0]) pin_owner[(size_t) (pr.first * g.n_expert + pr.second)] = 0;
+                for (const auto& pr : dl.sel[1]) pin_owner[(size_t) (pr.first * g.n_expert + pr.second)] = 1;
+            }
+#endif
             for (int c = 0; c < 2; ++c) {
                 auto& dst = c == 0 ? mine : stages[0]->profile;
                 dst = dl.list(c);
@@ -7832,6 +7871,18 @@ int main(int argc, char** argv) {
                      (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (o.serve && o.prefill_chunk > 0) {   // [claude 12-22] the prompt attention's scratch on every card, ahead of every cache size (qsa_prompt_attn.hpp)
+        const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
+        const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, qs);
+        const int64_t nq = o.tensor_parallel == 2 ? strata::prefill::Prefill::tp_rows(o.prefill_chunk) : o.prefill_chunk;   // a TP read: the larger share
+        for (size_t i = 0; i <= stages.size(); ++i) {
+            const strata::core::OnDevice on(i == 0 ? -1 : stages[i - 1]->dev);
+            if (!strata::kernels::qsa_prompt_attn_reserve(nq, cap))
+                std::fprintf(stderr, "strata serve: WARNING: no room on CUDA%d for the prompt attention's scratch\n", i == 0 ? 0 : stages[i - 1]->dev);
+        }
+    }
+#endif
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
@@ -12075,6 +12126,26 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_SPLIT_OWN_BUFFERS");
                     return v == nullptr || v[0] != '0';
                 }();
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (pf_parts.size() == 2 && own_ok && !pin_owner.empty()) {   // [claude 12-22] the same rule on the cards' own capacity
+                    pin_no_help = true;
+                    for (size_t c = 0; c < 2; ++c) {
+                        const PfPart& p = pf_parts[c];
+                        const strata::core::OnDevice on(p.dev);
+                        size_t fb = 0, tb = 0;
+                        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); pin_no_help = false; break; }
+                        const std::vector<int32_t>& t = c == 0 ? host_res : host_res1;
+                        int64_t out = 0;   // the experts this card owns that others' memory kept out of its cache
+                        for (size_t i = 0; i < pin_owner.size() && i < t.size(); ++i)
+                            if (pin_owner[i] == c && t[i] < 0) out += (int64_t) strata::kernels::cpu::expert_layout().blob_bytes((int64_t) i / g.n_expert);
+                        const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, srcp != nullptr) + (int64_t) (3ull << 29);
+                        const int64_t room = (int64_t) fb + foreign_vram[c] - out;
+                        pin_no_help = pin_no_help && room >= need;
+                    }
+                    std::fprintf(stderr, "strata serve: pinned owners: short prompts are read %s the idle stage's help, whatever VRAM is free now\n",
+                                 pin_no_help ? "without" : "with");
+                }
+#endif
                 if (pf_parts.size() > 1 && own_ok) {
                     for (PfPart& p : pf_parts) {
                         const strata::core::OnDevice on(p.dev);
@@ -12329,7 +12400,11 @@ int main(int argc, char** argv) {
         }
         // a layer split: a one-chunk prompt runs the stages one after the other, so each stage's prompt path gets the
         // next stage's GPU (the last one the first's) to stream and compute a share of its experts meanwhile
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (multi_gpu && !stages.empty() && !pin_no_help) {
+#else
         if (multi_gpu && !stages.empty()) {
+#endif
             std::vector<std::pair<strata::prefill::Prefill*, int>> paths{{&sp, 0}};
             for (const auto& st : stages) paths.emplace_back(&st->sp, st->dev);
             for (size_t i = 0; i < paths.size(); ++i) {
@@ -12515,13 +12590,13 @@ int main(int argc, char** argv) {
             // short of a handful of experts (UD-Q4_K_M 10236 of 10240 since ~20 MB less VRAM) kept the doorbell graph on
             // EVERY window (+7 % ms/window at a 100 % hit rate); its misses are computed by the same expert kernel either way
             auto build = [&](const std::vector<int32_t>& tbl, const strata::core::ExpertCache& c, std::vector<char>& own,
-                             std::vector<uint64_t>& off, bool every_expert = false) -> bool {
+                             std::vector<uint64_t>& off, bool every_expert = false, int card = -1) -> bool {
                 if (c.slot_offsets() == nullptr || tbl.size() != N) return false;
                 own.assign(N, 0);
                 off.assign(N, 0);
                 const uint64_t base = (uint64_t) (uintptr_t) c.device_slot(0);
                 for (size_t i = 0; i < N; ++i) {
-                    if (tbl[i] < 0 && !every_expert) continue;
+                    if (card >= 0 ? pin_owner[i] != card : tbl[i] < 0 && !every_expert) continue;   // card >= 0: the pinned owner's, held or not
                     const uint8_t* p = srcp->device_alias((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
                     if (p == nullptr) return false;
                     own[i] = 1;
@@ -12529,6 +12604,7 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            bool pin_virt = false;
             bool on = virt_env && strata::core::qsa_kv_elastic() && srcp != nullptr && N > 0 && d_res != nullptr;
             if (on && !tp2 && stages.empty()) {   // [claude 12-20] q41g: also when the cache starts a few experts short (every_expert);
                 // a card far short (one-card Q8: thousands) keeps its measured miss path (the host rings, the CPU rows)
@@ -12536,8 +12612,13 @@ int main(int argc, char** argv) {
                 on = short_n <= 64 && build(host_res, xcache, virt_own0, virt_off0, true);
             }
             else if (on && tp2 && stages.size() == 1 && host_res1.size() == N && stages[0]->d_res != nullptr) {
-                for (size_t i = 0; i < N && on; ++i) on = host_res[i] >= 0 || host_res1[i] >= 0;
-                on = on && build(host_res, xcache, virt_own0, virt_off0) && build(host_res1, stages[0]->cache, virt_own1, virt_off1);
+                const bool pin = pin_owner.size() == N;
+                for (size_t i = 0; i < N && on; ++i)   // pinned: no expert may sit on the other card
+                    on = pin ? (pin_owner[i] == 0 ? host_res1[i] : host_res[i]) < 0 : host_res[i] >= 0 || host_res1[i] >= 0;
+                if (pin && !on) std::fprintf(stderr, "strata serve: WARNING: an expert is held by the card that does not own it: owners follow residency\n");
+                on = on && build(host_res, xcache, virt_own0, virt_off0, false, pin ? 0 : -1) &&
+                     build(host_res1, stages[0]->cache, virt_own1, virt_off1, false, pin ? 1 : -1);
+                pin_virt = pin && on;
             } else on = false;
             if (on) {
                 vh.virt_off = virt_off0.data();
@@ -12545,6 +12626,16 @@ int main(int argc, char** argv) {
                 virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0, 0});
                 if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1, 1});
                 vh.virt_rings = &virt_rings0;
+                if (pin_virt) {   // [claude 12-22] both cards' tables again, now that the experts that never fitted have their virtual slots
+                    const int64_t out_n = std::count_if(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }) +
+                                          std::count_if(host_res1.begin(), host_res1.end(), [](int32_t r) { return r >= 0; });
+                    if (res_put_tbl(d_res, host_res) != cudaSuccess || res_put_tbl(stages[0]->d_res, host_res1) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: the pinned owners' table upload failed\n");
+                        return 1;
+                    }
+                    std::fprintf(stderr, "strata serve: pinned owners: %lld of %lld experts in VRAM, the rest computed by their owner card "
+                                         "from RAM (the same sums)\n", (long long) out_n, (long long) N);
+                }
                 if (!tp2 && virt_upload(virt_tbls[0], host_res, false) != cudaSuccess) {   // [claude 12-20] q41g: experts the cache
                     std::fprintf(stderr, "strata serve: the virtual-slot table upload failed\n");   // never held: at their virtual
                     return 1;                                                                    // slots from the first window
@@ -14108,7 +14199,8 @@ int main(int argc, char** argv) {
         // (Verifier::usage_counts, folded in by adapt) - before, the slots the K/V took kept whatever the profile left there and
         // every routed lent expert was read in place over PCIe each window (1 GPU 512K code: 22.0 ms/window vs 17.8 with the tier)
         (void) virt_env_u;
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && (!all_experts_resident || (strata::core::qsa_kv_elastic() && !multi_gpu)))
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && pin_owner.empty() &&   // (pinned owners: a swap may not change the card; none for now)
+            (!all_experts_resident || (strata::core::qsa_kv_elastic() && !multi_gpu)))
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 #else
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
@@ -15581,6 +15673,9 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> d0(host_res.size()), d1(host_res.size());
             bool part = true;
             for (size_t i = 0; i < host_res.size(); ++i) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (pin_owner.size() == host_res.size()) { d0[i] = pin_owner[i] == 0; d1[i] = pin_owner[i] == 1; continue; }
+#endif
                 d0[i] = host_res[i] >= 0; d1[i] = host_res1[i] >= 0;
                 part = part && d0[i] != d1[i];
             }

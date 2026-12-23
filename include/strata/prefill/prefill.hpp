@@ -357,6 +357,9 @@ public:
     bool tp_warm(std::string& err);
     /// STRATA_TP_PREFILL=1 (default off)
     static bool tp_prefill_env();
+#if __has_include("strata/core/geometry_selected.hpp")
+    static int64_t tp_rows(int64_t chunk);   ///< [claude 12-22] the most rows of a chunk one card computes in a TP read
+#endif
     /// [claude] STRATA_TP_PREFILL_OWNROWS=1: a TP layout holds only its own rows (no other read may use it)
     static bool tp_ownrows_env();
     /// The layouts init / relayout / bytes_needed make from here on carve the TP exchange buffers (a TP read's loan) or
