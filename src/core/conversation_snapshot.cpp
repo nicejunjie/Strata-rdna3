@@ -85,6 +85,9 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled};
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+thread_local bool g_paged_ok = false;   // conversation_kv_copy is running
+#endif
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
@@ -93,6 +96,10 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-22] a shared pool's state: its cells are not in order, and only the direct copy walks the table
+    if (st.kv_pages != nullptr && !g_paged_ok) { error = "conversation snapshot: a shared-pool state is copied directly only"; return false; }
+#endif
     if (st.kv_mode == 1) {
         const auto& m = st.map;
         if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
@@ -238,6 +245,9 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error, bool queued) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    struct Paged { Paged() { g_paged_ok = true; } ~Paged() { g_paged_ok = false; } } paged;
+#endif
     Layout lf{}, lt{};
     if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error) ||
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
@@ -256,6 +266,23 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (i < 4 && (from.kv_pages != nullptr || to.kv_pages != nullptr)) {   // run by run: pages in order on both sides
+            const int64_t np = lf.cells / lf.page_size;
+            const size_t pb = sizes[i] / (size_t) np;
+            if (!src[i] || !dst[i] || pb * (size_t) np != sizes[i]) { error = "conversation snapshot: bad paged copy"; return false; }
+            auto at = [](const QsaState& st, int64_t q) { return st.kv_pages != nullptr ? (int64_t) st.kv_pages[q] : q; };
+            for (int64_t q = 0; q < np;) {
+                int64_t n = 1;
+                while (q + n < np && at(from, q + n) == at(from, q) + n && at(to, q + n) == at(to, q) + n) ++n;
+                const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(dst[i]) + (size_t) at(to, q) * pb,
+                                                                            static_cast<const uint8_t*>(src[i]) + (size_t) at(from, q) * pb, (size_t) n * pb, queued);
+                if (e != cudaSuccess) { error = std::string("conversation snapshot paged copy: ") + cudaGetErrorString(e); return false; }
+                q += n;
+            }
+            continue;
+        }
+#endif
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }

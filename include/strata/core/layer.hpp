@@ -46,6 +46,7 @@
 #include "strata/core/vmm.hpp"
 #include <cstdlib>
 #include <cstdint>
+#include <vector>
 #include <string>
 
 namespace strata::core {
@@ -245,6 +246,11 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] SHARED POOL: the K/V arrays above are a card's pool that several states use (KvSharedPool); this state's cells are
+    /// where `kv_pages` (host, n_pages entries: logical page -> physical page, the device table's copy) says.  null: the state's own cells, in order
+    const int32_t* kv_pages = nullptr;
+#endif
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
@@ -298,6 +304,28 @@ void qsa_set_kv_resident(int64_t cells);
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-22] SHARED K/V POOL (docs/MULTISTREAM-DESIGN.md 3.3, first version): one allocation a card holds, per QSA layer, the K/V of `pages`
+/// physical pages; states made while it is bound own none.  Page tables start on physical page 0.. of the sink run (KvRunLedger::kRunCells cells that
+/// no stream owns), so a pad row at an unmapped cell reads and writes memory that exists and nobody's.  INT8 K/V only.
+struct KvSharedPool {
+    void* base = nullptr;
+    uint64_t bytes = 0;
+    int64_t pages = 0;
+    struct Layer { int8_t* k_q; int8_t* v_q; uint16_t* k_scale; uint16_t* v_scale; };
+    std::vector<Layer> layers;
+};
+/// Bytes of one physical cell over `n_layers` layers.
+uint64_t kv_shared_cell_bytes(const ModelGeometry& g, int64_t n_layers);
+bool kv_shared_usable();
+/// On the current device; `poison`: filled with 0x5a (tests), else zeros.  false: no memory.
+bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t pages, bool poison, KvSharedPool& pool);
+void kv_shared_close(KvSharedPool& pool);
+/// The states initialised from now on take their K/V from `pool` (layer by layer) and `table` as their page table's host copy; null: their own again.
+void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages);
+/// The device tables' pages [p0, p1) of one state from its host table (on the state's device).
+bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1);
+#endif
 bool qsa_kv_elastic();
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude] q4ctx: the cells an elastic K/V starts with (0: not elastic) - the prompt path sizes its selection scores for them
