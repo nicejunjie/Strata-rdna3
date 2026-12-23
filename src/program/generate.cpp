@@ -3870,10 +3870,10 @@ int main(int argc, char** argv) {
     }
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-18] --batch N: N streams park their conversations together, so 4 parked slots evicted each other at C4 (an
-    // agent's next turn read its whole prompt again).  Not given: 2 a stream (the RAM budget, --conversation-cache-mib, still
+    // agent's next turn read its whole prompt again).  Not given: 16 a stream (12-23; was 2) (the RAM budget, --conversation-cache-mib, still
     // decides how many fit; it evicts by bytes as before)
     if (o.serve && o.batch > 0 && !g_conv_slots_given)
-        o.conversation_cache_slots = std::max(o.conversation_cache_slots, 2 * (int) o.batch);
+        o.conversation_cache_slots = std::max(o.conversation_cache_slots, 16 * (int) o.batch);
 #endif
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
@@ -8149,6 +8149,19 @@ int main(int argc, char** argv) {
     // one layer can land in another layer's slot. Every expert in a layer is one size, so the per-layer list is
     // `quota` copies of that layer's own blob, in layer order. `--expert-cache N` stays the budget of N largest
     // blobs, and the quota is however many copies of every layer fit in it.
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-23] a card that cannot hold all its experts anyway keeps real room free.  What loads after the cache (window buffers, hand-off, draft
+    // head) took the whole reserve, and a card at 0-32 MiB pages: Q8 beside a 3 GB program ran at 0.7 tok/s and died twice (a page fault, a kernel
+    // that did not load); with this 1 GiB, 68-87 tok/s for 6 % fewer experts in VRAM.  A card that holds them all is left as it is
+    auto short_card_room = [&](std::vector<int64_t>& slots, size_t selected, int dev) {
+        if (slots.size() >= selected) return;
+        const size_t was = slots.size();
+        for (int64_t freed = 0; freed < ((int64_t) 1 << 30) && !slots.empty(); slots.pop_back())
+            freed += strata::core::ExpertCache::slot_stride(slots.back(), slot_guard);
+        std::fprintf(stderr, "strata generate: CUDA%d cannot hold its %zu experts: %zu slots instead of %zu, so that 1 GiB stays free for what loads "
+                             "after them\n", dev, selected, slots.size(), was);
+    };
+#endif
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
@@ -8222,6 +8235,9 @@ int main(int argc, char** argv) {
             used += b;
             sized_slots.push_back((int64_t) lay.blob_bytes(pr.first));
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (tpd.on && !pin_owner.empty()) short_card_room(sized_slots, tpd.n0, 0);
+#endif
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
@@ -8538,6 +8554,9 @@ int main(int argc, char** argv) {
             used += b;
             sized.push_back((int64_t) lay.blob_bytes(pr.first));
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (native_pack && tpd.on && !pin_owner.empty()) short_card_room(sized, tpd.n1, st.dev);
+#endif
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.
@@ -13635,8 +13654,15 @@ int main(int argc, char** argv) {
         // its whole prompt again, Reused 0 on 12 of 12).  An explicit value, 0 included, is never touched.
         if (o.conversation_cache_mib < 0) {
             if (o.serve && o.prompt_cache > 0 && o.conversation_cache_slots > 0) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-23] an evicted conversation is read again from token 0 (125K: 17 s) and may be answered in other words: with --batch the
+                // share of the free RAM decides, not the 8 GiB of a single agent (six-minute soaks evicted 167 and 310 conversations)
+                o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
+                                                                                    o.conversation_cache_min_free_mib, o.batch > 0 ? 262144 : 8192);
+#else
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
                                                                                     o.conversation_cache_min_free_mib);
+#endif
                 if (o.conversation_cache_mib > 0)
                     std::fprintf(stderr, "strata serve: conversation cache sized from the free RAM: %lld MiB for up to %d parked "
                                          "conversations, so an agent's next turn reuses its prompt (--conversation-cache-mib N sets it, 0 turns it off)\n",

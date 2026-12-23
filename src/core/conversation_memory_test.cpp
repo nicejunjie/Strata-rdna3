@@ -58,6 +58,8 @@ int main() {
     check(auto_conversation_cache_mib(GiB(20), 2560) == 7168, "20 GiB free: 40% of 17.5 GiB");
     check(auto_conversation_cache_mib(GiB(40), 2560) == 8192, "capped at 8 GiB");
     check(auto_conversation_cache_mib(GiB(1000), 0) == 8192, "a big server: still the cap");
+    check(auto_conversation_cache_mib(GiB(75), 2560, 262144) == 29696, "--batch: 40% of 72.5 GiB");
+    check(auto_conversation_cache_mib(GiB(8), 2560, 262144) == 2048, "--batch, little free RAM: the same share");
     check(auto_conversation_cache_mib(GiB(40), 1000000) == 0, "a floor above the RAM: off, no underflow");
     // Test the real provider without assuming any particular amount of free RAM.
     const auto available = available_host_bytes();

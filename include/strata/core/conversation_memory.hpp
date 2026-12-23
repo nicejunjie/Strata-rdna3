@@ -76,6 +76,15 @@ inline int64_t auto_conversation_cache_mib(std::optional<uint64_t> available, in
     mib -= mib % 256;
     return mib >= 1024 ? mib : 0;
 }
+/// The same share under another cap: --batch on a geometry build (many conversations at once; the 40% and the floor still hold).  A function
+/// of its own, so that the Flash Next build stays byte for byte what it was.
+inline int64_t auto_conversation_cache_mib(std::optional<uint64_t> available, int64_t min_free_mib, int64_t cap_mib) {
+    const int64_t usable = available ? (int64_t) (*available >> 20) - min_free_mib : 0;
+    int64_t mib = usable <= 0 ? 0 : usable * 2 / 5;
+    if (mib > cap_mib) mib = cap_mib;
+    mib -= mib % 256;
+    return mib >= 1024 ? mib : 0;
+}
 
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);
 
