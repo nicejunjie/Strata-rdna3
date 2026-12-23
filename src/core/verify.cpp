@@ -834,7 +834,7 @@ static constexpr int64_t kPosTail = 0;
 [[maybe_unused]] static bool dpf_env_on() { return false; }
 #endif
 
-cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then) {
+cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then, bool force_worker) {
     const cudaError_t prev = window_launched();   // (an earlier window's launch is always finished by now)
     if (prev != cudaSuccess) return prev;
 #if STRATA_QSA_DPF_LAYOUT
@@ -862,7 +862,7 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then)
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude] q4aql: the window's packets written into the stream's own HSA queue, without the packets' acquire fences
     // (the kernels acquire themselves) - own_dispatch.hpp.  Inline launches only; STRATA_OWN_DISPATCH=0: hipGraphLaunch.
-    if (own_dispatch_enabled() && n != 0 && !launch_threaded(then != nullptr && nodes(then) != 0 ? n + nodes(then) : n, tp_)) {
+    if (!force_worker && own_dispatch_enabled() && n != 0 && !launch_threaded(then != nullptr && nodes(then) != 0 ? n + nodes(then) : n, tp_)) {
         if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_);
         cudaError_t oe = cudaSuccess;
         if (od_->launch(graph, n, oe, [this](cudaGraphExec_t x) { return graph_nodes_.count(x) != 0; })) {
@@ -872,7 +872,7 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then)
     }
 #endif
     if (n != 0 && then != nullptr) n = nodes(then) != 0 ? n + nodes(then) : 0;
-    return launcher_->launch(graph, then, cs_, device_, launch_threaded(n, tp_));
+    return launcher_->launch(graph, then, cs_, device_, force_worker || launch_threaded(n, tp_));
 }
 
 cudaError_t Verifier::window_query() {
@@ -6096,7 +6096,7 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 }
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
-                             void* user, int32_t* out, std::string& err) {
+                             void* user, int32_t* out, std::string& err, bool concurrent_read) {
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -6105,9 +6105,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 #if __has_include("strata/core/geometry_selected.hpp")
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;   // [claude 12-19] #871 as run_slot_rows_tp
 #endif
-    const cudaError_t le = launch_window(exec_bm_[bkey(rows, S, 0)]);
+    // A prompt upload can hold the driver lock while waiting for this graph.
+    // Keep the thread serving host waits out of HIP until the last flag is up.
+    const bool serve_only = concurrent_read && !ar_on();
+    const cudaError_t le = launch_window(exec_bm_[bkey(rows, S, 0)], nullptr, serve_only);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
-    (void) window_query();
+    if (!serve_only) (void) window_query();
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = le_ - lb_;
@@ -6158,8 +6161,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-                const cudaError_t q = window_query();
-                if (q != cudaErrorNotReady && *seq < want) {
+                const cudaError_t q = serve_only ? launcher_->query() : window_query();
+                if (q != cudaErrorNotReady && (!serve_only || q != cudaSuccess) && *seq < want) {
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return false;

@@ -16966,7 +16966,7 @@ int main(int argc, char** argv) {
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
-        auto batch_step = [&]() -> bool {
+        auto batch_step = [&](bool concurrent_read = false) -> bool {
 #if __has_include("strata/core/geometry_selected.hpp")
             {   // [claude 12-15] the last window's async commit has landed before this step stages or reads anything
                 WinEvt::get().host(1);
@@ -17125,9 +17125,9 @@ int main(int argc, char** argv) {
                 g_tap_src_pending = false;
             }
             if (!(tp_on ? tpv[0].run_slot_rows_tp(rows, S, tok, pos, win_pool_fn, dv_pool_user, outb, err)
-                        : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err)) || drive.d.failed) {
+                        : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, concurrent_read)) || drive.d.failed) {
 #else
-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, concurrent_read) || drive.d.failed) {
 #endif
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
@@ -20618,9 +20618,7 @@ int main(int argc, char** argv) {
                 // the expert source recycles the buffers it hands out (the GGUF in place, an unbuffered source, the
                 // I/O read-ahead: one thread at a time).  Pictures are read the usual way (their rows go up through
                 // pinned slots of a size known only then).
-                static const bool pr_conc = [&] {
-                    const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
-                    if (v == nullptr || std::atoi(v) == 0) return false;
+                auto concurrent_read_blocker = [&](bool frozen = false) {
                     auto env_on = [](const char* k) {
                         const char* x = std::getenv(k);
                         return x != nullptr && std::atoi(x) != 0;
@@ -20634,8 +20632,19 @@ int main(int argc, char** argv) {
                     s.helper_caches = prefill_src != srcp;
                     for (int r = 0; r < 3; ++r) s.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
                     s.staged_source = srcp == &src && src.stages_blobs();
+                    // A staged GGUF can still be read concurrently when every miss
+                    // resolves in stable host RAM. Recheck after each table change.
+                    if (frozen && s.staged_source && src.complement_ready())
+                        s.staged_source = !strata::program::stable_misses(
+                            host_res.data(), host_res.size(), g.n_layers, g.n_expert,
+                            [&](int64_t l, int64_t x) { return src.resident_blob(l, x) != nullptr; });
                     s.other_source = srcp != &src && srcp != &arena_src;
-                    if (const char* why = strata::program::concurrent_read_off(s)) {
+                    return strata::program::concurrent_read_off(s);
+                };
+                static const bool pr_conc = [&] {
+                    const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
+                    if (v == nullptr || std::atoi(v) == 0) return false;
+                    if (const char* why = concurrent_read_blocker()) {
                         std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
                         return false;
                     }
@@ -20929,6 +20938,42 @@ int main(int argc, char** argv) {
                                      std::chrono::duration<double, std::milli>(Clock::now() - tl).count());
                     }
                 }
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+                static const bool hip_overlap = [] {
+                    const char* v = std::getenv("STRATA_HIP_OVERLAP");
+                    return v && !std::strcmp(v, "1");
+                }();
+                bool overlap = false;
+                if (hip_overlap && o.batch > 0 && stages.empty() && !tp_on && !piped && !planned &&
+                    req_imgs.empty() && batch_on() && decode_share > 0) {
+                    // The reader owns the main session and solo drafter. A slot may
+                    // share immutable weights but needs private KV, rows and stream.
+                    bool solo_only = false;
+#if defined(STRATA_HAVE_DFLASH2) && __has_include("strata/core/geometry_selected.hpp")
+                    solo_only = df2_solo && use_df2 && !batch_df2 && !use_mtp && !batch_mtp;
+#endif
+                    const bool resident = ver.ar_live();
+                    const bool private_mtp = use_mtp && !df2_solo && batch_mtp &&
+#if defined(STRATA_HAVE_DFLASH2) && __has_include("strata/core/geometry_selected.hpp")
+                        !use_df2 && !batch_df2 &&
+#endif
+                        slot_mtp.size() == bs.size() && slot_mtp_rows.size() == bs.size() &&
+                        std::all_of(slot_mtp.begin(), slot_mtp.end(), [&](const auto& d) {
+                            return d && d->device() == ver.device() && d->stream() &&
+                                   d->stream() != main_stream && d->stream() != mtp.stream();
+                        });
+                    const bool independent = o.no_prefill_borrow && !o.ple_sync_submit && !share_pool &&
+                        prefill_src == srcp && !ajob && pending.empty() && o.pcie_frac == 0 &&
+                        main_stream && ver.stream() && main_stream != ver.stream();
+                    const char* blocker = concurrent_read_blocker(independent && private_mtp);
+                    overlap = independent && ((solo_only && resident) || (private_mtp && !blocker)) &&
+                              sp.reserve_uploads(C);
+                    if (overlap && private_mtp && !mtp.reserve_prefill(C, e)) return false;
+                    if (!overlap)
+                        std::fprintf(stderr, "strata hip overlap: serial fallback (resident=%d, independent=%d, private MTP=%d, async=%d, source=%s)\n",
+                                     (int) resident, (int) independent, (int) private_mtp, (int) !!ajob, blocker ? blocker : "ok");
+                }
+#endif
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
                 if (lead.milliseconds && stages.empty() && !tp_on && !piped && req_imgs.empty()) {
@@ -20992,6 +21037,46 @@ int main(int argc, char** argv) {
                     first_piece = false;
                     const int64_t r = std::min(b0, q + stride);
                     const auto tq = Clock::now();
+                    double concurrent_ms = 0;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+                    if (overlap && batch_on() && !stop_req.load()) {
+                        // No loan, slot admission, refill or cache swap may change
+                        // the residency table until both sides have drained.
+                        struct ReadScope {
+                            bool& flag;
+                            explicit ReadScope(bool& f) : flag(f) { flag = true; }
+                            ~ReadScope() { flag = false; }
+                        } scope(in_prompt_read);
+                        std::string read_error;
+                        bool ok = true;
+                        int windows = 0;
+                        const int device = ver.device();
+                        auto reader = std::async(std::launch::async, [&, device, q, r] {
+                            const strata::core::OnDevice on(device);
+                            if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+                            return sp.run(ids.data() + q, r - q, q, read_error);
+                        });
+                        while (batch_on() && !stop_req.load() &&
+                               reader.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                            if (!batch_step(true)) { ok = false; break; }
+                            ++windows;
+                        }
+                        concurrent_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                        try {
+                            if (!reader.get()) { e = read_error; ok = false; }
+                        } catch (const std::exception& x) {
+                            e = x.what();
+                            ok = false;
+                        }
+                        if (!ok) {
+                            batch_fatal = true;
+                            if (e.empty()) e = "concurrent batch step failed";
+                            return false;
+                        }
+                        std::fprintf(stderr, "strata hip overlap: %lld prompt rows, %d windows in %.1f ms\n",
+                                     (long long) (r - q), windows, concurrent_ms);
+                    } else
+#endif
                     if (!run(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     if (decode_first_ms < 0 && stages.empty() && !tp_on && !piped && r - q == C)
@@ -21040,7 +21125,9 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (decode_share <= 0.0 || !batch_on()) continue;
-                    const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    const double spent = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    const double budget = strata::program::uncovered_decode_ms(decode_share, spent, concurrent_ms);
+                    if (concurrent_ms > 0 && budget <= 0) continue;
                     const auto td = Clock::now();
                     in_prompt_read = true;
                     do {
