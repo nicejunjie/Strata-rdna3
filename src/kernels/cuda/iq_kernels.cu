@@ -3954,8 +3954,8 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
     else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4lat-20261206 (STRATA_Q4E, not compiled into the Flash-Next shape): Qwen4-35B-A3B's grouped decode experts
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// [claude] q4lat-20261206 (STRATA_Q4E): Qwen4-35B-A3B & Flash-Next grouped decode experts on gfx11/gfx12.
 // (n_embd 2048, n_ff 512; Q4_K / Q5_K / IQ4_XS gate/up, Q5_K / Q6_K down).  The default kernels there are
 // native_gu_kernel / native_down_kernel: one row per warp, one entry at a time - a Q5_K down row of 512 is one dot call
 // per lane, so a wave does one 11-byte load per lane and a warp_sum, and a 31-group window launches 256 x 56 such blocks.
@@ -4739,11 +4739,7 @@ bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
 #undef Q4F_V
 }
 #ifndef STRATA_Q4F_MAX_DEFAULT
-#if __has_include("strata/core/geometry_selected.hpp")
-#define STRATA_Q4F_MAX_DEFAULT 128   // [claude 12-15] 16-row multi-stream windows (cap 128) on the one-launch kernel
-#else
-#define STRATA_Q4F_MAX_DEFAULT 64
-#endif
+#define STRATA_Q4F_MAX_DEFAULT 128   // 16-row multi-stream windows & Flash-Next 10-expert verify windows on the one-launch kernel
 #endif
 // [opt/iq3s-7900xtx] Persistent single-launch grouped MoE kernel for IQ3/IQ2/IQ1_M/IQ4_XS-down experts
 // (n_embd=2048, n_ff=512, NK_gu=64, NK_down=16).  Stages codebooks once per persistent CTA, uses pure-VALU
@@ -4762,6 +4758,7 @@ typedef unsigned int q4fi_u2_t __attribute__((ext_vector_type(2)));
 typedef unsigned int q4fi_u4_t __attribute__((ext_vector_type(4)));
 typedef q4fi_u2_t q4fi_u2a2 __attribute__((aligned(2)));
 typedef q4fi_u2_t q4fi_u2a4 __attribute__((aligned(4)));
+typedef q4fi_u4_t q4fi_u4a2 __attribute__((aligned(2)));
 typedef q4fi_u4_t q4fi_u4a4 __attribute__((aligned(4)));
 typedef uint32_t  q4fi_u1a2 __attribute__((aligned(2)));
 
@@ -5068,6 +5065,69 @@ template<> struct Q4fIqFmt<29> {   // IQ1_M
         return (r.dw * d8) * ((sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1);
     }
 };
+template<> struct Q4fIqFmt<20> {   // IQ4_NL (18 B per 32 values)
+    struct Raw { q4fi_u4_t qv; uint16_t d_bits; };
+    struct W { int2 v[4]; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int) {
+        const block_iq4_nl* bq4 = reinterpret_cast<const block_iq4_nl*>(vbq) + kbx;
+        Raw r;
+        r.qv     = *reinterpret_cast<const q4fi_u4a2*>(bq4->qs);
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq4->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t*) {
+        W w;
+        w.v[0] = get_int_from_table_16((int) raw.qv.x, kvalues_iq4nl);
+        w.v[1] = get_int_from_table_16((int) raw.qv.y, kvalues_iq4nl);
+        w.v[2] = get_int_from_table_16((int) raw.qv.z, kvalues_iq4nl);
+        w.v[3] = get_int_from_table_16((int) raw.qv.w, kvalues_iq4nl);
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = ggml_cuda_dp4a(r.v[j].x, u[j + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[j].y, u[j + 4], sumi);
+        }
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<42> {   // Q2_0 (18 B per 64 values = two 32-value halves)
+    struct Raw { q4fi_u2_t qs_v; uint16_t d_bits; };
+    struct W { int qx[4], qy[4]; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int half) {
+        const block_q2_0* bq2 = reinterpret_cast<const block_q2_0*>(vbq) + kbx;
+        Raw r;
+        r.qs_v   = *reinterpret_cast<const q4fi_u2a2*>(bq2->qs + half * 8);
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq2->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t*) {
+        const int16_t* qs = reinterpret_cast<const int16_t*>(&raw.qs_v);
+        W w;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = qs[j];
+            const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+            const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+            w.qx[j] = __byte_perm(qe, qo, 0x5140);
+            w.qy[j] = __byte_perm(qe, qo, 0x7362);
+        }
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = ggml_cuda_dp4a(u[j * 2 + 0], r.qx[j], sumi);
+            sumi = ggml_cuda_dp4a(u[j * 2 + 1], r.qy[j], sumi);
+        }
+        return (r.dw * d8) * (float) sumi;
+    }
+};
 
 template<int TG, int RG, int NC>
 __device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[RG], const block_q8_1* __restrict__ s_b,
@@ -5121,7 +5181,9 @@ __global__ void __launch_bounds__(256) q4f_iq_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
     const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
     NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up, float* __restrict__ h, block_q8_1* __restrict__ hq,
-    float* __restrict__ out, Q4fCtr* __restrict__ c) {
+    float* __restrict__ out, Q4fCtr* __restrict__ c) { STRATA_KACQ();
+    const int G = *n_groups;
+    if (G <= 0) return;
     constexpr int WG = Q4fIqGrid<TG>::WORDS;
     constexpr int WD = (TG == TD) ? 0 : Q4fIqGrid<TD>::WORDS;
     __shared__ uint32_t s_grid_g[WG > 0 ? WG : 1] __attribute__((aligned(16)));
@@ -5134,7 +5196,6 @@ __global__ void __launch_bounds__(256) q4f_iq_kernel(
     const uint32_t* gg = WG > 0 ? s_grid_g : nullptr;
     const uint32_t* gd = (TG == TD) ? gg : (WD > 0 ? s_grid_d : nullptr);
 
-    const int G = *n_groups;
     constexpr int ngu = (2 * Q4F_FF) / (GU_ROWS * RG);
     constexpr int nd  = Q4F_H / (16 * RD);
     const int tot_gu = G * ngu, tot = tot_gu + G * nd;
@@ -5303,6 +5364,259 @@ bool q4f_iq_launch_rg(int rg_mode, const NativeExpertLayout& L, int64_t cap_grou
     }
 }
 
+// [opt/flash-next-7900xtx] Persistent single-launch grouped MoE kernel for Flash-Next (N=2560, FF=640, NK_gu=80, NK_down=20).
+// Gate/Up: 16 lanes/row (2 rows/warp = 16*RG rows/tile, 5 sub-blocks/lane = 80 exact, 100% lane util, 4-op DPP reduce).
+// Down:    4 lanes/row (8 rows/warp = 64*RD rows/tile, 5 blocks/lane = 20 exact, 100% lane util, 2-op DPP reduce,
+//          all 5 raw weight blocks prefetched before the hq wait).
+constexpr int FN_H = 2560, FN_FF = 640, FN_NK_GU = 80, FN_NK_DN = 20;
+
+__device__ __forceinline__ float q4fi_hsum16(float v) {
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1,  0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E,  0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x141, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x140, 0xf, 0xf, false));
+    return v;
+}
+
+template<int TG, int RG, int NC>
+__device__ __forceinline__ void q4fi_fn_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[RG], const block_q8_1* __restrict__ s_b,
+                                               int sb_idx, float (&s)[RG][GRP_NC]) {
+#pragma unroll
+    for (int cc = 0; cc < NC; ++cc) {
+        const block_q8_1* b8 = s_b + cc * FN_NK_GU + sb_idx;
+        const int* qp = reinterpret_cast<const int*>(b8->qs);
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = qp[j];
+        const float d8 = __low2float(b8->ds);
+#pragma unroll
+        for (int q = 0; q < RG; ++q) s[q][cc] += Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+    }
+}
+
+template<int TD, int RD, int NC>
+__device__ __forceinline__ void q4fi_fn_dn_acc(const typename Q4fIqFmt<TD>::W (&w)[RD], const block_q8_1* __restrict__ s_b,
+                                               int sb_idx, float (&s)[RD][GRP_NC]) {
+#pragma unroll
+    for (int cc = 0; cc < NC; ++cc) {
+        const block_q8_1* b8 = s_b + cc * FN_NK_DN + sb_idx;
+        const int* qp = reinterpret_cast<const int*>(b8->qs);
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = qp[j];
+        const float d8 = __low2float(b8->ds);
+#pragma unroll
+        for (int q = 0; q < RD; ++q) s[q][cc] += Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+    }
+}
+
+template<int TG, int TD, int RG, int RD>
+__global__ void __launch_bounds__(256) q4f_iq_fn_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
+    NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up, float* __restrict__ h, block_q8_1* __restrict__ hq,
+    float* __restrict__ out, Q4fCtr* __restrict__ c) { STRATA_KACQ();
+    const int G = *n_groups;
+    if (G <= 0) return;
+    constexpr int WG = Q4fIqGrid<TG>::WORDS;
+    __shared__ uint32_t s_grid_g[WG > 0 ? WG : 1] __attribute__((aligned(16)));
+    __shared__ block_q8_1 s_b[GRP_NC * FN_NK_GU];
+    __shared__ int s_t, s_last;
+    if constexpr (WG > 0) {
+        Q4fIqGrid<TG>::stage(s_grid_g, (int) threadIdx.x);
+        __syncthreads();
+    }
+    const uint32_t* gg = WG > 0 ? s_grid_g : nullptr;
+
+    constexpr int ngu = (2 * FN_FF) / (16 * RG);
+    constexpr int nd  = FN_H / (64 * RD);
+    const int tot_gu = G * ngu, tot = tot_gu + G * nd;
+    constexpr unsigned U = Q4F_WV;
+    const bool w0 = threadIdx.x < 32;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned nxt = 0;
+    if (w0) nxt = atomicAdd(&c->ticket, 1u);
+    for (;;) {
+        __syncthreads();
+        if (w0) {
+            const int cur = (int) (__builtin_amdgcn_readfirstlane(nxt) / U);
+            s_t = cur;
+            if (cur < tot) nxt = atomicAdd(&c->ticket, 1u);
+        }
+        __syncthreads();
+        const int t = s_t;
+        if (t >= tot) break;
+        if (t < tot_gu) {
+            const int g = t / ngu, bx = t - g * ngu;
+            const int half = lane >> 4, k = lane & 15;
+            const int sb = k & 7, kbx0 = k >> 3;
+            const int row0 = bx * (16 * RG) + warp * 2 + half;
+            const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+            const uint8_t* wr[RG];
+            int rr[RG];
+            bool upq[RG];
+#pragma unroll
+            for (int q = 0; q < RG; ++q) {
+                const int row = row0 + q * 16;
+                upq[q] = row >= FN_FF;
+                rr[q] = upq[q] ? row - FN_FF : row;
+                wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
+            }
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                typename Q4fIqFmt<TG>::Raw raw_cur[RG], raw_nxt[RG];
+#pragma unroll
+                for (int q = 0; q < RG; ++q) raw_cur[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx0, sb);
+                __syncthreads();
+                for (int i = (int) threadIdx.x; i < n * FN_NK_GU; i += 256) {
+                    const int cc = (i >= 160) ? (i >= 240 ? 3 : 2) : (i >= 80 ? 1 : 0);
+                    const int jj = i - cc * FN_NK_GU;
+                    memcpy(&s_b[i], &X[(size_t) ent_tok[e + cc] * FN_NK_GU + jj], sizeof(block_q8_1));
+                }
+                __syncthreads();
+                float s[RG][GRP_NC];
+#pragma unroll
+                for (int q = 0; q < RG; ++q)
+#pragma unroll
+                    for (int cc = 0; cc < GRP_NC; ++cc) s[q][cc] = 0.0f;
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    typename Q4fIqFmt<TG>::W w[RG];
+#pragma unroll
+                    for (int q = 0; q < RG; ++q) w[q] = Q4fIqFmt<TG>::decode(raw_cur[q], sb, gg);
+                    if constexpr (true) {
+                        if (it < 4) {
+#pragma unroll
+                            for (int q = 0; q < RG; ++q) raw_nxt[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx0 + 2 * (it + 1), sb);
+                        }
+                    }
+                    const int sb_idx = k + 16 * it;
+                    switch (n) {
+                        case 1: q4fi_fn_gu_acc<TG, RG, 1>(w, s_b, sb_idx, s); break;
+                        case 2: q4fi_fn_gu_acc<TG, RG, 2>(w, s_b, sb_idx, s); break;
+                        case 3: q4fi_fn_gu_acc<TG, RG, 3>(w, s_b, sb_idx, s); break;
+                        default: q4fi_fn_gu_acc<TG, RG, 4>(w, s_b, sb_idx, s); break;
+                    }
+                    if (it < 4) {
+#pragma unroll
+                        for (int q = 0; q < RG; ++q) raw_cur[q] = raw_nxt[q];
+                    }
+                }
+#pragma unroll
+                for (int q = 0; q < RG; ++q) {
+#pragma unroll
+                    for (int cc = 0; cc < GRP_NC; ++cc) {
+                        if (cc < n) {
+                            const float sum = q4fi_hsum16(s[q][cc]);
+                            if (k == 0) (upq[q] ? up : gate)[(size_t) (e + cc) * FN_FF + rr[q]] = sum;
+                        }
+                    }
+                }
+            }
+            __threadfence();
+            __syncthreads();
+            if (w0) s_last = __builtin_amdgcn_readfirstlane(atomicAdd(&c->grp[g], 1u)) / U == (unsigned) (ngu - 1);
+            __syncthreads();
+            if (s_last) {
+                __threadfence();
+                q4f_swiglu_group(gate, up, h, hq, (long long) e0 * FN_FF, (long long) e1 * FN_FF);
+                __threadfence();
+                __syncthreads();
+                if (w0) atomicAdd(&c->grp[g], 1u);
+            }
+        } else {
+            const int u = t - tot_gu, g = u / nd, bx = u - g * nd;
+            const int grp = lane >> 2, k = lane & 3;
+            const int r0 = bx * (64 * RD) + warp * 8 + grp;
+            const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+            typename Q4fIqFmt<TD>::Raw raw[RD][5];
+#pragma unroll
+            for (int q = 0; q < RD; ++q) {
+                const uint8_t* wr = blob + L.down_off + (size_t) (r0 + 64 * q) * L.d_row;
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const int sb_idx = k + 4 * it;
+                    if constexpr (TD == 42) raw[q][it] = Q4fIqFmt<TD>::fetch(wr, sb_idx >> 1, sb_idx & 1);
+                    else                    raw[q][it] = Q4fIqFmt<TD>::fetch(wr, sb_idx, 0);
+                }
+            }
+            if (w0)
+                while ((unsigned) __builtin_amdgcn_readfirstlane(__hip_atomic_load(&c->grp[g], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) <
+                       (unsigned) (ngu + 1) * U)
+                    __builtin_amdgcn_s_sleep(1);
+            __syncthreads();
+            __threadfence();
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                if (e != e0) __syncthreads();
+                if ((int) threadIdx.x < n * FN_NK_DN) {
+                    const int i = (int) threadIdx.x;
+                    const int cc = (i >= 40) ? (i >= 60 ? 3 : 2) : (i >= 20 ? 1 : 0);
+                    const int jj = i - cc * FN_NK_DN;
+                    memcpy(&s_b[i], &hq[(size_t) (e + cc) * FN_NK_DN + jj], sizeof(block_q8_1));
+                }
+                __syncthreads();
+                float s[RD][GRP_NC];
+#pragma unroll
+                for (int q = 0; q < RD; ++q)
+#pragma unroll
+                    for (int cc = 0; cc < GRP_NC; ++cc) s[q][cc] = 0.0f;
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const int sb_idx = k + 4 * it;
+                    typename Q4fIqFmt<TD>::W w[RD];
+#pragma unroll
+                    for (int q = 0; q < RD; ++q) w[q] = Q4fIqFmt<TD>::decode(raw[q][it], sb_idx & 1, nullptr);
+                    switch (n) {
+                        case 1: q4fi_fn_dn_acc<TD, RD, 1>(w, s_b, sb_idx, s); break;
+                        case 2: q4fi_fn_dn_acc<TD, RD, 2>(w, s_b, sb_idx, s); break;
+                        case 3: q4fi_fn_dn_acc<TD, RD, 3>(w, s_b, sb_idx, s); break;
+                        default: q4fi_fn_dn_acc<TD, RD, 4>(w, s_b, sb_idx, s); break;
+                    }
+                }
+#pragma unroll
+                for (int q = 0; q < RD; ++q) {
+#pragma unroll
+                    for (int cc = 0; cc < GRP_NC; ++cc) {
+                        if (cc < n) {
+                            float v = s[q][cc];
+                            v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+                            v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+                            if (k == 0) out[(size_t) ent_dst[e + cc] * FN_H + r0 + 64 * q] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (w0) {
+        __threadfence();
+        if (__builtin_amdgcn_readfirstlane(atomicAdd(&c->done, 1u)) / U == gridDim.x - 1) {
+            for (int g = (int) threadIdx.x; g < G; g += 32) atomicExch(&c->grp[g], 0u);
+            __threadfence();
+            if (threadIdx.x == 0) {
+                atomicExch(&c->ticket, 0u);
+                atomicExch(&c->done, 0u);
+            }
+        }
+    }
+}
+
+template<int TG, int TD, int RG = 2, int RD = 1>
+bool q4f_iq_fn_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                      const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                      const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    if (cap_groups <= 0 || cap_groups > Q4F_GMAX) return false;
+    Q4fCtr* c = q4f_slot(s);
+    if (c == nullptr) return false;
+    const int64_t tiles = cap_groups * ((2 * FN_FF) / (16 * RG) + FN_H / (64 * RD));
+    const unsigned nb = (unsigned) std::min<int64_t>(blocks, tiles);
+    q4f_iq_fn_kernel<TG, TD, RG, RD><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c);
+    return true;
+}
+
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
@@ -5317,6 +5631,22 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
 #else
     constexpr bool kQ4fQ4kDown = false;
 #endif
+    // Flash-Next persistent single-launch path (N=2560, FF=640; all 48/48 layers of GSQ-RCO IQ3_S & IQ2/IQ3/IQ4_XS packs)
+    static const int q4f_fn = q4e_env("STRATA_Q4F_FN", 1);
+    if (on && q4f && q4f_fn && cap_groups <= q4f_max && L.n_embd == FN_H && L.n_ff == FN_FF && L.had_block == 0 && L.tail_off == 0) {
+        bool ok = false;
+        if (L.gu_type == 22 && L.d_type == 20)      ok = q4f_iq_fn_launch<22, 20>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 18 && L.d_type == 20) ok = q4f_iq_fn_launch<18, 20>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 20) ok = q4f_iq_fn_launch<21, 20>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 23 && L.d_type == 20) ok = q4f_iq_fn_launch<23, 20>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 22 && L.d_type == 42) ok = q4f_iq_fn_launch<22, 42>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 18 && L.d_type == 42) ok = q4f_iq_fn_launch<18, 42>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 42) ok = q4f_iq_fn_launch<21, 42>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 23 && L.d_type == 42) ok = q4f_iq_fn_launch<23, 42>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 16 && L.d_type == 20) ok = q4f_iq_fn_launch<16, 20>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 17 && L.d_type == 20) ok = q4f_iq_fn_launch<17, 20>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (ok) return true;
+    }
     // IQ3/IQ2/IQ1_M/IQ4_XS-down persistent single-launch path (all 40/40 layers of Heretic-v2/v3 & 30/40 IQ3_S/IQ4_XS layers of AD3)
     if (on && q4f && q4f_iq3 && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
         bool ok = false;
@@ -6551,7 +6881,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped (v2)");
         return;
     }
-#if __has_include("strata/core/geometry_selected.hpp")
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (q4e_grouped(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out,
                     (long long) cap_entries * L.n_ff)) {
         check("native_expert_grouped (q4e)");
