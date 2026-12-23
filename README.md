@@ -1,11 +1,11 @@
 > [!IMPORTANT]
-> ### 🚀 AMD Radeon Cloud builds on Strata-rdna3 | AMD Radeon Cloud 基于 Strata-rdna3 进一步优化
+> ### 🚀 AMD Radeon Cloud builds on Strata-rdna3 | AMD Radeon Cloud：源自 Strata-rdna3，优化再进一步
 >
 > AMD has built on **Strata-rdna3** and optimized it further, and provides AI on the **AMD Radeon PRO W7900D (48 GB)** to developers through **AMD Radeon Cloud**.
 > **👉 For more information, please visit [developer.amd.com.cn/radeon](https://developer.amd.com.cn/radeon/).**
 >
-> AMD 在 **Strata-rdna3** 的基础上做了进一步优化，并通过 **AMD Radeon Cloud**，在 **AMD Radeon PRO W7900D（48 GB 显存）** 上为开发者提供 AI 服务。
-> **👉 了解更多，请访问 [developer.amd.com.cn/radeon](https://developer.amd.com.cn/radeon/)。**
+> AMD 在 **Strata-rdna3** 的基础上继续优化，并在 **AMD Radeon Cloud** 上向开发者开放 AI 服务，由 48 GB 显存的 **AMD Radeon PRO W7900D** 提供算力。
+> **👉 详情请见 [developer.amd.com.cn/radeon](https://developer.amd.com.cn/radeon/)**
 
 # Strata-rdna3
 
