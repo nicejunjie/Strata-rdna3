@@ -4532,12 +4532,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
         } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+        const bool use_copy2 = m.copy2 != nullptr && !tp && !ds_chunk && (m.ring % 2 == 0);
         auto issue_until = [&](size_t limit) {
             limit = std::min(limit, seq.size());
             while (issued < limit) {
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
-                const cudaStream_t cp = (m.copy2 && !tp && (sl & 1)) ? m.copy2 : m.copy;
+                const cudaStream_t cp = (use_copy2 && (sl & 1)) ? m.copy2 : m.copy;
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(cp, m.used[m.used_of[sl]], 0);
@@ -4606,7 +4607,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
-                    const cudaStream_t cp = (m.copy2 && !tp && (sl & 1)) ? m.copy2 : m.copy;
+                    const cudaStream_t cp = (use_copy2 && (sl & 1)) ? m.copy2 : m.copy;
                     const auto th = Clock::now();
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                     static const bool trc = std::getenv("STRATA_PF_TRACE") != nullptr;
@@ -4965,6 +4966,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             core::progress_at(what, layer, p0);
             const auto ts = Clock::now();
             const cudaError_t a = cudaStreamSynchronize(m.cs), b = cudaStreamSynchronize(m.copy);
+            if (m.copy2) (void) cudaStreamSynchronize(m.copy2);
             const double ms = ms_since(ts);
             if (ms > 250.0 || a != cudaSuccess || b != cudaSuccess)
                 std::fprintf(stderr, "strata pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
@@ -6387,10 +6389,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             b.e1 = e;
                             if (run == 0 && k == k0) continue;
                             if (k > k0) {
-                                // one copy stream, in order: the batch's last blob covers the others
+                                // in order per copy stream: wait on the batch's last blob (and last of the other parity under dual copy)
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k - 1);
                                 cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+                                if (use_copy2 && k - k0 >= 2)
+                                    cudaStreamWaitEvent(m.cs, m.copied[(k - 2) % (size_t) m.ring], 0);
                             }
                             pt.mark(kPfGemmGU, cs);
                             if (fused_nat) {
