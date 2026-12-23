@@ -48,6 +48,7 @@
 #include "strata/core/layer.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/core/kv_runs.hpp"
+#include "strata/core/kv_turns.hpp"
 #include <deque>
 #endif
 #include "strata/core/layout.hpp"
@@ -395,9 +396,11 @@ static int64_t g_kvp_most = 0;    // the cells it has addresses for
 static constexpr int64_t kSoloResidentCells = 131072;
 static constexpr int64_t kReuseFloor = 64;   // --batch: a checkpoint of fewer tokens is not gone on from (a read's smallest chunk)
 static uint64_t g_kvp_cell_bytes = 0;
+static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for parked streams
+static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return "";
-    std::string t = " slot_move=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " batch_seats=";
+    std::string t = " slot_move=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
 }
@@ -6914,7 +6917,13 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-22] the shared K/V pool: one ledger, the same run ids on both cards; kvp_table[b]: slot b's logical page -> physical page
-    strata::core::KvRunLedger kvp;
+    strata::core::KvTurns kvp;
+    // [claude 12-23] streams parked in host RAM (kv_turns.hpp): kvp_at[b] = the host runs of parked slot b, in its own order
+    uint8_t* kvp_host[2] = {nullptr, nullptr};
+    uint8_t* kvp_stage[2] = {nullptr, nullptr};
+    uint64_t kvp_run_bytes[2] = {0, 0};
+    std::vector<int32_t> kvp_host_free;
+    std::vector<std::vector<int32_t>> kvp_at;
     strata::core::KvSharedPool kvp_mem[2];
     std::vector<std::vector<int32_t>> kvp_table;
     int64_t kvp_rp = 0;   // pages in a run
@@ -16135,6 +16144,34 @@ int main(int argc, char** argv) {
             const int64_t RC = KvRunLedger::kRunCells, page = RC / kvp_rp;
             constexpr uint64_t kGraphs = 768ull << 20;
             int64_t to = g_kvp_most;
+            // [claude 12-23] room in host RAM for streams that change places: every seat at its longest, or half the RAM free above the cache's floor
+            // (pinned now, once; without it the streams' maxima must fit the VRAM pool, and nobody is ever parked)
+            int64_t host_runs = 0;
+            {
+                for (const int64_t c : g_ms_seat_ctx) host_runs += KvRunLedger::runs_for(c);
+                const uint64_t av = strata::core::available_host_bytes().value_or(0), keep = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
+                uint64_t both = 0;
+                for (int r = 0; r < 2; ++r) both += kvp_run_bytes[r] = strata::core::kv_shared_run_bytes(kvp_mem[r], kvp_rp);
+                host_runs = std::min<int64_t>(host_runs, (int64_t) ((av > keep ? av - keep : 0) / 2 / std::max<uint64_t>(1, both)));
+                if (const char* v = std::getenv("STRATA_KV_POOL_HOST_CELLS"); v != nullptr && v[0]) host_runs = std::min<int64_t>(host_runs, std::atoll(v) / RC);
+                for (int r = 0; r < 2 && host_runs > 0; ++r) {
+                    const strata::core::OnDevice on_r(tp_dev[r]);
+                    if (cudaHostAlloc((void**) &kvp_host[r], (size_t) host_runs * kvp_run_bytes[r], cudaHostAllocPortable) != cudaSuccess ||
+                        cudaMalloc((void**) &kvp_stage[r], kKvpStage * kvp_run_bytes[r]) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        host_runs = 0;
+                    }
+                }
+                if (host_runs == 0)
+                    for (int r = 0; r < 2; ++r) {
+                        const strata::core::OnDevice on_r(tp_dev[r]);
+                        if (kvp_host[r] != nullptr) cudaFreeHost(kvp_host[r]);
+                        if (kvp_stage[r] != nullptr) cudaFree(kvp_stage[r]);
+                        kvp_host[r] = kvp_stage[r] = nullptr;
+                    }
+                for (int64_t i = host_runs; i-- > 0;) kvp_host_free.push_back((int32_t) i);
+                kvp_at.resize(bslot_ss[0].size());
+            }
             for (int r = 0; r < 2; ++r) {
                 const strata::core::OnDevice on_r(tp_dev[r]);
                 const uint64_t f = strata::core::device_free_bytes(), leave = strata::core::Verifier::kGraphFloorBytes + kGraphs;
@@ -16148,7 +16185,13 @@ int main(int argc, char** argv) {
                 ok = strata::core::kv_shared_extend(kvp_mem[r], (to + RC) / page, poison);
             }
             if (ok) g_kvp_cells = std::max(g_kvp_cells, to);   // (else the cells both cards have had from the start)
-            kvp.init(1, g_kvp_cells / RC, bslot_ss[0].size(), poison ? 20261222u : 0u);
+            kvp.init(1, g_kvp_cells / RC, host_runs, bslot_ss[0].size(), poison ? 20261222u : 0u);
+            auto secs = [](const char* n, double d) { const char* v = std::getenv(n); return v != nullptr && v[0] ? std::atof(v) : d; };   // tests: short turns
+            kvp.quantum = secs("STRATA_KV_TURN_S", kvp.quantum);
+            kvp.starve = secs("STRATA_KV_STARVE_S", kvp.starve);
+            g_kvp_host_cells = host_runs * RC;
+            std::fprintf(stderr, "strata serve: shared K/V pool: %lld cells of host RAM for streams that change places (%.2f GiB)\n", (long long) g_kvp_host_cells,
+                         (double) host_runs * (double) (kvp_run_bytes[0] + kvp_run_bytes[1]) / 1073741824.0);
             std::fprintf(stderr, "strata serve: shared K/V pool: %lld of at most %lld cells (%.2f / %.2f GiB)%s\n", (long long) g_kvp_cells,
                          (long long) g_kvp_most, (double) kvp_mem[0].bytes / 1073741824.0, (double) kvp_mem[1].bytes / 1073741824.0,
                          ok ? "" : "; the rest could not be mapped");
@@ -17107,47 +17150,104 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        const auto kvp_t0 = Clock::now();
+        auto kvp_now = [&] { return std::chrono::duration<double>(Clock::now() - kvp_t0).count(); };
+        using KvAt = strata::core::KvTurns::At;
+        double kvp_out_s = 0, kvp_in_s = 0;      // time the windows stood still for copies
+        int64_t kvp_out_runs = 0, kvp_in_runs = 0;
+        // the ledger's moves, in its order, between two windows: a parked slot keeps its seat (running state, index, drafter), only its cells go to host
+        // RAM and come back bit for bit, wherever there is room then.  The last window's commit has landed.
+        auto kvp_moves = [&](const std::vector<strata::core::KvTurns::Move>& mv) -> bool {
+            auto sync_all = [&] {
+                bool ok = true;
+                for (int r = 0; r < 2; ++r) { const strata::core::OnDevice on_r(tp_dev[r]); ok = cudaDeviceSynchronize() == cudaSuccess && ok; }
+                return ok;
+            };
+            if (mv.empty()) return true;
+            if (kvp_host[0] == nullptr || kvp_host[1] == nullptr) { err = "K/V pool: a stream was to be parked without host room"; return false; }
+            if (!sync_all()) { err = "K/V pool: device sync failed"; return false; }
+            for (const auto& m : mv) {
+                const auto t0 = Clock::now();
+                std::vector<int32_t>& at = kvp_at[m.s];
+                const size_t n = m.park ? m.runs.size() : at.size();   // (a resumed stream may have got one run more than it left with)
+                if (m.park) {
+                    if (!at.empty() || kvp_host_free.size() < n) { err = "K/V pool: no host room for a parked stream"; return false; }
+                    at.assign(kvp_host_free.end() - (std::ptrdiff_t) n, kvp_host_free.end());
+                    kvp_host_free.resize(kvp_host_free.size() - n);
+                } else if (m.runs.size() < n) { err = "K/V pool: a stream came back to fewer cells than it left"; return false; }
+                for (size_t i = 0; i < n; i += kKvpStage) {
+                    const int c = (int) std::min<size_t>(kKvpStage, n - i);
+                    for (int r = 0; r < 2; ++r) {
+                        const strata::core::OnDevice on_r(tp_dev[r]);
+                        uint8_t* h[kKvpStage];
+                        for (int k = 0; k < c; ++k) h[k] = kvp_host[r] + (uint64_t) at[i + (size_t) k] * kvp_run_bytes[r];
+                        if (!strata::core::kv_shared_move(kvp_mem[r], kvp_rp, m.runs.data() + i, h, c, kvp_stage[r], m.park)) { (void) sync_all(); err = "K/V pool: a stream's copy failed"; return false; }
+                    }
+                    if (!sync_all()) { err = "K/V pool: a stream's copy failed"; return false; }
+                }
+                if (!m.park) { kvp_host_free.insert(kvp_host_free.end(), at.begin(), at.end()); at.clear(); }
+                const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+                (m.park ? kvp_out_s : kvp_in_s) += s;
+                (m.park ? kvp_out_runs : kvp_in_runs) += (int64_t) n;
+                if (n > 0) kvp.run_copy = std::max(0.9 * kvp.run_copy, s / (double) n);
+                std::fprintf(stderr, "strata batch: K/V pool: slot %zu %s at %lld cells (%zu runs, %.1f ms)\n", m.s, m.park ? "parked" : "back",
+                             (long long) bs[m.s].p, n, s * 1e3);
+            }
+            return true;
+        };
+        // after a decision: the bytes, then every table that names other runs than before
+        auto kvp_apply = [&](const std::vector<size_t>& ev, const std::vector<strata::core::KvTurns::Move>& mv) -> bool {
+            if (!kvp_moves(mv) || !kvp_evicted(ev)) return false;
+            for (const auto& m : mv) if (!kvp_map(m.s, 0)) return false;
+            for (size_t b = 0; b < bs.size(); ++b) kvp_wait[b] = kvp.s[b].at == KvAt::parked;
+            return true;
+        };
         auto kvp_sync = [&](int busy) -> bool {   // slots that ended since: their runs wait for the next turn, or go back at once
             for (size_t b = 0; b < bs.size(); ++b) {
+                kvp.s[b].busy = !bs[b].active;    // (a live one whose prompt is still being read: its cells are not all written)
                 if ((int) b == busy || bs[b].active) continue;
                 kvp_wait[b] = 0;
-                if (kvp.s[b].live) kvp.idle(b);
+                if (kvp.s[b].at == KvAt::parked) { kvp_host_free.insert(kvp_host_free.end(), kvp_at[b].begin(), kvp_at[b].end()); kvp_at[b].clear(); bs[b].cached = false; }
+                if (kvp.in(b)) kvp.idle(b, kvp_now());
                 if (!bs[b].cached && kvp.held(b) > 0) { kvp.release(b); if (!kvp_map(b, 0)) return false; }   // no table names a run it does not own
             }
             return true;
         };
         auto kvp_note = [&] {
             int64_t used = 0;
-            for (size_t b = 0; b < bs.size(); ++b) used += kvp.s[b].live ? kvp.held(b) : 0;
+            for (size_t b = 0; b < bs.size(); ++b) used += kvp.s[b].at == KvAt::live ? kvp.held(b) : 0;
             kvp_peak = std::max(kvp_peak, used);
         };
-        // slot b takes a request of `cells` cells now and at most `most`; 0: it waits; -1: err
-        auto kvp_admit = [&](int b, int64_t cells, int64_t most) -> int {
+        // slot b takes a request of `cells` cells now and at most `most`, which has waited `waited` seconds here; 0: it waits; -1: err
+        auto kvp_admit = [&](int b, int64_t cells, int64_t most, double waited) -> int {
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }   // the last window's commit has landed
             if (!kvp_sync(-1)) return -1;
             const int64_t had = kvp.held((size_t) b);
             std::vector<size_t> ev;
-            if (!kvp.admit((size_t) b, strata::core::KvRunLedger::runs_for(cells), strata::core::KvRunLedger::runs_for(most), ev)) return 0;
-            if (!kvp_evicted(ev) || !kvp_map((size_t) b, had > 0 && bs[(size_t) b].cached ? had : 0)) return -1;
+            std::vector<strata::core::KvTurns::Move> mv;
+            if (!kvp.admit((size_t) b, strata::core::KvTurns::runs_for(cells), strata::core::KvTurns::runs_for(most), kvp_now(), waited, ev, mv)) return 0;
+            if (!kvp_apply(ev, mv) || !kvp_map((size_t) b, had > 0 && bs[(size_t) b].cached ? had : 0)) return -1;
             kvp_note();
             return 1;
         };
-        auto kvp_grow = [&]() -> bool {   // before a window: every live slot holds the cells its rows may write, or waits (oldest first)
+        auto kvp_grow = [&]() -> bool {   // before a window: every live slot holds the cells its rows may write, or goes out until its turn
+            using strata::core::KvTurns;
             if (!kvp_sync(admit_slot)) return false;
-            std::vector<size_t> by;
-            for (size_t b = 0; b < bs.size(); ++b) if (bs[b].active) by.push_back(b);
-            std::sort(by.begin(), by.end(), [&](size_t x, size_t y) { return kvp.s[x].since < kvp.s[y].since; });
-            for (const size_t b : by) {
-                const int64_t had = kvp.held(b), to = strata::core::KvRunLedger::runs_for(bs[b].p + strata::kernels::kVerifyMaxT + 1);
-                std::vector<size_t> ev;
-                const bool ok = kvp.grow(b, to, ev);
-                if (!ok && !kvp_wait[b]) {
-                    ++kvp_waits;
-                    std::fprintf(stderr, "strata batch: K/V pool: slot %zu waits at %lld cells (%zu runs free)\n", b, (long long) bs[b].p, kvp.free_runs.size());
-                }
-                kvp_wait[b] = ok ? 0 : 1;
-                if (!kvp_evicted(ev) || (kvp.held(b) > had && !kvp_map(b, had))) return false;
-                if (ok && kvp.held(b) * strata::core::KvRunLedger::kRunCells <= bs[b].p) {   // its declared maximum was too small: it ends here, never on cells it does not own
+            std::vector<int64_t> need(bs.size(), 0), had(bs.size(), 0);
+            for (size_t b = 0; b < bs.size(); ++b) {
+                had[b] = kvp.held(b);
+                if (bs[b].active) need[b] = KvTurns::runs_for(bs[b].p + strata::kernels::kVerifyMaxT + 1);
+            }
+            std::vector<size_t> ev;
+            std::vector<KvTurns::Move> mv;
+            const int64_t parks = kvp.parks;
+            kvp.step(need, kvp_now(), ev, mv);
+            kvp_waits += kvp.parks - parks;
+            if (!kvp_apply(ev, mv)) return false;
+            for (size_t b = 0; b < bs.size(); ++b) {
+                if (kvp.s[b].at != KvAt::live || !bs[b].active) continue;
+                if (kvp.held(b) > had[b] && !kvp_map(b, had[b])) return false;
+                if (kvp.held(b) * KvTurns::kRunCells <= bs[b].p) {   // its declared maximum was too small: it ends here, never on cells it does not own
                     std::fprintf(stderr, "strata batch: WARNING: K/V pool: slot %zu is past its declared maximum at %lld cells (%lld runs): ended\n", b,
                                  (long long) bs[b].p, (long long) kvp.held(b));
                     std::printf("BDONE %d %lld length %.1f\n", (int) b, (long long) bs[b].produced,
@@ -17236,9 +17336,10 @@ int main(int argc, char** argv) {
                 if (upto > slot_ctx_of(b)) { e = "longer than the slot's seat"; return false; }
                 if (had < want) {   // a read that gives way into a slot nobody admitted: idle runs, or not at all
                     std::vector<size_t> ev;
+                    std::vector<strata::core::KvTurns::Move> mv;
                     if (!kvp_sync(b)) { e = err; return false; }
-                    if (!kvp.admit((size_t) b, want, want, ev)) { e = "the shared K/V pool has no room for it now"; return false; }
-                    if (!kvp_evicted(ev) || !kvp_map((size_t) b, 0)) { e = err; return false; }
+                    if (!kvp.admit((size_t) b, want, want, kvp_now(), 0.0, ev, mv)) { e = "the shared K/V pool has no room for it now"; return false; }
+                    if (!kvp_apply(ev, mv) || !kvp_map((size_t) b, 0)) { e = err; return false; }
                 }
             }
 #endif
@@ -17437,6 +17538,8 @@ int main(int argc, char** argv) {
             kvp.release((size_t) b);
             std::swap(kvp.s[(size_t) a].runs, kvp.s[(size_t) b].runs);
             kvp.s[(size_t) b].since = kvp.s[(size_t) a].since;
+            kvp.s[(size_t) b].order = kvp.s[(size_t) a].order;
+            std::swap(kvp.s[(size_t) a].at, kvp.s[(size_t) b].at);
             if (!kvp_map((size_t) b, 0) || !kvp_map((size_t) a, 0)) return false;
             const std::vector<int32_t>& ids = bs[(size_t) a].ids;
             std::string e;
@@ -18330,6 +18433,7 @@ int main(int argc, char** argv) {
             return true;
         };
 #if __has_include("strata/core/geometry_selected.hpp")
+        double kvp_held_t = 0;               // when it came
         std::string kvp_held;                 // a BGEN the pool has no room for yet; the lines behind it wait too (arrival order)
         std::deque<std::string> kvp_behind;
         // the cells a BGEN line asks for: its prompt (the last field, comma separated) and its maximum
@@ -18357,7 +18461,7 @@ int main(int argc, char** argv) {
                 }
                 if (leave) break;
                 int b = 0; int64_t now = 0, most = 0;
-                const int r = in_shared->stop_own.load() || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)));
+                const int r = in_shared->stop_own.load() || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)), kvp_now() - kvp_held_t);
                 if (r == -1) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 if (r == -2 || (r == 0 && !batch_on())) {
                     std::printf("ERR %s\n", r == -2 ? "cancelled while it waited for the K/V pool" : "the request is larger than the K/V pool");
@@ -18438,13 +18542,14 @@ int main(int argc, char** argv) {
             }
             if (g_kvp_cells > 0 && (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)) {
                 int b = 0; int64_t now = 0, most = 0;
-                if (kvp_ask(line, b, now, most) && !kvp.s[(size_t) b].live) {   // (a bad line: the checks below answer it)
-                    const int r = kvp_admit(b, now, std::min(most, slot_ctx_of(b)));
+                if (kvp_ask(line, b, now, most) && !kvp.in((size_t) b)) {   // (a bad line: the checks below answer it)
+                    const int r = kvp_admit(b, now, std::min(most, slot_ctx_of(b)), 0.0);
                     if (r < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     if (r == 0) {
                         std::fprintf(stderr, "strata batch: K/V pool: a request of %lld cells (at most %lld) waits, %zu runs free\n", (long long) now,
                                      (long long) most, kvp.free_runs.size());
                         kvp_held = std::move(line);
+                        kvp_held_t = kvp_now();
                         continue;
                     }
                 }

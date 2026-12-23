@@ -30,7 +30,7 @@ struct KvTurns {
         int64_t order = 0;
         bool busy = false;           ///< live, but its prompt is being read or its bytes are on their way: never parked, the caller sets and clears it
     };
-    struct Move { bool park; size_t s; };   ///< in this order: park (bytes out, its runs are then free), or resume (into its new runs)
+    struct Move { bool park; size_t s; std::vector<int32_t> runs; };   ///< to be done in this order: park (bytes out of `runs`, others have them next), or resume (into `runs`)
 
     int64_t total = 0, host = 0;
     int64_t lanes = 0;               ///< streams that may be live at once
@@ -95,7 +95,7 @@ struct KvTurns {
             s[p].at = At::live;
             s[p].since = t;
             s[p].out = 0;
-            moves.push_back({false, p});
+            moves.push_back({false, p, s[p].runs});
         }
         by.clear();
         for (size_t k = 0; k < s.size(); ++k) if (s[k].at == At::live) by.push_back(k);
@@ -162,13 +162,13 @@ private:
         return have >= to;
     }
     void park(size_t i, double t, std::vector<Move>& moves) {
+        moves.push_back({true, i, s[i].runs});
         for (size_t k = s[i].runs.size(); k-- > 0;) free_runs.push_back(s[i].runs[k]);
         s[i].out = held(i);
         s[i].runs.clear();
         s[i].at = At::parked;
         s[i].since = t;
         ++parks;
-        moves.push_back({true, i});
     }
     void take(size_t i, int64_t to, std::vector<size_t>& evicted) {   // the room is known to be there
         while ((int64_t) free_runs.size() < to - held(i)) {

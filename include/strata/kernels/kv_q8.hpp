@@ -43,4 +43,9 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
                        const int32_t* page_table, const int32_t* ids, const int32_t* step, int64_t max_ids,
                        const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-23] shared K/V pool: `bytes` (a multiple of 16) from every one of `n_layers` arrays, `pitch` bytes apart from `pool` on, packed one after
+/// the other `packed_pitch` bytes apart at `packed` - or back (`out` false).  One launch, on the default stream.
+void kv_run_pack(uint8_t* pool, uint64_t pitch, uint8_t* packed, uint64_t packed_pitch, uint64_t bytes, int n_layers, bool out);
+#endif
 }  // namespace strata::kernels

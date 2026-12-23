@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -225,5 +226,23 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         k_scratch, v_scratch);
     check("kv_gather_q8 launch");
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+namespace {
+__global__ void kv_run_pack_kernel(uint8_t* pool, uint64_t pitch, uint8_t* packed, uint64_t packed_pitch, uint64_t quads, bool out) {
+    uint4* const a = (uint4*) (pool + (uint64_t) blockIdx.y * pitch);
+    uint4* const b = (uint4*) (packed + (uint64_t) blockIdx.y * packed_pitch);
+    for (uint64_t q = (uint64_t) blockIdx.x * 256 + threadIdx.x; q < quads; q += (uint64_t) gridDim.x * 256)
+        if (out) b[q] = a[q]; else a[q] = b[q];
+}
+}  // namespace
+void kv_run_pack(uint8_t* pool, uint64_t pitch, uint8_t* packed, uint64_t packed_pitch, uint64_t bytes, int n_layers, bool out) {
+    const uint64_t quads = bytes / 16;
+    if (quads == 0 || n_layers <= 0) return;
+    const unsigned x = (unsigned) std::min<uint64_t>((quads + 255) / 256, 32);
+    kv_run_pack_kernel<<<dim3(x, (unsigned) n_layers), 256>>>(pool, pitch, packed, packed_pitch, quads, out);
+    check("kv_run_pack launch");
+}
+#endif
 
 }  // namespace strata::kernels

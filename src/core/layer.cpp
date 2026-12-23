@@ -1298,6 +1298,32 @@ bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1) {
     if (st.kv_pages == nullptr || p0 < 0 || p1 > st.n_pages || p0 > p1) return false;
     return p0 == p1 || cudaMemcpy(st.page_table + p0, st.kv_pages + p0, (size_t) (p1 - p0) * 4, cudaMemcpyHostToDevice) == cudaSuccess;
 }
+uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit) {
+    uint64_t n = 0;
+    for (const auto& a : pool.arrays) n += a.second * (uint64_t) unit;
+    return n;
+}
+bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out) {
+    const size_t L = pool.arrays.size() / 4;
+    const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[4].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
+    if (L == 0 || pool.range == nullptr) return false;
+    for (int i = 0; i < n; ++i) {
+        if (runs[i] < 0 || ((int64_t) runs[i] + 1) * unit > pool.pages) return false;
+        if (!out && cudaMemcpyAsync(stage + (uint64_t) i * R, at[i], R, cudaMemcpyHostToDevice, nullptr) != cudaSuccess) return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        uint64_t in = 0;   // the four arrays of a layer, one after the other
+        for (size_t a = 0; a < 4; ++a) {
+            const uint64_t w = pool.arrays[a].second * (uint64_t) unit;
+            if (w % 16 != 0) return false;
+            strata::kernels::kv_run_pack(pool.range->base() + pool.arrays[a].first + (uint64_t) runs[i] * w, pitch, stage + (uint64_t) i * R + in, one, w, (int) L, out);
+            in += w;
+        }
+    }
+    for (int i = 0; out && i < n; ++i)
+        if (cudaMemcpyAsync(at[i], stage + (uint64_t) i * R, R, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess) return false;
+    return true;
+}
 #endif
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {

@@ -334,6 +334,11 @@ void kv_shared_close(KvSharedPool& pool);
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages);
 /// The device tables' pages [p0, p1) of one state from its host table (on the state's device).
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1);
+/// [claude 12-23] Bytes of one run of `unit` pages over all layers (its image in host RAM).
+uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit);
+/// Queues on the current device's default stream: `n` runs (physical numbers, in units of `unit` pages) out of the pool into the host images `at`
+/// (pinned), or back (`out` false), by way of `stage` (device memory for n images).  The caller synchronizes the device.  false: a copy failed.
+bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out);
 #endif
 bool qsa_kv_elastic();
 #if __has_include("strata/core/geometry_selected.hpp")
