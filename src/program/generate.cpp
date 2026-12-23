@@ -15839,6 +15839,9 @@ int main(int argc, char** argv) {
                         bytes += nb;
                     }
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (!pin_owner.empty() && !strata::core::qsa_kv_elastic()) continue;   // (no donor needed)
+#endif
                 if (take.empty()) {
                     if (missing > 0)
                         std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: no room for its stage's %lld other experts "
@@ -15862,6 +15865,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: tensor parallel: CUDA%d prompt pool: %.2f GiB did not allocate\n", dev, (double) bytes / 1073741824.0);
                     continue;
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-23] pinned owners: the other card computes these experts whatever this one holds, so none is kept here - how many fitted
+                // followed the free VRAM and the length of the solo conversation, and with it the rounding of a short prompt.  The room stays: the K/V's donor
+                if (!pin_owner.empty()) take.clear();
+#endif
                 std::vector<const uint8_t*> ptrs;
                 ptrs.reserve(take.size());
                 bool ok = true;
