@@ -1230,30 +1230,67 @@ uint64_t kv_shared_cell_bytes(const ModelGeometry& g, int64_t n_layers) {
     const QsaShapes s = qsa_shapes(g);
     return (uint64_t) n_layers * (kv_pool_bytes(s, 1, false, true) - 64) / (uint64_t) s.page_size;
 }
-bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t pages, bool poison, KvSharedPool& pool) {
+static uint64_t kv_shared_chunks(const KvSharedPool& pool, int64_t pages) {
+    const uint64_t G = vmm_granularity();
+    uint64_t n = 0;
+    for (const auto& a : pool.arrays) n += (a.second * (uint64_t) pages + G - 1) / G;
+    return n;
+}
+bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool) {
     const QsaShapes s = qsa_shapes(g);
-    const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv, sc = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP);
+    const uint64_t rows = (uint64_t) s.page_size * s.n_head_kv, sc = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP), G = vmm_granularity();
     pool = KvSharedPool{};
-    pool.bytes = (uint64_t) n_layers * (kv_pool_bytes(s, pages, false, true) + 4 * 256);
-    pool.pages = pages;
-    if (cudaMalloc(&pool.base, pool.bytes) != cudaSuccess) { (void) cudaGetLastError(); pool = KvSharedPool{}; return false; }
-    if (cudaMemset(pool.base, poison ? 0x5a : 0, pool.bytes) != cudaSuccess) { kv_shared_close(pool); return false; }
-    Cursor c{(uint8_t*) pool.base};
-    for (int64_t j = 0; j < n_layers; ++j) {
-        KvSharedPool::Layer l{};
-        l.k_q = c.take<int8_t>(rows * s.head_dim);
-        l.v_q = c.take<int8_t>(rows * s.head_dim);
-        l.k_scale = c.take<uint16_t>(rows * sc);
-        l.v_scale = c.take<uint16_t>(rows * sc);
-        pool.layers.push_back(l);
-    }
-    if (c.used > pool.bytes) { kv_shared_close(pool); return false; }
+    if (G == 0 || pages < 1 || max_pages < pages) return false;
+    pool.max_pages = max_pages;
+    uint64_t at = 0;
+    for (int64_t j = 0; j < n_layers; ++j)
+        for (const uint64_t per : {rows * s.head_dim, rows * s.head_dim, rows * sc * 2, rows * sc * 2}) {   // each array from a chunk of its own on
+            pool.arrays.emplace_back(at, per);
+            at += (per * (uint64_t) max_pages + G - 1) / G * G;
+        }
+    pool.range = std::make_shared<VmmRange>();
+    if (!pool.range->reserve(at)) { pool = KvSharedPool{}; return false; }
+    uint8_t* const b = pool.range->base();
+    for (size_t a = 0; a < pool.arrays.size(); a += 4)
+        pool.layers.push_back({(int8_t*) (b + pool.arrays[a].first), (int8_t*) (b + pool.arrays[a + 1].first),
+                               (uint16_t*) (b + pool.arrays[a + 2].first), (uint16_t*) (b + pool.arrays[a + 3].first)});
+    if (!kv_shared_extend(pool, pages, poison)) { kv_shared_close(pool); return false; }
     return true;
 }
-void kv_shared_close(KvSharedPool& pool) {
-    if (pool.base != nullptr) cudaFree(pool.base);
-    pool = KvSharedPool{};
+int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit) {
+    const uint64_t G = vmm_granularity(), have = kv_shared_chunks(pool, pool.pages), can = have + room / G;
+    int64_t lo = pool.pages / unit, hi = pool.max_pages / unit;
+    while (lo < hi) {   // the chunk count grows with the pages
+        const int64_t mid = (lo + hi + 1) / 2;
+        if (kv_shared_chunks(pool, mid * unit) <= can) lo = mid; else hi = mid - 1;
+    }
+    return std::max(pool.pages, lo * unit);
 }
+bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison) {
+    const uint64_t G = vmm_granularity();
+    if (pages <= pool.pages) return true;
+    if (pages > pool.max_pages) return false;
+    std::vector<int64_t> fresh;
+    bool ok = true;
+    for (const auto& a : pool.arrays) {
+        const int64_t lo = (int64_t) (a.first / G), hi = lo + (int64_t) ((a.second * (uint64_t) pages + G - 1) / G);
+        for (int64_t c = lo; c < hi; ++c) if (!pool.range->mapped(c)) fresh.push_back(c);
+        ok = ok && pool.range->map_range(lo, hi, [] { return (VmmChunk) 0; });
+        if (!ok) break;
+    }
+    for (size_t k = 0; ok && k < fresh.size(); ++k)
+        ok = cudaMemset(pool.range->base() + (uint64_t) fresh[k] * G, poison ? 0x5a : 0, G) == cudaSuccess;
+    ok = ok && cudaDeviceSynchronize() == cudaSuccess;
+    if (!ok) {   // nothing uses the new chunks yet
+        (void) cudaGetLastError();
+        for (const int64_t c : fresh) if (const VmmChunk h = pool.range->unmap(c); h != 0) vmm_chunk_free(h);
+        return false;
+    }
+    pool.pages = pages;
+    pool.bytes = kv_shared_chunks(pool, pages) * G;
+    return true;
+}
+void kv_shared_close(KvSharedPool& pool) { pool = KvSharedPool{}; }
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages) {
     g_kvs_pool = pool; g_kvs_table = table; g_kvs_sink = sink_pages; g_kvs_layer = 0;
 }

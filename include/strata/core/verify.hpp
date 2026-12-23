@@ -288,6 +288,11 @@ public:
     bool commit_slot_prefixes(const int* keep, std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] VRAM the captured window graphs leave free: below it the least recently used batch layouts go before a new one is made.  They
+    /// used to go only when an allocation had failed: a card with many mixed requests ended with 12 MiB, and the next allocation is anybody's.
+    static constexpr uint64_t kGraphFloorBytes = 768ull << 20;
+#endif
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window

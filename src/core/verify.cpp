@@ -7,7 +7,9 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/mrope.hpp"
+#endif
 #include "strata/core/geometry.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/tap_plan.hpp"
@@ -6007,6 +6009,18 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
     // sized to the reserve the next window graph - a batch layout or a one-request window captured on first use - can
     // find no VRAM left: free the least recently used layouts until it fits (they are captured again when needed)
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!slots_.empty()) {
+        uint64_t f = device_free_bytes();
+        int none = 0;   // (a graph the runtime keeps the memory of, for the next one, frees nothing we can see)
+        for (bool evicted = true; evicted && f < kGraphFloorBytes && none < 4;) {
+            if (!evict_batch_graph(key, evicted, err)) return false;
+            const uint64_t now = device_free_bytes();
+            none = now > f ? 0 : none + 1;
+            f = now;
+        }
+    }
+#endif
     cudaError_t ie = cudaGraphInstantiate(&ex, graph, 0);
     int freed = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted;) {
@@ -6074,14 +6088,18 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
 #if __has_include("strata/core/geometry_selected.hpp")
         const int32_t rp = (int32_t) (pos[t] + rope0(rows[t]));   // a rotary position is looked up in the slot's own part of the table
-#else
-        const int32_t rp = (int32_t) pos[t];
-#endif
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rp;
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rp;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rp;
+#else
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
+        int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
+        int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos[t];
+#endif
     }
     if (ss_->ple.ready() && ple_stage()) {
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)

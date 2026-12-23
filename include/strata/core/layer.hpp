@@ -42,6 +42,10 @@
 
 #include <cstdio>
 #include <functional>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <memory>
+#include <utility>
+#endif
 
 #include "strata/core/vmm.hpp"
 #include <cstdlib>
@@ -309,17 +313,22 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 /// physical pages; states made while it is bound own none.  Page tables start on physical page 0.. of the sink run (KvRunLedger::kRunCells cells that
 /// no stream owns), so a pad row at an unmapped cell reads and writes memory that exists and nobody's.  INT8 K/V only.
 struct KvSharedPool {
-    void* base = nullptr;
-    uint64_t bytes = 0;
-    int64_t pages = 0;
+    std::shared_ptr<VmmRange> range;   ///< addresses for `max_pages`, memory for the first `pages` of every array
+    uint64_t bytes = 0;                ///< memory mapped
+    int64_t pages = 0, max_pages = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> arrays;   ///< (offset, bytes a page) of each array
     struct Layer { int8_t* k_q; int8_t* v_q; uint16_t* k_scale; uint16_t* v_scale; };
     std::vector<Layer> layers;
 };
 /// Bytes of one physical cell over `n_layers` layers.
 uint64_t kv_shared_cell_bytes(const ModelGeometry& g, int64_t n_layers);
 bool kv_shared_usable();
-/// On the current device; `poison`: filled with 0x5a (tests), else zeros.  false: no memory.
-bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t pages, bool poison, KvSharedPool& pool);
+/// On the current device: addresses for `max_pages`, memory for the first `pages` (`poison`: filled with 0x5a (tests), else zeros).  false: no memory.
+bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool);
+/// The most pages (<= max_pages, a multiple of `unit`) the pool can hold when it may take `room` more bytes; start-up only.
+int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit);
+/// Memory for the first `pages` pages; what was there stays.  false: out of memory (the pool keeps the pages it had).
+bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison);
 void kv_shared_close(KvSharedPool& pool);
 /// The states initialised from now on take their K/V from `pool` (layer by layer) and `table` as their page table's host copy; null: their own again.
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages);
