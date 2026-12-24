@@ -938,6 +938,10 @@ Verifier::~Verifier() {
         slot.compare_exchange_strong(me, nullptr);
     }
     if (cs_) window_sync();
+#if __has_include("strata/core/geometry_selected.hpp")
+    for (const auto& w : lazy_seen_)   // [claude 12-24] updates still pending outlive this stream: they settle on the card's default one
+        if (const auto z = w.lock(); z && z->stream == (void*) cs_) z->stream = nullptr;
+#endif
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     delete od_;   // [claude] q4aql (the stream is synchronized: no own packet still reads its buffers)
@@ -6144,6 +6148,34 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] STRATA_WIN_PHASES=1: where the host's part of a tensor-parallel batch window goes (us a window, every 256)
+namespace {
+struct WinPhases {
+    enum { OUT, STAGE_A, STAGE_B, LAUNCH_A, LAUNCH_B, SERVE, SYNC_A, SYNC_B, PICK, N };
+    bool on = [] { const char* e = std::getenv("STRATA_WIN_PHASES"); return e && e[0] == '1'; }();
+    double us[N] = {}, ple = 0;
+    int64_t n = 0;
+    std::chrono::steady_clock::time_point last{};
+    void at(int k) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        const double d = std::chrono::duration<double, std::micro>(now - last).count();
+        if (last.time_since_epoch().count() != 0 && !(k == OUT && d > 5000.0)) us[k] += d;   // (a prompt read between windows is not counted)
+        last = now;
+    }
+    void end() {
+        if (!on || ++n % 256 != 0) return;
+        std::fprintf(stderr, "strata window phases, us a window: between %.0f, stage %.0f + %.0f (ngram rows %.0f), launch %.0f + %.0f, serve %.0f, "
+                             "wait %.0f + %.0f, picks %.0f\n", us[OUT] / 256, us[STAGE_A] / 256, us[STAGE_B] / 256, ple / 256, us[LAUNCH_A] / 256,
+                     us[LAUNCH_B] / 256, us[SERVE] / 256, us[SYNC_A] / 256, us[SYNC_B] / 256, us[PICK] / 256);
+        for (double& u : us) u = 0;
+        ple = 0;
+    }
+} g_wph;
+}  // namespace
+#endif
+
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err) {
     using namespace strata::kernels;
@@ -6182,11 +6214,17 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     {   // [claude 12-24] gdn_lazy: this window leaves its slots' updates pending, or needs none pending from the windows before it
         const auto lz = lazy_bm_.find(key);
         const bool lazy = lz != lazy_bm_.end() && lz->second;
+        if (window_launched() != cudaSuccess) { err = "verify batch: the window before could not be launched"; return false; }
         for (int t = 0; t < S; ++t) {
             SessionState::GdnLazy* const z = slots_[(size_t) rows[t]]->gdn_lazy.get();
             if (z == nullptr) continue;
             if (z->dirty && (!lazy || z->stream != (void*) cs_)) gdn_settle(*slots_[(size_t) rows[t]], z->stream != (void*) cs_);
-            if (lazy) { z->stream = (void*) cs_; z->device = device_; z->dirty = true; }
+            if (!lazy) continue;
+            z->stream = (void*) cs_; z->device = device_; z->dirty = true;
+            const std::shared_ptr<SessionState::GdnLazy>& zp = slots_[(size_t) rows[t]]->gdn_lazy;
+            bool known = false;
+            for (const auto& w : lazy_seen_) known = known || (!w.owner_before(zp) && !zp.owner_before(w));
+            if (!known) lazy_seen_.push_back(zp);
         }
     }
 #endif
@@ -6221,6 +6259,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             }
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (ple_later_) pl_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);   // read once the window runs (run_slot_rows_tp)
+        else
+#endif
         if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
@@ -6399,11 +6441,22 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         for (Verifier* x : v)
             if (x->hs_avail_ && x->hs_mode_ != want) x->tp_hs_mode(want);
     }
+    g_wph.at(WinPhases::OUT);
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+    // [claude 12-24] the n-gram rows are read from the table after the launch, once for both cards: layer 1 waits for them at
+    // the PLE flag, and layer 0 runs meanwhile.  Before, both cards idled through two equal reads (267 us a 16-row window on a
+    // 9950X3D).  STRATA_PLE_LATE=0: before the launch, a read a card
+    static const bool late_on = [] { const char* e = std::getenv("STRATA_PLE_LATE"); return !(e && e[0] == '0'); }();
+    const auto has_ple = [](const Verifier* x) { return x->ss_->ple.ready() && x->ple_stage(); };
+    const bool ple_later = late_on && has_ple(v[0]) && has_ple(v[1]);
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
         (void) tp_xtrace_buf(x->device_);
-        if (!x->stage_batch(rows, S, 0, tokens, pos, err)) return false;
+        x->ple_later_ = ple_later;
+        const bool staged = x->stage_batch(rows, S, 0, tokens, pos, err);
+        x->ple_later_ = false;
+        if (!staged) return false;
+        g_wph.at(x == v[0] ? WinPhases::STAGE_A : WinPhases::STAGE_B);
     }
     if (tp_epoch_ > 0xF0000000u) {
         for (Verifier* x : v) {
@@ -6423,7 +6476,7 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     for (Verifier* x : v)   // each card gathered its rows' PLE inputs (stage_batch): both PLE waits open
-        if (x->ss_->ple.ready() && x->ple_stage()) *(volatile uint32_t*) x->h_ple_flag_ = tp_epoch_ + 1;
+        if (!ple_later && has_ple(x)) *(volatile uint32_t*) x->h_ple_flag_ = tp_epoch_ + 1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     for (Verifier* x : v)
@@ -6441,8 +6494,23 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
                 return false;
             }
             (void) x->window_query();
+            g_wph.at(x == v[0] ? WinPhases::LAUNCH_A : WinPhases::LAUNCH_B);
         }
         ms_launch += ms_since(tl);
+    }
+    if (ple_later) {
+        const Clock::time_point tg = Clock::now();
+        if (!v[0]->ss_->ple.table->gather_batch(v[0]->pl_ple_rows_.data(), (size_t) S, v[0]->h_ple_, err)) {
+            for (Verifier* x : v) (void) x->release_gpu_waits(5000);
+            return false;
+        }
+        std::memcpy(v[1]->h_ple_, v[0]->h_ple_, (size_t) S * PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        _mm_sfence();
+        for (Verifier* x : v) *(volatile uint32_t*) x->h_ple_flag_ = tp_epoch_ + 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        _mm_sfence();
+        g_wph.ple += ms_since(tg) * 1000.0;
     }
     Verifier* first = tp_lb_ <= tp_peer_->tp_lb_ ? this : tp_peer_;
     Verifier* second = first == this ? tp_peer_ : this;
@@ -6454,9 +6522,11 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         for (Verifier* x : v) (void) x->release_gpu_waits(5000);
         return false;
     }
+    g_wph.at(WinPhases::SERVE);
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
         const cudaError_t se = x->window_sync();
+        g_wph.at(x == v[0] ? WinPhases::SYNC_A : WinPhases::SYNC_B);
         if (se != cudaSuccess) { err = std::string("verify TP batch: ") + cudaGetErrorString(se); return false; }
         if (x->ar_on() && x->h_plan_err_ != nullptr && *(volatile uint32_t*) x->h_plan_err_ != 0) {
             *(volatile uint32_t*) x->h_plan_err_ = 0;
@@ -6474,6 +6544,8 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
     if (!h->sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h->h_out_)[t];
     h->note_nonfinite(S, h->last_pos_b_);
+    g_wph.at(WinPhases::PICK);
+    g_wph.end();
     progress_at("decode");
     progress_beat();
     return true;

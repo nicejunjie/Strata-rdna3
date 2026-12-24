@@ -16,6 +16,7 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/ngram.hpp"
 
+#include <stdexcept>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -181,8 +182,7 @@ void gdn_settle(const SessionState& s, bool wait) {
     strata::kernels::gdn_lazy_settle(s.gdn_state, z->state_stride, z->pend, z->pend_stride, z->h_v, z->layers, z->stream);
     z->dirty = false;
     if (wait && cudaStreamSynchronize((cudaStream_t) z->stream) != cudaSuccess) {
-        std::fprintf(stderr, "gdn_settle: the write-back failed\n");
-        std::exit(1);
+        throw std::runtime_error("gdn_settle: the write-back of the recurrence state failed");
     }
 }
 #endif

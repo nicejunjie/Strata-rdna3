@@ -561,6 +561,8 @@ private:
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
 #if __has_include("strata/core/geometry_selected.hpp")
     std::map<std::vector<int>, bool> lazy_bm_;   ///< [claude 12-24] layouts whose graph leaves recurrence updates pending (kernels/cuda/gdn_lazy.cuh)
+    std::vector<std::weak_ptr<SessionState::GdnLazy>> lazy_seen_;   ///< [claude 12-24] the slots whose updates went onto this verifier's stream
+    bool ple_later_ = false;   ///< [claude 12-24] stage_batch keeps the n-gram rows (pl_ple_rows_), the caller reads the table after the launch
     bool rec_lazy_ = false;
 #endif
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
