@@ -6444,10 +6444,45 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
 
 bool Verifier::sample_rows(int S, std::string& err) {
     bool any = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // STRATA_SAMPLE_TIMING=1: the window's end waited for first (its cost apart), then the launches and the picks
+    static const bool timing = std::getenv("STRATA_SAMPLE_TIMING") != nullptr;
+    static double t_wait = 0, t_launch = 0, t_sync = 0; static int64_t t_n = 0, t_joint = 0;
+    const auto ts0 = Clock::now();
+    if (timing && window_sync() != cudaSuccess) { err = "verify batch: the window failed"; return false; }
+    const auto ts1 = Clock::now();
+#endif
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
 #if __has_include("strata/core/geometry_selected.hpp")
         if (!slot_draws(last_rows_[t])) continue;
+        // [claude 12-23] neighbouring rows that sample go in one launch (STRATA_SAMPLE_ROWS=0: row by row);
+        // 16 streams at temperature 0.6 spent 1.5 ms a window on 32 launches
+        static const bool together = [] { const char* e = std::getenv("STRATA_SAMPLE_ROWS"); return !(e && e[0] == '0'); }();
+        if (together) {
+            strata::kernels::SamplerParams rp[strata::kernels::kVerifyMaxT];
+            const int* rh[strata::kernels::kVerifyMaxT] = {};
+            int rl[strata::kernels::kVerifyMaxT] = {};
+            int n = 0;
+            for (; t + n < S && n < strata::kernels::kVerifyMaxT; ++n) {
+                const int r = last_rows_[t + n];
+                rp[n] = slot_sp_[(size_t) r];
+                if (!slot_draws(r) || rp[n].greedy || rp[n].temperature <= 0.0f || rp[n].top_k != rp[0].top_k) break;
+                rp[n].counter = (uint64_t) last_pos_b_[t + n];
+                if ((size_t) r < slot_hist_.size() && slot_hist_[(size_t) r].h > 0) {
+                    int j = 0;   // the row's place among its slot's rows
+                    while (j < t + n && last_rows_[t + n - j - 1] == r) ++j;
+                    rl[n] = slot_hist_[(size_t) r].h;
+                    rh[n] = slot_hist_[(size_t) r].rows + (size_t) j * (size_t) rl[n];
+                } else rp[n].penalty_last_n = 0;
+            }
+            if (n > 1 && strata::kernels::sample_tokens_rows(head_logits_ + (size_t) t * (size_t) n_vocab_, n, (int) n_vocab_, rp, rh, rl, m_out_ + t, cs_)) {
+                any = true;
+                ++t_joint;
+                t += n - 1;
+                continue;
+            }
+        }
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         if (const SlotHist hs = (size_t) last_rows_[t] < slot_hist_.size() ? slot_hist_[(size_t) last_rows_[t]] : SlotHist{}; hs.h > 0) {
             int j = 0;   // the row's place among its slot's rows
@@ -6466,7 +6501,21 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        m_out_ + t, cs_);
         any = true;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    const auto ts2 = Clock::now();
+#endif
     if (any && window_sync() != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (timing && any) {
+        const auto us = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        t_wait += us(ts0, ts1); t_launch += us(ts1, ts2); t_sync += us(ts2, Clock::now());
+        if (++t_n % 256 == 0) {
+            std::fprintf(stderr, "strata batch sampling: %lld windows (%lld joint launches), ms a window: wait for the window %.3f, launches %.3f, picks %.3f\n",
+                         (long long) t_n, (long long) t_joint, t_wait / 256, t_launch / 256, t_sync / 256);
+            t_wait = t_launch = t_sync = 0;
+        }
+    }
+#endif
     return true;
 }
 

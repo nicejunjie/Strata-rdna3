@@ -44,6 +44,13 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-23] rows that each sample with their own chain, seed, counter and penalty history (`hist[t]`: hist_len[t] tokens, null none; the same
+// top_k): one launch of each stage for all of them, the same picks as sample_tokens row by row.  False (nothing launched) where it cannot run.
+bool sample_tokens_rows(const float* logits, int n_tokens, int n_vocab, const SamplerParams* p, const int* const* hist, const int* hist_len,
+                        int* out, void* stream);
+#endif
+
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
 // cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.
