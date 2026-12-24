@@ -105,8 +105,9 @@ void df2_topk_part_range(const float* logits, int64_t ld, int n, int blk0, int n
 /// memory): the same picks as df2_topk over the whole row.
 void df2_topk_merge2(const uint32_t* scratch_a, const uint32_t* scratch_b, int split, const int32_t* idx_map, int rows, float* val, int32_t* tok,
                      void* stream);
+#endif
 
-/// [claude] q4dfuse (selected-geometry builds only): a drafter GEMM (df2_gemm's arithmetic) and the elementwise step after it in one
+/// [claude] q4dfuse: a drafter GEMM (df2_gemm's arithmetic) and the elementwise step after it in one
 /// launch, bitwise the separate launches.  The GEMM reads xq_in / xd_in (planar, 8 columns unless noted); the step writes xq / xd, which
 /// must not overlap xq_in / xd_in.  `cnt`: launch-private counters, zero before the launch and zero after it (a K/V head or quant block each).
 bool df2_fused_supported(int n_in, int H, int group, int I);
@@ -122,7 +123,6 @@ void df2_gemm_qkv_norm_rope(const Df2Mat& q, const Df2Mat& k, const Df2Mat& v, c
 /// The context's k, v (ncols columns) -> their y, then df2_kv_ring(k.y, v.y, gk, pos, table, kring, vring, slots, ncols, heads).  cnt: heads words.
 void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, int ncols, const float* gk, const int32_t* pos,
                       const float* table, float* kring, float* vring, int slots, float eps, uint32_t* cnt, void* stream);
-#endif
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
@@ -155,9 +155,7 @@ bool df2_gemm_wide(const Df2Mat* mats, int n, const void* xq, const float* xd, i
 bool df2_head_wide_mixed(const void* w_q80, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_part, int rows,
                          int n_in, int groups, int cols_per_group, unsigned full_mask, int64_t ld_full, int rows_part, void* stream);
 #endif
-#if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-19] the draft head's context ring: n (slot, token) pairs (device-readable): each token's row of full_head to its slot's row
 /// of head, and vocab[slot] = token
 void df2_ring_scatter(const void* full_head, int64_t row_bytes, const int32_t* pairs, int n, void* head, int32_t* vocab, void* stream);
-#endif
 }  // namespace strata::kernels

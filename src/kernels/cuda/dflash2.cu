@@ -37,7 +37,7 @@ __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uin
 
 // ---- the grouped dynamic 2-tap convolution over the block's rows
 __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
-                            const float* __restrict__ resid, float* __restrict__ out, int rows, int H, int group) {
+                            const float* __restrict__ resid, float* __restrict__ out, int rows, int H, int group) { STRATA_KACQ();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * H) return;
     const int b = i / H, c = i % H;
@@ -67,7 +67,7 @@ __global__ void rope_table_kernel(const int32_t* __restrict__ pos, int rows, flo
 
 // one block per (row, head), 128 threads: out = rope(rmsnorm(in) * gamma)
 __global__ void norm_rope_kernel(const float* __restrict__ in, int in_stride, const float* __restrict__ gamma, const int32_t* __restrict__ pos,
-                                 const float* __restrict__ table, float* __restrict__ out, int slot_mod, int heads, float eps) {
+                                 const float* __restrict__ table, float* __restrict__ out, int slot_mod, int heads, float eps) { STRATA_KACQ();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     __shared__ float red[4];
     __shared__ float y[HD];
@@ -91,7 +91,7 @@ __global__ void norm_rope_kernel(const float* __restrict__ in, int in_stride, co
     out[slot_mod > 0 ? ((size_t) h * slot_mod + slot) * HD + d : ((size_t) slot * heads + h) * HD + d] = res;
 }
 
-__global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict__ out, const int32_t* __restrict__ pos, int slot_mod, int rows, int cols) {
+__global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict__ out, const int32_t* __restrict__ pos, int slot_mod, int rows, int cols) { STRATA_KACQ();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * cols) return;
     const int r = i / cols, c = i % cols;
@@ -105,7 +105,7 @@ constexpr int AS = 132;   // smem row stride of the Q / K / V tiles (float4 alig
 constexpr int PS = 36;    // stride of the transposed probabilities P[key][query]
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
-                                                       const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant) {
+                                                       const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant) { STRATA_KACQ();
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
@@ -453,14 +453,8 @@ __global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __
     quant_block(L > 0.0f ? o / L : 0.0f, (kvh * GQA + g) * (HD / 32) + (d >> 5), row, NHQ * HD, xq, xd);
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4dfuse: the attention's first pass for Qwen4's drafter, the default there.  A block takes (K/V head, QB queries, chunk) and runs
-// the chunk in three phases - Q K^T of all its keys (one key a thread), the tiles' online softmax in order, then P V over all its keys with
-// each tile's correction first - with K and V read straight from memory (no tile staging, 3 barriers instead of 4 a tile).  Per query the
-// arithmetic is attn_part_gqa_kernel's exactly (the same dot order, the same 4-lane sums, the same fma chain, zeros past the last key), so
-// the partials and attn_merge_gqa_kernel's output are bitwise the same.  1 XTX, with the merge: 36 -> 18 us (s = 130), 43 -> 27 us (s = 3000).
-// [claude 12-18] the batched round's slots in one launch (blockIdx.z = slot): each slot's ring, anchor and partials; its query / block
-// K/V / output rows at a fixed stride.  n = 0: one slot (the arguments as given)
+// [claude] q4dfuse: the attention's first pass (3-phase direct K/V reads, 3 barriers instead of 4 a tile).
+// Per query the arithmetic is attn_part_gqa_kernel's / attn_part_kernel's exactly, so partials and merge are bitwise identical.
 struct Df2AttnZ {
     const float* kring[8]; const float* vring[8]; const int32_t* anchor[8]; float* part[8];
     long long q_st, kv_st, xq_st, xd_st;
@@ -611,7 +605,6 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
         }
     }
 }
-#endif
 
 template <int KV, int GQA>
 void attention_gqa_launch(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
@@ -682,7 +675,7 @@ struct Df2Seg { const int8_t* q; const __half* d; float* y; int n_out; int row0;
 struct Df2Segs { Df2Seg s[3]; int n; };
 
 template <int WARPS, bool COMPUTE, int UNR = 2>
-__global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+__global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) { STRATA_KACQ();
     constexpr int R = 8;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_g = (blockIdx.x * WARPS + warp) * R;   // first row of this warp's group, over all the launch's matrices
@@ -742,10 +735,9 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
         }
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4dfuse: gemm8_kernel with R (1, 2, 4 or 8) of a tile group's 8 rows per warp: 8 / R times the warps, so the drafter's narrow
 // matrices (512 .. 2560 rows, one launch each) keep more loads in flight.  A row's arithmetic is gemm8_kernel's exactly (the same lane
-// layout, the same per-lane step order, the same lane reduction): the results are bitwise the same.  Compiled into selected-geometry builds only.
+// layout, the same per-lane step order, the same lane reduction): the results are bitwise the same.
 // rows sub .. sub + R - 1 of the 8-row tile group at row0 of segment sg, all 8 columns; the sums go to sg.y (columns < ncols) and, when
 // vout != null, to vout[r * 8 + c] (every lane holds them after the butterfly)
 template <int R>
@@ -886,7 +878,6 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_rp_kernel(Df2Segs segs, const
     const Df2Seg sg = segs.s[si];
     gemm_rp_rows<R, STEPS, PF>(sg, row_g - sg.row0, sub, lane, xq, xd, ncols);
 }
-#endif
 
 // quantize one 32-block of one row to the planar activation layout (a warp: lane = element)
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd) {
@@ -930,7 +921,7 @@ __global__ void rms_quant_kernel(const float* __restrict__ h, const float* __res
 
 // conv (as conv_kernel, no residual) then the planar quantization: grid (ceil(H / 32 / 8), rows), 256 threads
 __global__ void conv_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base, int H, int group,
-                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                  int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= H) return;
     const int c = blk * 32 + lane, groups = H / group;
@@ -1000,7 +991,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __res
 
 // q and k of the block: per (row, head) RMS norm and rope; blockIdx.y < q_heads is a q head (-> qo, row-major rows), the rest k heads (-> ko)
 __global__ void norm_rope_qk_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ gq, const float* __restrict__ gk,
-                                    const float* __restrict__ table, float* __restrict__ qo, float* __restrict__ ko, int q_heads, int k_heads, float eps) {
+                                    const float* __restrict__ table, float* __restrict__ qo, float* __restrict__ ko, int q_heads, int k_heads, float eps) { STRATA_KACQ();
     const int r = blockIdx.x, hh = blockIdx.y, d = threadIdx.x;
     const bool isq = hh < q_heads;
     const int h = isq ? hh : hh - q_heads, heads = isq ? q_heads : k_heads;
@@ -1024,7 +1015,7 @@ __global__ void norm_rope_qk_kernel(const float* __restrict__ q, const float* __
 
 // the context update's ring write: K norm + rope of (row, head) and the V copy, both into the head-major ring slot pos % slots
 __global__ void kv_ring_kernel(const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ gk, const int32_t* __restrict__ pos,
-                               const float* __restrict__ table, float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps) {
+                               const float* __restrict__ table, float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps) { STRATA_KACQ();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     __shared__ float red[4];
     __shared__ float y[HD];
@@ -1198,7 +1189,7 @@ __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__
 }
 
 __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, const float* __restrict__ bo, int64_t bo_stride,
-                              const float* __restrict__ inject, int64_t inj_stride, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
+                              const float* __restrict__ inject, int64_t inj_stride, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) { STRATA_KACQ();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
     if (i >= n) return;
@@ -1269,8 +1260,15 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
-    attn_part_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant);
-    check("attn_part");
+    static const bool q4_attn = [] { const char* v = std::getenv("STRATA_DF2_ATTN_Q4"); return v == nullptr || v[0] != '0'; }();
+    if (q4_attn && g_attn_variant == 0) {
+        attn_part_q4_kernel<kDf2Kv, kDf2Gqa, 16, 4, 128><<<dim3(kDf2Kv * 2, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(
+            q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, Df2AttnZ{});
+        check("attn_part_q4_fn");
+    } else {
+        attn_part_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant);
+        check("attn_part");
+    }
     attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
     check("attn_merge");
 }
@@ -1328,21 +1326,20 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     segs.n = n;
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
-#if __has_include("strata/core/geometry_selected.hpp")
-    // [claude] q4dfuse: one row a warp (two from n_in 8192 on, the fc), 4 warps a block.  Q8 GEMM alone, 1 XTX, bitwise equal to gemm8_kernel<4>:
-    // akp/mkp 10.1 -> 4.3 us, q/k/v 16.1 -> 10.2, o 12.6 -> 8.6, gate/up 42.9 -> 37.8, down 41.7 -> 21.3, fc 61.8 -> 30.3, context k/v 9.5 -> 3.9.
+    // [claude] q4dfuse: one row a warp (two from n_in 8192 on, the fc), 4 warps a block.  Q8 GEMM alone, 1 XTX, bitwise equal to gemm8_kernel<4>.
     if (g_gemm_variant == 0) {
-        // [claude] q4dec3: the prefetching form at the drafter's widths (harness grh: o 8.1 -> 7.7 us, gate/up 39.1 -> 38.6, down 15.8 -> 13.9;
-        // the fc (n_in 10240) keeps gemm_r_kernel: every prefetch depth was slower there).  STRATA_DF2_GEMM_PF=0: gemm_r_kernel as before
+        // [claude] q4dec3: the prefetching form at the drafter's widths (Qwen4: 2048/6144; Flash-Next: 4096 o_proj / 7680 down_proj).
+        // STRATA_DF2_GEMM_PF=0: gemm_r_kernel as before
         static const bool pf = [] { const char* v = std::getenv("STRATA_DF2_GEMM_PF"); return v == nullptr || v[0] != '0'; }();
         if (pf && n_in == 2048) { gemm_rp_kernel<4, 1, 4, 2><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
+        if (pf && n_in == 4096) { gemm_rp_kernel<4, 1, 8, 2><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
         if (pf && n_in == 6144) { gemm_rp_kernel<4, 1, 12, DF2_PF6144><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
+        if (pf && n_in == 7680) { gemm_rp_kernel<4, 1, 15, 3><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, ncols); check("gemm_rp"); return; }
         if (n_in >= 8192) gemm_r_kernel<4, 2><<<rows / 8, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
         else gemm_r_kernel<4, 1><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
         check("gemm_r");
         return;
     }
-#endif
     const int variant = g_gemm_variant != 0 ? g_gemm_variant : (rows % 32 == 0 ? 1 : 2);
     switch (variant) {
         case 3: gemm8_kernel<2, false><<<rows / 16, 64, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
@@ -1511,8 +1508,7 @@ void df2_topk_merge2(const uint32_t* scratch_a, const uint32_t* scratch_b, int s
 }
 #endif
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4dfuse: the drafter's Q8 GEMMs with the elementwise step that follows them (selected-geometry builds only).  Every GEMM row is
+// [claude] q4dfuse: the drafter's Q8 GEMMs with the elementwise step that follows them.  Every GEMM row is
 // gemm_r_rows<1> (gemm8_kernel's arithmetic); every epilogue is its standalone kernel's arithmetic on the same values, so the results are
 // bitwise those of the separate launches.  The epilogue's inputs come from other blocks of the launch: each block counts itself on a unit
 // counter after its stores, and the block that completes a unit runs that unit's epilogue (no block waits for another), then zeroes the
@@ -1592,7 +1588,7 @@ __global__ void __launch_bounds__(128) gemm_conv_quant_kernel(Df2Seg sg, const i
 
 // gate / up + swiglu_quant_kernel: unit = 32-channel quant block (16 blocks: 8 of gate rows, 8 of up rows)
 __global__ void __launch_bounds__(128) gemm_swiglu_quant_kernel(Df2Segs segs, const int8_t* __restrict__ xq_in, const float* __restrict__ xd_in, int n_in, int I,
-                                                                uint32_t* __restrict__ cnt, int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                                                uint32_t* __restrict__ cnt, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;   // over gate then up
     const int si = row >= I ? 1 : 0;
@@ -1730,7 +1726,6 @@ void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const
                                                                             slots, heads, eps, cnt);
     check("gemm_kv_ring");
 }
-#endif
 
 
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -2105,13 +2100,12 @@ bool df2_gemm_wide(const Df2Mat* mats, int n, const void* xq, const float* xd, i
 }
 #endif
 
-#if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-19] the draft head's context ring (STRATA_DF2_RING): pairs[2i] = slot, pairs[2i+1] = token; the token's row of the whole
 // head goes to the slot's row of the gathered head and the slot's id to the token.  One block a pair (slots are distinct).
 namespace {
 __global__ void __launch_bounds__(256) df2_ring_scatter_kernel(const uint32_t* __restrict__ full, int64_t row_words,
                                                                const int32_t* __restrict__ pairs, int n, uint32_t* __restrict__ head,
-                                                               int32_t* __restrict__ vocab) {
+                                                               int32_t* __restrict__ vocab) { STRATA_KACQ();
     for (int i = blockIdx.x; i < n; i += gridDim.x) {
         const int32_t slot = pairs[2 * i], tok = pairs[2 * i + 1];
         const uint32_t* src = full + (int64_t) tok * row_words;
@@ -2127,6 +2121,5 @@ void df2_ring_scatter(const void* full_head, int64_t row_bytes, const int32_t* p
     df2_ring_scatter_kernel<<<(unsigned) (n < 1024 ? n : 1024), 256, 0, (cudaStream_t) stream>>>(
         (const uint32_t*) full_head, row_bytes / 4, pairs, n, (uint32_t*) head, vocab);
 }
-#endif
 
 }  // namespace strata::kernels
