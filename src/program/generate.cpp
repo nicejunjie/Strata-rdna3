@@ -18914,6 +18914,7 @@ int main(int argc, char** argv) {
         };
 #if __has_include("strata/core/geometry_selected.hpp")
         double kvp_held_t = 0;               // when it came
+        int kvp_given = -1;                   // the slot the BGEN line about to be handled was admitted to while it waited here
         std::string kvp_held;                 // a BGEN the pool has no room for yet; the lines behind it wait too (arrival order)
         std::deque<std::string> kvp_behind;
         // the cells a BGEN line asks for: its prompt (the last field, comma separated) and its maximum
@@ -18950,6 +18951,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (r == 0) { if (!batch_step()) return 1; continue; }
+                kvp_given = b;
                 line = std::move(kvp_held);
                 kvp_held.clear();
             } else if (!kvp_behind.empty()) {
@@ -19020,9 +19022,12 @@ int main(int argc, char** argv) {
                 if (std::sscanf(line.c_str() + 6, "%d %d", &a, &b) == 2 && !slot_move(a, b)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 continue;
             }
+            const int given = std::exchange(kvp_given, -1);
             if (g_kvp_cells > 0 && (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)) {
                 int b = 0; int64_t now = 0, most = 0;
-                if (kvp_ask(line, b, now, most) && !kvp.in((size_t) b)) {   // (a bad line: the checks below answer it)
+                // [claude 12-24] admitted anew unless this very line was: a request cancelled while its prompt was read leaves its slot admitted at ITS
+                // maximum, and the next one in that slot kept it - it was ended at 1,024 cells, waited for all others and read everything again
+                if (kvp_ask(line, b, now, most) && given != b) {   // (a bad line: the checks below answer it; kvp_admit drops what ended requests hold)
                     const int r = kvp_admit(b, now, std::min(most, slot_ctx_of(b)), 0.0);
                     if (r < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     if (r == 0) {
