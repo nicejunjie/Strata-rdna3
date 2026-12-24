@@ -78,6 +78,7 @@ bool rdna_gr_enabled();
 /// [claude 12-15] STRATA_GR_WIDE=1: a 9..16-row hc read in one rdna_gr_fused2 pass (the production fused path only);
 /// false = not taken. The q8_1 image is never written (the caller quantizes), as with the sliced read.
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream);
+const void* rdna_gr_barrier_words(int dev);   // [claude 12-24] a card's grid barrier counters (16 words; null: none)
 bool rdna_gr_wide_q8();   // [claude 12-19] the last rdna_gr_read_wide that ran wrote the rows' q8_1 images (the half path)
 bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream);   // [claude 12-24] 17..32 rows in one launch (rdna_gr_once32.cuh); false = not taken
 #endif

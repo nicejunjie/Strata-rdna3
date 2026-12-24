@@ -63,6 +63,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -120,10 +121,11 @@ struct OwnDispatchHsa {
 
 class OwnDispatch {
 public:
-    OwnDispatch(int device, cudaStream_t stream) : device_(device), stream_(stream) {}
+    OwnDispatch(int device, cudaStream_t stream) : device_(device), stream_(stream) { std::lock_guard<std::mutex> lk(all_mu()); all().push_back(this); }
     OwnDispatch(const OwnDispatch&) = delete;
     OwnDispatch& operator=(const OwnDispatch&) = delete;
     ~OwnDispatch() {   // (the verifier synchronized its stream first)
+        { std::lock_guard<std::mutex> lk(all_mu()); all().erase(std::remove(all().begin(), all().end(), this), all().end()); }
         for (char* p : slabs_) (void) cudaFree(p);
         if (sig_ != nullptr) (void) cudaFree(sig_);
         if (probe_ != nullptr) (void) cudaFreeHost(probe_);
@@ -219,7 +221,42 @@ public:
     }
     long long learned() const { return (long long) known_.size(); }
 
+    // [claude 12-24] the watchdog's: every queue of ours with packets left, the kernels around its read index (the packet processor moves it on when
+    // all of a packet's groups are placed), and the counters of the grid barriers (`words`: a card's, or null).  Another thread's, on a stopped engine
+    static void stall_report(std::FILE* f, const std::function<const void*(int)>& words) {
+        std::lock_guard<std::mutex> lk(all_mu());
+        std::vector<hsa_queue_t*> done;
+        for (OwnDispatch* d : all()) {
+            hsa_queue_t* const q = d->q_;
+            if (q == nullptr || std::find(done.begin(), done.end(), q) != done.end()) continue;
+            done.push_back(q);
+            const uint64_t w = OwnDispatchHsa::get().load_write_index(q), r = OwnDispatchHsa::get().load_read_index(q);
+            if (r >= w) continue;
+            std::fprintf(f, "  card %d, queue %p: %llu packets not started (write %llu read %llu)\n", d->device_, (void*) q, (unsigned long long) (w - r),
+                         (unsigned long long) w, (unsigned long long) r);
+            const auto* ring = (const hsa_kernel_dispatch_packet_t*) q->base_address;
+            for (uint64_t i = r > 3 ? r - 3 : 0; i < w && i < r + 3; ++i) {
+                const hsa_kernel_dispatch_packet_t p = ring[i & (q->size - 1)];
+                const int type = (p.header >> HSA_PACKET_HEADER_TYPE) & 0xff;
+                std::fprintf(f, "    %s packet %llu: type %d barrier %d, grid %u %u %u, group %u, %s\n", i == r ? "->" : "  ", (unsigned long long) i, type,
+                             (p.header >> HSA_PACKET_HEADER_BARRIER) & 1, p.grid_size_x, p.grid_size_y, p.grid_size_z, (unsigned) p.workgroup_size_x,
+                             type == HSA_PACKET_TYPE_KERNEL_DISPATCH || type == HSA_PACKET_TYPE_INVALID ? d->kname(p.kernel_object).c_str() : "-");
+            }
+            std::fflush(f);
+            uint32_t b[16];
+            const void* const at = words ? words(d->device_) : nullptr;
+            if (at != nullptr && d->dev_read(b, at, sizeof b)) {
+                std::fprintf(f, "    grid barrier counters:");
+                for (uint32_t x : b) std::fprintf(f, " %u", x);
+                std::fprintf(f, "\n");
+            }
+            std::fflush(f);
+        }
+    }
+
 private:
+    static std::mutex& all_mu() { static std::mutex m; return m; }
+    static std::vector<OwnDispatch*>& all() { static std::vector<OwnDispatch*> v; return v; }
     static constexpr int kFirstCapture = 2;   // launches 2 and 3 are captured (the first may carry one-time work)
     static constexpr size_t kKargAlign = 256;
     struct Tape {

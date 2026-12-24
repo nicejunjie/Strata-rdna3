@@ -96,6 +96,8 @@
 #include "strata/core/mtp.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/core/mtp_batch.hpp"
+#include "strata/core/own_dispatch.hpp"   // [claude 12-24] the stall report names the packets at a stopped queue's head
+#include "strata/kernels/fused_gr.hpp"
 #endif
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
@@ -2042,6 +2044,11 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         std::fprintf(f, "strata serve: stall report: two of the main / expert-adapt / MTP draft streams share a hardware queue (see \"strata streams\" below): "
                         "GPU_MAX_HW_QUEUES below the engine's stream count is not supported with one-card MTP\n");
     strata_streams::report(f, "at the stall");
+    {   // [claude 12-24] the kernels at the head of a queue that stands still.  On a thread of its own: the read of card memory may not come back either
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread([f, done] { strata::core::OwnDispatch::stall_report(f, [](int d) { return strata::kernels::rdna_gr_barrier_words(d); }); done->store(true); }).detach();
+        for (int i = 0; i < 300 && !done->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 #endif
     std::fprintf(f, "strata serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
                     "last finished step (0 = stopped, more = slow)\n", STRATA_VERSION, stage_text().c_str(),
@@ -18407,7 +18414,7 @@ int main(int argc, char** argv) {
                         int32_t od[strata::core::MtpBatch::kSlots];
                         float op[strata::core::MtpBatch::kSlots];
                         std::string de;
-                        if (!bmtp->round(tpv[0].final_R_stream(), tpv[0].final_R_all(), rows, S + m, S, od, op, de)) {
+                        if (!bmtp->run_on(tpv[0].own_stream()) || !bmtp->round(tpv[0].own_R_all(), rows, S + m, S, od, op, de)) {
                             std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", de.c_str());
                             (void) cudaGetLastError();
                             bmtp.reset();
@@ -18446,7 +18453,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     std::string he;
-                    hyb = bmtp->begin(tpv[0].final_R_stream(), tpv[0].final_R_all(), rows, m, nd, he);
+                    hyb = bmtp->run_on(tpv[0].own_stream()) && bmtp->begin(tpv[0].own_R_all(), rows, m, nd, he);
                     if (!hyb) {
                         std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", he.c_str());
                         (void) cudaGetLastError();
@@ -18648,10 +18655,6 @@ int main(int argc, char** argv) {
                 bt_draft = 0;
                 bt_reused = 0;
                 bt_ctx_passes = 0;
-#if __has_include("strata/core/geometry_selected.hpp")
-                if (bmtp != nullptr && bmtp->rounds() > 0)
-                    std::fprintf(stderr, "strata mtp batch: %lld rounds so far, %lld waited for the end of the first card's window\n", bmtp->rounds(), bmtp->early());
-#endif
 #endif
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;

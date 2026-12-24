@@ -458,7 +458,10 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
-    cudaStream_t final_R_stream() const { return next_ ? next_->final_R_stream() : cs_; }   ///< the stream final_R_all() is written on
+    /// This card's own residual rows and the stream its windows write them on (final_R_all() forwards to the head card; the cards of a
+    /// tensor-parallel pair hold the same rows)
+    const float* own_R_all() const { return R_; }
+    cudaStream_t own_stream() const { return cs_; }
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
     /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input` (--draft-tap block-input, upstream
     /// bd90b8c52): each id names the block input of the layer after it (after the hyper-connection mix and per-stream norm, before
