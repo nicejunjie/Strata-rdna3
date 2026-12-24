@@ -48,12 +48,14 @@
 #include <hsa/hsa_ven_amd_loader.h>
 #include "strata/kernels/kacq.cuh"   // STRATA_KACQ_MAGIC
 #include "strata/kernels/own_dispatch_mark.hpp"
+#include "strata/core/launch_list.hpp"
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -122,8 +124,7 @@ public:
     OwnDispatch(const OwnDispatch&) = delete;
     OwnDispatch& operator=(const OwnDispatch&) = delete;
     ~OwnDispatch() {   // (the verifier synchronized its stream first)
-        for (auto& kv : tapes_) if (kv.second.karg != nullptr) (void) cudaFree(kv.second.karg);
-        for (char* p : retired_) (void) cudaFree(p);
+        for (char* p : slabs_) (void) cudaFree(p);
         if (sig_ != nullptr) (void) cudaFree(sig_);
         if (probe_ != nullptr) (void) cudaFreeHost(probe_);
         for (void* p : stages_) (void) cudaFreeHost(p);
@@ -140,7 +141,18 @@ public:
         if (t.dead) return false;
         if (t.ready) return replay(t, err);
         ++t.launches;
-        if (!setup() || t.launches < kFirstCapture) return false;
+        if (!setup()) return false;
+        if (t.launches < kFirstCapture) {   // [claude 12-24] its kernels are learned from the first launch on (learn() checks every packet against the list)
+            if (seen_.count(graph) == 0) return false;
+            Tape one;
+            const bool got = snap(graph, one.cap, err);
+            const int nk = got && err == cudaSuccess ? kernel_prefix(one.cap) : -1;
+            if (nk > 0 && (size_t) nk == nodes) {
+                one.cap.resize((size_t) nk);
+                if (snap_args(one.cap, one.cap_args)) learn(graph, one);
+            }
+            return true;   // launched
+        }
         prune(graph, alive);
         return capture(graph, t, nodes, err);
     }
@@ -156,11 +168,56 @@ public:
     }
     // a new exec instantiated at `graph` (an address may be reused): its old tape is invalid
     void forget(cudaGraphExec_t graph) {
+        seen_.erase(graph);
         auto it = tapes_.find(graph);
         if (it == tapes_.end()) return;
-        retire(it->second.karg);
+        retire(it->second);
         tapes_.erase(it);
     }
+
+    // [claude 12-24] tapes without a HIP graph (launch_list.hpp).  Every launch of a window is: a kernel object, segment sizes and hidden
+    // arguments that belong to the kernel and the card, and blocks, group and explicit arguments that belong to the launch.  The first
+    // part is learned from the packets HIP writes for a captured graph whose launches were listed as they were recorded (observe()):
+    // paired in order, accepted only where the explicit arguments agree byte for byte.  Each later sight of a kernel checks the rule
+    // for the hidden block against HIP's own bytes; a kernel that once disagrees is never used.
+    void observe(cudaGraphExec_t graph, LaunchList&& l) {
+        if (l.foreign == nullptr) seen_[graph] = std::move(l);
+    }
+    // `l` as the tape of `token`.  False: the caller captures a graph (why: a kernel not learned yet, no queue yet, ...)
+    bool adopt(cudaGraphExec_t token, const LaunchList& l, const std::function<bool(cudaGraphExec_t)>& alive, std::string& why) {
+        if (l.foreign != nullptr) { why = l.foreign; return false; }
+        if (broken_ || q_ == nullptr || l.v.empty()) { why = "the queue is not known yet"; return false; }
+        if (l.v.size() + 64 > q_->size) { why = "more packets than the queue holds"; return false; }
+        Tape t;
+        t.cap.resize(l.v.size());
+        t.cap_args.resize(l.v.size());
+        for (size_t i = 0; i < l.v.size(); ++i) {
+            const auto it = known_.find(l.v[i].fn);
+            if (it == known_.end() || it->second.bad) {
+                const char* const nm = hipKernelNameRefByPtr(l.v[i].fn, stream_);
+                why = std::string(it == known_.end() ? "a kernel not seen yet: " : "a kernel whose packets are not understood: ") + (nm != nullptr ? nm : "?");
+                return false;
+            }
+            if (!make_packet(l, l.v[i], it->second, t.cap[i], t.cap_args[i])) { why = "a launch unlike the ones seen of its kernel"; return false; }
+        }
+        prune(token, alive);
+        build(token, t, l.v.size());
+        if (!t.ready) { why = "no memory for its arguments"; return false; }
+        tapes_[token] = std::move(t);
+        return true;
+    }
+    // Launches a token's tape.  There is no graph to fall back to, so a full ring is waited for: only earlier work of this card is in it, all
+    // of it launched and served, so it drains by itself.
+    cudaError_t launch_tape(cudaGraphExec_t token) {
+        const auto it = tapes_.find(token);
+        if (it == tapes_.end() || !it->second.ready) return hipErrorInvalidResourceHandle;
+        cudaError_t err = cudaSuccess;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!replay(it->second, err))
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) return hipErrorLaunchFailure;
+        return err;
+    }
+    long long learned() const { return (long long) known_.size(); }
 
 private:
     static constexpr int kFirstCapture = 2;   // launches 2 and 3 are captured (the first may carry one-time work)
@@ -173,6 +230,7 @@ private:
         std::vector<hsa_kernel_dispatch_packet_t> pk;      // the replay packets (headers in hdr)
         std::vector<uint32_t> hdr;                         // header | setup << 16
         char* karg = nullptr;
+        size_t karg_len = 0;                               // its block (arg_take)
         amd_signal_t* ps = nullptr;                        // STRATA_OWN_DISPATCH_PROF: a signal per packet (mapped host memory)
         std::vector<double> run, gap;
         int pn = 0;                                        // windows summed (-1: written)
@@ -262,6 +320,11 @@ private:
     // trial, strace -k: OwnDispatch::kinfo / snap_args).  Pinned staging: no pageable host memory is ever mapped for the GPU.
     bool dev_read(void* dst, const void* src, size_t n) {
         if (n == 0) return true;
+        if (!stage(n) || OwnDispatchHsa::get().memory_copy(stage_, src, n) != HSA_STATUS_SUCCESS) return false;
+        std::memcpy(dst, stage_, n);
+        return true;
+    }
+    bool stage(size_t n) {
         if (n > stage_cap_) {   // grow (power of two, >= 64 KiB); the old buffer stays until the destructor
             size_t cap = (size_t) 64 << 10;
             while (cap < n) cap <<= 1;
@@ -271,15 +334,145 @@ private:
             stage_ = p;
             stage_cap_ = cap;
         }
-        if (OwnDispatchHsa::get().memory_copy(stage_, src, n) != HSA_STATUS_SUCCESS) return false;
-        std::memcpy(dst, stage_, n);
         return true;
     }
-    void retire(char* p) { if (p != nullptr) retired_.push_back(p); }   // no cudaFree while windows run (it synchronizes)
+    // [claude 12-24] the tapes' argument memory: blocks cut from 16 MiB slabs and used again, so a new layout asks the driver for nothing
+    // (an allocation is what makes a capture slow on some machines).  A block comes back only when its exec is gone, i.e. after its last window.
+    char* arg_take(size_t n, size_t& len) {
+        n = (n + 65535) / 65536 * 65536;
+        size_t best = free_.size();
+        for (size_t i = 0; i < free_.size(); ++i)
+            if (free_[i].second >= n && (best == free_.size() || free_[i].second < free_[best].second)) best = i;
+        if (best < free_.size() && free_[best].second <= 2 * n) {
+            char* const p = free_[best].first;
+            len = free_[best].second;
+            free_.erase(free_.begin() + (long) best);
+            return p;
+        }
+        if (slab_left_ < n) {
+            const size_t want = std::max<size_t>(n, (size_t) 16 << 20);
+            char* p = nullptr;
+            if (cudaMalloc((void**) &p, want) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+            if (slab_left_ > 0) free_.push_back({slab_at_, slab_left_});
+            slabs_.push_back(p);
+            slab_at_ = p;
+            slab_left_ = want;
+        }
+        char* const p = slab_at_;
+        slab_at_ += n;
+        slab_left_ -= n;
+        len = n;
+        return p;
+    }
+    void retire(Tape& t) {
+        if (t.karg != nullptr) free_.push_back({t.karg, t.karg_len});
+        t.karg = nullptr;
+    }
+    bool dev_write(void* dst, const void* src, size_t n) {   // through pinned staging, on no stream (as dev_read)
+        return stage(n) && (std::memcpy(stage_, src, n), OwnDispatchHsa::get().memory_copy(dst, stage_, n) == HSA_STATUS_SUCCESS);
+    }
+    struct Known {
+        hsa_kernel_dispatch_packet_t p;     // one of its packets, and that packet's arguments
+        std::vector<uint8_t> args;
+        bool bad = false;
+    };
+    // the launch's packet and arguments from what is known of its kernel.  Hidden block (code object v5, from the first 8-byte boundary behind the
+    // explicit arguments): block counts u32 x 3 at 0, group sizes u16 x 3 at 12, remainders u16 x 3 at 18; the rest does not depend on the launch
+    static bool make_packet(const LaunchList& l, const LaunchList::Launch& x, const Known& k, hsa_kernel_dispatch_packet_t& p, std::vector<uint8_t>& a) {
+        p = k.p;
+        a = k.args;
+        const uint16_t was[3] = {p.workgroup_size_x, p.workgroup_size_y, p.workgroup_size_z};
+        const uint32_t grid[3] = {p.grid_size_x, p.grid_size_y, p.grid_size_z};
+        p.workgroup_size_x = (uint16_t) x.group[0]; p.workgroup_size_y = (uint16_t) x.group[1]; p.workgroup_size_z = (uint16_t) x.group[2];
+        p.grid_size_x = x.blocks[0] * x.group[0]; p.grid_size_y = x.blocks[1] * x.group[1]; p.grid_size_z = x.blocks[2] * x.group[2];
+        if (x.arg_len > a.size()) return false;
+        for (const auto& q : *x.params) std::memcpy(a.data() + q.off, l.args.data() + x.arg_at + q.off, q.len);
+        const size_t h = (x.arg_len + 7u) / 8u * 8u;
+        for (int d = 0; d < 3; ++d) {
+            uint32_t n = 0;
+            uint16_t g = 0, r = 0;
+            if (h + 12 <= a.size()) {
+                std::memcpy(&n, a.data() + h + 4 * d, 4);
+                if (n != 0 && (was[d] == 0 || n != grid[d] / was[d])) return false;
+                if (n != 0) std::memcpy(a.data() + h + 4 * d, &x.blocks[d], 4);
+            }
+            if (h + 24 <= a.size()) {
+                std::memcpy(&g, a.data() + h + 12 + 2 * d, 2);
+                std::memcpy(&r, a.data() + h + 18 + 2 * d, 2);
+                if ((g != 0 && g != was[d]) || r != 0) return false;
+                const uint16_t w = (uint16_t) x.group[d];
+                if (g != 0) std::memcpy(a.data() + h + 12 + 2 * d, &w, 2);
+            }
+        }
+        return true;
+    }
+    // a captured tape beside the list of its launches: what each kernel's packets look like
+    void learn(cudaGraphExec_t graph, const Tape& t) {
+        const auto it = seen_.find(graph);
+        if (it == seen_.end()) return;
+        const LaunchList l = std::move(it->second);
+        seen_.erase(it);
+        bool same = l.v.size() == t.cap.size();
+        for (size_t i = 0; same && i < l.v.size(); ++i) {
+            const auto& x = l.v[i];
+            const auto& p = t.cap[i];
+            same = p.grid_size_x == x.blocks[0] * x.group[0] && p.grid_size_y == x.blocks[1] * x.group[1] && p.grid_size_z == x.blocks[2] * x.group[2] &&
+                   p.workgroup_size_x == x.group[0] && p.workgroup_size_y == x.group[1] && p.workgroup_size_z == x.group[2] && x.arg_len <= t.cap_args[i].size();
+            for (const auto& q : *x.params) same = same && std::memcmp(t.cap_args[i].data() + q.off, l.args.data() + x.arg_at + q.off, q.len) == 0;
+        }
+        if (!same) {
+            ++unpaired_;
+            if (unpaired_ == 1) std::fprintf(stderr, "strata own-dispatch: card %d: a window's packets are not in the order of its launches: nothing learned from it\n", device_);
+            return;
+        }
+        hsa_kernel_dispatch_packet_t p;
+        std::vector<uint8_t> a;
+        for (size_t i = 0; i < l.v.size(); ++i) {
+            const auto& x = l.v[i];
+            const auto& c = t.cap[i];
+            auto k = known_.find(x.fn);
+            if (k == known_.end()) {
+                Known n;
+                n.p = c;
+                if (n.p.setup == 0) n.p.setup = 3;   // (consumed: the header dword is gone; the unused dimensions are 1)
+                n.args = t.cap_args[i];
+                // the rule must give this very packet back
+                if (!make_packet(l, x, n, p, a) || !same_args(x, a, t.cap_args[i])) n.bad = true;
+                known_.emplace(x.fn, std::move(n));
+                continue;
+            }
+            if (k->second.bad) continue;
+            ++checked_;
+            if (!make_packet(l, x, k->second, p, a) || !same_args(x, a, t.cap_args[i]) || p.kernel_object != c.kernel_object ||   // (setup: 3 where the ring no longer had it)
+                p.private_segment_size != c.private_segment_size || p.group_segment_size != c.group_segment_size) {
+                k->second.bad = true;
+                const auto& b = t.cap_args[i];
+                std::string at;
+                for (size_t z = 0; z < std::max(a.size(), b.size()) && at.size() < 160; ++z)
+                    if (z >= a.size() || z >= b.size() || a[z] != b[z]) at += " " + std::to_string(z) + ":" + (z < a.size() ? std::to_string(a[z]) : "-") + "/" + (z < b.size() ? std::to_string(b[z]) : "-");
+                std::fprintf(stderr, "strata own-dispatch: rule / HIP: %zu / %zu bytes, explicit %u; object %d, private %u / %u, group %u / %u; bytes%s\n", a.size(), b.size(), x.arg_len,
+                             p.kernel_object == c.kernel_object, p.private_segment_size, c.private_segment_size, p.group_segment_size, c.group_segment_size, at.c_str());
+                std::fprintf(stderr, "strata own-dispatch: card %d: %s: a packet unlike the rule - windows with it are captured through HIP\n", device_, kname(c.kernel_object).c_str());
+            }
+        }
+    }
+    // equal but for the bytes between two explicit arguments (whatever the host's stack held)
+    static bool same_args(const LaunchList::Launch& x, const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        if (a.size() != b.size()) return false;
+        for (const auto& q : *x.params) if (std::memcmp(a.data() + q.off, b.data() + q.off, q.len) != 0) return false;
+        // of the hidden block what it defines and our kernels can use: 0-23 counts, sizes, remainders; 40-65 global offsets, grid dims; 80- hostcall, heap,
+        // queues, apertures.  24-39, 66-71 are reserved and 72-79 is printf's: HIP leaves there whatever its buffer held before
+        const size_t h = (size_t) (x.arg_len + 7u) / 8u * 8u;
+        for (const auto& r : {std::pair<size_t, size_t>{0, 24}, {40, 66}, {80, 256}}) {
+            const size_t lo = std::min(a.size(), h + r.first), hi = std::min(a.size(), h + r.second);
+            if (std::memcmp(a.data() + lo, b.data() + lo, hi - lo) != 0) return false;
+        }
+        return true;
+    }
     void prune(cudaGraphExec_t keep, const std::function<bool(cudaGraphExec_t)>& alive) {
         for (auto it = tapes_.begin(); it != tapes_.end();) {
             if (it->first != keep && !alive(it->first)) {
-                retire(it->second.karg);
+                retire(it->second);
                 it = tapes_.erase(it);
             } else {
                 ++it;
@@ -509,6 +702,7 @@ private:
         return beside;
     }
     bool build(cudaGraphExec_t graph, Tape& t, size_t nodes) {
+        learn(graph, t);
         const std::vector<char> beside = take_marks(t);
         const size_t n = t.cap.size();
         std::vector<size_t> off(n);
@@ -526,16 +720,9 @@ private:
                 const uint64_t m = STRATA_KACQ_MAGIC;
                 std::memcpy(host.data() + off[i] + t.cap_args[i].size() - 256 + STRATA_KACQ_MAGIC_OFFSET, &m, sizeof m);
             }
-        if (cudaMalloc((void**) &t.karg, host.size()) != cudaSuccess) {
-            t.karg = nullptr;
-            (void) cudaGetLastError();
-            t.dead = true;
-            return true;
-        }
-        if (cudaMemcpy(t.karg, host.data(), host.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-            (void) cudaGetLastError();
-            retire(t.karg);
-            t.karg = nullptr;
+        t.karg = arg_take(host.size(), t.karg_len);
+        if (t.karg == nullptr || !dev_write(t.karg, host.data(), host.size())) {
+            retire(t);
             t.dead = true;
             return true;
         }
@@ -601,7 +788,13 @@ private:
     std::unordered_map<cudaGraphExec_t, Tape> tapes_;
     std::unordered_map<uint64_t, KInfo> kinfo_;
     std::map<uint64_t, std::string> names_;
-    std::vector<char*> retired_;
+    std::vector<char*> slabs_;
+    std::vector<std::pair<char*, size_t>> free_;
+    char* slab_at_ = nullptr;
+    size_t slab_left_ = 0;
+    std::unordered_map<const void*, Known> known_;            // by host function
+    std::unordered_map<cudaGraphExec_t, LaunchList> seen_;    // captured graphs whose packets were not read yet
+    long long unpaired_ = 0, checked_ = 0;
     std::vector<void*> stages_;   // pinned staging of dev_read (every size it grew to)
     void* stage_ = nullptr;
     size_t stage_cap_ = 0;

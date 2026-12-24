@@ -687,6 +687,9 @@ private:
     cudaError_t window_sync();                       ///< window_launched, then cudaStreamSynchronize(cs_)
     cudaError_t stream_op(std::function<cudaError_t()> fn);   ///< a cs_ operation behind a pending launch (its thread)
     cudaError_t commit_launch(cudaGraphExec_t graph);         ///< stream_op(the commit graph)
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    cudaError_t commit_exec(cudaGraphExec_t graph);   ///< [claude 12-24] a batch commit as own packets
+#endif
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every
     /// expert of the stage is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1 for a while:

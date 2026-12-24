@@ -1481,6 +1481,11 @@ struct Dflash2Drafter::Batch {
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
     cudaGraphExec_t blk[kBS + 1][5] = {};   ///< [slots][block rows / 2]
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+    // [claude 12-24] the block as own packets (own_dispatch.hpp), by the stream it goes to (the first drafting slot's); a tape goes with its stream
+    std::unordered_map<cudaStream_t, std::unique_ptr<OwnDispatch>> od;
+    size_t blk_nodes[kBS + 1][5] = {};
+#endif
 #else
     cudaGraphExec_t blk[9] = {};
 #endif
@@ -1510,8 +1515,12 @@ struct Dflash2Drafter::Batch {
 };
 #if __has_include("strata/core/geometry_selected.hpp")
 void Dflash2Drafter::leave_batch() {   // [claude 12-23] (~Dflash2Drafter)
-    if (Batch* bt = batch_of(device_, false); bt != nullptr)
+    if (Batch* bt = batch_of(device_, false); bt != nullptr) {
         for (Dflash2Drafter*& d : bt->slot) if (d == this) d = nullptr;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        if (cs_ != nullptr && bt->od.count(cs_) != 0) { (void) cudaStreamSynchronize(cs_); bt->od.erase(cs_); }
+#endif
+    }
 }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -2186,6 +2195,11 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
 #endif
                 return false;
             }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+            { size_t nodes = 0;
+              if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
+              bt->blk_nodes[n][br / 2] = nodes; }
+#endif
             cudaGraphDestroy(graph);
 #if __has_include("strata/core/geometry_selected.hpp")
             break;
@@ -2198,6 +2212,18 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
             if (cmask == 0) std::fprintf(stderr, "strata dflash2: captured the batched round over %d slots\n", G);
 #endif
         }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+        static const bool blk_own = [] { const char* e = std::getenv("STRATA_DF2_BLOCK_OWN"); return !(e && e[0] == '0'); }();   // 0: through HIP's graph launch, as before
+        cudaError_t oe = cudaSuccess;
+        bool own = false;
+        if (blk_own && own_dispatch_enabled() && bt->blk_nodes[n][br / 2] > 0) {
+            auto& o = bt->od[cs];
+            if (!o) o = std::make_unique<OwnDispatch>(ds[0]->device_, cs);
+            own = o->launch(blk, bt->blk_nodes[n][br / 2], oe, [](cudaGraphExec_t) { return true; });   // (the block's graphs live as long as the process)
+            if (own && oe != cudaSuccess) { err = std::string("dflash2 draft (batched): ") + cudaGetErrorString(oe); return false; }
+        }
+        if (!own)
+#endif
         if (cudaGraphLaunch(blk, cs) != cudaSuccess) { err = std::string("dflash2 draft (batched): ") + cudaGetErrorString(cudaGetLastError()); return false; }
         for (int i = 0; i < n; ++i) {
             if (ds[i]->round_window_ != ds[i]->window_) { ++ds[i]->eager_rounds; ds[i]->round_window_ = ds[i]->window_; }

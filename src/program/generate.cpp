@@ -16315,7 +16315,10 @@ int main(int argc, char** argv) {
             using strata::core::KvRunLedger;
             const int64_t RC = KvRunLedger::kRunCells, page = RC / kvp_rp;
             constexpr uint64_t leave = strata::core::Verifier::kGraphFloorBytes + strata::core::Verifier::kBatchGraphsBytes;
-            for (auto& v : tpv) v.set_batch_graph_limit(strata::core::Verifier::kBatchGraphs);
+            {   // [claude 12-24] STRATA_BATCH_GRAPHS=N (measurement): how many window layouts are kept
+                static const size_t keep = [] { const char* e = std::getenv("STRATA_BATCH_GRAPHS"); return e && std::atoi(e) > 0 ? (size_t) std::atoi(e) : (size_t) strata::core::Verifier::kBatchGraphs; }();
+                for (auto& v : tpv) v.set_batch_graph_limit(keep);
+            }
             // the cells both cards can hold with `back[r]` bytes given back first
             auto reach = [&](const uint64_t* back) {
                 int64_t c = g_kvp_most;

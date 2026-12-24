@@ -886,11 +886,16 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then,
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude] q4aql: the window's packets written into the stream's own HSA queue, without the packets' acquire fences
     // (the kernels acquire themselves) - own_dispatch.hpp.  Inline launches only; STRATA_OWN_DISPATCH=0: hipGraphLaunch.
+    if (is_launch_token(graph)) {   // [claude 12-24] a tape: always from this thread
+        cudaError_t te = od_ != nullptr ? od_->launch_tape(graph) : hipErrorInvalidResourceHandle;
+        if (te == cudaSuccess && then != nullptr) te = commit_exec(then);
+        return te;
+    }
     if (!force_worker && own_dispatch_enabled() && n != 0 && !launch_threaded(then != nullptr && nodes(then) != 0 ? n + nodes(then) : n, tp_)) {
         if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_);
         cudaError_t oe = cudaSuccess;
         if (od_->launch(graph, n, oe, [this](cudaGraphExec_t x) { return graph_nodes_.count(x) != 0; })) {
-            if (oe == cudaSuccess && then != nullptr) oe = cudaGraphLaunch(then, cs_);
+            if (oe == cudaSuccess && then != nullptr) oe = commit_exec(then);
             return oe;
         }
     }
@@ -916,7 +921,24 @@ cudaError_t Verifier::stream_op(std::function<cudaError_t()> fn) {   // behind a
     return launcher_ != nullptr ? launcher_->then(std::move(fn)) : fn();
 }
 
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+// [claude 12-24] a commit graph as own packets too, like its window (STRATA_OWN_COMMIT=0: through HIP).  Its kernels are what a tape of a new layout's
+// commit is made of
+cudaError_t Verifier::commit_exec(cudaGraphExec_t graph) {
+    if (is_launch_token(graph)) return od_ != nullptr ? od_->launch_tape(graph) : hipErrorInvalidResourceHandle;
+    static const bool on = [] { const char* e = std::getenv("STRATA_OWN_COMMIT"); return !(e && e[0] == '0'); }();
+    const auto it = graph_nodes_.find(graph);
+    if (on && own_dispatch_enabled() && od_ != nullptr && it != graph_nodes_.end() && it->second != 0) {
+        cudaError_t oe = cudaSuccess;
+        if (od_->launch(graph, it->second, oe, [this](cudaGraphExec_t x) { return graph_nodes_.count(x) != 0; })) return oe;
+    }
+    return cudaGraphLaunch(graph, cs_);
+}
+#endif
 cudaError_t Verifier::commit_launch(cudaGraphExec_t graph) {
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    if (last_batch_) return stream_op([graph, this] { return commit_exec(graph); });
+#endif
     cudaStream_t s = cs_;
     return stream_op([graph, s] { return cudaGraphLaunch(graph, s); });
 }
@@ -5756,6 +5778,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+// [claude 12-24] launch_list.hpp: a new batch layout as a tape of its launches, no HIP graph (STRATA_OWN_TAPES=0: a graph, as before)
+#define STRATA_OWN_TAPES 1
+static bool own_tapes_on(bool prof) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_OWN_TAPES"); return !(e && e[0] == '0'); }();
+    return on && !prof && own_dispatch_enabled();
+}
+#endif
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
 #if __has_include("strata/core/geometry_selected.hpp")
     const RopeTabAs rope_as(slot_rope_tab_);   // [claude 12-22] each slot's own positions
@@ -5765,10 +5795,20 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 #if __has_include("strata/core/geometry_selected.hpp")
     const auto cap_t0 = std::chrono::steady_clock::now();   // [claude 12-17] what a new window shape costs
 #endif
+#if STRATA_OWN_TAPES
+    LaunchList ll;
+    std::string why;
+    for (int way = own_tapes_on(prof_on_) && od_ != nullptr && od_->learned() > 0 ? 0 : 1; way < 2; ++way) {   // 0: the launches as a list, 1: a HIP graph
+    if (way == 0) ll.begin(LaunchList::RECORD, cs_);
+    else
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
     }
+#if STRATA_OWN_TAPES
+    if (way == 1 && own_tapes_on(prof_on_)) ll.begin(LaunchList::OBSERVE, cs_);
+#endif
     batch_rec_ = true;
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-24] own_dispatch_mark.hpp (STRATA_OD_BESIDE=0: every launch waits for the one before)
@@ -5785,7 +5825,13 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     rec_lazy_ = false;
     rec_lazy_multi_ = false;
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    const auto cap_t1 = std::chrono::steady_clock::now();
+#endif
     const bool ok = record_window(S, cs_, rerr);
+#if __has_include("strata/core/geometry_selected.hpp")
+    const auto cap_t2 = std::chrono::steady_clock::now();
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     lazy_bm_[bkey(rows, S, hbase)] = rec_lazy_;
     lazy_multi_bm_[bkey(rows, S, hbase)] = rec_lazy_multi_;
@@ -5798,8 +5844,30 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     strata::kernels::own_dispatch_marks(false);
 #endif
     row_base_ = 0;
+#if STRATA_OWN_TAPES
+    LaunchList::end();
+    if (way == 0) {
+        if (!ok) { err = rerr; return false; }
+        const cudaGraphExec_t tk = launch_token();
+        if (!od_->adopt(tk, ll, [this](cudaGraphExec_t x) { return graph_nodes_.count(x) != 0; }, why)) {
+            static int told = 0;
+            if (told++ < 40) std::fprintf(stderr, "strata verify: CUDA%d: this layout needs a HIP graph: %s\n", device_, why.c_str());
+            continue;
+        }
+        ex = tk;
+        graph_nodes_[tk] = ll.v.size();
+        static const bool on = std::getenv("STRATA_TRACE") != nullptr;
+        if (on) std::fprintf(stderr, "strata verify: a tape of %zu launches over %d rows in %.2f ms (record %.2f), %zu layouts held, CUDA%d\n", ll.v.size(), S,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count(),
+                             std::chrono::duration<double, std::milli>(cap_t2 - cap_t1).count(), exec_bm_.size(), device_);
+        return true;
+    }
+#endif
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+#if __has_include("strata/core/geometry_selected.hpp")
+    const auto cap_t3 = std::chrono::steady_clock::now();
+#endif
     if (!ok || ce != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
@@ -5837,10 +5905,30 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     }
 #endif
     const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    const auto cap_t4 = std::chrono::steady_clock::now();
+#endif
     cudaGraphDestroy(graph);
     if (!made) return false;
+#if STRATA_OWN_TAPES
+    if (own_tapes_on(prof_on_)) {
+        if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_);
+        od_->observe(ex, std::move(ll));
+    }
+#endif
     cudaGraphUpload(ex, cs_);
+#if __has_include("strata/core/geometry_selected.hpp")
+    const auto cap_t5 = std::chrono::steady_clock::now();
+#endif
     window_sync();
+#if __has_include("strata/core/geometry_selected.hpp")
+    {   // [claude 12-24] where a capture's time goes
+        static const bool on = std::getenv("STRATA_TRACE") != nullptr;
+        const auto d = [](auto a, auto z) { return std::chrono::duration<double, std::milli>(z - a).count(); };
+        if (on) std::fprintf(stderr, "strata verify: capture steps (ms): begin %.2f record %.2f end %.2f instantiate %.2f upload %.2f sync %.2f\n", d(cap_t0, cap_t1), d(cap_t1, cap_t2),
+                             d(cap_t2, cap_t3), d(cap_t3, cap_t4), d(cap_t4, cap_t5), d(cap_t5, std::chrono::steady_clock::now()));
+    }
+#endif
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -5851,6 +5939,10 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
 #endif
     return true;
+#if STRATA_OWN_TAPES
+    }
+    return false;
+#endif
 }
 
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
@@ -5869,10 +5961,20 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+#if STRATA_OWN_TAPES
+    LaunchList ll;
+    std::string why;
+    for (int way = own_tapes_on(prof_on_) && od_ != nullptr && od_->learned() > 0 ? 0 : 1; way < 2; ++way) {
+    if (way == 0) ll.begin(LaunchList::RECORD, cs_);
+    else
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch commit capture failed";
         return false;
     }
+#if STRATA_OWN_TAPES
+    if (way == 1 && own_tapes_on(prof_on_)) ll.begin(LaunchList::OBSERVE, cs_);
+#endif
     bool ok = true;
     try {
         for (int t = 0; t < S; ++t)
@@ -6054,6 +6156,21 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify batch commit: ") + e.what();
         ok = false;
     }
+#if STRATA_OWN_TAPES
+    LaunchList::end();
+    if (way == 0) {
+        if (!ok) return false;
+        const cudaGraphExec_t tk = launch_token();
+        if (!od_->adopt(tk, ll, [this](cudaGraphExec_t x) { return graph_nodes_.count(x) != 0; }, why)) {
+            static int told = 0;
+            if (told++ < 40) std::fprintf(stderr, "strata verify: CUDA%d: this layout's commit needs a HIP graph: %s\n", device_, why.c_str());
+            continue;
+        }
+        cex = tk;
+        graph_nodes_[tk] = ll.v.size();
+        return true;
+    }
+#endif
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -6067,7 +6184,17 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     }
     const bool made = instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
+#if STRATA_OWN_TAPES
+    if (made && own_tapes_on(prof_on_)) {
+        if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_);
+        od_->observe(cex, std::move(ll));
+    }
+#endif
     return made;
+#if STRATA_OWN_TAPES
+    }
+    return false;
+#endif
 }
 
 bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err) {
