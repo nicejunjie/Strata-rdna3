@@ -375,8 +375,8 @@ inline void go(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, in
         else kern<FMT, 1, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc);
     }
 }
-// [claude 12-23] STRATA_KQ_B32=1: the 32-value integer sums at every column count (solo and batched the same bits), one or two matrices of one input
-inline bool b32_on() { static const bool v = [] { const char* e = std::getenv("STRATA_KQ_B32"); return e != nullptr && e[0] == '1' && on(); }(); return v; }
+// [claude 12-23] STRATA_KQ_B32 (default on; 0 = the old order, other last bits): the 32-value integer sums at every column count (solo and batched the same bits), one or two matrices of one input
+inline bool b32_on() { static const bool v = [] { const char* e = std::getenv("STRATA_KQ_B32"); return !(e != nullptr && e[0] == '0') && on(); }(); return v; }
 template <int FMT>
 inline void go32(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s, const uint8_t* w2, float* y2, int n_out2) {
     // the fewest columns for matrix cores (harness kq32b, 2048 -> 1032 .. 4096)
