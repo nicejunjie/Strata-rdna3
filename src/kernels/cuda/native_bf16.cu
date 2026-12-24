@@ -647,6 +647,10 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
     constexpr int kCols = 16;   // [claude 12-16] W16 builds: 9..16 columns in one launch (router weight read once; each column bitwise)
     for (int c0 = 0; c0 < ncols; c0 += kCols) {
         const int nc = ncols - c0 < kCols ? ncols - c0 : kCols;
+        // [claude 12-24] 17..32 columns: the second part beside the first (other rows of the same projection), as mmvf_multi's
+        // own parts; the router of a 32-row window came through here and ran them one after the other
+        static const bool beside = [] { const char* v = std::getenv("STRATA_MMVF_PARTS"); return !(v && v[0] == '0'); }();
+        if (c0 > 0 && beside) own_dispatch_mark((cudaStream_t) stream);
 #else
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
