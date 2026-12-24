@@ -13495,7 +13495,14 @@ int main(int argc, char** argv) {
         // [claude 12-24] READ-AHEAD of a short prompt (--batch on the pair): while the later stage still reads prompt A, the first one
         // reads the prompt the server announced (B, "BAHEAD").  A's first half moves to the pair before that (`moved`: from
         // then on the stages are not A's), and B's own request finds its first half done (`on`; `use`: this request is it)
-        struct ReadAhead { bool on = false, moved = false, use = false; std::vector<int32_t> ids; int64_t done = 0, dropped = 0; } ra;
+        struct ReadAhead {
+            bool on = false, moved = false, use = false;
+            std::vector<int32_t> ids;
+            int64_t m = 0;               // its tokens [0, m) went through the first stage
+            int64_t first = -1;          // this request's read may be followed by a read-ahead when it ends here: the windows read the rest, on the pair
+            ConvCheckpoint part;         // the prompt cache: the first stage's part of this request's checkpoint at part_L, saved before the stage went to the next prompt
+            int64_t part_L = -1, done = 0, dropped = 0;
+        } ra;
 #endif
         // [claude] STRATA_TP_PRECOPY=1: the streamed K/V's host pages before the DP read's last chunk are final once its
         // first path is done (on_dp_done): CPU threads copy them to the TP sessions beside the second path's last chunk,
@@ -14173,6 +14180,22 @@ int main(int argc, char** argv) {
                     if (!as_tail && L == tail_ckpt_len) tail_ckpt_len = -1;   // a periodic one lands here: a normal item now
                     return true;
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+            std::vector<ConvCheckpoint> ahead_parts;
+            if (parts == nullptr && ra.moved) {   // the first stage already holds the next prompt: its part was saved before
+                if (ra.part_L != L) return true;  // (none for this place: no checkpoint, the reply is the same)
+                for (auto& st : stages) {
+                    const strata::core::OnDevice on(st->dev);
+                    ConvCheckpoint part;
+                    part.ids.assign(cur.begin(), cur.begin() + L);
+                    if (!gpu_sync_ok() || !checkpoint_save(part, st->ss, g)) return false;
+                    if (ahead_parts.empty()) ahead_parts.push_back(std::move(ra.part));
+                    ahead_parts.push_back(std::move(part));
+                }
+                ra.part_L = -1;
+                parts = &ahead_parts;
+            }
+#endif
             ConvCheckpoint c = parts == nullptr ? ckpt_pool.take() : ConvCheckpoint{};   // (STRATA_CKPT_POOL)
             c.ids.assign(cur.begin(), cur.begin() + L);
             c.imgs = imgs_below(req_imgs, L);
@@ -19701,6 +19724,9 @@ int main(int argc, char** argv) {
             if (ra.moved) {   // the stages hold no conversation: the request before gave them to the prompt read ahead
                 live_ok = false;
                 live.clear();
+                ra.part_L = -1;
+                checks.clear();        // their cells were the stages' (the slot has its own)
+                tail_ckpt_len = -1;
                 tp_state_tp = false;
                 ra.moved = false;
             }
@@ -20128,6 +20154,13 @@ int main(int argc, char** argv) {
                 kvt_trim_tp = false;
 #endif
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (ra.on && resume != 0) {   // a request that goes on from saved state came instead of the announced one: what follows writes over the stages
+                ++ra.dropped;
+                sp.ahead_drop();
+                ra.on = false;
+            }
+#endif
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -20146,12 +20179,6 @@ int main(int argc, char** argv) {
                     cudaStreamSynchronize(st->stream);
                 }
                 checks.clear();
-#if __has_include("strata/core/geometry_selected.hpp")
-            } else if (ra.on) {
-                std::printf("ERR a prompt read ahead stood where a conversation was\n");   // (never: `moved` cleared the live one)
-                std::fflush(stdout);
-                return 1;
-#endif
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
                 for (ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;
@@ -21289,9 +21316,8 @@ int main(int argc, char** argv) {
                 } seg_plan_scope{seg_plan};
 #if __has_include("strata/core/geometry_selected.hpp")
                 static const bool ahead_env = [] { const char* v = std::getenv("STRATA_READ_AHEAD"); return v == nullptr || v[0] != '0'; }();
-                // (with the prompt cache on, the stages' state is saved after the read: not yet)
                 auto read_ahead_ok = [&]() -> bool {
-                    return ahead_env && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && o.prompt_cache <= 0 && req_imgs.empty() &&
+                    return ahead_env && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && req_imgs.empty() && fs_swap == nullptr &&
                            stages.size() == 1 && n <= 2047 &&   // (2047: the drafter taps from token 0 on, for both prompts)
                            (!kvg.on || kvg.cells >= 4096);           // (cells below its floor never leave the elastic K/V)
                 };
@@ -21310,13 +21336,32 @@ int main(int argc, char** argv) {
                         c = *z == ',' ? z + 1 : z;
                     }
                     if (nx.size() == cur.size() && std::equal(nx.begin(), nx.end(), cur.begin())) return skip("the announced prompt is this one");   // the hint was about this one
-                    const int64_t m = (int64_t) nx.size() - 1;
+                    int64_t m = (int64_t) nx.size() - 1;
+                    if (o.prompt_cache > 0) {   // with the cache a prompt is read to its last turn's start first (turn_at), as below
+                        const int64_t nn = (int64_t) nx.size();
+                        int64_t t = -1;
+                        for (int64_t i = nn - 1; o.turn_token >= 0 && i > 0; --i) if (nx[(size_t) i] == o.turn_token) { t = i; break; }
+                        if (t > 0 && o.tail_role_token >= 0)
+                            for (int64_t i = t - 1; i > 0; --i)
+                                if (nx[(size_t) i] == o.turn_token) { if (nx[(size_t) i + 1] == o.tail_role_token) t = i; break; }
+                        if (t > 0) m = t;
+                        for (const BSlot& sl : bs)   // it goes on from a slot's conversation: nothing to read ahead (its request decides; this only spares the work)
+                            if ((sl.cached || sl.active) && !sl.ids.empty() && sl.ids.size() < nx.size() && sl.ids.size() >= 256 &&
+                                std::equal(sl.ids.begin(), sl.ids.end(), nx.begin())) return skip("a slot holds its conversation");
+                    }
                     if (m < 512 || m + 1 > 2047 || !sp.ahead_ready(m)) return skip("its length or the buffers");
                     // every expert in VRAM: an expert from RAM goes through the stage's ring, which the help of the prompt before would still use
                     const auto have = [](const std::vector<int32_t>& t) { return (int64_t) std::count_if(t.begin(), t.end(), [](int32_t r) { return r >= 0; }); };
                     if (have(host_res) + have(host_res1) < g.n_layers * g.n_expert) return skip("experts in RAM");
                     const auto ra0 = Clock::now();
                     std::string ae;
+                    if (o.prompt_cache > 0) {   // the checkpoint after this read needs this stage's state: its part now
+                        ra.part = ConvCheckpoint{};
+                        ra.part.ids.assign(cur.begin(), cur.begin() + got);
+                        cudaStreamSynchronize(main_stream);
+                        if (!checkpoint_save(ra.part, ss, g)) return skip("the checkpoint's part could not be saved");
+                        ra.part_L = got;
+                    }
                     strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
                     const int sdev[2] = {0, stages[0]->dev};
                     const int64_t slb[2] = {0, split_at[0]};
@@ -21337,6 +21382,7 @@ int main(int argc, char** argv) {
                     ra.on = sp.run_ahead(nx64.data(), m, 0, ae);
                     if (!ra.on) { ++ra.dropped; std::fprintf(stderr, "strata batch: read-ahead: %s\n", ae.c_str()); return; }
                     ra.ids = std::move(nx);
+                    ra.m = m;
                     static int said = 0;
                     if (said++ < 3) std::fprintf(stderr, "strata batch: read %lld tokens of the next prompt ahead (%lld used, %lld dropped before): move %.1f, zero %.1f, read %.1f ms\n",
                                                  (long long) m, (long long) ra.done, (long long) ra.dropped, std::chrono::duration<double, std::milli>(ra1 - ra0).count(),
@@ -21348,9 +21394,9 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                     if (ra.use) {
                         ra.use = false;
-                        if (q == 0 && r == n - 1 && !planned) {
+                        if (q == 0 && r == ra.m && !planned) {
                             ++ra.done;
-                            if (read_ahead_ok()) sp.on_first_stage = [&, r] { read_ahead(r); };
+                            if (r == ra.first && read_ahead_ok()) sp.on_first_stage = [&, r] { read_ahead(r); };
                             const bool ok = sp.run_rest(e);
                             sp.on_first_stage = nullptr;
                             return ok;
@@ -21360,7 +21406,7 @@ int main(int argc, char** argv) {
                         strata::core::session_zero(ss, g, nullptr, main_cs);
                         cudaStreamSynchronize(main_stream);
                     }
-                    if (q == 0 && r == n - 1 && !planned && read_ahead_ok()) {
+                    if (q == 0 && r == ra.first && !planned && read_ahead_ok()) {
                         sp.on_first_stage = [&, r] { read_ahead(r); };
                         const bool ok = sp.run(ids.data() + q, r - q, q, e);
                         sp.on_first_stage = nullptr;
@@ -22454,6 +22500,14 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+#if __has_include("strata/core/geometry_selected.hpp")
+            ra.first = -1;
+            {
+                int64_t c0 = -1, c1 = -1;   // the first place this prompt is read to, and whether only windows follow
+                for (const int64_t to : cuts) if (to > at) { if (c0 < 0) c0 = to; else if (to > c0 && c1 < 0) c1 = to; }
+                if (at == 0 && c0 > 0 && (c0 == n - 1 || (c0 == turn_at && c1 == n - 1 && windows_ok(c0, c1)))) ra.first = c0;
+            }
+#endif
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -22712,6 +22766,11 @@ int main(int argc, char** argv) {
             }
             tr("parts read", n);
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (ra.use && cancelled) {   // cancelled before its read began
+                ra.use = false;
+                ++ra.dropped;
+                sp.ahead_drop();
+            }
             if (ra.use) {   // (never: every read of a fresh short prompt goes through the pipeline's run)
                 std::printf("ERR the prompt read ahead was not used by its request\n");
                 std::fflush(stdout);
@@ -24225,6 +24284,9 @@ int main(int argc, char** argv) {
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (ra.moved) live_ok = false;   // the stages are the next prompt's; the slot holds this conversation
+#endif
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
 #if __has_include("strata/core/geometry_selected.hpp")
                 live_promo = o.batch > 0 && o.prompt_cache <= 0 && req_ckpt && !nf_hit && admit_slot < 0 &&
@@ -24238,6 +24300,9 @@ int main(int argc, char** argv) {
                 live.assign(cur.begin(), cur.begin() + pp_reached);
                 live_imgs = imgs_below(req_imgs, pp_reached);
                 live_ok = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (ra.moved) live_ok = false;
+#endif
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
             }
