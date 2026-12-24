@@ -189,6 +189,19 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] read-ahead of a layer split: run_ahead reads a one-chunk prompt through this (first) stage only and keeps
+    /// its rows; run_rest hands them to the stage after it and waits for the end.  Together they are run().  In between the
+    /// session of this stage holds that prompt's layers, and the later stage may still be reading the prompt before it.
+    /// Only where ahead_ready(n): both cards' helps have buffers of their own for n tokens.
+    bool run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run_rest(std::string& err);
+    bool ahead_held() const { return held_.on; }
+    void ahead_drop() { held_.on = false; }
+    bool ahead_ready(int64_t n) const;
+    /// called by run() when this stage is done with the prompt and the later one still reads it
+    std::function<void()> on_first_stage;
+#endif
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -481,6 +494,12 @@ private:
     std::string next_err_;
     std::future<bool> next_run_;
     int hand_buf_ = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    struct Held { bool on = false, single = false, chunked = false; int64_t T = 0, p0 = 0, tap_rows = 0, tap_t0 = 0; int buf = 0; };
+    Held held_;
+    bool hold_ = false;                 ///< run_impl stops before the hand-over (run_ahead)
+    std::vector<int64_t> held_tokens_;
+#endif
 
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)

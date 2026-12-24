@@ -7849,6 +7849,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (hold_) {   // [claude 12-24] run_ahead: the rows are in RAM; run_rest goes on from here
+                held_.on = true; held_.single = single_chunk; held_.chunked = pipe_chunked; held_.T = T; held_.p0 = p0; held_.buf = hand_buf_;
+                held_.tap_rows = held_.tap_t0 = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (tap_rows > 0) {
+                    held_.tap_rows = tap_rows; held_.tap_t0 = tap_t0;
+                    if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+                }
+#endif
+                continue;
+            }
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
             if (tap_rows > 0 && on_taps) {   // [claude] df2q4 TP: an earlier stage's own taps (set_tap_partial), before the buffer is reused
                 if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
@@ -8137,6 +8150,51 @@ bool Prefill::reserve_uploads(int64_t T) {
     return ok;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Prefill::ahead_ready(int64_t n) const {
+    if (next_ == nullptr || next_->next_ != nullptr || impl_ == nullptr || next_->impl_ == nullptr || dp_active_ || tp_active_) return false;
+    for (const Prefill* p = this; p != nullptr; p = p->next_)
+        if (n > p->impl_->T || p->impl_->help_pp == nullptr || p->impl_->help_pp->own_T < n) return false;
+    return n <= impl_->hand_cap[0] && n <= impl_->hand_cap[1];
+}
+
+bool Prefill::run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    if (held_.on) { err = "prefill: a prompt is already read ahead"; return false; }
+    held_tokens_.assign(tokens, tokens + n);
+    hold_ = true;
+    const bool ok = run_impl(held_tokens_.data(), n, pos0, err);
+    hold_ = false;
+    if (!ok) held_.on = false;
+    else if (!held_.on || held_.T != n) { held_.on = false; err = "prefill: a read-ahead must be one chunk"; return false; }
+    return ok;
+}
+
+bool Prefill::run_rest(std::string& err) {
+    if (!held_.on) { err = "prefill: nothing is read ahead"; return false; }
+    held_.on = false;
+    Impl& m = *impl_;
+    std::string de;
+    if (!drain_pipeline(de)) { err = de; return false; }   // (the prompt before: its reader has waited for it already)
+    if (held_.buf != hand_buf_) { err = "prefill: the rows read ahead are gone"; return false; }
+#if defined(STRATA_HAVE_DFLASH2)
+    if (held_.tap_rows > 0 && on_taps) {
+        const core::OnDevice on(m.device);
+        if (!on_taps(tap_dev_, held_.tap_rows, held_.p0 + held_.tap_t0, err)) return false;
+    }
+#endif
+    if (on_stage_chunk && !on_stage_chunk(held_.p0 + held_.T, err)) return false;
+    next_err_.clear();
+    next_->hand_in_ = m.hand[hand_buf_];
+    next_->hand_ev_ = m.hand_pieces > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
+    next_->hand_pieces_ = m.hand_pieces;
+    next_->single_chunk_ = held_.single;
+    next_->pipe_chunked_ = held_.chunked;
+    hand_buf_ ^= 1;
+    if (!next_->run_impl(held_tokens_.data(), held_.T, held_.p0, next_err_)) { err = next_err_; return false; }
+    return next_->drain_pipeline(err);
+}
+#endif
+
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     {
@@ -8151,7 +8209,19 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #if STRATA_PF_POOL
     for (Prefill* p = this; p != nullptr; p = p->next_) p->impl_->pool_refresh();   // [claude] q4pf2: the decode table may have moved
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // STRATA_TEST_READ_HOLD=1 (test only): every prompt that could be read ahead goes through the two halves
+    static const bool hold_test = [] { const char* v = std::getenv("STRATA_TEST_READ_HOLD"); return v != nullptr && v[0] == '1'; }();
+    if (hold_test && ahead_ready(n)) {
+        static int said = 0;
+        if (said++ < 3) std::fprintf(stderr, "strata prefill: test: %lld tokens read in two halves\n", (long long) n);
+        return run_ahead(tokens, n, pos0, err) && run_rest(err);
+    }
+#endif
     const bool body_ok = run_impl(tokens, n, pos0, err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (body_ok && on_first_stage) on_first_stage();
+#endif
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
