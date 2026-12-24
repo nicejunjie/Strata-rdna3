@@ -224,6 +224,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         }
     }
 
+    GR2_STH(6);
     if (!up) { grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x); return; }
     const int ru = wuc * N + ub * UC2 + wx * 16 + hi, rb = ub * UC2 + wx * 16 + hi;   // rows ru + 2 i of tokens jn and 16 + jn
     float rv[2][8], bv[2][8], wn[8], gu[2];
@@ -245,6 +246,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         for (int i = 0; i < 8; ++i) wn[i] = pw[ru + 2 * i];
     }
     grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x);
+    GR2_STH(5);
 
     // ---- up: the folded, quantized lo of every token, then the rows' dots, the gate and the q8_1 tail
 #pragma unroll

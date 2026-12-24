@@ -2888,7 +2888,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                     return v != nullptr && std::atoi(v) != 0;
                 }();
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-24] 17..32 rows too: one scores / top-k / attention / merge launch for the window (STRATA_BATCH_ATTN_ROWS32=0: 16, the
+                // slots path's 8-row launches above that)
+                static const int attn_rows_max = [] { const char* v = std::getenv("STRATA_BATCH_ATTN_ROWS32"); return v && v[0] == '0' ? 16 : strata::kernels::kAttnRowsMax; }();
+                bool rows_ok = batch_rec_ && attn_rows && te - tb <= attn_rows_max;
+#else
                 bool rows_ok = batch_rec_ && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
+#endif
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude 12-17] STREAMED SLOTS on the rows path too (STRATA_MS_STREAM_ROWS=0: off): every row's slot streamed,
@@ -2939,6 +2946,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             kp[t - tb] = sx.idx_pooled; kd[t - tb] = sx.idx_dead;
                             own = own && (t == tb || kp[t - tb] != kp[t - tb - 1]);
                         }
+                        // [claude 12-24] rows that share a slot (a stream's drafts) too: the launch is one block_scores_rows_kernel<1> a row, each
+                        // with its own steps, so a second row of a slot reads the same keys as the first (STRATA_MS_SCORES_SHARED=0: a launch a slot)
+                        static const bool scores_shared = [] { const char* v = std::getenv("STRATA_MS_SCORES_SHARED"); return !(v && v[0] == '0'); }();
+                        own = own || scores_shared;
                         scored = own && qsa_block_scores_window(kp, kd, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
                                                                 scores_ + (size_t) tb * max_blocks_, cs);
                     }

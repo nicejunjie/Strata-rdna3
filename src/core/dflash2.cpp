@@ -2160,6 +2160,7 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
 #endif
         if (!blk) {
 #if __has_include("strata/core/geometry_selected.hpp")
+          const Clock::time_point tcap0 = Clock::now();   // [claude 12-24] the capture's cost, in the line below
           for (int attempt = 0;; ++attempt) {   // [claude 12-19] an invalidated capture is cleared and taken again (capture_ctx)
 #endif
             if (cudaStreamBeginCapture(bt->cap, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (batched)"; return false; }
@@ -2191,7 +2192,8 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
           }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
-            std::fprintf(stderr, "strata dflash2: captured the batched round over any %d slots, %d rows each\n", n, br);
+            { static double cap_ms = 0.0; const double c1 = ms_since(tcap0); cap_ms += c1;
+              std::fprintf(stderr, "strata dflash2: captured the batched round over any %d slots, %d rows each (%.1f ms, %.1f ms of captures so far)\n", n, br, c1, cap_ms); }
 #else
             if (cmask == 0) std::fprintf(stderr, "strata dflash2: captured the batched round over %d slots\n", G);
 #endif
