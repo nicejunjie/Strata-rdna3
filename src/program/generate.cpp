@@ -23080,6 +23080,14 @@ int main(int argc, char** argv) {
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool req_hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return req_hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
+            // [claude 12-24] a reply's last window commits up to the last token sent, as a batch slot does.  Before, accepted drafts past max_tokens or
+            // behind an end token stayed in the session: the follow-up did not match it, read the reply again through the prompt path, and
+            // rounded otherwise than the same follow-up on a batch slot (found by Fable; STRATA_COMMIT_AS_SENT=0: as before)
+#if __has_include("strata/core/geometry_selected.hpp")
+            static const bool commit_as_sent = [] { const char* v = std::getenv("STRATA_COMMIT_AS_SENT"); return !(v && v[0] == '0'); }();
+#else
+            constexpr bool commit_as_sent = false;
+#endif
             const Clock::time_point d0 = Clock::now();
 #if __has_include("strata/core/geometry_selected.hpp")
             double handover_ms = 0.0;   // [claude perf-20261211] the decode-start TP hand-over (moved to prompt_ms)
@@ -23634,8 +23642,9 @@ int main(int argc, char** argv) {
                     chain_kind = 0;
                     int a = 0;
                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
-                    if (req_hold_on)   // (a hold bounds the commit: the server's next pass continues from it; no hold: as before)
-                        a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
+                    if (req_hold_on || commit_as_sent)   // (a hold bounds the commit: the server's next pass continues from it)
+                        a = strata::core::serve_stop_bound(a + 1, !req_hold_on ? (int64_t) max_new - produced_n
+                                                               : strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                                req_hold_n, req_hold_id, outp.data()),
                                                            outp.data(), [&](int32_t y) {
                             return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -24197,8 +24206,9 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                if (req_hold_on)   // (a hold bounds the commit: the server's next pass continues from it; no hold: as before)
-                    a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
+                if (req_hold_on || (commit_as_sent && !merged))   // (a hold bounds the commit: the server's next pass continues from it)
+                    a = strata::core::serve_stop_bound(a + 1, !req_hold_on ? (int64_t) max_new - produced_n
+                                                           : strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                            req_hold_n, req_hold_id, outv.data()),
                                                        outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
