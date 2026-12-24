@@ -2320,7 +2320,7 @@ private:
 // just the checkpoints that are prefixes of the tokens the session holds now.
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-19] Codex review: the slot tap copies (tapq) read the verifier's taps, which the NEXT window overwrites - with no
-// draft round in a plain window nothing ordered them; the host waits for this event (after the copies, before any deferred
+// draft round in a plain window nothing ordered them; the host waits for this event (after the copies and any deferred
 // pass) before it launches the next window
 static cudaEvent_t g_tap_src_ev = nullptr;
 static bool g_tap_src_pending = false;
@@ -18226,7 +18226,7 @@ int main(int argc, char** argv) {
                 std::array<int32_t, 8> ptok_buf[strata::kernels::kVerifyMaxT];
                 static cudaStream_t tapq = nullptr;   // every slot's tap copies on one stream (the rounds wait for it below)
                 static cudaEvent_t tap_ev = nullptr;
-                bool tap_copies = false;
+                bool tap_copies = false, ctx_many = false;
                 struct CtxDefer { int b; int32_t tok; int64_t p; };
                 std::vector<CtxDefer> ctx_defer;   // [claude 12-19] slots whose full buffer passes after every tap copy is queued
                 // [claude 12-24] the batched MTP drafter's window: DFlash2 only keeps its rows (waiting rows of all slots in one pass, no host wait)
@@ -18255,6 +18255,7 @@ int main(int argc, char** argv) {
                         }
                         std::string ce;
                         const bool ok = strata::core::Dflash2Drafter::context_many(dl, n, tl, nn, p0, tapq, ce);
+                        ctx_many = true;
                         if (!ok) std::fprintf(stderr, "strata batch: the slots' drafter context pass failed (%s)\n", ce.c_str());
                         for (int i = 0; i < n; ++i) {
                             BSlot& sl = bs[(size_t) who[i]];
@@ -18386,6 +18387,13 @@ int main(int argc, char** argv) {
                     sl.pend = 1;
                     sl.pend_p0 = cd.p;
                     sl.pend_tok[0] = cd.tok;
+                }
+                // [claude 12-24] nothing of another queue may run on a card beside a window: its mixers are grid barriers (every group on the card at once),
+                // and with a second queue's kernel in the way a group can stay unplaced for good (X99 pair, MEC 0xae6: 159 of 160 arrived)
+                if (tapq != nullptr && (!ctx_defer.empty() || ctx_many)) {
+                    const strata::core::OnDevice on_d2(slot_df2[0]->device());
+                    if (g_tap_src_ev == nullptr) cudaEventCreateWithFlags(&g_tap_src_ev, cudaEventDisableTiming);
+                    if (g_tap_src_ev != nullptr && cudaEventRecord(g_tap_src_ev, tapq) == cudaSuccess) g_tap_src_pending = true;
                 }
                 if (nd > 0 && tap_copies && tapq != nullptr && dl[0]->stream() != tapq) {   // [claude 12-15] the rounds read the staged taps
                     const strata::core::OnDevice on_d2(dl[0]->device());
