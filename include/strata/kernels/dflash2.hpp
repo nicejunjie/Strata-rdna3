@@ -151,8 +151,10 @@ struct Df2PickSlots {
     const float* hp[kDf2BatchSlots]; const int32_t* anchor[kDf2BatchSlots]; int32_t* out_tok[kDf2BatchSlots]; float* out_prob[kDf2BatchSlots];
     const int32_t* idx_map; const uint16_t* pred_cb; const uint16_t* succ_cb;
     int rank, rows;
+    const int32_t* first = nullptr;   ///< [claude 12-24] a slot's first draft given (another drafter's; -1: the selector's own): the later ones follow it
 };
-void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream);
+/// `before_select`: called when the candidates are queued, before the selector (which reads `first`) is
+void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream, void (*before_select)(void*) = nullptr, void* arg = nullptr);
 /// [claude 12-23] the batched round's context rows of all slots together: a row's taps, its position and its slot; `rings`: [slot] keys, [kDf2BatchSlots + slot]
 /// values of one layer.  df2_quant_rows / df2_kv_ring, row by row the same values.
 struct Df2CtxRow { unsigned long long taps; int32_t pos, slot; };

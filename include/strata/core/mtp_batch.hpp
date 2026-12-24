@@ -34,6 +34,9 @@ public:
     /// `hidden`: residual rows, hc * n_embd floats each (this card).  rows[0, S): the drafting slots' last rows, one a slot; rows[S, T): the
     /// other new rows.  A slot's rows continue its ring; a gap empties it first.  out / prob: S drafts.  S == 0: the K/V only.
     bool round(const float* hidden, const Row* rows, int T, int S, int32_t* out, float* prob, std::string& err);
+    /// round() in two halves: begin() returns once the round is launched, finish() with its S drafts.  One round at a time.
+    bool begin(const float* hidden, const Row* rows, int T, int S, std::string& err);
+    bool finish(int32_t* out, float* prob, std::string& err);
     cudaStream_t stream() const { return cs_; }
 private:
     bool record(int T, int S, const float* hidden, std::string& err);
@@ -42,6 +45,7 @@ private:
     bool ready_ = false;
     int device_ = 0, slots_ = 0, W_ = 0;
     uint64_t vram_ = 0;
+    int live_ = 0;   ///< the launched round's drafts
     cudaStream_t cs_ = nullptr;
     OwnDispatch* od_ = nullptr;
     struct Key { int T, S; const float* h; bool operator<(const Key& o) const { return T != o.T ? T < o.T : S != o.S ? S < o.S : h < o.h; } };

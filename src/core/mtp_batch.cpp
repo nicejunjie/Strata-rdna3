@@ -223,6 +223,9 @@ bool MtpBatch::record(int T, int S, const float* hidden, std::string& err) {
 }
 
 bool MtpBatch::round(const float* hidden, const Row* rows, int T, int S, int32_t* out, float* prob, std::string& err) {
+    return begin(hidden, rows, T, S, err) && finish(out, prob, err);
+}
+bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::string& err) {
     if (!ready_ || T < 1 || T > kRows || S < 0 || S > kSlots || S > T) { err = "mtp batch: arguments out of range"; return false; }
     int cur = 0;
     if (cudaGetDevice(&cur) == cudaSuccess && cur != device_) { err = "mtp batch: called on another card"; return false; }
@@ -283,6 +286,12 @@ bool MtpBatch::round(const float* hidden, const Row* rows, int T, int S, int32_t
     if (!own) oe = cudaGraphLaunch(it->second, cs_);
     if (oe != cudaSuccess) { err = std::string("mtp batch: launch: ") + cudaGetErrorString(oe); return false; }
     (void) cudaStreamQuery(cs_);
+    live_ = S;
+    return true;
+}
+
+bool MtpBatch::finish(int32_t* out, float* prob, std::string& err) {
+    const int S = live_;
     if (S == 0) {
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp batch: the round failed"; return false; }
         return true;

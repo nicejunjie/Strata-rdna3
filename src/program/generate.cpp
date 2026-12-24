@@ -18223,7 +18223,7 @@ int main(int argc, char** argv) {
                 struct CtxDefer { int b; int32_t tok; int64_t p; };
                 std::vector<CtxDefer> ctx_defer;   // [claude 12-19] slots whose full buffer passes after every tap copy is queued
                 // [claude 12-24] the batched MTP drafter's window: DFlash2 only keeps its rows (waiting rows of all slots in one pass, no host wait)
-                static const int mtp_from = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FROM"); return e && *e ? std::atoi(e) : 7; }();   // (measurement)
+                static const int mtp_from = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FROM"); return e && *e ? std::atoi(e) : 5; }();   // (measurement)
                 const bool mtp16 = bmtp != nullptr && A >= mtp_from && !plain_win;
                 if (mtp16) {
                     int sum = 0;
@@ -18420,6 +18420,53 @@ int main(int argc, char** argv) {
                             }
                     }
                 }
+                // [claude 12-24] few streams (several drafts each): the MTP layer's first draft - it is accepted more often than DFlash2's - on the first
+                // card beside DFlash2's round on the second, whose later drafts then follow it.  STRATA_BATCH_MTP_FIRST=0: DFlash2 alone
+                static const bool mtp_first_on = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FIRST"); return !(e && e[0] == '0'); }();
+                bool hyb = bmtp != nullptr && mtp_first_on && !mtp16 && nd > 0 && nd <= strata::core::MtpBatch::kSlots;
+                if (hyb) {
+                    const strata::core::OnDevice on_0(tp_dev[0]);
+                    strata::core::MtpBatch::Row rows[2 * strata::core::MtpBatch::kRows];
+                    int m = nd;
+                    for (int t = 0; t < A; ++t) {
+                        const int b = active[t], kept = keep[b];
+                        BSlot& sl = bs[(size_t) b];
+                        if (!sl.active || !sl.df2_ok || kept < 1 || b >= strata::core::MtpBatch::kSlots) continue;
+                        if (sl.mtp_ring == 0 || bmtp_owner[(size_t) b] != sl.mtp_ring) {
+                            sl.mtp_ring = ++bmtp_next;
+                            bmtp_owner[(size_t) b] = sl.mtp_ring;
+                            bmtp->reset(b);
+                        }
+                        int di = 0;
+                        while (di < nd && who[di] != b) ++di;
+                        for (int j = 0; j < kept; ++j) {
+                            const strata::core::MtpBatch::Row x{j + 1 < kept ? tok[first[t] + j + 1] : sl.x, b, (int32_t) pos[first[t] + j], first[t] + j};
+                            if (j + 1 == kept && di < nd) rows[di] = x;
+                            else rows[m++] = x;
+                        }
+                    }
+                    std::string he;
+                    hyb = bmtp->begin(tpv[0].final_R_all(), rows, m, nd, he);
+                    if (!hyb) {
+                        std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", he.c_str());
+                        (void) cudaGetLastError();
+                        bmtp.reset();
+                    }
+                }
+                int32_t hy_t[strata::core::MtpBatch::kSlots];
+                float hy_p[strata::core::MtpBatch::kSlots];
+                bool hy_got = false, hy_ok = false;
+                auto hy_wait = [&] {
+                    std::string he;
+                    const strata::core::OnDevice on_0(tp_dev[0]);
+                    hy_got = true;
+                    hy_ok = bmtp->finish(hy_t, hy_p, he);
+                    if (!hy_ok) std::fprintf(stderr, "strata batch: the batched MTP drafter: %s\n", he.c_str());
+                };
+                if (hyb) strata::core::Dflash2Drafter::first_drafts = [&](int n, int32_t* f) {
+                    hy_wait();
+                    for (int i = 0; hy_ok && i < n && i < nd; ++i) f[i] = hy_t[i];
+                };
                 if (nd > 0) {
                     std::string de;
                     WinEvt::get().rec(2, dl[0]->device(), dl[0]->stream());
@@ -18433,6 +18480,11 @@ int main(int argc, char** argv) {
 #else
                     const bool dm_ok = strata::core::Dflash2Drafter::draft_many(dl, nd, tl, nn, p0, an, dd, dp, de);
 #endif
+                    if (hyb) {
+                        strata::core::Dflash2Drafter::first_drafts = nullptr;
+                        if (!hy_got) hy_wait();   // (a head path without the hook: its drafts are not used)
+                        if (!hy_ok) { (void) cudaGetLastError(); bmtp.reset(); }
+                    }
                     WinEvt::get().rec(3, dl[0]->device(), dl[0]->stream());
                     WinEvt::get().window_done();
                     if (!dm_ok) {

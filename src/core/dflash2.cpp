@@ -1827,6 +1827,7 @@ void Dflash2Drafter::ctx_many_wait() {
     cudaEventSynchronize(g_cm_ev);
     g_cm_pending = false;
 }
+std::function<void(int, int32_t*)> Dflash2Drafter::first_drafts;
 bool Dflash2Drafter::context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err) {
     if (n < 1) return true;
     const OnDevice on_device(ds[0]->device_);
@@ -2307,7 +2308,15 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
             z.idx_map = f0->dvocab_; z.rank = f0->rank_; z.rows = kd;   // (the clones share the parent's vocabulary map and codebooks)
             z.pred_cb = reinterpret_cast<const uint16_t*>(f0->blob_ + f0->find("candidate_selector.predecessor_codebook").off);
             z.succ_cb = reinterpret_cast<const uint16_t*>(f0->blob_ + f0->find("candidate_selector.successor_codebook").off);
-            kernels::df2_pick_slots(z, n, cs);
+            if (first_drafts) {
+                static int32_t *h_first = nullptr, *m_first = nullptr;
+                if (h_first == nullptr && (cudaHostAlloc((void**) &h_first, 64 * 4, cudaHostAllocMapped) != cudaSuccess ||
+                                           cudaHostGetDevicePointer((void**) &m_first, h_first, 0) != cudaSuccess)) { err = "dflash2: the first drafts' list"; return false; }
+                for (int i = 0; i < n; ++i) h_first[i] = -1;
+                z.first = m_first;
+                struct Arg { int n; int32_t* f; } a{n, h_first};
+                kernels::df2_pick_slots(z, n, cs, [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
+            } else kernels::df2_pick_slots(z, n, cs);
         } catch (const std::exception& e) { err = e.what(); return false; }
         return true;
     };

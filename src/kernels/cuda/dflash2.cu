@@ -1184,7 +1184,11 @@ __global__ void select_kernel(
 #endif
 const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
-                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) { STRATA_KACQ();
+                              const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob
+#if __has_include("strata/core/geometry_selected.hpp")
+                              , int first = -1
+#endif
+                              ) { STRATA_KACQ();
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
@@ -1217,6 +1221,9 @@ const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
             out_tok[i] = tok[i * kDf2TopK + bj];
             out_prob[i] = 1.0f / z;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (i == 0 && first >= 0) out_tok[0] = first;   // [claude 12-24] another drafter's first draft
+#endif
             prev = out_tok[i];
         }
         __syncthreads();
@@ -1243,7 +1250,7 @@ __global__ void topk_merge_slots_kernel(const Df2PickSlots z) {
 }
 __global__ void select_slots_kernel(const Df2PickSlots z) {
     const int i = blockIdx.x;
-    select_body(z.hp[i], z.val[i], z.tok[i], z.pred_cb, z.succ_cb, z.rank, z.rows, z.anchor[i], z.out_tok[i], z.out_prob[i]);
+    select_body(z.hp[i], z.val[i], z.tok[i], z.pred_cb, z.succ_cb, z.rank, z.rows, z.anchor[i], z.out_tok[i], z.out_prob[i], z.first ? z.first[i] : -1);
 }
 #endif
 
@@ -1534,13 +1541,14 @@ void df2_kv_ring_at(const float* kin, const float* vin, const float* gk, const D
 #endif
 
 #if __has_include("strata/core/geometry_selected.hpp")
-void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream) {
+void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream, void (*before_select)(void*), void* arg) {
     if (slots < 1 || slots > kDf2BatchSlots || z.rank != 256 || z.rows < 1) throw std::invalid_argument("df2_pick_slots: shape");
     for (int i = 0; i < slots; ++i)
         if ((z.n[i] + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_pick_slots: too many logits per row");
     cudaStream_t cs = (cudaStream_t) stream;
     topk_part_slots_kernel<<<dim3(z.rows, kDf2TopBlocks, slots), 256, 0, cs>>>(z);
     topk_merge_slots_kernel<<<dim3(z.rows, slots), 256, 0, cs>>>(z);
+    if (before_select != nullptr) { (void) cudaStreamQuery(cs); before_select(arg); }
     select_slots_kernel<<<slots, 256, 0, cs>>>(z);
     check("pick_slots");
 }

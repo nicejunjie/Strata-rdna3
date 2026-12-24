@@ -136,6 +136,9 @@ public:
     /// rows only (the same first `most` drafts, the rest come back as -1); more than 8 drafters go in rounds of up to 8.
 #if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-24] the waiting rows of up to 16 slots (at most 64) into their rings in one pass on `cs`, no drafts, no host wait
+    /// The first drafts of the next draft_many() by another drafter: called once its candidates are queued, with n and the list to fill in its
+    /// drafters' order (-1: DFlash2's own).  Not called on a head path that cannot take them.  Empty: off.
+    static std::function<void(int, int32_t*)> first_drafts;
     static bool context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err);
 #endif
     static bool draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
