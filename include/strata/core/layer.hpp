@@ -319,12 +319,17 @@ struct KvSharedPool {
     std::vector<std::pair<uint64_t, uint64_t>> arrays;   ///< (offset, bytes a page) of each array
     struct Layer { int8_t* k_q; int8_t* v_q; uint16_t* k_scale; uint16_t* v_scale; };
     std::vector<Layer> layers;
+    int64_t lane_page = 0, lane_pages = 0;   ///< [claude 12-23] physical pages [lane_page, + lane_pages) of the K and V arrays ARE the solo session's first cells
 };
 /// Bytes of one physical cell over `n_layers` layers.
 uint64_t kv_shared_cell_bytes(const ModelGeometry& g, int64_t n_layers);
 bool kv_shared_usable();
 /// On the current device: addresses for `max_pages`, memory for the first `pages` (`poison`: filled with 0x5a (tests), else zeros).  false: no memory.
-bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool);
+/// [claude 12-23] THE LANE (docs/MULTISTREAM-SOLO-POOL.md): `lane` = the solo session's elastic states, one a layer: their first `lane_cells` cells of K and V
+/// (not the scales) are mapped into the pool too, once, here; page p of the solo session is then physical page lane_page + p.  Every array and layer is
+/// written through one mapping and read through the other before this returns true.
+bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool,
+                    const QsaState* lane = nullptr, int64_t lane_cells = 0);
 /// The most pages (<= max_pages, a multiple of `unit`) the pool can hold when it may take `room` more bytes; start-up only.
 int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit);
 /// Memory for the first `pages` pages; what was there stays.  false: out of memory (the pool keeps the pages it had).

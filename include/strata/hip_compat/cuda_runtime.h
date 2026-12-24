@@ -240,6 +240,28 @@ inline hipError_t destroy(hipStream_t s) { drop(s); return hipStreamDestroy(s); 
 inline hipError_t create_prio(hipStream_t* s, unsigned flags, int prio, const char* file, int line) {
     return create_healed(s, [flags, prio](hipStream_t* t) { return hipStreamCreateWithPriority(t, flags, prio); }, file, line);
 }
+// [claude 12-23] after READY: is `s` on the hardware queue of one of `apart` (or of the verify windows)?  Then make it again (the runtime hands
+// queues out in turn: held attempts move the next one on), at most `tries` times.  Roles, not a queue count, decide who may share
+inline int settle(hipStream_t* s, const hipStream_t* apart, int n_apart, const char* file, int line, int tries = 12) {
+    auto clash = [&](unsigned long long q) {
+        if (q <= 2) return false;
+        if (q == g_spin_q) return true;
+        for (int i = 0; i < n_apart; ++i) if (apart[i] != nullptr && queue_of(apart[i]) == q) return true;
+        return false;
+    };
+    if (!g_ready || *s == nullptr) return 0;
+    std::vector<hipStream_t> held;
+    int made = 0;
+    while (clash(queue_of(*s)) && made < tries) {
+        hipStream_t t = nullptr;
+        if (hipStreamCreateWithFlags(&t, hipStreamNonBlocking) != hipSuccess) { (void) hipGetLastError(); break; }
+        note(t, file, line);
+        held.push_back(*s); *s = t; ++made;
+    }
+    const bool left = clash(queue_of(*s));
+    for (hipStream_t h : held) { drop(h); (void) hipStreamDestroy(h); }
+    return left ? -made - 1 : made;
+}
 inline bool critical_shared_locked() {
     for (size_t i = 0; i < g_crit.size(); ++i)
         for (size_t j = i + 1; j < g_crit.size(); ++j) {

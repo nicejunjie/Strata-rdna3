@@ -41,12 +41,14 @@ struct KvTurns {
     int64_t tick = 0, evictions = 0, parks = 0;
 
     static int64_t runs_for(int64_t cells) { return cells <= 0 ? 0 : (cells + kRunCells - 1) / kRunCells; }
-    void init(int32_t first, int64_t n, int64_t host_runs, size_t streams, uint32_t seed = 0) {
-        total = n;
+    /// Runs [lane, lane + lane_n) among them are the solo session's: never handed out, not counted.
+    void init(int32_t first, int64_t n, int64_t host_runs, size_t streams, uint32_t seed = 0, int32_t lane = 0, int64_t lane_n = 0) {
+        total = n - lane_n;
         host = host_runs;
         lanes = (int64_t) streams;
         free_runs.clear();
-        for (int64_t i = n; i-- > 0;) free_runs.push_back(first + (int32_t) i);
+        for (int64_t i = n; i-- > 0;)
+            if (const int32_t r = first + (int32_t) i; r < lane || r >= lane + lane_n) free_runs.push_back(r);
         if (seed != 0) std::shuffle(free_runs.begin(), free_runs.end(), std::mt19937(seed));
         s.assign(streams, {});
     }

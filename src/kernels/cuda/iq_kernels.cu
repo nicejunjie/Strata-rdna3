@@ -4305,6 +4305,21 @@ template<> struct Q4xOp<23, true> {   // IQ4_XS: Split<23>::apply (|sumi| <= 8 x
         const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
         return d * sumi;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-23] s + d * sumi with the multiply-add written out, as row_dot_multi's rolled loop compiles it.  Left to contraction, the
+    // unrolled tile's compiler was free to fuse the FIRST round's product instead of the second's (fma(d0, i0, d1 * i1)): one ulp in 1 of 57344
+    __device__ static float add(const float s, const Split<23>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = ggml_cuda_dp4a(r.v[j].x, get_int_b4(bq8_1[iqs / 4].qs, j + 0), sumi);
+            sumi = ggml_cuda_dp4a(r.v[j].y, get_int_b4(bq8_1[iqs / 4].qs, j + 4), sumi);
+        }
+        sumi = __mul24(sumi, r.ls - 32);
+        const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
+        return __fmaf_rn(d, (float) sumi, s);
+    }
+#endif
 };
 template<> struct Q4xOp<12, true> {   // Q4_K: vec_dot_q4_K_q8_1_impl_vmmq
     __device__ static float apply(const S27<12>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -4385,7 +4400,13 @@ __device__ __forceinline__ void q4x_acc(const typename Q4xS<TY>::W (&w)[KP][RPW]
 #pragma unroll
         for (int q = 0; q < RPW; ++q)
 #pragma unroll
-            for (int c = 0; c < NC; ++c) s[q][c] += Q4xOp<TY, true>::apply(w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+            for (int c = 0; c < NC; ++c) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if constexpr (TY == 23) s[q][c] = Q4xOp<23, true>::add(s[q][c], w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+                else
+#endif
+                s[q][c] += Q4xOp<TY, true>::apply(w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+            }
     }
 }
 template<int TY, int RPW, int KP>
@@ -4563,6 +4584,12 @@ __device__ __forceinline__ void q4x_down_tile(const int g, const int bx, block_q
 }
 
 constexpr unsigned Q4F_WV = 32;
+// [claude 12-23] IQ4_XS gate/up on the q4x tile too (exact with Q4xOp<23, true>::add); the Flash-Next build keeps q4f_gu_rows
+// NOT the default: 1-11 % faster alone (harness exp_card3), slower in the engine in both pairs (iqt52: C4 -1.4 %, C8 -0.7 %, C16 -0.2 %)
+#ifndef STRATA_Q4F_IQ_TILE
+#define STRATA_Q4F_IQ_TILE 0
+#endif
+constexpr bool Q4F_IQ_TILE = STRATA_Q4F_IQ_TILE != 0;
 // The scheduler's atomics come from the whole wave 0 (never under if (threadIdx.x == 0) in this persistent loop:
 // gfx1100 / clang 22 may thread the other lanes past lane 0's atomic).  Every lane adds 1 (a uniform value: the
 // atomic optimizer issues one add of popcount(exec) with no per-lane scan, which cost ~0.3 us an atomic), so the
@@ -4581,7 +4608,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 
         float* __restrict__ out, Q4fCtr* __restrict__ c) { STRATA_KACQ_IF(TG == 12);   // [claude] q4aql: the other tilings keep the packet acquire (+2.0..2.5 us in-kernel)
     __shared__ block_q8_1 s_b[GRP_NC * S26_XMAX];
     __shared__ int s_t, s_last;
-    constexpr bool QG = V > 0 && TG != 23, QD = V > 0;   // the q4x gate/up and down bodies
+    constexpr bool QG = V > 0 && (TG != 23 || Q4F_IQ_TILE), QD = V > 0;   // the q4x gate/up and down bodies
     const int G = *n_groups;
     const int ngu = (int) (2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG))), nd = (int) (L.n_embd / (8 * RD));
     const int tot_gu = G * ngu, tot = tot_gu + G * nd;
@@ -4685,7 +4712,7 @@ bool q4f_launch_v(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t 
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
     // V 2: gate/up 2 rows a warp (16 a tile) double-buffered; q4x: the Q5_K down at 8 rows a warp spills
-    constexpr bool QG = V > 0 && TG != 23;   // as in q4f_kernel
+    constexpr bool QG = V > 0 && (TG != 23 || Q4F_IQ_TILE);   // as in q4f_kernel
     constexpr int RG = V == 2 && QG ? 2 : 4, RD = TD == 13 && V == 0 ? 8 : 4;
     if (cap_groups > Q4F_GMAX) return false;
     Q4fCtr* c = q4f_slot(s);
@@ -4733,7 +4760,7 @@ bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
 }
 #ifndef STRATA_Q4F_MAX_DEFAULT
 #if __has_include("strata/core/geometry_selected.hpp")
-#define STRATA_Q4F_MAX_DEFAULT 128   // [claude 12-15] 16-row multi-stream windows (cap 128) on the one-launch kernel
+#define STRATA_Q4F_MAX_DEFAULT Q4F_GMAX   // [claude 12-23] every window it can hold (32 rows x 8): above 16 rows IQ4_XS + Q4_K fell to the generic kernel (C16 x 1 draft 721 -> 808 tok/s)
 #else
 #define STRATA_Q4F_MAX_DEFAULT 64
 #endif

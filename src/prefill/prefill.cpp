@@ -1396,6 +1396,9 @@ struct Prefill::Impl {
     // copies' data" / "this GPU's copies are done" (its buffers may be written again), which experts it computes per
     // layer (device flags for help_remap) and the routing with the other GPU's experts on the dummy expert
     cudaStream_t tp_cs = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool tp_cs_stays = false;   // [claude 12-23] tp_settle chose its queue: kept over the reads
+#endif
     cudaEvent_t tp_rdy = nullptr, tp_done = nullptr;
     // [claude] STRATA_TP_WAIT_TIMING: per exchange kind, how long this card's compute stream sat at a tp_take wait (GPU: an
     // event before and after the cross-device wait, nothing between them) and how long the host waited for the other path
@@ -8580,6 +8583,17 @@ bool Prefill::tp_gdn_back(std::string& err) {
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
+void Prefill::tp_settle() {   // [claude 12-23] see prefill.hpp
+    Impl& xm = *impl_;
+    static const bool on = [] { const char* v = std::getenv("STRATA_TP_PREFILL_SETTLE"); return !(v && v[0] == '0'); }();
+    if (!on || xm.tp_cs == nullptr) return;
+    const core::OnDevice od(xm.device);
+    const hipStream_t apart[1] = {xm.cs};
+    const int r = strata_streams::settle(&xm.tp_cs, apart, 1, "prefill.cpp", __LINE__);
+    xm.tp_cs_stays = true;
+    std::fprintf(stderr, "strata prefill TP: CUDA%d's exchange stream has a hardware queue apart from the prompt's own%s (made again %d time(s))\n",
+                 xm.device, r < 0 ? ": NOT possible, still shared" : "", r < 0 ? -r - 1 : r);
+}
 bool Prefill::tp_warm(std::string& err) {   // [claude 12-21] see prefill.hpp
     Impl& xm = *impl_;
     if (std::getenv("STRATA_TP_PREFILL_XPRIO") || std::getenv("STRATA_TP_PREFILL_XQ")) return true;   // (experiments: their own streams)
@@ -8954,6 +8968,9 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     for (int i = 0; i < 2; ++i) {   // the copy stream is this prompt's only: decode shares no HW queue with it (as DP share)
         Impl& xm = *P[i]->impl_;
         const core::OnDevice on(xm.device);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (xm.tp_cs_stays) continue;
+#endif
         if (xm.tp_cs) { cudaStreamSynchronize(xm.tp_cs); cudaStreamDestroy(xm.tp_cs); xm.tp_cs = nullptr; }
     }
     restore();

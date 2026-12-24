@@ -602,7 +602,7 @@ bool fuse_rows_on() {
 // 143-amdk: STRATA_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in: measured -0.3% on gfx1201 (the a/b dot chain is the longer one).
 bool fuse_convab_on() {
 #if defined(STRATA_USE_HIP)
-    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();   // gfx1100: set by arch_defaults.cpp
     return on;
 #else
     return false;
@@ -5718,8 +5718,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
 #if __has_include("strata/core/geometry_selected.hpp")
-    std::fprintf(stderr, "strata verify: captured the batch window over slots %s in %.1f ms (%zu graphs held)\n", list.c_str(),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count(), exec_bm_.size());
+    std::fprintf(stderr, "strata verify: captured the batch window over slots %s in %.1f ms (%zu graphs held, CUDA%d, %llu MiB free)\n", list.c_str(),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count(), exec_bm_.size(), device_,
+                 (unsigned long long) (device_free_bytes() >> 20));
 #else
     std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
 #endif
@@ -6134,6 +6135,9 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
     row_base_ = hbase;   // the graphs' key (and nothing else) reads it until the next stage_batch
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (rs_on_ && S >= 1 && S <= kRsRows) { ++rs_win_[S]; rs_prev_t_ = 0; }   // [claude 12-23] batch windows count too (their rows were recorded, never reported)
+#endif
     last_batch_ = true;
     for (int t = 0; t < S; ++t) { last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     ms_host += ms_since(t0);

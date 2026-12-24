@@ -1236,7 +1236,35 @@ static uint64_t kv_shared_chunks(const KvSharedPool& pool, int64_t pages) {
     for (const auto& a : pool.arrays) n += (a.second * (uint64_t) pages + G - 1) / G;
     return n;
 }
-bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool) {
+// one byte pattern a (layer, array, page) through either mapping, read through the other; what was there is put back
+static bool kv_lane_check(const KvSharedPool& pool, const QsaState* lane, int64_t n_layers) {
+    std::vector<uint8_t> was, pat, got;
+    for (int64_t j = 0; j < n_layers; ++j)
+        for (int a = 0; a < 2; ++a) {
+            const uint64_t per = pool.arrays[(size_t) (4 * j + a)].second;
+            uint8_t* const solo = (uint8_t*) (a == 0 ? lane[j].k_q : lane[j].v_q);
+            uint8_t* const shared = pool.range->base() + pool.arrays[(size_t) (4 * j + a)].first + (uint64_t) pool.lane_page * per;
+            was.resize((size_t) per); pat.resize((size_t) per); got.resize((size_t) per);
+            for (const int64_t p : {(int64_t) 0, pool.lane_pages / 2, pool.lane_pages - 1})
+                for (int way = 0; way < 2; ++way) {
+                    uint8_t* const w = (way == 0 ? shared : solo) + (uint64_t) p * per;
+                    uint8_t* const r = (way == 0 ? solo : shared) + (uint64_t) p * per;
+                    for (size_t i = 0; i < pat.size(); ++i) pat[i] = (uint8_t) (i * 31 + (size_t) (j * 7 + a * 3 + p * 13 + way * 101) + 1);
+                    if (cudaMemcpy(was.data(), r, was.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(w, pat.data(), pat.size(), cudaMemcpyHostToDevice) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+                        cudaMemcpy(got.data(), r, got.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(w, was.data(), was.size(), cudaMemcpyHostToDevice) != cudaSuccess || got != pat) {
+                        (void) cudaGetLastError();
+                        std::fprintf(stderr, "strata: shared K/V pool: the solo session's cells do not read back through the pool (layer %lld, array %d, page %lld)\n",
+                                     (long long) j, a, (long long) p);
+                        return false;
+                    }
+                }
+        }
+    return cudaDeviceSynchronize() == cudaSuccess;
+}
+bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool,
+                    const QsaState* lane, int64_t lane_cells) {
     const QsaShapes s = qsa_shapes(g);
     const uint64_t rows = (uint64_t) s.page_size * s.n_head_kv, sc = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP), G = vmm_granularity();
     pool = KvSharedPool{};
@@ -1248,12 +1276,35 @@ bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages,
             pool.arrays.emplace_back(at, per);
             at += (per * (uint64_t) max_pages + G - 1) / G * G;
         }
-    pool.range = std::make_shared<VmmRange>();
+    auto theirs = std::make_shared<std::vector<int64_t>>();   // chunks mapped here that the solo session's pools own and free
+    pool.range = std::shared_ptr<VmmRange>(new VmmRange, [theirs](VmmRange* r) { for (const int64_t c : *theirs) (void) r->unmap(c); delete r; });
     if (!pool.range->reserve(at)) { pool = KvSharedPool{}; return false; }
     uint8_t* const b = pool.range->base();
     for (size_t a = 0; a < pool.arrays.size(); a += 4)
         pool.layers.push_back({(int8_t*) (b + pool.arrays[a].first), (int8_t*) (b + pool.arrays[a + 1].first),
                                (uint16_t*) (b + pool.arrays[a + 2].first), (uint16_t*) (b + pool.arrays[a + 3].first)});
+    if (lane != nullptr && lane_cells > 0) {
+        const uint64_t per0 = pool.arrays[0].second;
+        const int64_t n = (int64_t) ((uint64_t) (lane_cells / s.page_size) * per0 / G);   // whole chunks of every K / V array
+        bool ok = kv_fixed() && n > 0 && G % per0 == 0 && (int64_t) (G / per0) * (n + 1) <= pages;   // (kv_fixed: the solo session never unmaps a chunk)
+        for (int64_t j = 0; ok && j < n_layers; ++j) {
+            const int32_t e = lane[j].kv_elastic;
+            ok = e >= 0 && (size_t) e < g_pools.size() && !g_pools[(size_t) e]->alias && g_pools[(size_t) e]->off.size() >= 2;
+            for (size_t a = 0; ok && a < 2; ++a) {
+                const ElasticPool& sp = *g_pools[(size_t) e];
+                const int64_t c0 = (int64_t) (sp.off[a] / G), at0 = (int64_t) (pool.arrays[(size_t) (4 * j) + a].first / G) + 1;
+                ok = pool.arrays[(size_t) (4 * j) + a].second == per0 && sp.per_slot[a] == per0 && live_chunks(sp, a) >= n;
+                for (int64_t c = 0; ok && c < n; ++c) {
+                    const VmmChunk h = sp.range.handle(c0 + c);
+                    if (h == 0 || !pool.range->map_range(at0 + c, at0 + c + 1, [h] { return h; })) { ok = false; break; }
+                    theirs->push_back(at0 + c);
+                }
+            }
+        }
+        pool.lane_page = (int64_t) (G / per0);   // chunk 0 holds the sink run
+        pool.lane_pages = n * pool.lane_page;
+        if (!ok || !kv_lane_check(pool, lane, n_layers)) { kv_shared_close(pool); return false; }
+    }
     if (!kv_shared_extend(pool, pages, poison)) { kv_shared_close(pool); return false; }
     return true;
 }

@@ -129,8 +129,15 @@ public:
     /// [claude ms-20261214] G4b's one draft pass: the rounds of several drafters on ONE stream (each its round graph, the first drafter's
     /// stream), one wait for all.  Per drafter as its draft(); n == 1: draft() itself.  Each drafter's graph was captured on its own
     /// taps buffer (taps[i]).
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-23] `most`: how many drafts a drafter the next window can take.  The head, the top-k and the selector then run over those
+    /// rows only (the same first `most` drafts, the rest come back as -1); more than 8 drafters go in rounds of up to 8.
+    static bool draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
+                           const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err, int most = kDrafts);
+#else
     static bool draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
                            const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err);
+#endif
     /// [claude 12-15] the wide head (STRATA_BATCH_DF2_WIDE, default on): a clone's head input rows and logits live after its ring in
     /// its slot's memory (wide_bytes()), and its round graph stops before the head (its selector projection done); draft_many runs ONE
     /// df2_head_wide over every slot's rows (slot idx's area at idx * stride from slot 0's), then each clone's post graph (top-k +
@@ -176,6 +183,14 @@ private:
 
     int device_ = -1;
     cudaStream_t cs_ = nullptr;
+#if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp")
+    struct CloneStreams {   // [claude 12-23] the stream pair all slot clones of one parent run on
+        cudaStream_t a = nullptr, b = nullptr;
+        ~CloneStreams() { if (a) cudaStreamDestroy(a); if (b) cudaStreamDestroy(b); }
+    };
+    mutable std::shared_ptr<CloneStreams> clone_streams_;   ///< a parent's, made by its first clone
+    std::shared_ptr<CloneStreams> own_streams_;             ///< a clone's: cs_ and cs2_ are this pair
+#endif
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
@@ -235,6 +250,9 @@ private:
     bool wide_ = false;                     ///< [claude 12-15] set_wide
     int wide_idx_ = 0;
     uint64_t wide_stride_ = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    void leave_batch();
+#endif
     cudaGraphExec_t exec_post_ = nullptr;   ///< top-k + selector over this clone's logits (wide rounds)
     // [claude 12-19] the draft head's context ring (STRATA_DF2_RING=R with a vocabulary file): the gathered head holds the file's
     // tokens + the control tokens (static) and R slots that take the tokens the session sees (prompt and replies), oldest out.
@@ -310,11 +328,21 @@ private:
     cudaGraphExec_t ctx_exec_[kRows + 1] = {};   ///< the round's context part alone (meta copy + record_context), per n_new
     bool capture_ctx(int n, std::string& err);
     bool full_head_tail(cudaStream_t cs, std::string& err, bool do_head);
+#if __has_include("strata/core/geometry_selected.hpp")
+    static bool record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err, int block_rows);
+#else
     static bool record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err);
+#endif
     float* xdp2_ = nullptr;
     uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
     const Dflash2Drafter* hparent_ = nullptr;   ///< [claude 12-17] a clone's parent (its head split: the batched head's other half)
+#if __has_include("strata/core/geometry_selected.hpp")
+    static bool batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err, int kd);
+    /// [claude 12-23] every slot's context rows in one pass (each GEMM once, not once a slot).  False + empty err: not here (the slots' own graphs)
+    static bool batch_context(Batch& b, Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err);
+#else
     static bool batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err);
+#endif
 #endif
 };
 

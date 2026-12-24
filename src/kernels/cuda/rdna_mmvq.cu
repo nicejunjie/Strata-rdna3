@@ -7,6 +7,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <cstring>
+#include "strata/kernels/kacq.cuh"
+#endif
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"   // iq3s_grid (IQ3_S)
@@ -222,6 +226,9 @@ void kq_launch(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, i
         default: rdna_kq_kernel<FMT, 8><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
     }
 }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+#include "kq_wmma.cuh"
+#endif
 }  // namespace
 
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -235,6 +242,9 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
     constexpr bool kExactCols = false;
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
+#if defined(STRATA_USE_HIP)
+    if (w2v == nullptr && kqw::launch(type, w, xq, y, n_in, n_out, ncols, stream)) return true;   // the same bits, matrix cores
+#endif
     // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is
     // the same at any NC); a 9+ column window used to fall to another kernel and drift from solo (Qwen4 IQ quants, C9+)
     if (ncols > 8 && ncols <= 64 && n_in % QK == 0) {
@@ -277,6 +287,9 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
 #if __has_include("strata/core/geometry_selected.hpp")
+#if defined(STRATA_USE_HIP)
+    if (w2v == nullptr && kqw::launch(14, w, xq, y, n_in, n_out, ncols, stream)) return true;   // the same bits, matrix cores
+#endif
     // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is
     // the same at any NC); a 9+ column window used to fall to another kernel and drift from solo (Qwen4 IQ quants, C9+)
     if (ncols > 8 && ncols <= 64 && n_in % QK == 0) {

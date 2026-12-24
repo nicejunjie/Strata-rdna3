@@ -2221,9 +2221,14 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         bool q8 = q8w && a[0].q8_cnt != nullptr;
         for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
         for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = q8 ? a[t].q8_mixed : nullptr; b[t].q8_cnt = nullptr; }
-        if (n_tok <= 16 && stamp_buf == nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr &&
-            rdna_gr_read_wide(b, n_tok, xn_scratch, stream))   // [claude 12-15] STRATA_GR_WIDE: one pass
+        // [claude 12-23] ... under the stage profiler too (it took two slices there: 16 rows read as 38 us for the 23 they cost): the one pass is
+        // the "down" stage, "up" is empty.  A read that is not taken leaves its first stamp to the slices, which write it again
+        if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0, stream);
+        if (n_tok <= 16 && rdna_gr_enabled() && a[0].q8_down == nullptr &&
+            rdna_gr_read_wide(b, n_tok, xn_scratch, stream)) {   // [claude 12-15] STRATA_GR_WIDE: one pass
+            if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
             return q8 && rdna_gr_wide_q8();
+        }
         for (int t = 0; t < n_tok; ++t) b[t].q8_mixed = nullptr;
         for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
             const int nt = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;

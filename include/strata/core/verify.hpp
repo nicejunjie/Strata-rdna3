@@ -291,7 +291,11 @@ public:
 #if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-22] VRAM the captured window graphs leave free: below it the least recently used batch layouts go before a new one is made.  They
     /// used to go only when an allocation had failed: a card with many mixed requests ended with 12 MiB, and the next allocation is anybody's.
-    static constexpr uint64_t kGraphFloorBytes = 768ull << 20;
+    /// [claude 12-23] How many layouts are kept is a number (64, least recently used first) and their room is set aside before the K/V pool is filled:
+    /// 54 layouts took less than 124 MiB of a card, 2.3 MiB each.  With a floor of 768 MiB a full card kept ONE and captured again and again.
+    static constexpr size_t kBatchGraphs = 64;
+    static constexpr uint64_t kBatchGraphsBytes = kBatchGraphs * (3ull << 20);
+    static constexpr uint64_t kGraphFloorBytes = 128ull << 20;
 #endif
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP

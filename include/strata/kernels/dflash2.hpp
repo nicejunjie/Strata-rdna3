@@ -63,7 +63,7 @@ bool df2_attention_qwen4_many(int n, const float* q, long long q_st, const float
 /// [claude 12-22] the same with every group's ring addresses read on the device: rings[g] its keys, rings[8 + g] its values (this layer);
 /// anchor + 32 g its position words, part[g] scratch.  One captured launch serves any drafting slots.
 bool df2_attention_qwen4_rings(int n, const float* q, long long q_st, const unsigned long long* rings, const float* kblk, const float* vblk, long long kv_st,
-                               const int32_t* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd, long long xd_st, void* stream);
+                               const int32_t* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd, long long xd_st, void* stream, int block_rows = kDf2Rows);
 #endif
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
@@ -81,7 +81,11 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
 /// df2_conv without residual, then quantized.
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream);
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream
+#if __has_include("strata/core/geometry_selected.hpp")
+                    , int slot_rows = kDf2Rows   // [claude 12-23] rows a slot when several slots' rows are in one launch
+#endif
+                    );
 /// silu(gate) * up of `rows` rows of I, quantized.
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// GGUF Q8_0 blocks (34 bytes) of a matrix with rows of n_in -> the tiled qs plane and the tiled d plane (count = rows * n_in / 32 blocks).
@@ -90,7 +94,11 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream);
+                        float eps, void* xq, float* xd, void* stream
+#if __has_include("strata/core/geometry_selected.hpp")
+                    , int slot_rows = kDf2Rows   // [claude 12-23] rows a slot when several slots' rows are in one launch
+#endif
+                    );
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);
@@ -135,6 +143,22 @@ void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-23] df2_topk + df2_select for a batched round's slots (up to 8) in three launches instead of three a slot; the same values
+struct Df2PickSlots {
+    const float* logits[8]; int n[8]; uint32_t* scratch[8]; float* val[8]; int32_t* tok[8];
+    const float* hp[8]; const int32_t* anchor[8]; int32_t* out_tok[8]; float* out_prob[8];
+    const int32_t* idx_map; const uint16_t* pred_cb; const uint16_t* succ_cb;
+    int rank, rows;
+};
+void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream);
+/// [claude 12-23] the batched round's context rows of all slots together: a row's taps, its position and its slot; `rings`: [slot] keys, [8 + slot]
+/// values of one layer.  df2_quant_rows / df2_kv_ring, row by row the same values.
+struct Df2CtxRow { unsigned long long taps; int32_t pos, slot; };
+void df2_quant_rows_at(const Df2CtxRow* rows, int K, int ncols, void* xq, float* xd, void* stream);
+void df2_kv_ring_at(const float* kin, const float* vin, const float* gk, const Df2CtxRow* rows, const unsigned long long* rings, const float* table, int slots,
+                    int nrows, int heads, float eps, void* stream);
+#endif
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows
@@ -152,6 +176,12 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
 /// blocks and writes its logits at y0 + g * y_group_bytes (bytes) + j * ld_y floats, rows [0, rows)
 void df2_head_wide(const void* w_q80, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_y, int rows,
                    int n_in, int groups, int cols_per_group, void* stream);
+/// [claude 12-23] the wide head by its type: Q8_0 (8) or Q6_K (14, gfx11 matrix cores only); _takes: this card can
+bool df2_head_wide_takes(int type);
+bool df2_head_wide_mixed_t(int type, const void* w, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_part, int rows,
+                           int n_in, int groups, int cols_per_group, unsigned full_mask, int64_t ld_full, int rows_part, void* stream);
+void df2_head_wide_t(int type, const void* w, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_y, int rows,
+                     int n_in, int groups, int cols_per_group, void* stream);
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-15] df2_gemm for up to 64 columns in one launch (gfx11 WMMA; the batched drafter round). False: not run (another card)

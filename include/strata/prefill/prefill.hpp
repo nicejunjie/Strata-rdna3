@@ -360,6 +360,9 @@ public:
     /// read at 256K with streamed batch slots came after the K/V switch had taken the VRAM, and hipStreamCreate
     /// crashed inside the runtime, SIGSEGV).  Called once at serve start-up, on the card's device.
     bool tp_warm(std::string& err);
+    /// [claude 12-23] after the streams' queues are probed (READY): tp_warm's exchange stream leaves the hardware queue of this card's prompt
+    /// stream (an exchange behind the next layer's kernels waits for them) and stays, instead of a new one with a new queue at every read
+    void tp_settle();
     /// STRATA_TP_PREFILL=1 (default off)
     static bool tp_prefill_env();
 #if __has_include("strata/core/geometry_selected.hpp")
