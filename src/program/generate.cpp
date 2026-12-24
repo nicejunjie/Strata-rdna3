@@ -13668,7 +13668,7 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& sst = st == 0 ? ss : stages[(size_t) st - 1]->ss;
                 sn.dev = stage_ver_p(st, 0).device();
                 sn.bytes = gdn_snapshot_bytes(sst);
-                sn.state = (void*) sst.gdn_state;
+                sn.state = (void*) strata::core::gdn_flat(sst);
                 const strata::core::OnDevice on(sn.dev);
                 if (cudaMalloc((void**) &sn.buf[0], sn.bytes) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows 2: the GDN snapshot of stage %d (%.1f MiB) does "
@@ -21446,7 +21446,7 @@ int main(int argc, char** argv) {
                             std::vector<float> gb((size_t) gfull);
                             for (int64_t gi = 0; gi < S.gdn_alloc; ++gi) {
                                 uint64_t h = 0;
-                                if (cudaMemcpy(gb.data(), S.gdn_state + (size_t) gi * gfull, gfull * 4, cudaMemcpyDeviceToHost) == cudaSuccess) h = fnv(gb.data(), gb.size() * 4, 1469598103934665603ULL);
+                                if (cudaMemcpy(gb.data(), strata::core::gdn_flat(S) + (size_t) gi * gfull, gfull * 4, cudaMemcpyDeviceToHost) == cudaSuccess) h = fnv(gb.data(), gb.size() * 4, 1469598103934665603ULL);
                                 else cudaGetLastError();
                                 char ln[120];
                                 std::snprintf(ln, sizeof ln, "strata pfhash: gdn %lld %016llx\n", (long long) (S.gdn_ord0 + gi), (unsigned long long) h);
@@ -24123,13 +24123,13 @@ int main(int argc, char** argv) {
                     return h;
                 };
                 const ConvStateSizes z = conv_state_sizes(g, ss);
-                uint64_t h_gdn = hash_dev(ss.gdn_state, z.gdn, 1469598103934665603ull);
+                uint64_t h_gdn = hash_dev(strata::core::gdn_flat(ss), z.gdn, 1469598103934665603ull);
                 if (std::getenv("STRATA_STATE_HASH_GDN") != nullptr && ss.gdn_alloc > 0) {   // per GDN layer: which one differs first
                     const size_t per = z.gdn / (size_t) ss.gdn_alloc;
                     std::string s;
                     char b[8];
                     for (int64_t i = 0; i < ss.gdn_alloc; ++i) {
-                        std::snprintf(b, sizeof(b), "%04llx ", (unsigned long long) (hash_dev((const uint8_t*) ss.gdn_state + i * per, per, 1469598103934665603ull) & 0xffff));
+                        std::snprintf(b, sizeof(b), "%04llx ", (unsigned long long) (hash_dev((const uint8_t*) strata::core::gdn_flat(ss) + i * per, per, 1469598103934665603ull) & 0xffff));
                         s += b;
                     }
                     std::fprintf(stderr, "strata serve: STATE_HASH_GDN %s\n", s.c_str());

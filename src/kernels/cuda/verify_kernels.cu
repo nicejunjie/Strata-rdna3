@@ -2487,6 +2487,26 @@ thread_local bool t_od_marks = false;
 }  // namespace
 void own_dispatch_marks(bool on) { t_od_marks = on; }
 void own_dispatch_mark(cudaStream_t stream) { if (t_od_marks) own_dispatch_mark_kernel<<<1, 1, 0, stream>>>(STRATA_OD_MARK_MAGIC); }
+#if __has_include("strata/core/geometry_selected.hpp")
+namespace {
+#include "gdn_lazy.cuh"
+}  // namespace
+void gdn_step_norm_groups_lazy(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
+                               const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out) {
+    bool ok = groups.n >= 1 && groups.n <= kGdnSlotsMax && h && gate && beta && z && gamma && y && h_k > 0 && h_v % h_k == 0;
+    for (int i = 0; ok && i < groups.n; ++i) ok = groups.state[i] && pend.pend[i] && groups.ntok[i] == 1;
+    if (!ok) { std::fprintf(stderr, "gdn_step_norm_groups_lazy: invalid arguments\n"); std::exit(1); }
+    const dim3 g((unsigned) h_v, (unsigned) groups.n), b(S, RG);
+    if (xq_out) gdn_step_lazy_kernel<true><<<g, b, 0, (cudaStream_t) stream>>>(h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, static_cast<GdnQ81*>(xq_out), groups, pend);
+    else gdn_step_lazy_kernel<false><<<g, b, 0, (cudaStream_t) stream>>>(h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, groups, pend);
+    check("gdn_step_norm_groups_lazy");
+}
+void gdn_lazy_settle(float* state, int64_t state_stride, float* pend, int64_t pend_stride, int h_v, int n_layers, void* stream) {
+    if (!state || !pend || h_v < 1 || n_layers < 1) return;
+    gdn_lazy_settle_kernel<<<dim3((unsigned) h_v, (unsigned) n_layers), dim3(S, RG), 0, (cudaStream_t) stream>>>(state, (long long) state_stride, pend, (long long) pend_stride, h_v);
+    check("gdn_lazy_settle");
+}
+#endif
 namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
 struct StreamProbeReg {
     StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }

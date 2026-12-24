@@ -1,0 +1,131 @@
+// [claude 12-24] the recurrence step of a self-committing window (one row a slot) without rewriting the state each token.
+// gdn_step_norm_multi_kernel<false> reads and writes a head's 64 KB of state for every token: 16 streams x 30 layers is 0.94 GB a
+// window, the memory bandwidth's bound.  Here a step's update - the key k, the column factors delta and the decay g, 1 KB - is
+// appended beside the state, and the next steps replay the pending updates on what they read, in order, with the same expression
+// (s = fmaf(g, s, k * delta)): every value is bitwise the eager kernel's.  The step that finds kGdnPend - 1 updates pending writes
+// the state back.  gdn_lazy_settle writes a slot's state back at any point; the state's other readers and writers call it first.
+#pragma once
+// a layer's pending block: [head] { [P][S] k, [P][S] delta, [P] g, count, padding to 32 floats }
+constexpr int kGdnPendHead = kGdnPend * 2 * S + 32;
+static_assert(kGdnPend + 1 <= 32, "gdn_lazy: the g and the count share 32 floats");
+
+template <bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_lazy_kernel(const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
+                                                               const float* __restrict__ beta, const float* __restrict__ z,
+                                                               const float* __restrict__ gamma, float eps, float* __restrict__ y,
+                                                               int h_k, int h_v, GdnQ81* __restrict__ xq, GdnGroups grp, GdnPendRef pr) { STRATA_KACQ();
+    __shared__ __align__(16) float pk[kGdnPend][S];
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RG][S];
+    __shared__ float wsum[S / 32];
+    const int gi = blockIdx.y, f = grp.first[gi], head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y;
+    float* __restrict__ const state = grp.state[gi];
+    float* __restrict__ const pend = pr.pend[gi] + (size_t) head * kGdnPendHead;
+    const int qh = head % h_k, qk = S * h_k, value_dim = S * h_v;
+    const float* const ht = hbuf + (size_t) f * C;
+    // every read first
+    float* const base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    float d[kGdnPend - 1], pg[kGdnPend - 1], kq;
+#pragma unroll
+    for (int i = 0; i < kGdnPend - 1; ++i) d[i] = pend[(kGdnPend + i) * S + col];
+#pragma unroll
+    for (int i = 0; i < kGdnPend - 1; ++i) pg[i] = pend[2 * kGdnPend * S + i];
+    const int m = reinterpret_cast<const int*>(pend)[2 * kGdnPend * S + kGdnPend];
+    const float v = ht[2 * qk + head * S + col], be = beta[(size_t) f * h_v + head], ga = gate[(size_t) f * h_v + head];
+    kq = rg == 0 ? ht[qk + qh * S + col] : rg == 1 ? ht[qh * S + col] : 0.0f;
+    float kp[(kGdnPend - 1 + RG - 1) / RG];
+#pragma unroll
+    for (int j = 0; j < (kGdnPend - 1 + RG - 1) / RG; ++j) { const int i = j * RG + rg; kp[j] = i < kGdnPend - 1 ? pend[i * S + col] : 0.0f; }
+    const float gam = rg == 0 ? gamma[col] : 0.0f;
+    if (rg == 0) sk[col] = kq;
+    if (rg == 1) sq[col] = kq;
+#pragma unroll
+    for (int j = 0; j < (kGdnPend - 1 + RG - 1) / RG; ++j) { const int i = j * RG + rg; if (i < kGdnPend) pk[i][col] = kp[j]; }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kGdnPend - 1; ++i) {
+        if (i >= m) break;
+        const float4* const k4 = reinterpret_cast<const float4*>(&pk[i][rg * RPG]);
+        float4 q[RPG / 4];
+#pragma unroll
+        for (int r = 0; r < RPG / 4; ++r) q[r] = k4[r];
+#pragma unroll
+        for (int r = 0; r < RPG / 4; ++r) {
+            s[4 * r] = fmaf(pg[i], s[4 * r], q[r].x * d[i]); s[4 * r + 1] = fmaf(pg[i], s[4 * r + 1], q[r].y * d[i]);
+            s[4 * r + 2] = fmaf(pg[i], s[4 * r + 2], q[r].z * d[i]); s[4 * r + 3] = fmaf(pg[i], s[4 * r + 3], q[r].w * d[i]);
+        }
+    }
+    const float g = __expf(ga);
+    float kv = 0.0f;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+    red[rg][col] = kv;
+    __syncthreads();
+    const float kv_col = red[0][col] + red[1][col] + red[2][col] + red[3][col];
+    const float delta = (v - g * kv_col) * be;
+    float o = 0.0f;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) {
+        s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+        o = fmaf(s[r], sq[rg * RPG + r], o);
+    }
+    __syncthreads();
+    red[rg][col] = o;
+    __syncthreads();
+    float oc = 0.0f, sq_part = 0.0f;
+    if (rg == 0) {
+        oc = (red[0][col] + red[1][col] + red[2][col] + red[3][col]) * rsqrtf((float) S);
+        sq_part = oc * oc;
+    }
+    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+    __syncthreads();
+    if (rg == 0) {
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const float zz = z[(size_t) f * value_dim + head * S + col];
+        const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+        y[(size_t) f * value_dim + head * S + col] = yv;
+        if constexpr (Q) gdn_q8_1_store(xq + (size_t) f * value_dim / 32, (size_t) head * S + col, yv);
+    }
+    if (m >= kGdnPend - 1) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        if (rg == 0 && col == 0) reinterpret_cast<int*>(pend)[2 * kGdnPend * S + kGdnPend] = 0;
+    } else if (rg == 0) {
+        pend[(size_t) m * S + col] = kq;
+        pend[(size_t) (kGdnPend + m) * S + col] = delta;
+        if (col == 0) { pend[2 * kGdnPend * S + m] = g; reinterpret_cast<int*>(pend)[2 * kGdnPend * S + kGdnPend] = m + 1; }
+    }
+}
+
+// a slot's pending updates into its state, every layer (blockIdx.y = layer); the counts go to 0
+__global__ void __launch_bounds__(S * RG) gdn_lazy_settle_kernel(float* __restrict__ state, long long state_stride, float* __restrict__ pend,
+                                                                 long long pend_stride, int h_v) { STRATA_KACQ();
+    __shared__ float pk[kGdnPend][S];
+    const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y;
+    pend += (size_t) blockIdx.y * pend_stride + (size_t) head * kGdnPendHead;
+    int* const cnt = reinterpret_cast<int*>(pend) + 2 * kGdnPend * S + kGdnPend;
+    const int m = *cnt;
+    __syncthreads();
+    if (m <= 0) return;
+    for (int i = rg; i < m; i += RG) pk[i][col] = pend[(size_t) i * S + col];
+    float* const base = state + (size_t) blockIdx.y * state_stride + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    __syncthreads();
+    for (int i = 0; i < m; ++i) {
+        const float gj = pend[2 * kGdnPend * S + i], di = pend[(size_t) (kGdnPend + i) * S + col];
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = fmaf(gj, s[r], pk[i][rg * RPG + r] * di);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    if (rg == 0 && col == 0) *cnt = 0;
+}

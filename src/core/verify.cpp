@@ -858,6 +858,9 @@ static constexpr int64_t kPosTail = 0;
 cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then, bool force_worker) {
     const cudaError_t prev = window_launched();   // (an earlier window's launch is always finished by now)
     if (prev != cudaSuccess) return prev;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!last_batch_ && ss_ != nullptr && ss_->gdn_lazy && ss_->gdn_lazy->dirty) gdn_settle(*ss_, ss_->gdn_lazy->stream != (void*) cs_);   // [claude 12-24] a solo window reads and writes the state itself
+#endif
 #if STRATA_QSA_DPF_LAYOUT
     if (kPosTail > 0 && dpf_list_ != nullptr) {
         // [claude lctx-20261211] DPF: the epoch this window's long-graph selections see - a new one unless it follows a long window
@@ -2355,6 +2358,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         // [claude 12-18] the groups' q8_1 by the kernel itself (STRATA_GDN_GROUPS_Q=0: the separate quantize as before)
                         static const bool grp_q = [] { const char* e = std::getenv("STRATA_GDN_GROUPS_Q"); return !(e && e[0] == '0'); }();
                         gdn_grp_q = grp_q && g_qfuse();
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-24] a self-committing window: the state written back every few tokens (gdn_lazy.cuh, bitwise the same;
+                        // STRATA_GDN_LAZY=0: every token)
+                        static const bool lazy_on = [] { const char* e = std::getenv("STRATA_GDN_LAZY"); return !(e && e[0] == '0'); }();
+                        bool lazy = lazy_on && keep_rows && !prof_on_;
+                        strata::kernels::GdnPendRef gp;
+                        for (int i = 0; lazy && i < gg.n; ++i) {
+                            const SessionState& sx = slot_ss(gg.first[i]);
+                            lazy = gg.ntok[i] == 1 && sx.gdn_lazy != nullptr && sx.gdn_lazy->h_v == (int) HV;
+                            if (lazy) gp.pend[i] = sx.gdn_lazy->pend + (size_t) (gi - sx.gdn_ord0) * (size_t) sx.gdn_lazy->pend_stride;
+                        }
+                        if (lazy) {
+                            strata::kernels::gdn_step_norm_groups_lazy(gg, gp, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs,
+                                                                       gdn_grp_q ? (void*) ((uint8_t*) xq_ - (size_t) tb * (size_t) (ZV / 32) * 36u) : nullptr);
+                            rec_lazy_ = true;
+                        } else
 #endif
                         strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -5733,7 +5753,13 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 #if __has_include("strata/core/geometry_selected.hpp")
     strata::kernels::qsa_topk_set_capture_reach(b_deep_ ? max_blocks_ * shapes_of(*g_).idx_block : strata::kernels::kTopkSmallCells);
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    rec_lazy_ = false;
+#endif
     const bool ok = record_window(S, cs_, rerr);
+#if __has_include("strata/core/geometry_selected.hpp")
+    lazy_bm_[bkey(rows, S, hbase)] = rec_lazy_;
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     strata::kernels::qsa_topk_set_capture_reach(0);
 #endif
@@ -6152,6 +6178,18 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     bm_used_[key] = ++bm_tick_;
     if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    {   // [claude 12-24] gdn_lazy: this window leaves its slots' updates pending, or needs none pending from the windows before it
+        const auto lz = lazy_bm_.find(key);
+        const bool lazy = lz != lazy_bm_.end() && lz->second;
+        for (int t = 0; t < S; ++t) {
+            SessionState::GdnLazy* const z = slots_[(size_t) rows[t]]->gdn_lazy.get();
+            if (z == nullptr) continue;
+            if (z->dirty && (!lazy || z->stream != (void*) cs_)) gdn_settle(*slots_[(size_t) rows[t]], z->stream != (void*) cs_);
+            if (lazy) { z->stream = (void*) cs_; z->device = device_; z->dirty = true; }
+        }
+    }
+#endif
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {

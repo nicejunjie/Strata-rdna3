@@ -197,7 +197,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
             const int slot = conversation_detail::ckpt_acquire(h, total);
             if (slot >= 0) {
                 auto* a = static_cast<uint8_t*>(h.area[slot]);
-                bool ok = copy(a, ss.gdn_state, z.gdn, error, HostSide::none, true) &&
+                bool ok = copy(a, gdn_flat(ss), z.gdn, error, HostSide::none, true) &&
                           copy(a + off_ple, ss.ple_hist, n_ple, error, HostSide::none, true);
                 for (size_t j = 0; ok && j < layers; ++j) {
                     const auto& st = owned(ss, j);
@@ -234,7 +234,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     c.block_pos.assign_for_overwrite(layers * z.block_pos);
     auto failed = [&] { c.gdn.clear(); c.ple.clear(); c.tails.clear(); c.dead.clear(); c.block_pos.clear(); return false; };
     const auto D = HostSide::dst;
-    if (!copy(c.gdn.mutable_data(), ss.gdn_state, c.gdn.size(), error, D) ||
+    if (!copy(c.gdn.mutable_data(), gdn_flat(ss), c.gdn.size(), error, D) ||
         !copy(c.ple.mutable_data(), ss.ple_hist, c.ple.size(), error, D)) return failed();
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
@@ -324,7 +324,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     const TClock::time_point t2 = TClock::now();
     const auto S = HostSide::src;
-    if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error, S) ||
+    if (!copy(gdn_flat(ss), c.gdn.data(), c.gdn.size(), error, S) ||
         !copy(ss.ple_hist, c.ple.data(), c.ple.size(), error, S)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
@@ -371,7 +371,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, HostSide::none, queued); };
-    if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
+    if (!acopy(gdn_flat(to), gdn_flat(from), zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);

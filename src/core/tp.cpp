@@ -870,10 +870,10 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
         if (!is_qsa_layer(g, l) && host_only) {
             ++gi;
         } else if (!is_qsa_layer(g, l)) {
-            float* full = S0.gdn_state + (size_t) (gi - S0.gdn_ord0) * gfull;
+            float* full = gdn_flat(S0) + (size_t) (gi - S0.gdn_ord0) * gfull;
             for (int r = 0; r < R; ++r) {
                 const uint64_t hv = hvr[r];
-                float* half = tp_ss[r]->gdn_state + (size_t) gi * ghalfr[r];
+                float* half = gdn_flat(*tp_ss[r]) + (size_t) gi * ghalfr[r];
                 // the recurrence [S][HV][S]: this card's v-head ranges (v_heads), in local order
                 uint64_t lh = 0;
                 for (const Range& vr : v_heads(g, r, R)) {

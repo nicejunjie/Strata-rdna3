@@ -559,6 +559,10 @@ private:
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kVerifyMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::map<std::vector<int>, bool> lazy_bm_;   ///< [claude 12-24] layouts whose graph leaves recurrence updates pending (kernels/cuda/gdn_lazy.cuh)
+    bool rec_lazy_ = false;
+#endif
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;

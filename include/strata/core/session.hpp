@@ -23,6 +23,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <memory>
+#endif
 
 namespace strata::core {
 
@@ -33,6 +36,16 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] the updates of `gdn_state` that batch windows have not written back yet (kernels/cuda/gdn_lazy.cuh).  Every reader or
+    /// writer of the state outside a verify window's graph takes the pointer from gdn_flat(), which writes them back first.
+    struct GdnLazy {
+        float* pend = nullptr; int64_t pend_stride = 0, state_stride = 0; int h_v = 0, layers = 0;
+        void* stream = nullptr; int device = 0;   ///< the windows' (set with `dirty`)
+        bool dirty = false;
+    };
+    std::shared_ptr<GdnLazy> gdn_lazy;
+#endif
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
@@ -87,6 +100,18 @@ struct SessionState {
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
 };
+
+#if __has_include("strata/core/geometry_selected.hpp")
+/// queues the write-back of a session's pending recurrence updates on their windows' stream (`wait`: and waits for it)
+void gdn_settle(const SessionState& s, bool wait);
+#endif
+/// the recurrence states with nothing pending
+inline float* gdn_flat(const SessionState& s) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (s.gdn_lazy && s.gdn_lazy->dirty) gdn_settle(s, true);
+#endif
+    return s.gdn_state;
+}
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
 /// requires ZERO token-path allocations - a `cudaMalloc` that happened on the first token of a longer sequence

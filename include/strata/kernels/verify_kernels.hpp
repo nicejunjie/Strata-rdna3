@@ -88,6 +88,20 @@ struct GdnGroups {
     int ntok[kGdnSlotsMax] = {};
     int n = 0;
 };
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-24] gdn_lazy.cuh: a self-committing window's recurrence with the state written back every kGdnPend-th token; the
+/// updates in between are kept in `pend` (gdn_pend_floats(h_v) a layer and slot, zeroed before the first use) and replayed: bitwise the eager step.
+#ifndef STRATA_GDN_PEND
+#define STRATA_GDN_PEND 4
+#endif
+inline constexpr int kGdnPend = STRATA_GDN_PEND;
+inline constexpr int64_t gdn_pend_floats(int64_t h_v) { return h_v * (kGdnPend * 2 * 128 + 32); }
+struct GdnPendRef { float* pend[kGdnSlotsMax] = {}; };
+void gdn_step_norm_groups_lazy(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
+                               const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out);
+/// a slot's pending updates written into its state (n_layers layers, strides in floats); nothing pending: no change
+void gdn_lazy_settle(float* state, int64_t state_stride, float* pend, int64_t pend_stride, int h_v, int n_layers, void* stream);
+#endif
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,

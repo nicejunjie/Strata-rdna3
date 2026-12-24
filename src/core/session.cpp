@@ -1,5 +1,9 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/on_device.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -65,6 +69,9 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (g.ssm_state_size == 128) n += (uint64_t) gdn_n * strata::kernels::gdn_pend_floats(g.ssm_v_heads) * 4 + SESSION_STATE_ALIGN;   // [claude 12-24] gdn_lazy
+#endif
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, share_rope == nullptr) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -107,6 +114,17 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+#if __has_include("strata/core/geometry_selected.hpp")
+    s.gdn_lazy.reset();
+    if (g.ssm_state_size == 128 && s.gdn_alloc > 0) {   // [claude 12-24] (the counts are zeroed before the first window writes there: gdn_lazy_ready)
+        s.gdn_lazy = std::make_shared<SessionState::GdnLazy>();
+        s.gdn_lazy->pend_stride = strata::kernels::gdn_pend_floats(g.ssm_v_heads);
+        s.gdn_lazy->state_stride = (int64_t) gdn_state_floats(g);
+        s.gdn_lazy->h_v = (int) g.ssm_v_heads; s.gdn_lazy->layers = (int) s.gdn_alloc;
+        s.gdn_lazy->pend = (float*) take((uint64_t) s.gdn_alloc * s.gdn_lazy->pend_stride * 4);
+        if (cudaMemset(s.gdn_lazy->pend, 0, (size_t) (s.gdn_alloc * s.gdn_lazy->pend_stride) * 4) != cudaSuccess) { (void) cudaGetLastError(); s.gdn_lazy.reset(); }
+    }
+#endif
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -155,6 +173,20 @@ void window_reset();   // metal/src/engine/window.cpp: the decode window's runni
 namespace strata::core {
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+void gdn_settle(const SessionState& s, bool wait) {
+    SessionState::GdnLazy* const z = s.gdn_lazy.get();
+    if (z == nullptr || !z->dirty) return;
+    const OnDevice on(z->device);
+    strata::kernels::gdn_lazy_settle(s.gdn_state, z->state_stride, z->pend, z->pend_stride, z->h_v, z->layers, z->stream);
+    z->dirty = false;
+    if (wait && cudaStreamSynchronize((cudaStream_t) z->stream) != cudaSuccess) {
+        std::fprintf(stderr, "gdn_settle: the write-back failed\n");
+        std::exit(1);
+    }
+}
+#endif
+
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
 #if defined(STRATA_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
@@ -176,7 +208,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    cudaMemsetAsync(gdn_flat(s), 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -196,7 +228,7 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
+    s.gdn.state = gdn_flat(s) + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
     s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 }
 
@@ -823,7 +855,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
         // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
-            s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
+            s.gdn.state = gdn_flat(s) + (size_t) gdn_index * gdn_state_floats(g);
             s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
             ++gdn_index;
         }
