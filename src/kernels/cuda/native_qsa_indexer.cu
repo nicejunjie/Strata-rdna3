@@ -22,13 +22,9 @@
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/mrope.hpp"
-#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/native_rope.hpp"   // [claude] q4dec4: Q4NormRopeGroup (q4_nr_append)
-#endif
-#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
-#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <atomic>
@@ -381,8 +377,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): a QSA layer's window appends in ONE launch - the
+// [claude] q4fuse-20261206: a QSA layer's window appends in ONE launch - the
 // int8 K/V cells (kv_append_q8_steps: kv_append_q8_kernel<true>), the indexer tail's snapshot (copy_from_mapped) and the
 // indexer keys (native_qsa_indexer_append_steps: append<TAB>).  They touch disjoint memory except the tail, which the
 // snapshot reads before the append writes it: block 0 copies the tail, __syncthreads, then runs append's body exactly;
@@ -780,5 +775,4 @@ bool q4_qsa_append(const Q4QsaAppendArgs& a, const QsaShapes& s, const RopeScali
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
     return true;
 }
-#endif
 } // namespace strata::kernels

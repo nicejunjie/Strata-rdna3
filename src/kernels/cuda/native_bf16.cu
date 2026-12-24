@@ -10,14 +10,13 @@
 #include <stdexcept>
 #include <string>
 
-#if __has_include("strata/core/geometry_selected.hpp")
-#define STRATA_W16 1   // [claude 12-15] W16: 9..16-row windows take one 16-column launch (each column bitwise its narrow result)
-#define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { mmvf_wide_launch<N>(n_tok, __VA_ARGS__); break; }
 // [claude 12-15] exact 7/8 (each row's arithmetic is the generic loop's: bitwise); harness route_rows: 7.6 -> ~4 us a layer
 #define STRATA_MMVF_X78(N, ...) case 7: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 7, true>, __VA_ARGS__); break; \
                                 case 8: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, true>, __VA_ARGS__); break;
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_W16 1   // [claude 12-15] W16: 9..16-row windows take one 16-column launch (each column bitwise its narrow result)
+#define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { mmvf_wide_launch<N>(n_tok, __VA_ARGS__); break; }
 #else
-#define STRATA_MMVF_X78(N, ...)
 #define STRATA_W16 0
 #define STRATA_MMVF_WIDE_PRE(N, ...)
 #endif
@@ -651,8 +650,7 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
     }
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): two BF16 matrices on the same f32 rows (the QSA
+// [claude] q4fuse-20261206: two BF16 matrices on the same f32 rows (the QSA
 // indexer's query and key projections) in ONE launch of bf16_f32_mmvf_multi_kernel - the second matrix's rows ride as its
 // aux rows (blocks from n_out on), each row the same arithmetic as its own launch.  One token: the single-row
 // bf16_gemv_fp32_mmvf call runs bf16_f32_mmvf_kernel, whose order (pairs, two ordered __fmaf_rn, warp then block sum) the
@@ -688,6 +686,7 @@ bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y,
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-16] map: {pitch, nr, cw, cgap, cadd, rlo[8], radd[8]} in elements (WeightRef::map_* order)
 bool q8xl_bf16_mmvf_mapped(const float* x, int64_t ldx, const uint16_t* w, const int* map, float* y, int64_t ldy, int64_t n_out,
                            const uint16_t* w2, const int* map2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok,

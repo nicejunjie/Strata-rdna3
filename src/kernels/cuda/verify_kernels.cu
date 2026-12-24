@@ -169,7 +169,6 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
     }
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4dec3: gdn_ab_body for one token with the row length a template constant (N = n_embd): every weight and input
 // load of the lane is issued before the first fmaf (the runtime-bounded loop waited on each iteration's loads in turn:
 // 8 dependent round trips at n 2048).  The same fmaf sequence per accumulator and the same xor tree: bitwise.
@@ -234,10 +233,8 @@ __global__ void __launch_bounds__(S) q4f_conv_ab1_kernel(int conv_blocks, float*
         gdn_ab_body_split1<N>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, h_v);
     }
 }
-#endif
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): gdn_conv_ab_kernel for 2+ tokens with the a/b
+// [claude] q4fuse-20261206: gdn_conv_ab_kernel for 2+ tokens with the a/b
 // projections spread over the token rows too - the a/b blocks of grid row t compute token t alone (gdn_ab_body for one
 // token on row t's input, gate and beta), where the original's blockIdx.y == 0 blocks walked all T tokens one after
 // another (a 64-row GEMV whose chain grew with T).  A token's accumulator gets the same fmaf sequence and the same xor
@@ -262,7 +259,6 @@ __global__ void __launch_bounds__(S) q4f_conv_ab_kernel(int conv_blocks, float* 
                                  beta + t * (size_t) h_v, n, h_v, 1);
     }
 }
-#endif
 
 // State-only commit kernel: each head's 128 independent state columns are split across 4 blocks of 32 columns
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
@@ -963,8 +959,8 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
 }
 
 namespace {
-#if __has_include("strata/core/geometry_selected.hpp") && defined(__HIPCC__)
-// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): the 1-GPU window's greedy pick and its #879 finite flags
+#if defined(__HIPCC__)
+// [claude] q4fuse-20261206: the 1-GPU window's greedy pick and its #879 finite flags
 // in ONE launch over many blocks a row.  sampler_greedy_kernel (one 1024-thread block a row, ~59 us at T1 for 248,320 logits)
 // answers the LOWEST index of the largest non-NaN value above -inf, else 0 - an order-free rule, so any partition picks
 // the same token (argmax_rows' CUDA kernel rests on the same fact).  The flags: logits_nonfinite_kernel's chunks
@@ -1154,6 +1150,12 @@ bool q4_argmax_prob_nf(const float* logits, int n_rows, int n, void* scratch, in
     return true;
 }
 namespace {
+#else
+}  // namespace
+bool q4_argmax_nf(const float*, int, int, void*, int32_t*, uint32_t*, void*) { return false; }
+bool q4_head_argmax_part_nf(const float*, int, int, int, int, float*, uint32_t*, void*, void*) { return false; }
+bool q4_argmax_prob_nf(const float*, int, int, void*, int32_t*, float*, void*) { return false; }
+namespace {
 #endif
 }  // namespace
 #if !defined(__HIPCC__)   // warp-32 kernels: an AMD card keeps the one-block row_top_prob and sampler_greedy_kernel
@@ -1293,11 +1295,7 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
     check("row_top_prob_split");
 }
 #else
-#if __has_include("strata/core/geometry_selected.hpp")
 uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(Q4ArgRow); }   // [claude] q4fuse: q4_argmax_nf's
-#else
-uint64_t argmax_rows_scratch_bytes(int) { return 0; }
-#endif
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
     std::fprintf(stderr, "argmax_rows: not built for this backend\n");
     std::exit(1);
@@ -1467,14 +1465,15 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
-#if __has_include("strata/core/geometry_selected.hpp")
     static const bool q4_ab = [] { const char* v = std::getenv("STRATA_Q4_AB"); return v == nullptr || v[0] != '0'; }();
-    // [claude] q4dec3: the a/b rows' loads first (gdn_ab_body_split1) at n_embd 2048; STRATA_Q4_ABSPLIT=0 keeps the loop
+    // [claude] q4dec3: the a/b rows' loads first (gdn_ab_body_split1) at n_embd 2048 / 2560; STRATA_Q4_ABSPLIT=0 keeps the loop
     static const bool q4_abs = [] { const char* v = std::getenv("STRATA_Q4_ABSPLIT"); return v == nullptr || v[0] != '0'; }();
-    const bool split = q4_abs && n_embd == 2048;
     if (q4_ab && n_tok >= 2) {
-        if (split)
+        if (q4_abs && n_embd == 2048)
             q4f_conv_ab_kernel<2048><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                                         w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+        else if (q4_abs && n_embd == 2560)
+            q4f_conv_ab_kernel<2560><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
                                                          w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
         else
             q4f_conv_ab_kernel<0><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
@@ -1482,13 +1481,16 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
         check("gdn_conv_ab_multi");
         return;
     }
-    if (split && n_tok == 1) {
-        q4f_conv_ab1_kernel<2048><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
-                                                      w_alpha, w_beta, dt, ssm_a, gate, beta, h_v);
+    if (q4_abs && n_tok == 1 && (n_embd == 2048 || n_embd == 2560)) {
+        if (n_embd == 2048)
+            q4f_conv_ab1_kernel<2048><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                                          w_alpha, w_beta, dt, ssm_a, gate, beta, h_v);
+        else
+            q4f_conv_ab1_kernel<2560><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x,
+                                                          w_alpha, w_beta, dt, ssm_a, gate, beta, h_v);
         check("gdn_conv_ab_multi");
         return;
     }
-#endif
     switch (n_tok) {
         case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
@@ -1496,9 +1498,9 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
         case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-#if __has_include("strata/core/geometry_selected.hpp")
         case 7: gdn_conv_ab_kernel<7, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;   // [claude 12-15] exact 7/8 (per-row arithmetic as the generic loop)
         case 8: gdn_conv_ab_kernel<8, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+#if __has_include("strata/core/geometry_selected.hpp")
         case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:   // [claude 12-15] W32: the 16-row kernel as before
             gdn_conv_ab_kernel<16, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
 #endif
@@ -1651,9 +1653,9 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         case 4: gdn_ab_multi_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 5: gdn_ab_multi_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 6: gdn_ab_multi_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
-#if __has_include("strata/core/geometry_selected.hpp")
         case 7: gdn_ab_multi_kernel<7, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;   // [claude 12-15] exact 7/8 (per-row arithmetic as the generic loop)
         case 8: gdn_ab_multi_kernel<8, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+#if __has_include("strata/core/geometry_selected.hpp")
         case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:   // [claude 12-15] W32: the 16-row kernel as before
             gdn_ab_multi_kernel<16, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
 #endif

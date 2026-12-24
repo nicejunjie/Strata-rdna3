@@ -2556,7 +2556,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
-#if __has_include("strata/core/geometry_selected.hpp")
                 // [claude] q4fuse: the query and indexer-query projections move up here, and the keys', queries' and indexer
                 // queries' norm + RoPE (and the q/gate split copy) run as ONE launch (q4_norm_rope3, bitwise the separate
                 // launches); q_chain / idx_query below are then skipped.  A one-token window or the batched rows only, no
@@ -2667,25 +2666,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 if (!sidem && !q4ik) idx_key(cs);
-#else
-                if (!sidem) idx_key(cs);
-#endif
                 stamp(l, 7, grp);
+                bool qkv3_fused = false;
+                bool kv_paired = false;
 #if __has_include("strata/core/geometry_selected.hpp")
-                const bool qkv3_fused = q4nr && !q8_attn &&
+                qkv3_fused = q4nr && !q8_attn &&
                     wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
                     wq->map_pitch == 0 && wk->map_pitch == 0 && wv->map_pitch == 0 &&
                     strata::kernels::q4_q80_wmma_triple(
                         wq->native_data, wk->native_data, wv->native_data, xq_,
                         qfull_ + tb * NH * 2 * HD, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
                         (int) N, (int) (NH * 2 * HD), (int) (NKV * HD), (int) (NKV * HD), n, cs);
-                if (!qkv3_fused && !mm2(wk, kcur_ + tb * NKV * HD, (int) (NKV * HD), wv, vcur_ + tb * NKV * HD, (int) (NKV * HD), (int) N))
+                kv_paired = !qkv3_fused && mm2(wk, kcur_ + tb * NKV * HD, (int) (NKV * HD), wv, vcur_ + tb * NKV * HD, (int) (NKV * HD), (int) N);
 #endif
-                {
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (!qkv3_fused && !kv_paired) {
+                    const bool kv_rdna_paired = wk->map_pitch == 0 && wv->map_pitch == 0 && wk->native_type == wv->native_type &&
+                        !(g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wk->native_type, n, (int) (NKV * HD))) &&
+                        strata::kernels::rdna_mmvq_pair(wk->native_type, wk->native_data, wv->native_data, xq_,
+                                                        kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (int) N,
+                                                        (int) (NKV * HD), (int) (NKV * HD), n, cs);
+                    if (!kv_rdna_paired) {
+                        mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                        mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    }
                 }
-#if __has_include("strata/core/geometry_selected.hpp")
                 if (q4nr) {
                     if (!qkv3_fused) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                     if (q4ik) {
@@ -2711,7 +2715,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return false;
                     }
                 } else
-#endif
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -2721,7 +2724,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
-#if __has_include("strata/core/geometry_selected.hpp")
                 // [claude] q4fuse: the tail snapshot, the int8 K/V cells and the indexer keys' append in ONE launch
                 // (q4_qsa_append, bitwise the three); the batched int8 case without a side mixer only
                 bool q4ap = nrap_done;   // [claude] q4dec4: q4_nr_append already appended
@@ -2729,9 +2731,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (q4ap) {
                 } else {
                 if (!sidem) idx_snap(cs);
-#else
-                if (!sidem) idx_snap(cs);
-#endif
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
                 if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -2780,21 +2779,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
                 }
                 if (!sidem) idx_append(cs);
-#if __has_include("strata/core/geometry_selected.hpp")
                 }   // q4ap
-#endif
                 stamp(l, 9, grp);
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
                 } else {
-#if __has_include("strata/core/geometry_selected.hpp")
                     if (!q4nr) {
-#endif
                     if (!side_proj && !q_chain(cs)) return false;
                     if (!sidem) idx_query(cs);
-#if __has_include("strata/core/geometry_selected.hpp")
                     }
-#endif
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
@@ -2969,7 +2962,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs))) {
-#if __has_include("strata/core/geometry_selected.hpp")
                 // [claude] q4dec4: the merge applies the gate and the out projection's quantization too (bitwise the
                 // merge + q4_gate_quantize_q8_1 below); not with a KV rotation (its inverse runs between the two)
                 if (!st.kv_rot && !st.kv_hybrid && (qb || (n == 1 && native_qsa_enabled())) &&
@@ -2981,14 +2973,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                               attn32_ + tb * NH * HD, xq_, cs))
                     gq_merged = true;
                 else
-#endif
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-#if __has_include("strata/core/geometry_selected.hpp")
                 // [claude] q4fuse: the gate and the out projection's quantization in one launch (bitwise the two)
                 const bool q4gq = (qb || (n == 1 && native_qsa_enabled())) &&
                                   strata::kernels::q4_gate_quantize_q8_1(nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr);
@@ -2998,7 +2988,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                            xq_, (int) (n * NH), (int) HD, cs);
                     il_ready = false;
                 } else
-#endif
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
@@ -3010,9 +2999,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
-#if __has_include("strata/core/geometry_selected.hpp")
                 if (!q4gq)
-#endif
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
 #if __has_include("strata/core/geometry_selected.hpp")
                 xf_cur = attn32_ + tb * NH * HD;   // [claude] q8xl: q4_gate_quantize_q8_1 / the merge wrote these rows too
@@ -3793,7 +3780,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-#if __has_include("strata/core/geometry_selected.hpp")
         // [claude] q4fuse: the pick and the finite flags in one multi-block launch (bitwise sampler_greedy_kernel's token and
         // logits_nonfinite_rows' words); the flags' launch below is then skipped
         const bool q4am = !argmax_rows_wanted() &&
@@ -3801,7 +3787,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                         nan_guard_on() ? m_nf_ : nullptr, cs);
         if (q4am) {
         } else
-#endif
         if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
             argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
         } else {
@@ -3811,9 +3796,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
         }
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
-#if __has_include("strata/core/geometry_selected.hpp")
         if (!q4am)
-#endif
         if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
     }
     stamp(g.n_layers, 1, 0);

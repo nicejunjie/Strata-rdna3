@@ -4412,8 +4412,9 @@ bool q4_q80_wmma_triple(const void* w1, const void* w2, const void* w3, const vo
 bool q4_q80_wave_pair(const void*, const void*, const void*, float*, float*, int, int, int, int, void*) { return false; }
 bool q4_q80_wmma_triple(const void*, const void*, const void*, const void*, float*, float*, float*, int, int, int, int, int, void*) { return false; }
 #endif
+#endif
 
-// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): the QSA output gate (native_qsa_gate_apply's
+// [claude] q4fuse-20261206: the QSA output gate (native_qsa_gate_apply's
 // `attn * (1 / (1 + expf(-raw)))`) and native_quantize_q8_1_kernel's quantization of its result in ONE launch: thread i
 // computes element i as the gate kernel does, stores it (the f32 copy the separate path left behind) and quantizes it
 // with the quantize kernel's code - every byte equal to the two launches'.
@@ -4450,6 +4451,5 @@ bool q4_gate_quantize_q8_1(const float* attn, const float* q_full, float* out, v
     launch_check();
     return true;
 }
-#endif
 
 } // namespace strata::kernels

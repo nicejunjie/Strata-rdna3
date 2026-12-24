@@ -6,9 +6,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
-#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/q8_1_finite.hpp"   // [claude] q4dec4: the merge + gate-quantize epilogue
-#endif
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -1124,7 +1122,6 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4dec4: attn_merge_v2_kernel and then, per element, q4f_gate_quantize_kernel's code (native_mmvq.cu) on the
 // merged value: thread d of head h / query y is element i = (y * n_head + h) * HD + d of the gate launch, its 32-lane
 // quantization group is this block's wave (HD 256 = 8 waves of 32), so the warp max / sum see the same 32 values in the
@@ -1212,7 +1209,6 @@ bool qsa_decode_attn_batch_gq(const float* q, const QsaAttnPools& pools, const i
     }
     return true;
 }
-#endif
 
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {

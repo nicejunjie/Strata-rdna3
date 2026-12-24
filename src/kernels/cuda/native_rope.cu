@@ -243,8 +243,7 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): a QSA layer's three norm + RoPE steps - the keys,
+// [claude] q4fuse-20261206: a QSA layer's three norm + RoPE steps - the keys,
 // the queries (read out of the q|gate rows, the split copy folded in) and the indexer queries - in ONE launch instead of
 // up to seven (copy, then native_qsa_rms_norm_weighted's norm<256> and native_rope_apply's apply<false> per group).  A
 // block is one row of one group: it runs norm<256>'s body line for line (the same partial sums, warp_sum, block sum,
@@ -340,5 +339,4 @@ bool q4_norm_rope3(const Q4NormRopeGroup* groups, int n_groups, int n_rot, float
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
     return true;
 }
-#endif
 }
