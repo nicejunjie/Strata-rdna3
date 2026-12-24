@@ -1175,7 +1175,12 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_gq_kernel(const float* __res
     const size_t head = i / HD, channel = i % HD;
     const float raw = q_full[head * 2 * HD + HD + channel];
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
-    const float xi = a * sigmoid;
+    float xi = a * sigmoid;
+#if defined(__HIPCC__)
+    // Prevent LLVM from contracting `xi + shfl_xor(xi, 16)` into v_fmac_f32(a, sigmoid, ...),
+    // keeping warp_sum bit-exact with separate gate + quantize_q8_1 launches.
+    asm("" : "+v"(xi));
+#endif
     gated[i] = xi;
     const float amax = gq_warp_max(fabsf(xi));
     const float sum = gq_warp_sum(xi);

@@ -4427,7 +4427,12 @@ __global__ void q4f_gate_quantize_kernel(const float* __restrict__ attn, const f
     const std::size_t head = std::size_t(i) / head_dim, channel = std::size_t(i) % head_dim;
     const float raw = q_full[head * 2 * head_dim + head_dim + channel];
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
-    const float xi = attn[i] * sigmoid;
+    float xi = attn[i] * sigmoid;
+#if defined(__HIPCC__)
+    // Prevent LLVM from contracting `xi + shfl_xor(xi, 16)` into v_fmac_f32(attn[i], sigmoid, ...),
+    // keeping warp_sum bit-exact with separate gate + quantize_q8_1 launches.
+    asm("" : "+v"(xi));
+#endif
     out[i] = xi;
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
