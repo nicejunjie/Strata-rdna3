@@ -181,7 +181,6 @@ __global__ void __launch_bounds__(256) kern32(const Q80Block* __restrict__ w, Ma
     }
 #endif
 }
-inline bool b32_on() { static const bool v = [] { const char* e = std::getenv("STRATA_Q80_B32"); return e != nullptr && e[0] == '1'; }(); return v; }
 inline int min_cols() {
     static const int v = [] { const char* e = std::getenv("STRATA_Q80_WMMA_MIN"); return e ? std::atoi(e) : 5; }();
     return v;
@@ -200,17 +199,22 @@ inline bool on() {
 // true: ran (ncols >= STRATA_Q80_WMMA_MIN, n_out % 16 == 0); mm (MkMat-like, may be null): the TP alias map
 template <class MM>
 inline bool launch(const void* w, const MM* mm, const void* xq, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+#if defined(STRATA_Q80_SUM32)
+    if (!on() || ncols < min_cols() || ncols < 1 || n_in % 32 != 0 || n_out < 1 || n_in <= 0) return false;
+#else
     if (!on() || ncols < min_cols() || ncols < 1 || n_in % 32 != 0 || n_out % 16 != 0 || n_in <= 0) return false;
+#endif
     Map m;
     if (mm != nullptr && mm->pitch > 0) {
         m.pitch = mm->pitch; m.nr = mm->nr; m.cadd = mm->cadd;
         if (mm->cw > 0) { m.cshift = __builtin_ctz((unsigned) mm->cw); m.cgap = mm->cgap; }
         for (int k = 0; k < 8; ++k) { m.rlo[k] = mm->rlo[k]; m.radd[k] = mm->radd[k]; }
     }
-    const unsigned grid = unsigned(n_out / 16);
+    const unsigned grid = unsigned((n_out + 15) / 16);
     const Q80Block* W = static_cast<const Q80Block*>(w);
     const Q81Block* X = static_cast<const Q81Block*>(xq);
-    if (b32_on()) {   // (measurement: the few-column paths keep the old order so far)
+#if defined(STRATA_Q80_SUM32)
+    {
         for (int c0 = 0; c0 < ncols; c0 += 32) {
             const int nc = ncols - c0 < 32 ? ncols - c0 : 32;
             const Q81Block* Xc = X + std::size_t(c0) * (n_in / 32); float* yc = y + std::size_t(c0) * n_out;
@@ -219,6 +223,7 @@ inline bool launch(const void* w, const MM* mm, const void* xq, float* y, int n_
         }
         return true;
     }
+#endif
     for (int c0 = 0; c0 < ncols; c0 += 16) {
         const int nc = ncols - c0 < 16 ? ncols - c0 : 16;
         const Q81Block* Xc = X + std::size_t(c0) * (n_in / 32);

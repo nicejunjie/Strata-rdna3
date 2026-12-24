@@ -13,6 +13,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int kQ4PlanMax = 128;   // verify_kernels.cu's kResidentPlanMax
+constexpr int kQ4PlanWide = 256;  // [claude 12-23] 17..32 rows x 8: every thread of the top-k's 256-thread block owns an entry (kResidentPlanWide's body)
 
 template <int NE, int KK>
 __device__ __forceinline__ void q4_topk_rank_body(const float* __restrict__ logits, int n_tokens,
@@ -156,8 +157,9 @@ __device__ __forceinline__ void q4_topk_rank_body(const float* __restrict__ logi
     }
 }
 
+template <int PM = kQ4PlanMax>
 __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
-    // ---- resident_plan_kernel (verify_kernels.cu), threads >= kQ4PlanMax idle but at every barrier
+    // ---- resident_plan_kernel (verify_kernels.cu), threads >= PM idle but at every barrier
     const int32_t* __restrict__ ids = pa.ids;
     const int n = pa.n, k = pa.k;
     const int32_t* __restrict__ res = pa.res;
@@ -171,12 +173,12 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
     const uint32_t ring = pa.ring;
     volatile uint32_t* plan_err = pa.plan_err;
     const bool partial = pa.partial;
-    __shared__ int32_t s_ids[kQ4PlanMax];
-    __shared__ int32_t s_excl[kQ4PlanMax];
-    __shared__ int32_t s_wsum[4];
+    __shared__ int32_t s_ids[PM];
+    __shared__ int32_t s_excl[PM];
+    __shared__ int32_t s_wsum[PM / 32];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
-    const bool act = tid < kQ4PlanMax;
+    const bool act = tid < PM;
     if (tid == 0) s_bad = 0;
     __syncthreads();
 
@@ -240,7 +242,7 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
     if (is_first) {
         int tot = s_excl[tid];
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < PM / 32; ++w) {
             if (w < warp) tot += s_wsum[w];
         }
         const int grp_idx = tot & 0xffff;
@@ -252,7 +254,7 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < PM / 32; ++w) {
             if (w < fj_warp) fj_tot += s_wsum[w];
         }
         const int out_idx = (fj_tot >> 16) + rank_in_group;
@@ -260,7 +262,9 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        const int sum = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) sum += s_wsum[w];
         const int groups = sum & 0xffff, entries = partial ? (sum >> 16) : n;
         start[groups] = entries;
         start2[0] = entries;

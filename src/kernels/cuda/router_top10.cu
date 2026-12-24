@@ -416,11 +416,11 @@ __global__ void __launch_bounds__(NE) q4_topk_rank_kernel(const float* __restric
 // fence before, its acquire fence after: no block waits on another, so nothing depends on co-residency) builds the plan
 // with resident_plan_kernel's body (verify_kernels.cu, copied line for line; threads 128.. of the block only take its
 // barriers) and puts the counter back to 0.  Saves the plan's launch (~2.4 us in a graph) on the MoE's serial chain.
-template <int NE, int KK>
+template <int NE, int KK, int PM = kQ4PlanMax>
 __global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restrict__ logits, int n_tokens,
                                                           int* __restrict__ ids_out, float* __restrict__ weights,
                                                           RouterPlanArgs pa, unsigned* __restrict__ ctr) { STRATA_KACQ();
-    static_assert(NE >= kQ4PlanMax && NE % 32 == 0, "q4_topk_plan_kernel: the plan needs 128 threads of the block");
+    static_assert(NE >= PM && NE % 32 == 0, "q4_topk_plan_kernel: the plan needs a thread an entry");
     q4_topk_rank_body<NE, KK>(logits, n_tokens, ids_out, weights, (int) blockIdx.x);
     __shared__ unsigned s_tk;
     __threadfence();
@@ -430,7 +430,7 @@ __global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restric
     if (s_tk != gridDim.x - 1) return;
     __threadfence();   // every wave: the other blocks' ids
     if (threadIdx.x == 0) *ctr = 0u;
-    q4_plan_body(pa);
+    q4_plan_body<PM>(pa);
     if (pa.xsend != nullptr) {   // [claude 12-18] the routing to the peer (tp_exchange mode 1: the store, then the flag)
         __syncthreads();
         for (long long i = threadIdx.x; i < pa.xsend_n; i += blockDim.x) pa.xa.peer_inbox[i] = pa.xsend[i];
@@ -524,7 +524,11 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
                 pa->ids == ids && pa->n <= kQ4PlanMax && q4_route_shared_launch(logits, n_tokens, ids, weights, pa, stream)) {
                 t_plan_taken = true;   // [claude] q4topk: with the shared expert's tiles (native_mmvq.cu)
             } else if (q4_rank && q4_plan && pa != nullptr && n_expert == 256 && k == 8 && pa->n == n_tokens * k &&
-                pa->ids == ids && pa->n <= kQ4PlanMax && (pctr = q4_plan_ctr(pa->pl)) != nullptr) {
+                pa->ids == ids && pa->n <= kQ4PlanWide && (pctr = q4_plan_ctr(pa->pl)) != nullptr) {
+                if (pa->n > kQ4PlanMax)
+                    q4_topk_plan_kernel<256, 8, kQ4PlanWide><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, ids, weights,
+                                                                                                                     *pa, pctr);
+                else
                 q4_topk_plan_kernel<256, 8><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, ids, weights,
                                                                                                     *pa, pctr);
                 t_plan_taken = true;

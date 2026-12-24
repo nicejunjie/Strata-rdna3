@@ -1139,7 +1139,30 @@ struct SmallTraits<Q80Block, 8> {
         const float d1 = __low2float(x->ds);
         return r.d0 * d1 * float(sumi);
     }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+    __device__ static int dot(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        const int* u = reinterpret_cast<const int*>(x->qs) + iqs;
+        return STRATA_DP4A(r.v[1], u[1], STRATA_DP4A(r.v[0], u[0], 0));
+    }
+#endif
 };
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(STRATA_Q80_SUM8)
+// [claude 12-23] Q8_0 in the selected shapes: the 32 products of a block summed as integers over its four lanes, one conversion a block, a chain over
+// the blocks k = b, b + 8, ... for each place b = lane / 4, then ((0+1)+(2+3)) + ((4+5)+(6+7)) - the order q80_wmma.cuh's matrix-core kernel takes, at
+// every column count and in every form of the product (-DSTRATA_Q80_SUM8: the order before, 8 values a conversion)
+#define STRATA_Q80_SUM32 1
+__device__ __forceinline__ float q80s_acc(float acc, int s, float d) {
+    s += __builtin_amdgcn_update_dpp(0, s, 0x161, 0xf, 0xf, false);
+    s += __builtin_amdgcn_update_dpp(0, s, 0x162, 0xf, 0xf, false);
+    return __fmaf_rn(d, (float) s, acc);
+}
+__device__ __forceinline__ float q80s_tree(float v) {   // every lane ends with the sum
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 8, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 16, 32);
+    return v;
+}
+#endif
 
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 // [claude] q4split-20261207 (not compiled into the Flash-Next shape): the split-load GEMV body.  A wave issues ALL of its
@@ -1208,6 +1231,26 @@ __device__ __forceinline__ void split_load(SplitW<F, BPR>& r, const typename F::
 template<typename F, int NC, int BPR>
 __device__ __forceinline__ void split_apply(const SplitW<F, BPR>& r, const Q81Block* __restrict__ x, int x_stride, int lane,
                                             float (&tmp)[NC][WARPS]) {
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {   // the chain in tmp[j][0]; q80s_tree finishes it
+#pragma unroll
+        for (int it = 0; it < SplitW<F, BPR>::IT; ++it)
+#pragma unroll
+            for (int g = 0; g < WARPS; ++g)
+                if (split_has<F, BPR>(g, it)) {
+                    const int tid = lane + g * WARP, kqs = F::kqs(tid), kbx = tid / F::T + it * F::BPI;
+                    typename F::W b;
+                    b.v[0] = r.w[g][it].v[0]; b.v[1] = r.w[g][it].v[1];
+                    const float d0 = __half2float(__ushort_as_half(r.w[g][it].dh));
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                        tmp[j][0] = q80s_acc(tmp[j][0], F::dot(b, xb, kqs), __low2float(xb->ds) * d0);
+                    }
+                }
+        return;
+    }
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -2092,6 +2135,19 @@ __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restric
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
     float tmp[NCOLS][WARPS] = {};
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        const int kqs = F::kqs(lane);
+        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 8) {
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                tmp[j][0] = q80s_acc(tmp[j][0], F::dot(wv, xb, kqs), __low2float(xb->ds) * wv.d0);
+            }
+        }
+    } else
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -2105,6 +2161,13 @@ __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restric
     }
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            const float v = q80s_tree(tmp[j][0]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+            continue;
+        }
+#endif
         float v = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
@@ -2130,6 +2193,13 @@ __global__ void native_mmvq_wave_split_kernel(const typename F::Block* __restric
     split_apply<F, NCOLS, BPR>(r, x, x_stride, lane, tmp);
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            const float v = q80s_tree(tmp[j][0]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+            continue;
+        }
+#endif
         float v = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
@@ -2172,7 +2242,11 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
         return;
     }
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q80_SUM32)
+    if (g_wave_exact || std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+#else
     if (g_wave_exact) {
+#endif
 #if defined(STRATA_Q4_SPLIT_BODY)
         if (wave_split_launch<F, NCOLS>(w, x, y, n_in, n_out, blocks, s)) return;
 #endif
@@ -2223,6 +2297,13 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<Weight, Q80Block>) {   // one order for every shape: the wave kernels only
+        wave_launch<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        launch_check();
+        return;
+    }
+#endif
     // gfx1100 screen: short output matrices lose occupancy with one wave/row;
     // 6144-wide projections were tied. Keep their existing layout in mode 2.
     // Selection depends only on shape, never on the number of verify tokens.
@@ -3196,6 +3277,9 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_Q80_SUM32)
+    return false;   // (that kernel's order; two calls)
+#endif
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
@@ -3292,6 +3376,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // [claude 12-23] 17..32 columns in one pass over the weights (kq_wmma.cuh: every column's bits as at any other count)
     if (ncols > MAX_NCOLS && ncols <= 32 && rdna_q6k_enabled() &&
         ((ggml_type == 14 && rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) ||
+#if defined(STRATA_Q80_SUM32)
+         (ggml_type == 8 && !q8_packed_registry().count(weights) &&
+          q80w::launch(weights, (const MkMat*) nullptr, x_q8_1, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream))) ||
+#endif
          ((ggml_type == 12 || ggml_type == 13 || ggml_type == 23) && rdna_kq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)))) return;
     if (ncols > MAX_NCOLS) {   // [claude 12-15] W32: 17..32-column windows in 16-column launches (each column as before)
         for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
@@ -3708,6 +3796,19 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
             split_apply<Q4sF, NC, BPR>(r, x, x_stride, lane, tmp);
         }
     } else {
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<Q4sF, SmallTraits<Q80Block, 8>>) {
+        const int kqs = Q4sF::kqs(lane);
+        for (int kbx = lane / 4; kbx < bpr; kbx += 8) {
+            const typename Q4sF::W wv = Q4sF::load(wr + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                tmp[j][0] = q80s_acc(tmp[j][0], Q4sF::dot(wv, xb, kqs), __low2float(xb->ds) * wv.d0);
+            }
+        }
+    } else
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -3721,6 +3822,10 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
     }
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        v[j] = q80s_tree(tmp[j][0]);
+        continue;
+#endif
         float s = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) s += tmp[j][g];
@@ -4097,6 +4202,19 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
         split_load<F, BPR>(r, w + std::size_t(row) * blocks_per_row, lane);
         split_apply<F, NCOLS, BPR>(r, x, x_stride, lane, tmp);
     } else {
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        const int kqs = F::kqs(lane);
+        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 8) {
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                tmp[j][0] = q80s_acc(tmp[j][0], F::dot(wv, xb, kqs), __low2float(xb->ds) * wv.d0);
+            }
+        }
+    } else
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -4111,6 +4229,13 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
     }
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            const float v = q80s_tree(tmp[j][0]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+            continue;
+        }
+#endif
         float v = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) v += tmp[j][g];

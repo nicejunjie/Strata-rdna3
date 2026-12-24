@@ -68,6 +68,23 @@ __device__ __forceinline__ void quant_body(const float* __restrict__ x, Q81Block
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(STRATA_Q80_SUM8)
+// [claude 12-23] Q8_0 in the selected shapes: the 32 products of a block summed as integers over its four lanes, one conversion a block, a chain over
+// the blocks k = b, b + 8, ... for each place b = lane / 4, then ((0+1)+(2+3)) + ((4+5)+(6+7)) - the order q80_wmma.cuh's matrix-core kernel takes, at
+// every column count and in every form of the product (-DSTRATA_Q80_SUM8: the order before, 8 values a conversion)
+#define STRATA_Q80_SUM32 1
+__device__ __forceinline__ float q80s_acc(float acc, int s, float d) {
+    s += __builtin_amdgcn_update_dpp(0, s, 0x161, 0xf, 0xf, false);
+    s += __builtin_amdgcn_update_dpp(0, s, 0x162, 0xf, 0xf, false);
+    return __fmaf_rn(d, (float) s, acc);
+}
+__device__ __forceinline__ float q80s_tree(float v) {   // every lane ends with the sum
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 8, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 16, 32);
+    return v;
+}
+#endif
 // ---- SmallTraits<Q80Block, 8> + native_mmvq_wave_exact_kernel (one 256-thread virtual block = 8 rows, a wave each)
 struct Q80Traits {
     static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
@@ -115,6 +132,34 @@ __device__ __forceinline__ void gemv_q80_body(const Q80Block* __restrict__ w, co
     const Q80Block* __restrict__ wrow = w + std::size_t(prow) * pitch;
     const int x_stride = xs_zero ? 0 : n_in / Q8K;
     float tmp[NCOLS][WARPS] = {};
+#if defined(STRATA_Q80_SUM32)
+    {
+        const int kqs = F::kqs(lane);
+        float acc[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 8) {
+            const F::W wv = F::load(MAP ? wrow + kbx + cadd + (kbx >> cshift) * cgap : w + std::size_t(row) * blocks_per_row + kbx, kqs);
+            int u[NCOLS][2];
+            float d1[NCOLS];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) u[j][i] = reinterpret_cast<const int*>(xb->qs)[kqs + i];
+                d1[j] = __low2float(xb->ds);
+            }
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) acc[j] = q80s_acc(acc[j], STRATA_DP4A(wv.v[1], u[j][1], STRATA_DP4A(wv.v[0], u[j][0], 0)), d1[j] * wv.d0);
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float v = q80s_tree(acc[j]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+        }
+        return;
+    }
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -607,6 +652,39 @@ __device__ __forceinline__ void gemv_q80_split_body(const Q80Block* __restrict__
             }
         }
     }
+#if defined(STRATA_Q80_SUM32)
+    {
+        float acc[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+#pragma unroll
+        for (int it = 0; it < IT; ++it)
+#pragma unroll
+            for (int g = 0; g < WARPS; ++g)
+                if ((g * WARP) / F::T + it * F::BPI < blocks_per_row) {
+                    const int tid = lane + g * WARP, kqs = F::kqs(tid), kbx = tid / F::T + it * F::BPI;
+                    int u[NCOLS][2];
+                    float d1[NCOLS];
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) {
+                        const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+#pragma unroll
+                        for (int i = 0; i < 2; ++i) u[j][i] = reinterpret_cast<const int*>(xb->qs)[kqs + i];
+                        d1[j] = __low2float(xb->ds);
+                    }
+                    const float d0 = __half2float(__ushort_as_half(wv[g][it].dh));
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)
+                        acc[j] = q80s_acc(acc[j], STRATA_DP4A(wv[g][it].v[1], u[j][1], STRATA_DP4A(wv[g][it].v[0], u[j][0], 0)), d1[j] * d0);
+                }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float v = q80s_tree(acc[j]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+        }
+        return;
+    }
+#endif
     float tmp[NCOLS][WARPS] = {};
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {

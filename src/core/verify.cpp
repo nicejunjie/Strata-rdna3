@@ -427,6 +427,10 @@ bool one_row_per_slot(const int* rows, int S) {
             if (rows[i] == rows[j]) return false;
     return S >= 1;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// the most plan entries the top-k's launch builds (STRATA_Q4_PLAN_WIDE=0: 16 rows as before)
+int q4_plan_most() { static const int v = [] { const char* e = std::getenv("STRATA_Q4_PLAN_WIDE"); return e && e[0] == '0' ? 128 : 256; }(); return v; }
+#endif
 bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && one_row_per_slot(rows, S); }
 
 // The shared expert runs on its own stream, forked off and joined back per layer (`sh_fork` in record_window).  The
@@ -3140,7 +3144,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool q4p_tp = tp_gpu_only_;
 #endif
         strata::kernels::RouterPlanArgs q4pa{};
-        const bool q4p_want = !kFlashNextShape && NE == 256 && K == 8 && dec_batch && n * K <= 128 /* [claude 12-15] kQ4PlanMax: 16-row windows */ && !rs_recv && !rs_on_ &&
+        const bool q4p_want = !kFlashNextShape && NE == 256 && K == 8 && dec_batch && n * K <= q4_plan_most() /* [claude 12-23] 32-row windows (16 before) */ && !rs_recv && !rs_on_ &&
                               (q4p_tp || ar_on());
         if (q4p_want) {
             q4pa = strata::kernels::RouterPlanArgs{ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
