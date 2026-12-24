@@ -35,8 +35,14 @@ struct Deal {
 
 /// the deal (generate.cpp's loop, unchanged): mode "half" (default), "layer", "global" or "split"; split = the first layer of
 /// card 1's half (split_at[0]); ratio = card 1's share of each layer's selected pairs
+/// hot (with hot_half = half a layer's experts): the share is ratio + hot in the layer's better-ranked half and ratio - hot in the other: the
+/// same number of experts a card, so the same VRAM, but more of the work on card 1 (hot > 0) or card 0 - for a pair of unequal cards
 inline Deal deal(const std::vector<Pair>& profile, int64_t split, int64_t n_layers, const std::string& mode, int64_t budget,
-                 double ratio) {
+                 double ratio, double hot = 0.0, int64_t hot_half = 0) {
+    const auto cum = [&](int64_t k) {
+        if (hot == 0.0 || hot_half <= 0) return (int64_t) std::floor((double) k * ratio);
+        return (int64_t) std::floor((double) k * ratio + hot * (double) (k <= hot_half ? k : 2 * hot_half - k));
+    };
     Deal d;
     std::vector<int64_t> per_layer((size_t) n_layers, 0);
     int64_t taken[2] = {0, 0}, tail_n = 0;
@@ -52,7 +58,7 @@ inline Deal deal(const std::vector<Pair>& profile, int64_t split, int64_t n_laye
             // alternate within the layer, offset by layer ("split": the layer split's own placement, a test)
             const int64_t k = per_layer[(size_t) l] + (l & 1);   // the layer's rank among its selected (offset by layer)
             const int card = mode == "split" ? half
-                           : ((int64_t) std::floor((double) (k + 1) * ratio) > (int64_t) std::floor((double) k * ratio)) ? 1 : 0;
+                           : (cum(k + 1) > cum(k)) ? 1 : 0;
             d.sel[card].push_back(pr);
             ++per_layer[(size_t) l];
             ++taken[half];

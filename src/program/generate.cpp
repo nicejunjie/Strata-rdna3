@@ -6493,7 +6493,17 @@ int main(int argc, char** argv) {
             const int64_t budget = pin_owner_env ? (int64_t) profile.size() : budget_set;   // the whole ranking is selected
             const bool set_b = pin_owner_env || set_b_env;
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-24] STRATA_TP_DEAL_HOT (pinned owners): card 1's share is ratio + hot in the hotter half of a layer's experts, ratio - hot in
+            // the other half (tp_deal.hpp): moves work between unequal cards without moving VRAM
+            static const double hot = [] { const char* v = std::getenv("STRATA_TP_DEAL_HOT"); return v ? std::clamp(std::atof(v), -0.4, 0.4) : 0.0; }();
+            const strata::program::tp_deal::Deal dl = strata::program::tp_deal::deal(profile, split_at[0], g.n_layers, deal, budget, ratio, pin_owner_env ? hot : 0.0, g.n_expert / 2);
+            if (pin_owner_env && hot != 0.0)
+                std::fprintf(stderr, "strata generate: tensor parallel deal: card 1's share %.3f of the hotter half of each layer, %.3f of the other: %zu + %zu experts\n",
+                             ratio + hot, ratio - hot, dl.sel[0].size(), dl.sel[1].size());
+#else
             const strata::program::tp_deal::Deal dl = strata::program::tp_deal::deal(profile, split_at[0], g.n_layers, deal, budget, ratio);
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
             if (pin_owner_env) {
                 pin_owner.resize((size_t) (g.n_layers * g.n_expert));
@@ -18102,7 +18112,16 @@ int main(int argc, char** argv) {
             }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
             strata::core::Verifier& cver = tp_on ? tpv[0] : ver;   // [claude 12-15] TP batch: rank 0 commits both cards (next_)
-            if (!(multi_rows ? cver.commit_slot_prefixes(keep.data(), err) : cver.commit_slots(err))) {
+            // [claude 12-24] a window whose drafts the batched MTP round makes: the round first (it reads the window's rows, not the committed state), the
+            // commit behind it on the same queue, while the host prepares the next window.  Nothing between here and there reads a committed state
+            static const bool commit_late_on = [] { const char* e = std::getenv("STRATA_BATCH_COMMIT_LATE"); return !(e && e[0] == '0'); }();
+            bool commit_late = commit_late_on && tp_on && multi_rows && bmtp != nullptr && !plain_win, commit_failed = false;
+            auto commit_now = [&] {
+                if (!commit_late) return;
+                commit_late = false;
+                if (!cver.commit_slot_prefixes(keep.data(), err)) commit_failed = true;
+            };
+            if (!commit_late && !(multi_rows ? cver.commit_slot_prefixes(keep.data(), err) : cver.commit_slots(err))) {
 #else
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
 #endif
@@ -18422,7 +18441,9 @@ int main(int argc, char** argv) {
                         int32_t od[strata::core::MtpBatch::kSlots];
                         float op[strata::core::MtpBatch::kSlots];
                         std::string de;
-                        if (!bmtp->run_on(tpv[0].own_stream()) || !bmtp->round(tpv[0].own_R_all(), rows, S + m, S, od, op, de)) {
+                        const bool begun = bmtp->run_on(tpv[0].own_stream()) && bmtp->begin(tpv[0].own_R_all(), rows, S + m, S, de);
+                        commit_now();
+                        if (!begun || !bmtp->finish(od, op, de)) {
                             std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", de.c_str());
                             (void) cudaGetLastError();
                             bmtp.reset();
@@ -18467,6 +18488,11 @@ int main(int argc, char** argv) {
                         (void) cudaGetLastError();
                         bmtp.reset();
                     }
+                }
+                commit_now();   // (behind the round where there is one)
+                if (commit_failed) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
                 }
                 int32_t hy_t[strata::core::MtpBatch::kSlots];
                 float hy_p[strata::core::MtpBatch::kSlots];
