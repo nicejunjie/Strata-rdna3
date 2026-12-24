@@ -1456,20 +1456,21 @@ uint64_t Dflash2Drafter::wide_bytes(int64_t max_rows) const {   // the head's q8
 
 struct Dflash2Drafter::Batch {
 #if __has_include("strata/core/geometry_selected.hpp")
-    // [claude 12-22] any slot can be in a batched round: its index only names it (kMaxIdx), up to 8 of them draft at once (the row buffers)
+    // [claude 12-22] any slot can be in a batched round: its index only names it (kMaxIdx), the row buffers bound how many draft at once
     static constexpr int kMaxIdx = 32;
     Dflash2Drafter* slot[kMaxIdx] = {};
     // the block's graph knows positions only (blk[n]: n drafting slots, position j = ds[j]): what belongs to a slot - its position words and its
     // rings' addresses - is staged per round, what it leaves for the head and the selector lies here by position
-    static constexpr int kMetaWords = 8 * 32, kRowWords = kMetaWords + 8 * 16 * 2, kTabWords = kRowWords + 2 * 64;   ///< [position][32] words, then
-                                             ///< [layer][k 8, v 8] addresses, then every block row's position [64] and token [64]
+    static constexpr int kBS = kernels::kDf2BatchSlots;   // [claude 12-23] up to 16 of them, while their rows fit the 64 of the buffers (one draft: 2 rows each)
+    static constexpr int kMetaWords = kBS * 32, kRowWords = kMetaWords + 8 * 2 * kBS * 2, kTabWords = kRowWords + 2 * 64;   ///< [position][32] words, then
+                                             ///< [layer][k kBS, v kBS] addresses, then every block row's position [64] and token [64]
     int rows = kRows;                        ///< this round's block rows a slot: its rows lie at [position * rows ..) in hsel and gx, its drafts from + 1
     size_t rowb = 0;                         ///< a q8_1 row's bytes
     float* hsel_of(int i, int rank) const { return hsel + (size_t) (i * rows + 1) * (size_t) rank; }
     uint8_t* gx_of(int i) const { return gx + (size_t) (i * rows + 1) * rowb; }
     int32_t *h_tab = nullptr, *m_tab = nullptr, *d_tab = nullptr;
     // [claude 12-23] the context pass over all slots' rows: [64] Df2CtxRow, [64] positions, [layer][k 8, v 8] ring addresses; the fc's wide input
-    static constexpr int kCtxWords = 64 * 4 + 64 + 8 * 16 * 2;
+    static constexpr int kCtxWords = 64 * 4 + 64 + 8 * 2 * kBS * 2;
     int32_t *hc_tab = nullptr, *mc_tab = nullptr, *dc_tab = nullptr;
     uint8_t* xqc = nullptr;
     float* xdc = nullptr;
@@ -1479,7 +1480,7 @@ struct Dflash2Drafter::Batch {
     Dflash2Drafter* slot[8] = {};
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
-    cudaGraphExec_t blk[9][5] = {};   ///< [slots][block rows / 2]
+    cudaGraphExec_t blk[kBS + 1][5] = {};   ///< [slots][block rows / 2]
 #else
     cudaGraphExec_t blk[9] = {};
 #endif
@@ -1748,9 +1749,9 @@ bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std:
             gw({qp.c_str(), kp.c_str(), vp.c_str()}, {b.q, b.k, b.v}, b.xq2, b.xd2);
             df2_norm_rope_qk(b.q, b.k, c0->f32(p + "self_attn.q_norm.weight"), c0->f32(p + "self_attn.k_norm.weight"), b.rt, b.qn, b.kblk, B, NH, NKV, c0->eps_, cs);
 #if __has_include("strata/core/geometry_selected.hpp")
-            float* pt[8];
+            float* pt[Batch::kBS];
             for (int i = 0; i < G; ++i) pt[i] = b.slot[i]->part_;   // scratch of the round: any slot's
-            const unsigned long long* rings = reinterpret_cast<const unsigned long long*>(b.d_tab + Batch::kMetaWords) + 16 * l;
+            const unsigned long long* rings = reinterpret_cast<const unsigned long long*>(b.d_tab + Batch::kMetaWords) + 2 * Batch::kBS * l;
             if (!df2_attention_qwen4_rings(G, b.qn, (long long) R * A, rings, b.kblk, b.v, (long long) R * NKV * HD, b.d_tab + 17, kRing, pt, b.xq,
                                            (long long) R * A, b.xd, (long long) R * (A / 32), cs, R))
                 throw std::runtime_error("dflash2: the batched attention does not take this drafter");
@@ -1814,7 +1815,7 @@ bool Dflash2Drafter::batch_context(Batch& b, Dflash2Drafter* const* ds, int n, c
     const int N = c0->N_, tap_n = (int) c0->taps_.size() * N;
     int T = 0;
     for (int i = 0; i < n; ++i) T += n_new[i];
-    if (!on || n > 8 || T < 1 || T > 64 || c0->L_ > 8 || skip_part("ctx")) return false;
+    if (!on || n > Batch::kBS || T < 1 || T > 64 || c0->L_ > 8 || skip_part("ctx")) return false;
     auto* rows = reinterpret_cast<Df2CtxRow*>(b.hc_tab);
     int32_t* pos = b.hc_tab + 64 * 4;
     auto* rings = reinterpret_cast<unsigned long long*>(b.hc_tab + 64 * 5);
@@ -1825,8 +1826,8 @@ bool Dflash2Drafter::batch_context(Batch& b, Dflash2Drafter* const* ds, int n, c
         }
     for (int l = 0; l < c0->L_; ++l)
         for (int i = 0; i < n; ++i) {
-            rings[16 * l + i] = (unsigned long long) (uintptr_t) ds[i]->kring_[l];
-            rings[16 * l + 8 + i] = (unsigned long long) (uintptr_t) ds[i]->vring_[l];
+            rings[2 * Batch::kBS * l + i] = (unsigned long long) (uintptr_t) ds[i]->kring_[l];
+            rings[2 * Batch::kBS * l + Batch::kBS + i] = (unsigned long long) (uintptr_t) ds[i]->vring_[l];
         }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const auto* drows = reinterpret_cast<const Df2CtxRow*>(b.dc_tab);
@@ -1843,7 +1844,7 @@ bool Dflash2Drafter::batch_context(Batch& b, Dflash2Drafter* const* ds, int n, c
             const std::string p = "layers." + std::to_string(l) + ".self_attn.";
             const Df2Mat kv[2] = {m(p + "k_proj.weight", b.k), m(p + "v_proj.weight", b.v)};
             if (!df2_gemm_wide(kv, 2, b.xq, b.xd, N, T, cs)) throw std::runtime_error("the batched context's keys and values");
-            df2_kv_ring_at(b.k, b.v, c0->f32(p + "k_norm.weight"), drows, drings + 16 * l, b.rt, kRing, T, c0->NKV_, c0->eps_, cs);
+            df2_kv_ring_at(b.k, b.v, c0->f32(p + "k_norm.weight"), drows, drings + 2 * Batch::kBS * l, b.rt, kRing, T, c0->NKV_, c0->eps_, cs);
         }
     } catch (const std::exception& e) {
         err = std::string("dflash2: ") + e.what();
@@ -2008,7 +2009,11 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
 bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
                                 const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err, int most) {
     const int kd = std::max(1, std::min(most, (int) kDrafts));
-    if (n > 8) {   // the batched round's row buffers hold 8 drafters
+    // [claude 12-23] 9..16 drafters of one draft each in one round (2 rows each, one pass over the block's and the head's weights: the head takes 16
+    // columns a pass); more drafts, whole-head rounds or STRATA_DF2_ROUND16=0: 8 at a time, as before
+    static const bool r16 = [] { const char* e = std::getenv("STRATA_DF2_ROUND16"); return !(e && e[0] == '0'); }();
+    static const bool r16_short = [] { const char* e = std::getenv("STRATA_DF2_BLOCK_SHORT"); return !(e && e[0] == '0'); }();
+    if (n > 8 && !(r16 && r16_short && kd == 1 && n <= Batch::kBS)) {
         for (int i = 0; i < n; i += 8)
             if (!draft_many(ds + i, std::min(8, n - i), taps + i, n_new + i, pos0 + i, anchor + i, drafts + i, probs + i, err, most)) return false;
         return true;
@@ -2060,7 +2065,7 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     int G = 0;
     for (int i = 0; bt != nullptr && i < n; ++i) G = std::max(G, ds[i]->wide_idx_ + 1);
 #if __has_include("strata/core/geometry_selected.hpp")
-    if (n > 8 || G > Batch::kMaxIdx) bt = nullptr;   // [claude 12-22] 8 drafting slots of any index
+    if (n > Batch::kBS || G > Batch::kMaxIdx) bt = nullptr;   // [claude 12-22] any index
 #else
     if (G > 8) bt = nullptr;   // [claude 12-19] Codex review: slot[8] / sel[8] / blkm[256] hold 8 wide indices; a C9..C16 batch draining
                                // to <= 5 drafting streams can keep a slot >= 8 - the per-slot rounds below, not an out-of-bounds read
@@ -2112,8 +2117,8 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
                 bt->h_tab[Batch::kRowWords + 64 + i * br + r] = ds[i]->h_meta_[24 + r];
             }
             for (int l = 0; l < ds[i]->L_ && l < 8; ++l) {
-                ring_tab[16 * l + i] = (unsigned long long) (uintptr_t) ds[i]->kring_[l];
-                ring_tab[16 * l + 8 + i] = (unsigned long long) (uintptr_t) ds[i]->vring_[l];
+                ring_tab[2 * Batch::kBS * l + i] = (unsigned long long) (uintptr_t) ds[i]->kring_[l];
+                ring_tab[2 * Batch::kBS * l + Batch::kBS + i] = (unsigned long long) (uintptr_t) ds[i]->vring_[l];
             }
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);

@@ -18281,6 +18281,18 @@ int main(int argc, char** argv) {
                                    (o.draft_conf <= 0.0 || share_all || (chain *= (double) sl.d2p[(size_t) k]) >= o.draft_conf))
                                 ++k;
                             sl.nd = k;
+#if __has_include("strata/core/geometry_selected.hpp")
+                            {   // [claude 12-23] measurement STRATA_BATCH_DRAFT_LOG=file: "window slots | slot position anchor | draft:probability ..." -
+                                // the later rounds' anchors and kept drafts give every draft's truth (which drafts a row budget should take)
+                                static FILE* dlog = [] { const char* v = std::getenv("STRATA_BATCH_DRAFT_LOG"); return v && *v ? std::fopen(v, "w") : nullptr; }();
+                                if (dlog != nullptr) {
+                                    std::fprintf(dlog, "%lld %d | %d %lld %d |", (long long) bt_windows, A, who[i], (long long) sl.p, (int) sl.x);
+                                    for (int q = 0; q < k; ++q) std::fprintf(dlog, " %d:%.5f", (int) sl.d2[(size_t) q], (double) sl.d2p[(size_t) q]);
+                                    std::fputc(10, dlog);
+                                    std::fflush(dlog);
+                                }
+                            }
+#endif
                         }
                 }
                 bt_draft += msd(wd, Clock::now());

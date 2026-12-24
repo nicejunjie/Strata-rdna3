@@ -145,14 +145,15 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream);
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-23] df2_topk + df2_select for a batched round's slots (up to 8) in three launches instead of three a slot; the same values
+inline constexpr int kDf2BatchSlots = 16;   ///< [claude 12-23] drafting slots of one batched round (was 8)
 struct Df2PickSlots {
-    const float* logits[8]; int n[8]; uint32_t* scratch[8]; float* val[8]; int32_t* tok[8];
-    const float* hp[8]; const int32_t* anchor[8]; int32_t* out_tok[8]; float* out_prob[8];
+    const float* logits[kDf2BatchSlots]; int n[kDf2BatchSlots]; uint32_t* scratch[kDf2BatchSlots]; float* val[kDf2BatchSlots]; int32_t* tok[kDf2BatchSlots];
+    const float* hp[kDf2BatchSlots]; const int32_t* anchor[kDf2BatchSlots]; int32_t* out_tok[kDf2BatchSlots]; float* out_prob[kDf2BatchSlots];
     const int32_t* idx_map; const uint16_t* pred_cb; const uint16_t* succ_cb;
     int rank, rows;
 };
 void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream);
-/// [claude 12-23] the batched round's context rows of all slots together: a row's taps, its position and its slot; `rings`: [slot] keys, [8 + slot]
+/// [claude 12-23] the batched round's context rows of all slots together: a row's taps, its position and its slot; `rings`: [slot] keys, [kDf2BatchSlots + slot]
 /// values of one layer.  df2_quant_rows / df2_kv_ring, row by row the same values.
 struct Df2CtxRow { unsigned long long taps; int32_t pos, slot; };
 void df2_quant_rows_at(const Df2CtxRow* rows, int K, int ncols, void* xq, float* xd, void* stream);

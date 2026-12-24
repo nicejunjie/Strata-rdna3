@@ -462,11 +462,15 @@ __global__ void attn_merge_gqa_kernel(const float* __restrict__ part, int8_t* __
 // [claude 12-18] the batched round's slots in one launch (blockIdx.z = slot): each slot's ring, anchor and partials; its query / block
 // K/V / output rows at a fixed stride.  n = 0: one slot (the arguments as given)
 struct Df2AttnZ {
+#if __has_include("strata/core/geometry_selected.hpp")
+    const float* kring[8]; const float* vring[8]; const int32_t* anchor[kDf2BatchSlots]; float* part[kDf2BatchSlots];
+#else
     const float* kring[8]; const float* vring[8]; const int32_t* anchor[8]; float* part[8];
+#endif
     long long q_st, kv_st, xq_st, xd_st;
     int n;
 #if __has_include("strata/core/geometry_selected.hpp")
-    const unsigned long long* rings;   // [claude 12-22] set: the ring addresses are read here ([g] keys, [8 + g] values)
+    const unsigned long long* rings;   // [claude 12-22] set: the ring addresses are read here ([g] keys, [kDf2BatchSlots + g] values)
     int rb;
 #endif
 };
@@ -480,7 +484,7 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
         q += i * z.q_st; kblk += i * z.kv_st; vblk += i * z.kv_st;
         kring = z.kring[i]; vring = z.vring[i]; anchor_pos = z.anchor[i]; part = z.part[i];
 #if __has_include("strata/core/geometry_selected.hpp")
-        if (z.rings != nullptr) { kring = (const float*) z.rings[i]; vring = (const float*) z.rings[8 + i]; }
+        if (z.rings != nullptr) { kring = (const float*) z.rings[i]; vring = (const float*) z.rings[kDf2BatchSlots + i]; }
 #endif
     }
     constexpr int HD = 128, NQB = GQA * 8 / QB, GS = Df2Log2<GQA>::v, NHQ = KV * GQA, QG = GQA * 8 / 32, CH = kDf2Chunk;
@@ -1293,7 +1297,7 @@ bool df2_attention_qwen4_many(int n, const float* q, long long q_st, const float
 #if __has_include("strata/core/geometry_selected.hpp")
 bool df2_attention_qwen4_rings(int n, const float* q, long long q_st, const unsigned long long* rings, const float* kblk, const float* vblk, long long kv_st,
                                const int32_t* anchor, int ring_slots, float* const* part, void* xq, long long xq_st, float* xd, long long xd_st, void* stream, int block_rows) {
-    if (strata::core::kFlashNextShape || g_attn_variant != 0 || n < 2 || n > 8 || block_rows < 2 || block_rows > kDf2Rows || block_rows % 2 != 0) return false;
+    if (strata::core::kFlashNextShape || g_attn_variant != 0 || n < 2 || n > kDf2BatchSlots || block_rows < 2 || block_rows > kDf2Rows || block_rows % 2 != 0) return false;
     Df2AttnZ z{};
     for (int i = 0; i < n; ++i) { z.anchor[i] = anchor + 32 * i; z.part[i] = part[i]; }
     z.rings = rings;
@@ -1515,7 +1519,7 @@ __global__ void kv_ring_at_kernel(const float* __restrict__ kin, const float* __
     const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
     const size_t at = ((size_t) h * slots + (int) (rows[r].pos % slots)) * HD + d;
     reinterpret_cast<float*>(rings[rows[r].slot])[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
-    reinterpret_cast<float*>(rings[8 + rows[r].slot])[at] = vin[((size_t) r * heads + h) * HD + d];
+    reinterpret_cast<float*>(rings[kDf2BatchSlots + rows[r].slot])[at] = vin[((size_t) r * heads + h) * HD + d];
 }
 }  // namespace
 void df2_quant_rows_at(const Df2CtxRow* rows, int K, int ncols, void* xq, float* xd, void* stream) {
@@ -1531,7 +1535,7 @@ void df2_kv_ring_at(const float* kin, const float* vin, const float* gk, const D
 
 #if __has_include("strata/core/geometry_selected.hpp")
 void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream) {
-    if (slots < 1 || slots > 8 || z.rank != 256 || z.rows < 1) throw std::invalid_argument("df2_pick_slots: shape");
+    if (slots < 1 || slots > kDf2BatchSlots || z.rank != 256 || z.rows < 1) throw std::invalid_argument("df2_pick_slots: shape");
     for (int i = 0; i < slots; ++i)
         if ((z.n[i] + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_pick_slots: too many logits per row");
     cudaStream_t cs = (cudaStream_t) stream;
