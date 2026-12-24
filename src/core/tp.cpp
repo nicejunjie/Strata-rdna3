@@ -3,6 +3,9 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/on_device.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/conversation_snapshot.hpp"   // t_state_layers
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -867,6 +870,12 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
         const int st = stage_of(l);
         SessionState& S0 = *stage_ss[st];
         const int d0 = stage_dev[st];
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (l < t_state_layers.lo || l >= t_state_layers.hi) {   // [claude 12-24] another stage's half: moved on its own
+            if (is_qsa_layer(g, l)) ++qi; else ++gi;
+            continue;
+        }
+#endif
         if (!is_qsa_layer(g, l) && host_only) {
             ++gi;
         } else if (!is_qsa_layer(g, l)) {
@@ -1035,7 +1044,11 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
         }
     }
     // the PLE history and token window (stage 0's session holds layer 1), replicated
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!host_only && t_state_layers.lo == 0) {
+#else
     if (!host_only) {
+#endif
         SessionState& S0 = *stage_ss[0];
         const uint64_t hb = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * 4;
         for (int r = 0; r < R; ++r) {

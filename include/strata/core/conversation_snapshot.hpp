@@ -93,6 +93,37 @@ enum class CkptRelease { late_join_done, decode_start, request_end };
 void conversation_checkpoint_release_held(CkptRelease point = CkptRelease::request_end, bool no_late_left = true);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] the model layers [lo, hi) a state copy on this thread moves (tp_state_move, conversation_checkpoint_copy);
+// every layer unless a stage hands over its own half.  Set through StateLayersScope.
+struct StateLayers { int64_t lo = 0, hi = INT64_MAX; };
+inline thread_local StateLayers t_state_layers;
+struct StateLayersScope {
+    StateLayers was = t_state_layers;
+    StateLayersScope(int64_t lo, int64_t hi) { t_state_layers = {lo, hi}; }
+    ~StateLayersScope() { t_state_layers = was; }
+    StateLayersScope(const StateLayersScope&) = delete;
+    StateLayersScope& operator=(const StateLayersScope&) = delete;
+};
+// the same range in a session's own rows: GDN [g0, g1), QSA [q0, q1); `first`: it has layer 0 (the PLE history goes with it)
+struct StateOrds { bool part = false, first = true; int64_t g0 = 0, g1 = 0, q0 = 0, q1 = 0; };
+inline StateOrds state_ords(const SessionState& ss, const ModelGeometry& g) {
+    StateOrds o;
+    o.part = t_state_layers.lo > 0 || t_state_layers.hi < g.n_layers;
+    o.first = t_state_layers.lo == 0;
+    int64_t gi = 0, qi = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const bool q = is_qsa_layer(g, l);
+        (q ? qi : gi) += 1;
+        if (l < t_state_layers.lo) (q ? o.q0 : o.g0) += 1;
+        if (l < t_state_layers.hi) (q ? o.q1 : o.g1) += 1;
+    }
+    const auto own = [](int64_t v, int64_t ord0, int64_t n) { v -= ord0; return v < 0 ? (int64_t) 0 : v > n ? n : v; };
+    o.g0 = own(o.g0, ss.gdn_ord0, ss.gdn_alloc); o.g1 = own(o.g1, ss.gdn_ord0, ss.gdn_alloc);
+    o.q0 = own(o.q0, ss.qsa_ord0, ss.qsa_alloc); o.q1 = own(o.q1, ss.qsa_ord0, ss.qsa_alloc);
+    return o;
+}
+#endif
 // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) of `ids` without a host image, for two
 // sessions carved alike on the same device; the caller synchronizes the device before (as for the restore).
 // `queued`: the copies are only queued (the private copy stream), and the caller synchronizes the device after too.

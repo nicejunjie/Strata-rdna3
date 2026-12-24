@@ -371,11 +371,24 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, HostSide::none, queued); };
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] a part of the layers (t_state_layers; all of them unless a stage hands over its own half)
+    const StateOrds so = state_ords(from, g);
+    if (so.part) {
+        const size_t gb = from.gdn_alloc > 0 ? zf.gdn / (size_t) from.gdn_alloc : 0;
+        if (!acopy((uint8_t*) STRATA_GDN_FLAT(to) + (size_t) so.g0 * gb, (const uint8_t*) STRATA_GDN_FLAT(from) + (size_t) so.g0 * gb,
+                   (size_t) (so.g1 - so.g0) * gb)) return false;
+        if (so.first && !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
+    } else
+#endif
     if (!acopy(STRATA_GDN_FLAT(to), STRATA_GDN_FLAT(from), zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (so.part && ((int64_t) j < so.q0 || (int64_t) j >= so.q1)) continue;
+#endif
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills

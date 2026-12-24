@@ -13570,7 +13570,13 @@ int main(int argc, char** argv) {
             if (want_tp) tp_read_dirty = false;
             tp_turn_clean = -1;
             tp_clean_turn = false;
-            const bool mv_ok = strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip);
+            // STRATA_TEST_SPLIT_MOVE=1 (test only): each stage's half on its own, the later one first - the same state
+            static const bool split_move = [] { const char* v = std::getenv("STRATA_TEST_SPLIT_MOVE"); return v != nullptr && v[0] == '1'; }();
+            bool mv_ok = true;
+            for (int h = 0; mv_ok && h < (split_move ? 2 : 1); ++h) {
+                const strata::core::StateLayersScope sc(split_move && h == 0 ? slb[1] : 0, split_move && h == 1 ? slb[1] : INT64_MAX);
+                mv_ok = strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip);
+            }
             strata::core::g_tp_resident_skip_pages = -1;
             if (!mv_ok) return false;
             static const bool tp_say_skip = std::getenv("STRATA_TP_TIMING") != nullptr;
@@ -17503,6 +17509,20 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
                 strata::core::SessionState& to = into_slot ? slot_ss : main_ss;
                 const strata::core::OnDevice on_k(STRATA_LV_DEV(k));
+#if __has_include("strata/core/geometry_selected.hpp")
+                static const bool split_move = [] { const char* v = std::getenv("STRATA_TEST_SPLIT_MOVE"); return v != nullptr && v[0] == '1'; }();
+                if (split_move && tp_on && k < 2) {   // test only: the two halves apart (tp_to)
+                    for (int h = 0; h < 2; ++h) {
+                        const strata::core::StateLayersScope sc(h == 0 ? split_at[0] : 0, h == 1 ? split_at[0] : INT64_MAX);
+                        const strata::core::StateOrds so = strata::core::state_ords(from, STRATA_LV_G(k));
+                        if (!strata::core::conversation_checkpoint_copy(from, to, ids, STRATA_LV_G(k), e, queued)) return failed();
+                        for (int64_t j = so.q0; j < so.q1; ++j)
+                            if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j],
+                                                                    STRATA_LV_G(k), upto, true, e, queued)) return failed();
+                    }
+                    continue;
+                }
+#endif
                 if (!strata::core::conversation_checkpoint_copy(from, to, ids, STRATA_LV_G(k), e, queued)) return failed();
                 for (int64_t j = 0; j < from.qsa_alloc; ++j)
                     if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
