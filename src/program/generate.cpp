@@ -21012,13 +21012,23 @@ int main(int argc, char** argv) {
                     if (own_short && o.batch > 0 && tp_on && !tp_read && want <= kOwnChunk && !o.prefill_head_alias && srcp != nullptr) {
                         if (!p.own_tried) {
                             p.own_tried = true;
-                            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, kOwnChunk, true);
+                            // [claude 12-24] the largest chunk whose buffers leave the 1 GiB free: 2048 tokens (672 MiB), else 1792 .. 1024.  With a draft
+                            // a stream (32-row windows) the head card had 1646 MiB free, 50 short of the 2048-token buffers, and every 1K prompt
+                            // was read through the loan (240 against 181 ms: 1 s over 16 streams).  Longer prompts than the chunk taken: the loan
+                            // (STRATA_PREFILL_OWN_TIERS=0: 2048 or the loan)
+                            static const bool tiers = [] { const char* v = std::getenv("STRATA_PREFILL_OWN_TIERS"); return !(v && v[0] == '0'); }();
+                            uint64_t need = 0;
                             size_t fr = 0, tot = 0;
-                            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && need > 0 && (uint64_t) fr >= need + (1ull << 30) &&
-                                cudaMalloc((void**) &p.own, (size_t) need) == cudaSuccess) p.own_bytes = need;
-                            else { (void) cudaGetLastError(); p.own = nullptr; }
+                            int64_t took = 0;
+                            const bool mi = cudaMemGetInfo(&fr, &tot) == cudaSuccess;
+                            for (int64_t c = kOwnChunk; mi && c >= 1024 && took == 0; c -= 256) {
+                                need = strata::prefill::Prefill::bytes_needed(g, *p.ses, c, true);
+                                if (need > 0 && (uint64_t) fr >= need + (1ull << 30) && cudaMalloc((void**) &p.own, (size_t) need) == cudaSuccess) { p.own_bytes = need; took = c; }
+                                else { (void) cudaGetLastError(); p.own = nullptr; }
+                                if (!tiers) break;
+                            }
                             std::fprintf(stderr, "strata prefill: short prompts (up to %lld tokens) on CUDA%d: %s (%.0f MiB, %.0f MiB were free)\n",
-                                         (long long) kOwnChunk, p.dev < 0 ? 0 : p.dev, p.own != nullptr ? "their own buffers" : "buffers lent by the expert cache",
+                                         (long long) (took > 0 ? took : kOwnChunk), p.dev < 0 ? 0 : p.dev, p.own != nullptr ? "their own buffers" : "buffers lent by the expert cache",
                                          (double) need / 1048576.0, (double) fr / 1048576.0);
                         }
                         if (p.own != nullptr && strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true) <= p.own_bytes) {

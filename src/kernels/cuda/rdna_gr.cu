@@ -1790,7 +1790,11 @@ bool rdna_r8_scratch_init(long long elems) {
         if (cudaMalloc(&g_gr_bar[dev], 64) != cudaSuccess || cudaMemset(g_gr_bar[dev], 0, 64) != cudaSuccess) return false;
 #if __has_include("strata/core/geometry_selected.hpp")
         if (cudaMalloc(&g_gr_fold[dev], kOnceFold * sizeof(float)) != cudaSuccess) return false;
-        if (cudaMalloc(&g_gr_fold32[dev], kOnce32Fold * sizeof(float)) != cudaSuccess) return false;
+        // rdna_gr_once32's fold buffer (1 MiB) only where windows pass 16 rows (STRATA_BATCH_ROWS): without it the head card of a 16-stream
+        // IQ4 pair is at the edge of the short prompts' own read buffers - 2 MiB less free sent every 1K read through the loan.
+        // (Not at the first such read: that is inside a stream capture, where an allocation fails the capture.)
+        static const bool w32 = [] { const char* e = std::getenv("STRATA_BATCH_ROWS"); return e != nullptr && std::atoi(e) > kGrWideT; }();
+        if (w32 && cudaMalloc(&g_gr_fold32[dev], kOnce32Fold * sizeof(float)) != cudaSuccess) return false;
 #endif
     }
     for (int r = 0; r < 2; ++r)
@@ -1869,7 +1873,8 @@ bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
     }();
     if (!on || n_tok <= kGrWideT || n_tok > kOnce32T || a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr || g_gr_fold32[dev] == nullptr) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr) return false;
+    if (g_gr_fold32[dev] == nullptr) return false;   // (rdna_r8_scratch_init: only where windows pass 16 rows)
     RdnaGrOnce32 m{};
     for (int t = 0; t < kOnce32T; ++t) {
         const FusedGrArgs& x = a[t < n_tok ? t : 0];
