@@ -57,6 +57,7 @@ constexpr int kGrWideT = 16;
 struct RdnaGrWide { FusedGrArgs a[kGrWideT]; float* part; float* ss; unsigned* bar = nullptr; };
 struct RdnaGrOnce { FusedGrArgs a[kGrWideT]; float* fold; unsigned* bar; int n; };   // rdna_gr_once.cuh
 float* g_gr_fold[64] = {};
+float* g_gr_fold32[64] = {};   // rdna_gr_once32.cuh
 template <int T> using GrArgT = typename std::conditional<(T > kFusedGrMaxT), RdnaGrWide, RdnaGr>::type;
 #endif
 
@@ -1645,6 +1646,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     GR2_STH(4);
 }
 #include "rdna_gr_once.cuh"
+#include "rdna_gr_once32.cuh"
 #include "rdna_gr_wmma.cuh"
 #endif
 #endif
@@ -1788,6 +1790,7 @@ bool rdna_r8_scratch_init(long long elems) {
         if (cudaMalloc(&g_gr_bar[dev], 64) != cudaSuccess || cudaMemset(g_gr_bar[dev], 0, 64) != cudaSuccess) return false;
 #if __has_include("strata/core/geometry_selected.hpp")
         if (cudaMalloc(&g_gr_fold[dev], kOnceFold * sizeof(float)) != cudaSuccess) return false;
+        if (cudaMalloc(&g_gr_fold32[dev], kOnce32Fold * sizeof(float)) != cudaSuccess) return false;
 #endif
     }
     for (int r = 0; r < 2; ++r)
@@ -1852,6 +1855,38 @@ static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) {
     rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); }
 static thread_local bool g_wide_q8 = false;
 bool rdna_gr_wide_q8() { return g_wide_q8; }
+// [claude 12-24] STRATA_GR_ONCE32 (default on): a 17..32-row window's hc read in ONE rdna_gr_once32 launch (rdna_gr_once.cuh's
+// conditions).  false = not taken.  The rows' q8_1 images are written when row 0 names one (rdna_gr_wide_q8()).
+bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
+    g_wide_q8 = false;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GR_ONCE32");
+        if (v && v[0] == '0') return false;
+        for (const char* k : {"STRATA_GR_HALF", "STRATA_GR_RDNA_A8", "STRATA_GR_INJ_UP", "STRATA_GR_FUSED"}) { const char* e = std::getenv(k); if (!(e && e[0] == '1')) return false; }
+        for (const char* k : {"STRATA_GR_ONCE", "STRATA_GR_HALF16", "STRATA_Q4_GR2"}) { const char* e = std::getenv(k); if (e && e[0] == '0') return false; }
+        const char* o = std::getenv("STRATA_GR_RDNA_ONLY");
+        return !(o && std::atoi(o) != 0);
+    }();
+    if (!on || n_tok <= kGrWideT || n_tok > kOnce32T || a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr || g_gr_fold32[dev] == nullptr) return false;
+    RdnaGrOnce32 m{};
+    for (int t = 0; t < kOnce32T; ++t) {
+        const FusedGrArgs& x = a[t < n_tok ? t : 0];
+        if (x.r8_down != a[0].r8_down || x.r8_up != a[0].r8_up || x.w_norm != a[0].w_norm || x.w_inject != a[0].w_inject || x.eps != a[0].eps ||
+            (x.q8_mixed != nullptr) != (a[0].q8_mixed != nullptr))
+            return false;   // one layer's weights for every row (rdna_gr_once reads row 0's)
+        GrRow32& r = m.a[t];
+        r.R = x.R; r.R_out = x.R_out; r.bo = x.apply ? x.bo_prev : x.R; r.inj = x.apply ? x.inj_prev : x.R;
+        r.lo = x.lo; r.rs = x.rs; r.inject_out = x.inject_out; r.mixed = x.mixed; r.q8 = x.q8_mixed;
+        if (x.apply) m.apply |= 1u << t;
+    }
+    m.w_norm = a[0].w_norm; m.w_inject = a[0].w_inject; m.r8_down = a[0].r8_down; m.r8_up = a[0].r8_up;
+    m.fold = g_gr_fold32[dev]; m.bar = g_gr_bar[dev]; m.n = n_tok; m.eps = a[0].eps; m.q8 = a[0].q8_mixed != nullptr ? 1 : 0;
+    g_wide_q8 = m.q8 != 0;
+    rdna_gr_once32<<<ONCE_GRID, TH, 0, (cudaStream_t) stream>>>(m);
+    return true;
+}
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {
     g_wide_q8 = false;
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_WIDE"); return v != nullptr && v[0] == '1'; }();

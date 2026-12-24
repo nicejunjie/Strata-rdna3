@@ -2229,6 +2229,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
             return q8 && rdna_gr_wide_q8();
         }
+        // [claude 12-24] 17..32 rows in one launch, every weight read once (rdna_gr_once32; STRATA_GR_ONCE32=0: the two launches below)
+        if (n_tok > 16 && rdna_gr_enabled() && a[0].q8_down == nullptr && rdna_gr_read_once32(b, n_tok, stream)) {
+            if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+            return q8 && rdna_gr_wide_q8();
+        }
         // [claude 12-23] 18..32 rows in two of the one-launch reads (9..16 rows each) instead of 3-4 slices of 8: each row's read as before
         static const bool wide2 = [] { const char* v = std::getenv("STRATA_GR_WIDE2"); return !(v && v[0] == '0'); }();
         if (wide2 && n_tok >= 18 && n_tok <= 32 && rdna_gr_enabled() && a[0].q8_down == nullptr) {
