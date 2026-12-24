@@ -1820,6 +1820,27 @@ bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std:
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] context_many: its input table and the block's scratch are the batched round's, so whatever uses either next waits for the pass
+namespace { cudaEvent_t g_cm_ev = nullptr; bool g_cm_pending = false; }
+void Dflash2Drafter::ctx_many_wait() {
+    if (!g_cm_pending) return;
+    cudaEventSynchronize(g_cm_ev);
+    g_cm_pending = false;
+}
+bool Dflash2Drafter::context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err) {
+    if (n < 1) return true;
+    const OnDevice on_device(ds[0]->device_);
+    for (int i = 0; i < n; ++i) ds[i]->ctx_wait();
+    Batch* bt = batch_of(ds[0]->device_, false);
+    if (bt == nullptr || !batch_alloc(bt, err)) { if (err.empty()) err = "dflash2: context_many: no batched round here"; return false; }
+    if (g_cm_ev == nullptr && cudaEventCreateWithFlags(&g_cm_ev, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: context_many: event"; return false; }
+    if (!batch_context(*bt, ds, n, taps, n_new, pos0, cs, err)) { if (err.empty()) err = "dflash2: context_many: not on this card"; return false; }
+    if (cudaEventRecord(g_cm_ev, cs) != cudaSuccess) { err = "dflash2: context_many: event record"; return false; }
+    g_cm_pending = true;
+    (void) cudaStreamQuery(cs);
+    for (int i = 0; i < n; ++i) ds[i]->have_ctx_ = std::max<int64_t>(ds[i]->have_ctx_, pos0[i] + n_new[i]);
+    return true;
+}
 bool Dflash2Drafter::batch_context(Batch& b, Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
                                    cudaStream_t cs, std::string& err) {
     using namespace kernels;
@@ -2041,6 +2062,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     if (n <= 0) return true;
     if (n == 1 && !ds[0]->wide_) return ds[0]->draft(taps[0], n_new[0], pos0[0], anchor[0], drafts[0], probs[0], err);
     const OnDevice on_device(ds[0]->device_);
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_many_wait();
+#endif
     // [claude 12-15] STRATA_DF2_TIME=1 (measurement): the wait for the card's earlier work apart from the round itself
     static const bool tsplit = [] { const char* e = std::getenv("STRATA_DF2_TIME"); return e && e[0] == '1'; }();
     static double t_wait = 0, t_round = 0, t_host = 0, t_seg[4] = {}, t_pre = 0, t_stage = 0;

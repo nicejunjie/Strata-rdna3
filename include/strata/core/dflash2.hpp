@@ -87,7 +87,9 @@ public:
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, cudaStream_t s, std::string& err);   // on stream s
     cudaEvent_t ctx_event() const { return ctx_ev_; }
     /// [claude 12-19] also every clone's pending pass (clones share this drafter's scratch: Fable review 12-19)
+    static void ctx_many_wait();   ///< [claude 12-24] the last context_many()'s pass is over
     void ctx_wait() {
+        ctx_many_wait();
         if (ctx_pending_) { cudaEventSynchronize(ctx_ev_); ctx_pending_ = false; }
         for (Dflash2Drafter* c : clones_) if (c->ctx_pending_) { cudaEventSynchronize(c->ctx_ev_); c->ctx_pending_ = false; }
     }
@@ -132,6 +134,10 @@ public:
 #if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-23] `most`: how many drafts a drafter the next window can take.  The head, the top-k and the selector then run over those
     /// rows only (the same first `most` drafts, the rest come back as -1); more than 8 drafters go in rounds of up to 8.
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] the waiting rows of up to 16 slots (at most 64) into their rings in one pass on `cs`, no drafts, no host wait
+    static bool context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err);
+#endif
     static bool draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
                            const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err, int most = kDrafts);
 #else

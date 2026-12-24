@@ -94,6 +94,9 @@
 #include "strata/core/verify.hpp"
 #include "strata/core/tp.hpp"
 #include "strata/core/mtp.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/mtp_batch.hpp"
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/tap_plan.hpp"
@@ -7291,6 +7294,12 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> slot_df2;
     std::vector<float*> slot_df2_taps;
     uint8_t* slot_df2_mem = nullptr;   // [claude 12-23] TP batch: the seats' rings, ONE block (the batched round finds seat b's at b * stride)
+    // [claude 12-24] STRATA_BATCH_MTP_DIR (with STRATA_BATCH_MTP_VOCAB; off by default): above 8 streams the drafts come from one batched pass of
+    // the MTP layer on the pair's first card (mtp_batch.hpp), DFlash2's rings are kept current beside it for when streams leave
+    std::unique_ptr<strata::core::MtpDrafter> bmtp_layer;
+    std::unique_ptr<strata::core::MtpBatch> bmtp;
+    std::array<uint32_t, strata::core::MtpBatch::kSlots> bmtp_owner{};
+    uint32_t bmtp_next = 0;
     std::function<void(size_t)> make_slot_df2;   // (again with fewer seats once the pool's size is known)
     bool batch_df2 = false;
 #endif
@@ -13481,6 +13490,22 @@ int main(int argc, char** argv) {
             }
             };
             make_slot_df2(bslot_ss[1].size());
+            if (const char* md = std::getenv("STRATA_BATCH_MTP_DIR"); md != nullptr && *md && batch_df2 && bslot_ss[1].size() > 8) {
+                const strata::core::OnDevice on_0(tp_dev[0]);
+                std::string why;
+                bmtp_layer = std::make_unique<strata::core::MtpDrafter>();
+                bmtp_layer->set_weights_only(true);
+                bmtp_layer->set_hnorm_per_stream(true);
+                if (const char* mv = std::getenv("STRATA_BATCH_MTP_VOCAB"); mv != nullptr && *mv) bmtp_layer->set_draft_vocab(mv);
+                bmtp = std::make_unique<strata::core::MtpBatch>();
+                if (!bmtp_layer->load(md, draft_geometry, ss, 1, why) || !bmtp_layer->bind(wt, &stages[0]->head, nullptr, why) ||
+                    !bmtp->init(*bmtp_layer, (int) std::min<size_t>(bslot_ss[1].size(), strata::core::MtpBatch::kSlots), 1024, why)) {
+                    std::fprintf(stderr, "strata serve: the batched MTP drafter is off: %s\n", why.c_str());
+                    (void) cudaGetLastError();
+                    bmtp.reset();
+                    bmtp_layer.reset();
+                }
+            }
         }
 #endif
         void* const tp_pool_user = tp_on ? (void*) &tp_drive : win_pool_user;
@@ -17305,6 +17330,7 @@ int main(int argc, char** argv) {
             int pend = 0;
             int64_t pend_p0 = 0;
             std::array<int32_t, 8> pend_tok{};
+            uint32_t mtp_ring = 0;         ///< [claude 12-24] which filling of the batched MTP drafter's ring is this request's (0: none yet)
 #endif
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
@@ -18186,6 +18212,41 @@ int main(int argc, char** argv) {
                 bool tap_copies = false;
                 struct CtxDefer { int b; int32_t tok; int64_t p; };
                 std::vector<CtxDefer> ctx_defer;   // [claude 12-19] slots whose full buffer passes after every tap copy is queued
+                // [claude 12-24] the batched MTP drafter's window: DFlash2 only keeps its rows (waiting rows of all slots in one pass, no host wait)
+                const bool mtp16 = bmtp != nullptr && A > 8 && !plain_win;
+                if (mtp16) {
+                    int sum = 0;
+                    bool full = false;
+                    for (int t = 0; t < A; ++t) {
+                        const BSlot& sl = bs[(size_t) active[t]];
+                        sum += sl.pend + keep[active[t]];
+                        full = full || sl.pend + keep[active[t]] > strata::core::Dflash2Drafter::kRows;
+                    }
+                    if (full || sum > 64) {
+                        const strata::core::OnDevice on_d2(slot_df2[0]->device());
+                        if (tapq == nullptr) {
+                            tapq = slot_df2[0]->stream();
+                            cudaEventCreateWithFlags(&tap_ev, cudaEventDisableTiming);
+                        }
+                        int n = 0;
+                        for (int t = 0; t < A; ++t) {
+                            BSlot& sl = bs[(size_t) active[t]];
+                            if (sl.pend <= 0 || !sl.df2_ok) continue;
+                            dl[n] = slot_df2[(size_t) active[t]].get(); tl[n] = slot_df2_taps[(size_t) active[t]]; nn[n] = sl.pend; p0[n] = sl.pend_p0;
+                            who[n++] = active[t];
+                        }
+                        std::string ce;
+                        const bool ok = strata::core::Dflash2Drafter::context_many(dl, n, tl, nn, p0, tapq, ce);
+                        if (!ok) std::fprintf(stderr, "strata batch: the slots' drafter context pass failed (%s)\n", ce.c_str());
+                        for (int i = 0; i < n; ++i) {
+                            BSlot& sl = bs[(size_t) who[i]];
+                            if (ok) dl[i]->note_rows(sl.pend_tok.data(), sl.pend, sl.pend_p0);
+                            else sl.df2_ok = false;
+                            sl.pend = 0;
+                        }
+                        ++bt_ctx_passes;
+                    }
+                }
                 for (int t = 0; t < A; ++t) {
                     const int b = active[t];
                     BSlot& sl = bs[(size_t) b];
@@ -18250,6 +18311,7 @@ int main(int argc, char** argv) {
                         for (int j = 0; j < kept; ++j) sl.pend_tok[(size_t) (sl.pend + j)] = tok[first[t] + j];
                         sl.pend += kept;
                         if (plain_win) continue;   // [claude 12-15] step 4: no draft round (sl.nd stays 0)
+                        if (mtp16) continue;       // (drafted below)
                         // every draft it verified was accepted and the target's next pick is its next draft: the drafts after it stand
                         // (proposals at the positions they were drafted for); the next window verifies them as any other
                         const int left = nd_before - used - 1;
@@ -18311,6 +18373,41 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d2(dl[0]->device());
                     cudaEventRecord(tap_ev, tapq);
                     cudaStreamWaitEvent(dl[0]->stream(), tap_ev, 0);
+                }
+                if (mtp16) {
+                    const strata::core::OnDevice on_0(tp_dev[0]);
+                    strata::core::MtpBatch::Row rows[strata::core::MtpBatch::kRows], more[strata::core::MtpBatch::kRows];
+                    int S = 0, m = 0;
+                    for (int t = 0; t < A; ++t) {
+                        const int b = active[t], kept = keep[b];
+                        BSlot& sl = bs[(size_t) b];
+                        if (!sl.active || !sl.df2_ok || kept < 1 || b >= strata::core::MtpBatch::kSlots) continue;
+                        if (sl.mtp_ring == 0 || bmtp_owner[(size_t) b] != sl.mtp_ring) {   // another request's cells: an empty ring
+                            sl.mtp_ring = ++bmtp_next;
+                            bmtp_owner[(size_t) b] = sl.mtp_ring;
+                            bmtp->reset(b);
+                        }
+                        for (int j = 0; j + 1 < kept; ++j) more[m++] = {tok[first[t] + j + 1], b, (int32_t) pos[first[t] + j], first[t] + j};
+                        rows[S] = {sl.x, b, (int32_t) pos[first[t] + kept - 1], first[t] + kept - 1};
+                        who[S++] = b;
+                    }
+                    if (S > 0) {
+                        for (int i = 0; i < m; ++i) rows[S + i] = more[i];
+                        int32_t od[strata::core::MtpBatch::kSlots];
+                        float op[strata::core::MtpBatch::kSlots];
+                        std::string de;
+                        if (!bmtp->round(tpv[0].final_R_all(), rows, S + m, S, od, op, de)) {
+                            std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", de.c_str());
+                            (void) cudaGetLastError();
+                            bmtp.reset();
+                        } else
+                            for (int i = 0; i < S; ++i) {
+                                BSlot& sl = bs[(size_t) who[i]];
+                                sl.d2.fill(-1);
+                                sl.d2[0] = od[i]; sl.d2p[0] = op[i];
+                                sl.nd = 1;
+                            }
+                    }
                 }
                 if (nd > 0) {
                     std::string de;

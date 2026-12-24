@@ -151,6 +151,8 @@ public:
     /// Before `load`: the round/step graphs get the forcing kernel (a no-op while its token is -1), and the drafter's
     /// stream the highest priority (STRATA_MTP_PRIORITY=0: the default priority).
     void set_force_capture(bool on) { force_on_ = on; }
+    /// [claude 12-24] before `load`: the weights and the draft head only (MtpBatch runs them): no K/V, no round buffers, no solo drafts
+    void set_weights_only(bool on) { weights_only_ = on; }
     /// The rows the next round reads (null: the bound `window_R`), copied into the bound buffer before the round.
     void set_source_R(const float* rows) { src_R_ = rows; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
@@ -189,6 +191,10 @@ public:
     }
 
 private:
+#if __has_include("strata/core/geometry_selected.hpp")
+    friend class MtpBatch;       // [claude 12-24] mtp_batch.hpp: the same weights for many streams
+    friend struct MtpBatchTest;
+#endif
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
@@ -228,6 +234,7 @@ private:
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;
+    bool weights_only_ = false;
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     /// [claude] STRATA_MTP_GR_R8=1: int8 + fp16-scale images of the three hyper-connections' down / up projections (the

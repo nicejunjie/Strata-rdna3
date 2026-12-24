@@ -398,7 +398,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
   target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_ENABLE_HIP AND _strata_geo_header AND NOT WIN32)   # [claude 12-24] include/strata/core/launch_list.hpp (not in the flash_next build)
-    target_sources(strata_core PRIVATE src/core/launch_list.cpp)
+    target_sources(strata_core PRIVATE src/core/launch_list.cpp src/core/mtp_batch.cpp src/kernels/cuda/mtp_batch.cu)   # [claude 12-24] mtp_batch: the batched MTP drafter
     foreach(_f hipLaunchKernel hipStreamIsCapturing hipMemcpyAsync hipMemcpyPeerAsync hipMemcpy2DAsync hipMemsetAsync hipMemsetD32Async hipEventRecord
                hipStreamWaitEvent hipLaunchHostFunc hipStreamWaitValue64 hipGraphLaunch hipGraphExecDestroy)
       target_link_options(strata_core INTERFACE "LINKER:--wrap=${_f}")
