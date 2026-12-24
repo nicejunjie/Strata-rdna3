@@ -2972,8 +2972,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const bool slotquad = slotquad_env >= 0 ? slotquad_env != 0 : (int64_t) max_blocks_ * s.idx_block > 65536;
                     // [claude 12-24] every row its own slot (no drafts): all rows' scores in one launch (STRATA_MS_SCORES_WINDOW=0: one launch a row)
                     static const bool scores_window = [] { const char* v = std::getenv("STRATA_MS_SCORES_WINDOW"); return !(v && v[0] == '0'); }();
-                    bool scored = false;
-                    if (slotquad && scores_window && n_rows > 1 && n_rows <= strata::kernels::kScoreRowsMax) {
+                    const bool fit = b_fit_ && sr_n == 0;
+                    bool scored = fit;
+                    if (!fit && slotquad && scores_window && n_rows > 1 && n_rows <= strata::kernels::kScoreRowsMax) {
                         const float *kp[strata::kernels::kScoreRowsMax], *kd[strata::kernels::kScoreRowsMax];
                         bool own = true;
                         for (int t = tb; t < te; ++t) {
@@ -2998,7 +2999,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     // the block scores' multi kernel takes 8 rows: 9..16-row windows score in 8-row launches (each row
                     // its own keys, bit-identical), then one top-k and one attention launch for every row
-                    for (int t0 = tb; !slotquad && t0 < te; t0 += 8) {
+                    for (int t0 = tb; !slotquad && !fit && t0 < te; t0 += 8) {
                         const int m = std::min(te - t0, 8);
                         strata::kernels::QsaScoreRows sr;
                         sr.n = m;
@@ -3023,8 +3024,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
                                           scores_ + (size_t) tb * max_blocks_, cs);
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (fit && fit_sel_from_ == tb && fit_sel_to_ == te) {}   // these rows' selection stands from the window's first such layer
+                    else {
+                    if (fit) { fit_sel_from_ = tb; fit_sel_to_ = te; }
+#else
+                    {
+#endif
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
                                    s, sel_ + (size_t) tb * cap_, cs);
+                    }
 #if __has_include("strata/core/geometry_selected.hpp")
                     for (int i0 = 0; i0 < sr_n; i0 += strata::kernels::kKvResolveMaxMaps)   // streamed slots: their blocks resident
                         if (!qsa_kv_resolve_rows(sr_st + i0, sr_q0 + i0, sr_nq + i0, std::min(sr_n - i0, strata::kernels::kKvResolveMaxMaps),
@@ -5824,6 +5833,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 #if __has_include("strata/core/geometry_selected.hpp")
     rec_lazy_ = false;
     rec_lazy_multi_ = false;
+    fit_sel_from_ = fit_sel_to_ = -1;
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
     const auto cap_t1 = std::chrono::steady_clock::now();
@@ -6392,6 +6402,11 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // 135,168 cells of a longer slot - wrong replies for slots past 135K beside newer requests
     b_deep_ = false;
     for (int t = 0; t < S; ++t) b_deep_ = b_deep_ || pos[t] >= kTopkSmallCells;
+    // [claude 12-24] a row of n_kv <= width cells selects all of them (block_topk_reg_kernel reads no score then): a window of such rows
+    // launches no block scores, and one selection for all its layers (STRATA_MS_FIT_SKIP=0: scores and top-k in every layer)
+    static const bool fit_skip = [] { const char* v = std::getenv("STRATA_MS_FIT_SKIP"); return !(v && v[0] == '0'); }();
+    b_fit_ = fit_skip;
+    { const auto qs = shapes_of(g); for (int t = 0; t < S; ++t) b_fit_ = b_fit_ && pos[t] + 1 <= qs.idx_top_k + qs.idx_block - 1; }
 #endif
     const auto key = bkey(rows, S, hbase);
     bool evicted = false;
