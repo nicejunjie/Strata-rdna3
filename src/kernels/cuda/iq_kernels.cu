@@ -54,7 +54,7 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) || (defined(__HIPCC__) && __has_include("strata/core/geometry_selected.hpp"))   // [claude 12-24] gfx1100 too: 13 instructions for 8 values, was about 40
     // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
     // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
@@ -4585,9 +4585,14 @@ __device__ __forceinline__ void q4x_down_tile(const int g, const int bx, block_q
 
 constexpr unsigned Q4F_WV = 32;
 // [claude 12-23] IQ4_XS gate/up on the q4x tile too (exact with Q4xOp<23, true>::add); the Flash-Next build keeps q4f_gu_rows
-// NOT the default: 1-11 % faster alone (harness exp_card3), slower in the engine in both pairs (iqt52: C4 -1.4 %, C8 -0.7 %, C16 -0.2 %)
+// Before that lookup: 1-11 % faster alone (harness exp_card3), slower in the engine in both pairs (iqt52: C4 -1.4 %, C8 -0.7 %, C16 -0.2 %)
+// [claude 12-24] the default since get_int_from_table_16 is 13 instructions: 3-5 us a layer faster at 44 experts (harness exp_fix), same bits
 #ifndef STRATA_Q4F_IQ_TILE
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_Q4F_IQ_TILE 1
+#else
 #define STRATA_Q4F_IQ_TILE 0
+#endif
 #endif
 constexpr bool Q4F_IQ_TILE = STRATA_Q4F_IQ_TILE != 0;
 // The scheduler's atomics come from the whole wave 0 (never under if (threadIdx.x == 0) in this persistent loop:

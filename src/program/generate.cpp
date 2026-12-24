@@ -6455,7 +6455,8 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude 12-18] 4-bit experts (Q4_K / IQ4_XS gate/up): card 1 also runs the LM head and the head card's routing, so
             // its share defaults to 0.44 - C4 run 9.55 -> 9.45 ms/window at the same rows (3 pairs x 3 rounds, 526.7 -> 532.3 tok/s,
-            // 12/12 identical); 0.38-0.42 and 0.46-0.48 slower.  Q6_K / Q8_0 experts keep 0.5 (their VRAM sets the floor).
+            // 12/12 identical); 0.38-0.42 and 0.46-0.48 slower then.  [claude 12-24] 0.47: 16 streams 1063 -> 1076 tok/s, one stream 362 -> 366
+            // (each against its own replies alone), and a routing trace puts the least waiting between the cards at 0.47-0.48.  Q6_K / Q8_0 experts keep 0.5 (their VRAM sets the floor).
             static const double ratio = [] {
                 const char* v = std::getenv("STRATA_TP_DEAL_RATIO");
                 if (v) return std::atof(v);
@@ -6463,7 +6464,7 @@ int main(int argc, char** argv) {
                 bool q4 = true;
                 for (const auto& f : strata::kernels::cpu::expert_layout().fmt)
                     q4 = q4 && f.gu_type != 8 && f.gu_type != 14 && f.gu_type != 1 && f.gu_type != 30;
-                return q4 ? 0.44 : 0.5;
+                return q4 ? 0.47 : 0.5;
             }();
 #else
             static const double ratio = [] { const char* v = std::getenv("STRATA_TP_DEAL_RATIO"); return v ? std::atof(v) : 0.5; }();
