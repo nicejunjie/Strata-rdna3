@@ -1,3 +1,6 @@
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/own_dispatch_mark.hpp"
+#endif
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "s26_tsum.cuh"
@@ -537,9 +540,12 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
 #if STRATA_W16
     if (n_tok > 16) {   // [claude 12-15] W32: 17..32 rows in 16-row launches (each row as before)
-        for (int c0 = 0; c0 < n_tok; c0 += 16)
+        static const bool beside = [] { const char* v = std::getenv("STRATA_MMVF_PARTS"); return !(v && v[0] == '0'); }();
+        for (int c0 = 0; c0 < n_tok; c0 += 16) {
+            if (c0 > 0 && beside) own_dispatch_mark((cudaStream_t) stream);   // [claude 12-24] (other rows of the same projection)
             bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * (size_t) ldx, ldx, w, y + (size_t) c0 * (size_t) ldy, ldy, n_in, n_out,
                                       n_tok - c0 < 16 ? n_tok - c0 : 16, stream);
+        }
         return;
     }
 #endif

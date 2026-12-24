@@ -220,6 +220,48 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
 #if __has_include("strata/core/geometry_selected.hpp")
     if (n_tok > 16) {   // [claude 12-15] W32: 17..32 rows in 16-row calls (each row as before)
+        // [claude 12-24] the two 16-row parts side by side, stage by stage (own_dispatch_mark), not one after the other: the second
+        // part's five launches made the card with the shared expert ~24 us a layer later at 32 rows (d974).  The same launches on the
+        // same rows; the SwiGLU's q8_1 image of the second part behind the first's.  STRATA_SHEXP_PARTS=0: one part after the other.
+        static const bool parts = [] {
+            const char* v = std::getenv("STRATA_SHEXP_PARTS"); const char* b = std::getenv("STRATA_DEC_BATCH");
+            return !(v && v[0] == '0') && (b == nullptr || std::atoi(b) != 0);
+        }();
+        const bool native_g = shared_expert_native_bf16_enabled();
+        if (parts && n_tok <= 32 && x && x_q8_1_ready && nw.q8_1 && stream && !gate_deferred && !pair && native_g && fused_swiglu_q81_enabled() &&
+            nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8) {
+            cudaStream_t cs = (cudaStream_t) stream;
+            const int n0 = 16, n1 = n_tok - 16;
+            const uint8_t* xq = (const uint8_t*) x_q8_1_ready;
+            const size_t xb = (size_t) (n_embd / 32) * 36, qb = (size_t) (n_ff / 32) * 36;
+            uint8_t* hq = (uint8_t*) nw.q8_1;
+            native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n0, stream);
+            own_dispatch_mark(cs);
+            native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n0, stream);
+            own_dispatch_mark(cs);
+            native_mmvq(nw.gate_type, nw.gate_data, xq + n0 * xb, gate + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
+            own_dispatch_mark(cs);
+            native_mmvq(nw.up_type, nw.up_data, xq + n0 * xb, up + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
+            own_dispatch_mark(cs);
+            bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n0, stream);
+            own_dispatch_mark(cs);
+            bf16_gemv_fp32_mmvf_multi(x + n0 * n_embd, n_embd, gate_inp_bf16, g + n0, 1, n_embd, 1, n1, stream);
+            native_swiglu_quantize_q8_1(gate, up, hq, (int) n_ff, n0, stream);
+            own_dispatch_mark(cs);
+            native_swiglu_quantize_q8_1(gate + n0 * n_ff, up + n0 * n_ff, hq + n0 * qb, (int) n_ff, n1, stream);
+            native_mmvq(nw.down_type, nw.down_data, hq, out, (int) n_ff, (int) n_embd, n0, stream);
+            own_dispatch_mark(cs);
+            native_mmvq(nw.down_type, nw.down_data, hq + n0 * qb, out + n0 * n_embd, (int) n_ff, (int) n_embd, n1, stream);
+            if (nw.beside != nullptr && nw.beside_done != nullptr && !*nw.beside_done) {
+                own_dispatch_mark(cs);
+                nw.beside(nw.beside_arg);
+                *nw.beside_done = true;
+            }
+            launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+            return;
+        }
         for (int c0 = 0; c0 < n_tok; c0 += 16)
             shared_expert_multi(n_tok - c0 < 16 ? n_tok - c0 : 16, x ? x + (size_t) c0 * n_embd : nullptr, x_bf16 ? x_bf16 + (size_t) c0 * n_embd : nullptr,
                                 nw, gate_inp_bf16, gate + (size_t) c0 * n_ff, up + (size_t) c0 * n_ff, g ? g + c0 : nullptr, out + (size_t) c0 * n_embd,

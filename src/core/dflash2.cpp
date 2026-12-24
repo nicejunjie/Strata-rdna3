@@ -1415,6 +1415,10 @@ bool Dflash2Drafter::round_stage(const float* taps, int n_new, int64_t pos0, int
     eager = floor_ > 0 && floor_ > s - (int64_t) window_ + 1;
     if (eager) round_window_ = (int) std::max<int64_t>(1, s - floor_ + 1);
     h_meta_[18] = round_window_;   // [claude 12-15] the batched round's attention reads its window here
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const int bwin = [] { const char* e = std::getenv("STRATA_DF2_BATCH_WINDOW"); return e ? std::atoi(e) : 0; }();   // [claude 12-24] measurement: a batched round looks back this far only
+    if (bwin > 0 && bwin < round_window_) h_meta_[18] = bwin;
+#endif
     return true;
 }
 
