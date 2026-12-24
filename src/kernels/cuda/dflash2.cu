@@ -2303,30 +2303,43 @@ __global__ void __launch_bounds__(32 * KS) gemm_wide_kernel(Df2Segs segs, const 
     for (int t = 0; t < CT; ++t)
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
-    for (int blk = ks; blk < nb; blk += KS) {
-        const int st = blk / 16, bi = blk % 16;
-        const int8_t* wp = sg.q + (size_t) g * 8 * n_in + st * 4096 + r * 512 + bi * 32;
-        const int4 w0 = *reinterpret_cast<const int4*>(wp), w1 = *reinterpret_cast<const int4*>(wp + 16);
-        const float dme = __half2float(sg.d[(size_t) g * 8 * nb + st * 128 + r * 16 + bi]);
-        const df2w_i4 A0 = df2w_i4{w0.x, w0.y, w0.z, w0.w}, A1 = df2w_i4{w1.x, w1.y, w1.z, w1.w};
-        float dw[8];
+    // [claude 12-24] a wave takes 4 blocks in a row = whole 128-byte lines of its 16 weight rows, all loaded before the first is used.
+    // One block a wave made the group's 4 waves ask for the same lines at the same time: gate + up 57 -> 40 us (harness ms-20261214/harness/gw2.hip)
+    constexpr int C = CT <= 2 ? 4 : 1;   // (four tiles of columns: 4 blocks of inputs no longer fit the registers, 18 -> 64 us)
+    for (int b0 = ks * C; b0 < nb; b0 += KS * C) {
+        int4 w0[C], w1[C];
+        float dme[C];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) dw[i] = __shfl(dme, 2 * i + hi, 32);
+        for (int j = 0; j < C; ++j) {
+            const int blk = b0 + j, st = blk / 16, bi = blk % 16;
+            const int8_t* wp = sg.q + (size_t) g * 8 * n_in + st * 4096 + r * 512 + bi * 32;
+            w0[j] = *reinterpret_cast<const int4*>(wp);
+            w1[j] = *reinterpret_cast<const int4*>(wp + 16);
+            dme[j] = __half2float(sg.d[(size_t) g * 8 * nb + st * 128 + r * 16 + bi]);
+        }
 #pragma unroll
         for (int t = 0; t < CT; ++t) {
             const int c = t * 16 + r16;
-            df2w_i4 B0 = df2w_i4{0, 0, 0, 0}, B1 = df2w_i4{0, 0, 0, 0};
-            float dx = 0.0f;
-            if (c < ncols) {
-                const int4 x0 = *reinterpret_cast<const int4*>(xq + (size_t) c * n_in + blk * 32);
-                const int4 x1 = *reinterpret_cast<const int4*>(xq + (size_t) c * n_in + blk * 32 + 16);
-                B0 = df2w_i4{x0.x, x0.y, x0.z, x0.w}; B1 = df2w_i4{x1.x, x1.y, x1.z, x1.w};
-                dx = xd[(size_t) c * nb + blk];
-            }
-            df2w_i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0, true, B0, df2w_i8{0, 0, 0, 0, 0, 0, 0, 0}, false);
-            D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B1, D, false);
+            int4 x0[C], x1[C];
+            float dx[C];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(dw[i] * dx, (float) D[i], acc[t][i]);
+            for (int j = 0; j < C; ++j) {
+                x0[j] = make_int4(0, 0, 0, 0); x1[j] = make_int4(0, 0, 0, 0); dx[j] = 0.0f;
+                if (c < ncols) {
+                    x0[j] = *reinterpret_cast<const int4*>(xq + (size_t) c * n_in + (b0 + j) * 32);
+                    x1[j] = *reinterpret_cast<const int4*>(xq + (size_t) c * n_in + (b0 + j) * 32 + 16);
+                    dx[j] = xd[(size_t) c * nb + b0 + j];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < C; ++j) {
+                const df2w_i4 A0 = df2w_i4{w0[j].x, w0[j].y, w0[j].z, w0[j].w}, A1 = df2w_i4{w1[j].x, w1[j].y, w1[j].z, w1[j].w};
+                const df2w_i4 B0 = df2w_i4{x0[j].x, x0[j].y, x0[j].z, x0[j].w}, B1 = df2w_i4{x1[j].x, x1[j].y, x1[j].z, x1[j].w};
+                df2w_i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A0, true, B0, df2w_i8{0, 0, 0, 0, 0, 0, 0, 0}, false);
+                D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B1, D, false);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(__shfl(dme[j], 2 * i + hi, 32) * dx[j], (float) D[i], acc[t][i]);
+            }
         }
     }
     if (KS > 1) {
