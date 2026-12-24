@@ -1890,7 +1890,7 @@ bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
     m.w_norm = a[0].w_norm; m.w_inject = a[0].w_inject; m.r8_down = a[0].r8_down; m.r8_up = a[0].r8_up;
     m.fold = g_gr_fold32[dev]; m.bar = g_gr_bar[dev]; m.n = n_tok; m.eps = a[0].eps; m.q8 = a[0].q8_mixed != nullptr ? 1 : 0;
     g_wide_q8 = m.q8 != 0;
-    rdna_gr_once32<<<ONCE_GRID, TH, 0, (cudaStream_t) stream>>>(m);
+    rdna_gr_once32<<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m);
     return true;
 }
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {

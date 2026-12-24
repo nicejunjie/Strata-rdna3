@@ -1,4 +1,4 @@
-// [claude 12-24] the 17..32-row mixer read in one launch: rdna_gr_once's grid (128 down blocks, 32 inject blocks, 64 of the down blocks
+// [claude 12-24] the 17..32-row mixer read in one launch: rdna_gr_once's grid (128 down blocks, the inject blocks, 64 of the down blocks
 // also up blocks) and its arithmetic, row by row, with every weight read once for up to 32 rows - a window of 16 streams with one draft
 // each took two rdna_gr_once launches a mixer point (all weights read twice).  A down block stages 32 tokens' slices (two 16-token
 // operand sets for the matrix cores against the same weight registers), the fold takes two tokens a block, the up blocks run their
@@ -6,6 +6,10 @@
 // its bo / inj, as the kernels before chose at run time).  Every output is bitwise rdna_gr_once's / rdna_gr_fused2<1>'s.
 #pragma once
 constexpr int kOnce32T = 32;
+// The groups of one launch: 128 down blocks and 16 inject blocks.  All of them must be on the card at once, and a WGP holds 4 of this
+// kernel's groups at most (192 VGPRs, 8 waves): 144 is 3 a WGP, so one unevenly filled WGP does no harm.  With 32 inject blocks (160)
+// 16 WGPs had to take a 4th group, and beside another queue's kernel 1 or 2 groups never found a place (X99 pair, MEC 0xae6).
+constexpr int ONCE32_GRID = 144;
 struct GrRow32 { const float* R; float* R_out; const float* bo; const float* inj; float* lo; float* rs; float* inject_out; float* mixed; uint8_t* q8; };
 struct RdnaGrOnce32 {
     GrRow32 a[kOnce32T];
@@ -32,20 +36,23 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const int wuc = wv & 3, wx = wv >> 2;
     const unsigned apm = m.apply;
     go4 wu4[UQ][2]; uint4 wus;
-    if (inj_blk) {   // rdna_gr_once's inject rows, tokens to .. to + 7, every token's inputs asked for at the start
-        const int slice = (b - 128) >> 2, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
-        const int to = ((b - 128) & 3) * 8;
+    if (inj_blk) {   // rdna_gr_once's inject rows, 16 tokens a block, every token's inputs asked for at the start of its eight
+        const int slice = (b - 128) >> 1, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
         float (*xsi)[H] = reinterpret_cast<float (*)[H]>(A);
         if (m.w_inject != nullptr) {
             const int ir = wv & 3;
             uint4 wb[HQ];
             const uint4* w4 = reinterpret_cast<const uint4*>(m.w_inject + (size_t) ir * D + e0);
-            const float *aR[8], *aB[8], *aI[8];
-#pragma unroll
-            for (int x = 0; x < 8; ++x) { const GrRow32& a = m.a[to + x]; aR[x] = a.R; aB[x] = a.bo; aI[x] = a.inj; }
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
             const float4 gn = *reinterpret_cast<const float4*>(m.w_norm + e0 + 4 * t);
+#pragma unroll 1
+            for (int ps = 0; ps < 2; ++ps) {   // 8 tokens at a time, the weights read once
+            const int to = ((b - 128) & 1) * 16 + ps * 8;
+            if (to >= nt) break;
+            const float *aR[8], *aB[8], *aI[8];
+#pragma unroll
+            for (int x = 0; x < 8; ++x) { const GrRow32& a = m.a[to + x]; aR[x] = a.R; aB[x] = a.bo; aI[x] = a.inj; }
             float4 sr[8], sb[8]; float sg[8];
 #pragma unroll
             for (int x = 0; x < 8; ++x) {
@@ -82,6 +89,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                     }
                     lds_barrier();
                 }
+            }
             }
         }
     } else {
@@ -173,7 +181,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         wus = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
     }
     GR2_STH(1);
-    grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x);
+    grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 12), gridDim.x);
     GR2_STH(2);
     // ---- the fold, once: block b < 128, tokens b >> 3 (waves 0, 1) and 16 + (b >> 3) (waves 2, 3): 32 rows of lo (the even wave);
     // every eighth block also rs and inject_out (the odd wave)
@@ -225,7 +233,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     }
 
     GR2_STH(6);
-    if (!up) { grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x); return; }
+    if (!up) { grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 12), gridDim.x); return; }
     const int ru = wuc * N + ub * UC2 + wx * 16 + hi, rb = ub * UC2 + wx * 16 + hi;   // rows ru + 2 i of tokens jn and 16 + jn
     float rv[2][8], bv[2][8], wn[8], gu[2];
     float* ro[2];
@@ -245,7 +253,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
         for (int i = 0; i < 8; ++i) wn[i] = pw[ru + 2 * i];
     }
-    grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x);
+    grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 12), gridDim.x);
     GR2_STH(5);
 
     // ---- up: the folded, quantized lo of every token, then the rows' dots, the gate and the q8_1 tail
