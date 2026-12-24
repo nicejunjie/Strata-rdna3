@@ -184,7 +184,7 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
                                                    const float* __restrict__ up,
-                                                   Q81Block* __restrict__ y, int n_in) {
+                                                   Q81Block* __restrict__ y, int n_in) { STRATA_KACQ();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];

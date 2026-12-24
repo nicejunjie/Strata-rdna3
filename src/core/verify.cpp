@@ -1876,7 +1876,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (ple_rows)
                         native_ple_postops_rows(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.w, parts_ + (size_t) tb * K * N,
                                                 hit_out_ + (size_t) tb * K * N, lo_ + (size_t) tb * g.hc_lr, te - tb, cs);
-                    for (int t0 = tb; t0 < te;) {
+                    // [claude 12-24] ... and those in one launch for every slot (STRATA_PLE_TAIL=0: two launches a slot as before)
+                    static const bool ple_tail = [] { const char* e = std::getenv("STRATA_PLE_TAIL"); return !(e && e[0] == '0'); }();
+                    int t_first = tb;
+                    if (ple_rows && ple_tail) {
+                        strata::kernels::PleSlotTails sl;
+                        for (int t0 = tb; t0 < te && sl.n < sl.kMax;) {
+                            float* hist = slot_ss(t0).ple_hist;
+                            int t1 = t0 + 1;
+                            while (t1 < te && slot_ss(t1).ple_hist == hist) ++t1;
+                            sl.history[sl.n] = hist; sl.first[sl.n] = t0 - tb; sl.ntok[sl.n] = t1 - t0; ++sl.n;
+                            t0 = t_first = t1;
+                        }
+                        native_ple_postops_slots_tail(Rt(tb), sl, ss.ple.w, parts_ + (size_t) tb * K * N, hit_out_ + (size_t) tb * K * N,
+                                                      hist_snap_ + (size_t) tb * HS, cs);
+                    }
+                    for (int t0 = t_first; t0 < te;) {
                         float* hist = slot_ss(t0).ple_hist;
                         int t1 = t0 + 1;
                         while (t1 < te && slot_ss(t1).ple_hist == hist) ++t1;
@@ -2868,7 +2883,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // 32K cap: the per-row kernel is 0.24 ms faster), =1 on, =0 off
                     static const int slotquad_env = [] { const char* v = std::getenv("STRATA_MS_QSA_SLOTQUAD"); return v ? std::atoi(v) : -1; }();
                     const bool slotquad = slotquad_env >= 0 ? slotquad_env != 0 : (int64_t) max_blocks_ * s.idx_block > 65536;
-                    for (int t0 = tb; slotquad && t0 < te;) {
+                    // [claude 12-24] every row its own slot (no drafts): all rows' scores in one launch (STRATA_MS_SCORES_WINDOW=0: one launch a row)
+                    static const bool scores_window = [] { const char* v = std::getenv("STRATA_MS_SCORES_WINDOW"); return !(v && v[0] == '0'); }();
+                    bool scored = false;
+                    if (slotquad && scores_window && n_rows > 1 && n_rows <= strata::kernels::kScoreRowsMax) {
+                        const float *kp[strata::kernels::kScoreRowsMax], *kd[strata::kernels::kScoreRowsMax];
+                        bool own = true;
+                        for (int t = tb; t < te; ++t) {
+                            const QsaState& sx = slot_ss(t).qsa_states[qi];
+                            kp[t - tb] = sx.idx_pooled; kd[t - tb] = sx.idx_dead;
+                            own = own && (t == tb || kp[t - tb] != kp[t - tb - 1]);
+                        }
+                        scored = own && qsa_block_scores_window(kp, kd, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
+                                                                scores_ + (size_t) tb * max_blocks_, cs);
+                    }
+                    for (int t0 = tb; slotquad && !scored && t0 < te;) {
                         const QsaState& sx = slot_ss(t0).qsa_states[qi];
                         int m = 1;
                         while (t0 + m < te && slot_ss(t0 + m).qsa_states[qi].idx_pooled == sx.idx_pooled) ++m;

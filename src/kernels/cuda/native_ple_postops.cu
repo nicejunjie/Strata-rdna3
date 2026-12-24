@@ -210,6 +210,45 @@ __global__ void history_batch_snap_kernel(float* history, const float* normalize
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] conv_residual_batch_kernel + history_batch_snap_kernel for every slot of a batch window in ONE launch (grid.y = the slot; two launches
+// a slot before: 30 a window at 15 streams).  A slot's block reads its channel's history once, runs the same arithmetic per token, then writes it
+__global__ void slots_tail_kernel(PleSlotTails g, const float* normalized, const uint16_t* weights, float* hidden, const float* gated, float* snap) { STRATA_KACQ();
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, z = blockIdx.y;
+    if (c >= D) return;
+    const int f = g.first[z], T = g.ntok[z];
+    float* history = g.history[z];
+    float h0[HISTORY], w4[4];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) h0[r] = history[size_t(c) * HISTORY + r];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w4[k] = __half2float(__ushort_as_half(weights[c * 4 + k]));
+    for (int t = 0; t < T; ++t) {
+        const size_t i = size_t(f + t) * D + c;
+        float sum = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int p = t - 9 + 3 * k;
+            const float x = p >= 0 ? normalized[size_t(f + p) * D + c] : h0[9 + p];
+            const float term = __fmul_rn(x, w4[k]);
+            sum = k == 0 ? term : __fadd_rn(sum, term);
+        }
+        const float activation = sum / (1.0f + expf(-sum));
+        hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
+        float* out = snap + size_t(f + t) * HISTORY * D + size_t(c) * HISTORY;
+#pragma unroll
+        for (int r = 0; r < HISTORY; ++r) {
+            const int p = r + t + 1 - HISTORY;
+            out[r] = p >= 0 ? normalized[size_t(f + p) * D + c] : h0[r + t + 1];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) {
+        const int p = r + T - HISTORY;
+        history[size_t(c) * HISTORY + r] = p >= 0 ? normalized[size_t(f + p) * D + c] : h0[r + T];
+    }
+}
+#endif
 struct Span { const void* p; size_t bytes; size_t alignment; };
 bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<uintptr_t>(a.p), y = reinterpret_cast<uintptr_t>(b.p);
@@ -304,6 +343,13 @@ void native_ple_postops_rows(float* key, float* hidden, const float* value, cons
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    launch_check();
+}
+void native_ple_postops_slots_tail(float* hidden, const PleSlotTails& g, const PleWeights& w, float* query_norm, float* gated, float* snap, void* stream) {
+    if (!stream || g.n <= 0 || g.n > PleSlotTails::kMax || !hidden || !query_norm || !gated || !snap)
+        throw std::invalid_argument("native PLE postops slots tail: null input or a bad slot count");
+    for (int i = 0; i < g.n; ++i) if (!g.history[i] || g.ntok[i] <= 0) throw std::invalid_argument("native PLE postops slots tail: an empty slot");
+    slots_tail_kernel<<<dim3(D / 256, unsigned(g.n)), 256, 0, static_cast<cudaStream_t>(stream)>>>(g, query_norm, w.conv1d_f16, hidden, gated, snap);
     launch_check();
 }
 void native_ple_postops_slot_tail(float* hidden, float* history, const PleWeights& w, float* query_norm, float* gated, int T,

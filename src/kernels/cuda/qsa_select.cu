@@ -1342,6 +1342,57 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(con
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] block_scores_rows_kernel<1> for every row of a batch window in ONE launch: grid.y = the row, with its own slot's keys (a 16-stream
+// window made one launch a row: 150 a window, 0.70 ms with the gaps between them).  Per row the same text and pairing: the same score bits
+struct ScoreRowKeys { const float* pooled[kScoreRowsMax]; const float* dead[kScoreRowsMax]; };
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_window_kernel(ScoreRowKeys keys, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                                               int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
+    const int z = blockIdx.y;
+    const int64_t n_kv = steps[z * kStepCount + kStepNKv], n_bid = steps[z * kStepCount + kStepNBid];
+    if ((int64_t) blockIdx.x * SCORE_WARPS > n_bid) return;
+    const float* pooled = keys.pooled[z];
+    const float* dead = keys.dead[z];
+    const int lane = threadIdx.x & 31;
+    float4 qr[IDX_HEADS];
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) qr[h] = *reinterpret_cast<const float4*>(q_idx + z * IDX_HEADS * IDX_DIM + h * IDX_DIM + lane * 4);
+    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+    const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= n_bid && b < max_blocks; b += wstride) {
+        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        const float4 k4 = (b == n_bid) ? kd : kp;
+        float d[IDX_HEADS];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float4 q4 = qr[h];
+            d[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+        }
+        float r2[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            r2[i] = (hi16 ? d[i + 2] : d[i]) + __shfl_xor_sync(0xffffffffu, hi16 ? d[i] : d[i + 2], 16);
+        float r = (hi8 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi8 ? r2[0] : r2[1], 8);
+        r += __shfl_xor_sync(0xffffffffu, r, 4);
+        r += __shfl_xor_sync(0xffffffffu, r, 2);
+        r += __shfl_xor_sync(0xffffffffu, r, 1);
+        const float s1 = __shfl_sync(0xffffffffu, r, 8);
+        const float s2 = __shfl_sync(0xffffffffu, r, 16);
+        const float s3 = __shfl_sync(0xffffffffu, r, 24);
+        if (lane == 0) {
+            float score = 0.0f;
+            score += r > 0.0f ? r : 0.0f;
+            score += s1 > 0.0f ? s1 : 0.0f;
+            score += s2 > 0.0f ? s2 : 0.0f;
+            score += s3 > 0.0f ? s3 : 0.0f;
+            if (b == n_bid && n_kv % R != 0) score += 1e9f;
+            out[z * max_blocks + b] = score;
+        }
+    }
+}
+#endif
+
 #if defined(__HIPCC__)
 // Optional gfx1100 port of PR1825 (14bf3215): same FP32 expression and reduction tree.
 // Decode and the original top-k stay unchanged. No additional persistent weight/state allocation.
@@ -1760,6 +1811,19 @@ bool scores_early_exit() {
 }
 }  // namespace
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool qsa_block_scores_window(const float* const* pooled, const float* const* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                             int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    if (nq <= 0) return true;
+    if (nq > kScoreRowsMax || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    ScoreRowKeys keys{};
+    for (int64_t z = 0; z < nq; ++z) { keys.pooled[z] = pooled[z]; keys.dead[z] = dead[z]; }
+    block_scores_window_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(keys, q_idx, steps, max_blocks, scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_window: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+#endif
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream) {

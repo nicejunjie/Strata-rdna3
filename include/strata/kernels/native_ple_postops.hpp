@@ -46,6 +46,15 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
 /// each slot's conv + history (its own history and snapshots).  Bitwise the per-slot calls.
 void native_ple_postops_rows(float* key, float* hidden, const float* value, const PleWeights& w, float* query_norm, float* gated,
                              float* gate, int T, void* stream);
+/// [claude 12-24] the conv + history of every slot in one launch: slot i has rows [first[i], first[i] + ntok[i]) of the window's buffers.
+struct PleSlotTails {
+    static constexpr int kMax = 32;
+    float* history[kMax] = {};
+    int first[kMax] = {}, ntok[kMax] = {};
+    int n = 0;
+};
+void native_ple_postops_slots_tail(float* hidden, const PleSlotTails& slots, const PleWeights& w, float* query_norm, float* gated, float* snap,
+                                   void* stream);
 void native_ple_postops_slot_tail(float* hidden, float* history, const PleWeights& w, float* query_norm, float* gated, int T,
                                   float* snap, void* stream);
 #endif

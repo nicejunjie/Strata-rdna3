@@ -341,7 +341,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* _
                                                                   float* __restrict__ part_acc,
                                                                   float* __restrict__ part_m,
                                                                   float* __restrict__ part_l, int n_chunks, int cap,
-                                                                  long long scratch_stride) {
+                                                                  long long scratch_stride) { STRATA_KACQ();
     attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
                                                   part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
@@ -809,7 +809,7 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
                                                            const float* __restrict__ part_m,
                                                            const float* __restrict__ part_l, int n_chunks,
                                                            const int32_t* __restrict__ steps,
-                                                           float* __restrict__ attn, long long scratch_stride = 0) {
+                                                           float* __restrict__ attn, long long scratch_stride = 0) { STRATA_KACQ();
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;

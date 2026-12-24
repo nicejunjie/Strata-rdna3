@@ -43,6 +43,7 @@
 #include <cuda_runtime.h>
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
+#include <hsa/amd_hsa_queue.h>
 #include <hsa/amd_hsa_signal.h>
 #include <hsa/hsa_ven_amd_loader.h>
 #include "strata/kernels/kacq.cuh"   // STRATA_KACQ_MAGIC
@@ -77,6 +78,14 @@ inline bool own_dispatch_enabled() {
 inline bool own_dispatch_log() {
     static const bool on = [] { const char* v = std::getenv("STRATA_OWN_DISPATCH_LOG"); return v != nullptr && v[0] == '1'; }();
     return on;
+}
+
+// [claude 12-24] STRATA_OWN_DISPATCH_PROF=PREFIX: every packet of a replayed window carries a signal of its own, whose start / end stamps
+// the packet processor writes; after 200 windows of one graph the per-packet means go to PREFIX.cardN.gM.csv (index, kernel, grid, group,
+// us running, us since the packet before ended).  No stamp kernels: the window's own launches, with one more end-of-pipe write each.
+inline const char* own_dispatch_prof() {
+    static const char* const p = [] { const char* v = std::getenv("STRATA_OWN_DISPATCH_PROF"); return v != nullptr && v[0] != 0 ? v : nullptr; }();
+    return p;
 }
 
 // ROCr's API, taken from the copy HIP already loaded (the executable does not link libhsa-runtime64 itself)
@@ -163,7 +172,50 @@ private:
         std::vector<hsa_kernel_dispatch_packet_t> pk;      // the replay packets (headers in hdr)
         std::vector<uint32_t> hdr;                         // header | setup << 16
         char* karg = nullptr;
+        amd_signal_t* ps = nullptr;                        // STRATA_OWN_DISPATCH_PROF: a signal per packet (mapped host memory)
+        std::vector<double> run, gap;
+        int pn = 0;                                        // windows summed (-1: written)
+        bool pending = false;
     };
+    // STRATA_OWN_DISPATCH_PROF: the window before is summed (when all of it has ended), its signals are armed again
+    void prof_window(Tape& t) {
+        const size_t n = t.pk.size();
+        if (t.pn < 0) return;
+        if (t.ps == nullptr) {
+            if (cudaHostAlloc((void**) &t.ps, n * sizeof(amd_signal_t), cudaHostAllocMapped) != cudaSuccess) { t.ps = nullptr; t.pn = -1; return; }
+            auto on = (hsa_status_t (*)(hsa_queue_t*, int)) dlsym(dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD), "hsa_amd_profiling_set_profiler_enabled");
+            if (on == nullptr || on(q_, 1) != HSA_STATUS_SUCCESS) std::fprintf(stderr, "strata own-dispatch: the queue's profiling could not be enabled\n");
+            t.run.assign(n, 0.0); t.gap.assign(n, 0.0);
+        } else if (t.pending) {
+            for (size_t i = 0; i + 1 < n; ++i) if (((volatile int64_t&) t.ps[i].value) != 0) return;   // still running: this window is not counted
+            for (size_t i = 0; i + 1 < n; ++i) {
+                t.run[i] += (double) (t.ps[i].end_ts - t.ps[i].start_ts) / 100.0;
+                if (i > 0) t.gap[i] += ((double) t.ps[i].start_ts - (double) t.ps[i - 1].end_ts) / 100.0;
+            }
+            if (++t.pn == 200) {
+                static int id = 0;
+                const std::string f = std::string(own_dispatch_prof()) + ".card" + std::to_string(device_) + ".g" + std::to_string(id++) + ".csv";
+                if (FILE* o = std::fopen(f.c_str(), "w")) {
+                    for (size_t i = 0; i + 1 < n; ++i)
+                        std::fprintf(o, "%zu,%s,%u,%u,%.2f,%.2f\n", i, kname(t.pk[i].kernel_object).c_str(),
+                                     t.pk[i].grid_size_x * t.pk[i].grid_size_y * t.pk[i].grid_size_z,
+                                     (unsigned) t.pk[i].workgroup_size_x * t.pk[i].workgroup_size_y * t.pk[i].workgroup_size_z, t.run[i] / t.pn, t.gap[i] / t.pn);
+                    std::fclose(o);
+                }
+                t.pn = -1;
+                for (size_t i = 0; i + 1 < n; ++i) t.pk[i].completion_signal.handle = 0;
+                return;
+            }
+        }
+        for (size_t i = 0; i + 1 < n; ++i) {
+            std::memset(&t.ps[i], 0, sizeof(amd_signal_t));
+            t.ps[i].kind = AMD_SIGNAL_KIND_USER;
+            t.ps[i].value = 1;
+            t.pk[i].completion_signal.handle = (uint64_t) (uintptr_t) &t.ps[i];
+        }
+        t.pending = true;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
 
     // The stream's HSA queue: a probe kernel (queued on the stream ahead of an earlier window's launch, so it has run by
     // the time a later launch asks; nothing here waits for the GPU) reports its queue pointer and its packet's address.
@@ -502,6 +554,7 @@ private:
         const uint64_t n = t.pk.size();
         // room in the ring: the launch must never wait for the GPU (the window waits on host flags this thread serves)
         if (h.load_write_index(q_) + n + 64 > h.load_read_index(q_) + q_->size) return false;
+        if (own_dispatch_prof() != nullptr) prof_window(t);
         const uint64_t w = h.add_write_index(q_, n);
         while (w + n > h.load_read_index(q_) + q_->size) {}   // (another producer raced in: its packets drain on their own)
         auto* ring = (hsa_kernel_dispatch_packet_t*) q_->base_address;

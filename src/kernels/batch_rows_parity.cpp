@@ -91,6 +91,16 @@ void scores_case(int rows) {
     char name[96];
     std::snprintf(name, sizeof name, "qsa_block_scores_rows, %d rows (own keys each)", rows);
     report(name, std::memcmp(a.data(), b.data(), n * 4) == 0);
+#if __has_include("strata/core/geometry_selected.hpp")
+    {   // [claude 12-24] every row in one launch (qsa_block_scores_window) against the one-row calls
+        ck(cudaMemset(d_rows, 0, n * 4), "memset");
+        k::qsa_block_scores_window(pooled.data(), dead.data(), d_q, d_steps, rows, max_blocks, s, d_rows, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        const std::vector<float> c = down(d_rows, n);
+        std::snprintf(name, sizeof name, "qsa_block_scores_window, %d rows", rows);
+        report(name, std::memcmp(c.data(), b.data(), n * 4) == 0);
+    }
+#endif
     // the window selects with one top-k launch over all rows (row-independent) where the per-row path ran one per row
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     int32_t *i_rows = nullptr, *i_ref = nullptr;
