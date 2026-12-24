@@ -17856,6 +17856,11 @@ int main(int argc, char** argv) {
                     for (int a = 0; a < A; ++a) {
                         const int sh = W / A + (a < W % A ? 1 : 0);
                         extra[a] = std::min(want[a], sh - 1);
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-23] above 8 streams one draft each at most: a second one for a few of them sends the draft stage back to two
+                        // rounds (15 streams in 32 rows: 4.1 -> 5.1 ms) for rows accepted less often than a first draft's
+                        if (A > 8) extra[a] = std::min(extra[a], 1);
+#endif
                     }
                     spare = 0;
                 } else if (rr) {
@@ -18250,7 +18255,7 @@ int main(int argc, char** argv) {
                     // take every spare row).  A stream that ends in between leaves a window with a row or two unused, no more
                     static const bool dm_all = [] { const char* e = std::getenv("STRATA_DF2_DRAFT_ALL"); return e && e[0] == '1'; }();   // (tests)
                     static const bool dm_share = [] { const char* e = std::getenv("STRATA_BATCH_SHARE"); return !(e && e[0] == '0'); }();
-                    const int dm_w = batch_rows_for(A), dm_most = dm_all ? strata::core::Dflash2Drafter::kDrafts : dm_share ? (dm_w + A - 1) / A - 1 : dm_w - A;
+                    const int dm_w = batch_rows_for(A), dm_most = dm_all ? strata::core::Dflash2Drafter::kDrafts : dm_share ? (A > 8 ? 1 : (dm_w + A - 1) / A - 1) : dm_w - A;
                     const bool dm_ok = strata::core::Dflash2Drafter::draft_many(dl, nd, tl, nn, p0, an, dd, dp, de, dm_most);
 #else
                     const bool dm_ok = strata::core::Dflash2Drafter::draft_many(dl, nd, tl, nn, p0, an, dd, dp, de);

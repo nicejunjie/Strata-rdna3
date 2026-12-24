@@ -3289,6 +3289,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
 #if STRATA_W16
+    // [claude 12-23] 17..32 columns in one pass over the weights (kq_wmma.cuh: every column's bits as at any other count)
+    if (ncols > MAX_NCOLS && ncols <= 32 && rdna_q6k_enabled() &&
+        ((ggml_type == 14 && rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) ||
+         ((ggml_type == 12 || ggml_type == 13 || ggml_type == 23) && rdna_kq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)))) return;
     if (ncols > MAX_NCOLS) {   // [claude 12-15] W32: 17..32-column windows in 16-column launches (each column as before)
         for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
             native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * (size_t) (n_in / 32) * 36, y + (size_t) c0 * (size_t) n_out,

@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(256) kern(const uint8_t* __restrict__ w, const
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     using D = Dec<FMT>;
     constexpr int NC = 8 * CT;
-    __shared__ float V[8][4][16][NC];
+    __shared__ float V[8][16][NC];   // a wave's value of a row and column: its four lane sums, added in the lanes
     const int l = threadIdx.x & 31, jb = threadIdx.x >> 5, r16 = l & 15, hi = l >> 4, h = (l & 15) >> 3, jn = l & 7;
     const int nsb = n_in / 256, xs = n_in / 32, row0 = blockIdx.x * 16;
     const int row = row0 + r16 < n_out ? row0 + r16 : n_out - 1;   // past the end: read a real row, written nowhere
@@ -175,8 +175,9 @@ __global__ void __launch_bounds__(256) kern(const uint8_t* __restrict__ w, const
     for (int t = 0; t < CT; ++t)
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            V[jb][h][2 * i + hi][t * 8 + jn] = a1[t][i];
-            V[jb][2 + h][2 * i + hi][t * 8 + jn] = a2[t][i];
+            // (V0 + V1) + (V2 + V3): q 0 / 1 of a row lie 8 lanes apart (h), a1 holds q 0-1, a2 q 2-3; float addition commutes, so both halves agree
+            const float p = a1[t][i] + __shfl_xor_sync(0xffffffffu, a1[t][i], 8), q = a2[t][i] + __shfl_xor_sync(0xffffffffu, a2[t][i], 8);
+            if (h == 0) V[jb][2 * i + hi][t * 8 + jn] = p + q;
         }
     __syncthreads();
     for (int e = threadIdx.x; e < 16 * NC; e += 256) {
@@ -184,10 +185,165 @@ __global__ void __launch_bounds__(256) kern(const uint8_t* __restrict__ w, const
         if (c >= ncols || row0 + mr >= n_out) continue;
         float A[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) A[j] = (V[j][0][mr][c] + V[j][1][mr][c]) + (V[j][2][mr][c] + V[j][3][mr][c]);
+        for (int j = 0; j < 8; ++j) A[j] = V[j][mr][c];
         y[(size_t) c * n_out + row0 + mr] = ((A[0] + A[1]) + (A[2] + A[3])) + ((A[4] + A[5]) + (A[6] + A[7]));
     }
 #endif
+}
+// [claude 12-23] the same product with the 32 values of a block summed as integers (one conversion a block and column instead of four): a wave holds
+// 16 weight rows x CT tiles of 16 activation columns, both 16-value halves of a block in one int32 tile.  The order: per row the chain over the
+// super-blocks for each block place j (8 waves), then ((0+1)+(2+3)) + ((4+5)+(6+7)).  Fewer roundings than the 8-value chains, not their bits.
+template <int FMT, int CT, int U>
+__global__ void __launch_bounds__(256) kern32(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
+                                              int n_in, int n_out, int ncols) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    using D = Dec<FMT>;
+    constexpr int NC = 16 * CT;
+    __shared__ float V[8][16][NC];
+    const int l = threadIdx.x & 31, jb = threadIdx.x >> 5, r16 = l & 15, hi = l >> 4;
+    const int nsb = n_in / 256, xs = n_in / 32, row0 = blockIdx.x * 16;
+    const int row = row0 + r16 < n_out ? row0 + r16 : n_out - 1;
+    const uint8_t* __restrict__ wr = w + (size_t) row * nsb * D::B;
+    float acc[CT][8];
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+    struct Act { i4 a, b; float d8; };
+    for (int s0 = 0; s0 < nsb; s0 += U) {
+        Raw raw[U]; Act act[U][CT];
+#pragma unroll
+        for (int u = 0; u < U; ++u) if (u == 0 || s0 + u < nsb) {
+            D::load(wr + (size_t) (s0 + u) * D::B, jb, raw[u]);
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const int c = t * 16 + r16;
+                act[u][t] = Act{i4{0, 0, 0, 0}, i4{0, 0, 0, 0}, 0.0f};
+                if (c < ncols) {
+                    const Q81* xb = x + (size_t) c * xs + (s0 + u) * 8 + jb;
+                    const int* q = reinterpret_cast<const int*>(xb->qs);
+                    act[u][t] = Act{i4{q[0], q[1], q[2], q[3]}, i4{q[4], q[5], q[6], q[7]}, __low2float(xb->ds)};
+                }
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) if (u == 0 || s0 + u < nsb) {
+            const Row r = D::row(raw[u], jb);
+            float f1[8], f2[8], fm[8];
+            share8(turn(r.fa, hi), f1);
+            if constexpr (FMT == 14) share8(turn(r.fb, hi), f2);
+            if constexpr (D::MIN) share8(turn(r.fm, hi), fm);
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const Act& k = act[u][t];
+                const float d8 = k.d8;
+                float m = 0.0f;
+                if constexpr (D::MIN) {
+                    int q = 0;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) q = __builtin_amdgcn_sudot4(true, 0x01010101, true, k.b[i], __builtin_amdgcn_sudot4(true, 0x01010101, true, k.a[i], q, false), false);
+                    m = (float) q;
+                }
+                const i8 z = i8{0, 0, 0, 0, 0, 0, 0, 0};
+                if constexpr (FMT == 14) {   // a scale covers 16 values
+                    const i8 D1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.a, true, k.a, z, false);
+                    const i8 D2 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.b, true, k.b, z, false);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(d8, fmaf(f2[i], (float) D2[i], f1[i] * (float) D1[i]), acc[t][i]);
+                } else {
+                    const i8 D1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.b, true, k.b, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.a, true, k.a, z, false), false);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if constexpr (D::MIN) acc[t][i] = fmaf(d8, f1[i] * (float) D1[i] - fm[i] * m, acc[t][i]);
+                        else acc[t][i] = fmaf(d8 * f1[i], (float) D1[i], acc[t][i]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) V[jb][2 * i + hi][t * 16 + r16] = acc[t][i];
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * NC; e += 256) {
+        const int mr = e / NC, c = e % NC;
+        if (c >= ncols || row0 + mr >= n_out) continue;
+        y[(size_t) c * n_out + row0 + mr] = ((V[0][mr][c] + V[1][mr][c]) + (V[2][mr][c] + V[3][mr][c])) + ((V[4][mr][c] + V[5][mr][c]) + (V[6][mr][c] + V[7][mr][c]));
+    }
+#endif
+}
+// few columns: kern32's bits from dot instructions, a wave a row: lane = (block j, 8 of its weights); the block's integer sum over its four lanes
+template <int FMT, int NC, int UNR = (NC == 8 ? 1 : NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+__global__ void __launch_bounds__(256) kern32d(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
+                                               int ncols, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) { STRATA_KACQ();
+    constexpr int BB = Dec<FMT>::B;
+#define KQW_X(v, c) __builtin_amdgcn_update_dpp(0, v, c, 0xf, 0xf, false)
+    const int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (w2 != nullptr && row >= n_out) { row -= n_out; w = w2; y = y2; n_out = n_out2; }
+    if (row >= n_out) return;
+    const int nsb = n_in / 256, xs = n_in / 32, j = lane >> 2, l0 = (lane & 3) * 8, qd = j & 3, n = j >> 2;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    const uint8_t* wr = w + (size_t) row * nsb * BB;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB;
+        int w0, w1; float f1, fm = 0.0f;
+        if constexpr (FMT == 14) {
+            const int ns = qd >= 2 ? 4 : 0, hs = 2 * qd, o = n * 64 + (qd & 1) * 32 + l0, h = 128 + n * 32 + l0;
+            const uint32_t v0 = ((ld32u(b + o) >> ns) & 0x0f0f0f0fu) | (((ld32u(b + h) >> hs) & 0x03030303u) << 4);
+            const uint32_t v1 = ((ld32u(b + o + 4) >> ns) & 0x0f0f0f0fu) | (((ld32u(b + h + 4) >> hs) & 0x03030303u) << 4);
+            w0 = (int) (((v0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u); w1 = (int) (((v1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            f1 = __half2float(*reinterpret_cast<const __half*>(b + 208)) * (float) (int) (int8_t) b[192 + n * 8 + (l0 >> 4) + 2 * qd];
+        } else if constexpr (FMT == 23) {
+            const int hl = l0 >= 16 ? 4 : 0;
+            w0 = (int) iq4_lut4((ld32u(b + 8 + 16 * j + (l0 & 15)) >> hl) & 0x0f0f0f0fu); w1 = (int) iq4_lut4((ld32u(b + 12 + 16 * j + (l0 & 15)) >> hl) & 0x0f0f0f0fu);
+            const uint32_t h0 = ld32u(b), h1 = ld32u(b + 4);
+            f1 = __half2float(*reinterpret_cast<const __half*>(b)) * (float) ((int) (((h1 >> (4 * j)) & 0xf) | (((h0 >> (16 + 2 * j)) & 3) << 4)) - 32);
+        } else {
+            const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
+            uint32_t v0 = (ld32u(b + qo) >> ns) & 0x0f0f0f0fu, v1 = (ld32u(b + qo + 4) >> ns) & 0x0f0f0f0fu;
+            if constexpr (FMT == 13) { v0 |= ((ld32u(b + 16 + l0) >> j) & 0x01010101u) << 4; v1 |= ((ld32u(b + 20 + l0) >> j) & 0x01010101u) << 4; }
+            w0 = (int) v0; w1 = (int) v1;
+            const uint32_t s0 = ld32u(b + 4), s1 = ld32u(b + 8), s2 = ld32u(b + 12);
+            const int k = 8 * (j & 3);
+            const uint32_t p0 = s0 >> k, p1 = s1 >> k, p2 = s2 >> k;
+            const uint32_t sc = j < 4 ? p0 & 63 : (p2 & 0xF) | (((p0 >> 6) & 3) << 4), m = j < 4 ? p1 & 63 : ((p2 >> 4) & 0xF) | (((p1 >> 6) & 3) << 4);
+            const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(b));
+            f1 = dm.x * (float) (int) sc; fm = dm.y * (float) (int) m;
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb = x + (size_t) c * xs + sb * 8 + j;
+            const int* q = reinterpret_cast<const int*>(xb->qs) + (l0 >> 2);
+            const float d8 = __low2float(xb->ds);
+            int s1 = dot2(w0, w1, q, 0);
+            s1 += KQW_X(s1, 0x161);
+            if constexpr (FMT == 14) {   // lanes 2, 3 of a block: 16 values at their scale, onto the other 16's
+                const float p = __int_as_float(KQW_X(__float_as_int(f1 * (float) s1), 0x162));
+                acc[c] = fmaf(d8, fmaf(f1, (float) s1, p), acc[c]);
+            } else {
+                s1 += KQW_X(s1, 0x162);
+                if constexpr (FMT == 23) acc[c] = fmaf(d8 * f1, (float) s1, acc[c]);
+                else {
+                    int s2 = dot2(0x01010101, 0x01010101, q, 0);
+                    s2 += KQW_X(s2, 0x161); s2 += KQW_X(s2, 0x162);
+                    acc[c] = fmaf(d8, f1 * (float) s1 - fm * (float) s2, acc[c]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = acc[c];
+        v += __int_as_float(KQW_X(__float_as_int(v), 0x164)); v += __int_as_float(KQW_X(__float_as_int(v), 0x168));
+        v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+        if (lane == 2) y[(size_t) c * n_out + row] = v;
+    }
+#undef KQW_X
 }
 // super-blocks whose reads overlap: 2 (1: 4096 inputs 8 cols 9 % slower; 4: 5-7 % slower; 8: twice the time at 16 cols, VGPRs)
 constexpr int KQW_U = 2;
@@ -209,11 +365,50 @@ inline bool on() {
 template <int FMT>
 inline void go(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const unsigned g = (unsigned) ((n_out + 15) / 16);
-    for (int c0 = 0; c0 < ncols; c0 += 16) {
-        const int nc = ncols - c0 < 16 ? ncols - c0 : 16;
+    static const int wide = [] { const char* e = std::getenv("STRATA_KQ_WMMA_WIDE"); return e != nullptr && e[0] == '0' ? 16 : 32; }();   // columns a pass over the weights
+    for (int c0 = 0; c0 < ncols; c0 += wide) {
+        const int nc = ncols - c0 < wide ? ncols - c0 : wide;
         const Q81* xc = x + (size_t) c0 * (n_in / 32); float* yc = y + (size_t) c0 * n_out;
-        if (nc > 8) kern<FMT, 2, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc);
+        if (nc > 24) kern<FMT, 4, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc);
+        else if (nc > 16) kern<FMT, 3, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc);
+        else if (nc > 8) kern<FMT, 2, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc);
         else kern<FMT, 1, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc);
+    }
+}
+// [claude 12-23] STRATA_KQ_B32=1: the 32-value integer sums at every column count (solo and batched the same bits), one or two matrices of one input
+inline bool b32_on() { static const bool v = [] { const char* e = std::getenv("STRATA_KQ_B32"); return e != nullptr && e[0] == '1' && on(); }(); return v; }
+template <int FMT>
+inline void go32(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s, const uint8_t* w2, float* y2, int n_out2) {
+    // the fewest columns for matrix cores (harness kq32b, 2048 -> 1032 .. 4096)
+    static const int least = [] { const char* e = std::getenv("STRATA_KQ_B32_MIN"); return e ? std::atoi(e) : FMT == 14 ? 7 : FMT == 23 ? 5 : FMT == 12 ? 3 : 2; }();
+    for (int c0 = 0; c0 < ncols;) {
+        const int left = ncols - c0, nc = left >= least ? (left < 32 ? left : 32) : (left < 8 ? left : 8);
+        const Q81* xc = x + (size_t) c0 * (n_in / 32); float *yc = y + (size_t) c0 * n_out, *yc2 = y2 + (size_t) c0 * n_out2;
+        if (left >= least) {
+            for (int m = 0; m < (w2 != nullptr ? 2 : 1); ++m) {
+                const uint8_t* W = m ? w2 : w; float* Y = m ? yc2 : yc; const int no = m ? n_out2 : n_out;
+                const unsigned g = (unsigned) ((no + 15) / 16);
+                if (nc > 16) kern32<FMT, 2, KQW_U><<<g, 256, 0, s>>>(W, xc, Y, n_in, no, nc);
+                else kern32<FMT, 1, KQW_U><<<g, 256, 0, s>>>(W, xc, Y, n_in, no, nc);
+            }
+        } else {
+            const unsigned g = (unsigned) ((n_out + 7) / 8 + (w2 != nullptr ? (n_out2 + 7) / 8 : 0));
+#define KQW_C(N) case N: kern32d<FMT, N><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2); break;
+            switch (nc) { KQW_C(1) KQW_C(2) KQW_C(3) KQW_C(4) KQW_C(5) KQW_C(6) KQW_C(7) default: KQW_C(8) }
+#undef KQW_C
+        }
+        c0 += nc;
+    }
+}
+inline bool launch32(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream, const void* w2, float* y2, int n_out2) {
+    if (ncols < 1 || n_in <= 0 || n_in % 256 != 0 || n_out < 1 || (w2 != nullptr && n_out % 8 != 0) || !b32_on()) return false;
+    const auto *W = static_cast<const uint8_t*>(w), *W2 = static_cast<const uint8_t*>(w2); const auto* X = static_cast<const Q81*>(xq); cudaStream_t s = (cudaStream_t) stream;
+    switch (type) {
+        case 12: go32<12>(W, X, y, n_in, n_out, ncols, s, W2, y2, n_out2); return true;
+        case 13: go32<13>(W, X, y, n_in, n_out, ncols, s, W2, y2, n_out2); return true;
+        case 14: go32<14>(W, X, y, n_in, n_out, ncols, s, W2, y2, n_out2); return true;
+        case 23: go32<23>(W, X, y, n_in, n_out, ncols, s, W2, y2, n_out2); return true;
+        default: return false;
     }
 }
 inline bool launch(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {

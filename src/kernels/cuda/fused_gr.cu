@@ -2229,6 +2229,18 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
             return q8 && rdna_gr_wide_q8();
         }
+        // [claude 12-23] 18..32 rows in two of the one-launch reads (9..16 rows each) instead of 3-4 slices of 8: each row's read as before
+        static const bool wide2 = [] { const char* v = std::getenv("STRATA_GR_WIDE2"); return !(v && v[0] == '0'); }();
+        if (wide2 && n_tok >= 18 && n_tok <= 32 && rdna_gr_enabled() && a[0].q8_down == nullptr) {
+            const int n0 = n_tok >= 25 ? 16 : (n_tok + 1) / 2;
+            if (rdna_gr_read_wide(b, n0, xn_scratch, stream)) {
+                const bool w0 = rdna_gr_wide_q8();
+                if (rdna_gr_read_wide(b + n0, n_tok - n0, xn_scratch + (size_t) n0 * (size_t) D, stream)) {
+                    if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+                    return q8 && w0 && rdna_gr_wide_q8();
+                }
+            }
+        }
         for (int t = 0; t < n_tok; ++t) b[t].q8_mixed = nullptr;
         for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
             const int nt = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;

@@ -243,6 +243,7 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
 #if defined(STRATA_USE_HIP)
+    if (kqw::launch32(type, w, xq, y, n_in, n_out, ncols, stream, w2v, y2, n_out2)) return true;   // one order at every count
     if (w2v == nullptr && kqw::launch(type, w, xq, y, n_in, n_out, ncols, stream)) return true;   // the same bits, matrix cores
 #endif
     // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is
@@ -288,6 +289,7 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
                     const void* w2v, float* y2, int n_out2) {
 #if __has_include("strata/core/geometry_selected.hpp")
 #if defined(STRATA_USE_HIP)
+    if (kqw::launch32(14, w, xq, y, n_in, n_out, ncols, stream, w2v, y2, n_out2)) return true;   // one order at every count
     if (w2v == nullptr && kqw::launch(14, w, xq, y, n_in, n_out, ncols, stream)) return true;   // the same bits, matrix cores
 #endif
     // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is

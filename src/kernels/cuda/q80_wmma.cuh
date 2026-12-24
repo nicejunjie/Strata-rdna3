@@ -109,6 +109,79 @@ __global__ void __launch_bounds__(256) kern(const Q80Block* __restrict__ w, Map 
     }
 #endif
 }
+// [claude 12-23] the 32 values of a block summed as integers (kqw::kern32's order: a chain over blocks k = b, b + 8, ... for each place b, then
+// ((0+1)+(2+3)) + ((4+5)+(6+7))): two int32 tiles a block and 16 columns instead of four, 32 columns a pass.  Fewer roundings than kern, not its bits.
+template <int CT>
+__global__ void __launch_bounds__(256) kern32(const Q80Block* __restrict__ w, Map m, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out, int ncols) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int NC = 16 * CT, U = 2;
+    __shared__ float V[8][16][NC];
+    const int l = threadIdx.x & 31, jb = threadIdx.x >> 5, r16 = l & 15, hi = l >> 4;
+    const int row0 = blockIdx.x * 16, bpr = n_in / 32;
+    const int row = row0 + r16 < n_out ? row0 + r16 : n_out - 1;
+    int pitch = bpr, prow = row;
+    if (m.pitch > 0) {
+        pitch = m.pitch;
+        int add = m.radd[0];
+#pragma unroll
+        for (int k = 1; k < 8; ++k) if (k < m.nr && row >= m.rlo[k]) add = m.radd[k];
+        prow = row + add;
+    }
+    const Q80Block* __restrict__ wrow = w + std::size_t(prow) * pitch;
+    typedef i4 i4u __attribute__((aligned(2)));
+    float acc[CT][8];
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+    struct W { i4 a, b; float d; }; struct A { i4 a, b; float d; };
+    for (int k0 = jb; k0 < bpr; k0 += 8 * U) {
+        W rw[U]; A ra[U][CT];
+#pragma unroll
+        for (int u = 0; u < U; ++u) if (u == 0 || k0 + 8 * u < bpr) {
+            const int k = k0 + 8 * u;
+            const Q80Block* wb = wrow + k + m.cadd + (k >> m.cshift) * m.cgap;
+            rw[u] = W{*reinterpret_cast<const i4u*>(wb->qs), *reinterpret_cast<const i4u*>(wb->qs + 16), __half2float(wb->d)};
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const int c = t * 16 + r16;
+                ra[u][t] = A{i4{0, 0, 0, 0}, i4{0, 0, 0, 0}, 0.0f};
+                if (c < ncols) {
+                    const Q81Block* xb = x + std::size_t(c) * bpr + k;
+                    const int* q = reinterpret_cast<const int*>(xb->qs);
+                    ra[u][t] = A{i4{q[0], q[1], q[2], q[3]}, i4{q[4], q[5], q[6], q[7]}, __low2float(xb->ds)};
+                }
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) if (u == 0 || k0 + 8 * u < bpr) {
+            float d0[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d0[i] = __shfl(rw[u].d, 2 * i + hi, 32);
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const i8 z = i8{0, 0, 0, 0, 0, 0, 0, 0};
+                const i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, rw[u].b, true, ra[u][t].b,
+                             __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, rw[u].a, true, ra[u][t].a, z, false), false);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[t][i] = fmaf(ra[u][t].d * d0[i], (float) D[i], acc[t][i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) V[jb][2 * i + hi][t * 16 + r16] = acc[t][i];
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * NC; e += 256) {
+        const int mr = e / NC, c = e % NC;
+        if (c >= ncols || row0 + mr >= n_out) continue;
+        y[std::size_t(c) * n_out + row0 + mr] = ((V[0][mr][c] + V[1][mr][c]) + (V[2][mr][c] + V[3][mr][c])) + ((V[4][mr][c] + V[5][mr][c]) + (V[6][mr][c] + V[7][mr][c]));
+    }
+#endif
+}
+inline bool b32_on() { static const bool v = [] { const char* e = std::getenv("STRATA_Q80_B32"); return e != nullptr && e[0] == '1'; }(); return v; }
 inline int min_cols() {
     static const int v = [] { const char* e = std::getenv("STRATA_Q80_WMMA_MIN"); return e ? std::atoi(e) : 5; }();
     return v;
@@ -137,6 +210,15 @@ inline bool launch(const void* w, const MM* mm, const void* xq, float* y, int n_
     const unsigned grid = unsigned(n_out / 16);
     const Q80Block* W = static_cast<const Q80Block*>(w);
     const Q81Block* X = static_cast<const Q81Block*>(xq);
+    if (b32_on()) {   // (measurement: the few-column paths keep the old order so far)
+        for (int c0 = 0; c0 < ncols; c0 += 32) {
+            const int nc = ncols - c0 < 32 ? ncols - c0 : 32;
+            const Q81Block* Xc = X + std::size_t(c0) * (n_in / 32); float* yc = y + std::size_t(c0) * n_out;
+            if (nc > 16) kern32<2><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
+            else kern32<1><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
+        }
+        return true;
+    }
     for (int c0 = 0; c0 < ncols; c0 += 16) {
         const int nc = ncols - c0 < 16 ? ncols - c0 : 16;
         const Q81Block* Xc = X + std::size_t(c0) * (n_in / 32);
