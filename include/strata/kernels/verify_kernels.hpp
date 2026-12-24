@@ -99,6 +99,14 @@ inline constexpr int64_t gdn_pend_floats(int64_t h_v) { return h_v * (kGdnPend *
 struct GdnPendRef { float* pend[kGdnSlotsMax] = {}; };
 void gdn_step_norm_groups_lazy(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
                                const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out);
+/// [claude 12-24] a window whose rows are checked before they count (groups of 1 .. gdn_lazy_multi_rows() rows): the rows' updates are left
+/// uncounted in `pend`; the batch commit calls gdn_lazy_keep (each group's count + its kept rows, *g.keep[i]; pend.pend[i]: the group's
+/// first layer's block, layers at pend_stride floats) and no longer reads or writes the recurrence state.  false: not taken (nothing launched).
+/// The count may then be kGdnPend: gdn_lazy_settle before gdn_step_norm_groups_lazy runs on that state (it replays kGdnPend - 1)
+inline constexpr int gdn_lazy_multi_rows() { return kGdnPend; }
+bool gdn_step_norm_groups_lazy_multi(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
+                                     const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out);
+void gdn_lazy_keep(const GdnCommitSlots& g, const GdnPendRef& pend, int64_t pend_stride, int h_v, int n_layers, void* stream);
 /// a slot's pending updates written into its state (n_layers layers, strides in floats); nothing pending: no change
 void gdn_lazy_settle(float* state, int64_t state_stride, float* pend, int64_t pend_stride, int h_v, int n_layers, void* stream);
 #endif

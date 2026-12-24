@@ -43,6 +43,7 @@ struct SessionState {
         float* pend = nullptr; int64_t pend_stride = 0, state_stride = 0; int h_v = 0, layers = 0;
         void* stream = nullptr; int device = 0;   ///< the windows' (set with `dirty`)
         bool dirty = false;
+        bool full = false;   ///< a draft window ran since the last write-back: a layer may hold kGdnPend updates, one more than a one-row step replays
     };
     std::shared_ptr<GdnLazy> gdn_lazy;
 #endif

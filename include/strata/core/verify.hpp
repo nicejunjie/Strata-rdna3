@@ -564,6 +564,8 @@ private:
     std::vector<std::weak_ptr<SessionState::GdnLazy>> lazy_seen_;   ///< [claude 12-24] the slots whose updates went onto this verifier's stream
     bool ple_later_ = false;   ///< [claude 12-24] stage_batch keeps the n-gram rows (pl_ple_rows_), the caller reads the table after the launch
     bool rec_lazy_ = false;
+    std::map<std::vector<int>, bool> lazy_multi_bm_;   ///< [claude 12-24] of those, the windows with drafts (gdn_step_lazy_multi_kernel)
+    bool rec_lazy_multi_ = false;
 #endif
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)

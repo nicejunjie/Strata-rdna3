@@ -2501,6 +2501,22 @@ void gdn_step_norm_groups_lazy(const GdnGroups& groups, const GdnPendRef& pend, 
     else gdn_step_lazy_kernel<false><<<g, b, 0, (cudaStream_t) stream>>>(h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, groups, pend);
     check("gdn_step_norm_groups_lazy");
 }
+bool gdn_step_norm_groups_lazy_multi(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
+                                     const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out) {
+    bool ok = groups.n >= 1 && groups.n <= kGdnSlotsMax && h && gate && beta && z && gamma && y && h_k > 0 && h_v % h_k == 0;
+    for (int i = 0; ok && i < groups.n; ++i) ok = groups.state[i] && pend.pend[i] && groups.ntok[i] >= 1 && groups.ntok[i] <= gdn_lazy_multi_rows();
+    if (!ok) return false;
+    const dim3 g((unsigned) h_v, (unsigned) groups.n), b(S, RG);
+    if (xq_out) gdn_step_lazy_multi_kernel<true><<<g, b, 0, (cudaStream_t) stream>>>(h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, static_cast<GdnQ81*>(xq_out), groups, pend);
+    else gdn_step_lazy_multi_kernel<false><<<g, b, 0, (cudaStream_t) stream>>>(h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, groups, pend);
+    check("gdn_step_norm_groups_lazy_multi");
+    return true;
+}
+void gdn_lazy_keep(const GdnCommitSlots& g, const GdnPendRef& pend, int64_t pend_stride, int h_v, int n_layers, void* stream) {
+    if (g.n < 1 || g.n > kGdnSlotsMax || h_v < 1 || h_v > 1024 || n_layers < 1) { std::fprintf(stderr, "gdn_lazy_keep: invalid arguments\n"); std::exit(1); }
+    gdn_lazy_keep_kernel<<<(unsigned) (n_layers * g.n), (unsigned) h_v, 0, (cudaStream_t) stream>>>(g, pend, (long long) pend_stride, h_v);
+    check("gdn_lazy_keep");
+}
 void gdn_lazy_settle(float* state, int64_t state_stride, float* pend, int64_t pend_stride, int h_v, int n_layers, void* stream) {
     if (!state || !pend || h_v < 1 || n_layers < 1) return;
     gdn_lazy_settle_kernel<<<dim3((unsigned) h_v, (unsigned) n_layers), dim3(S, RG), 0, (cudaStream_t) stream>>>(state, (long long) state_stride, pend, (long long) pend_stride, h_v);

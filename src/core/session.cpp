@@ -181,6 +181,7 @@ void gdn_settle(const SessionState& s, bool wait) {
     const OnDevice on(z->device);
     strata::kernels::gdn_lazy_settle(s.gdn_state, z->state_stride, z->pend, z->pend_stride, z->h_v, z->layers, z->stream);
     z->dirty = false;
+    z->full = false;
     if (wait && cudaStreamSynchronize((cudaStream_t) z->stream) != cudaSuccess) {
         throw std::runtime_error("gdn_settle: the write-back of the recurrence state failed");
     }

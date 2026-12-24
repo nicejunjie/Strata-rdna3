@@ -2374,10 +2374,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             lazy = gg.ntok[i] == 1 && sx.gdn_lazy != nullptr && sx.gdn_lazy->h_v == (int) HV;
                             if (lazy) gp.pend[i] = sx.gdn_lazy->pend + (size_t) (gi - sx.gdn_ord0) * (size_t) sx.gdn_lazy->pend_stride;
                         }
+                        // [claude 12-24] a window with drafts (rows checked before they count): its rows' updates left uncounted beside the state, the
+                        // commit only counts the kept ones (gdn_step_lazy_multi_kernel; STRATA_GDN_LAZY_MULTI=0: the state read and rewritten by the commit)
+                        static const bool lazy_multi_on = [] { const char* e = std::getenv("STRATA_GDN_LAZY_MULTI"); return !(e && e[0] == '0'); }();
+                        bool lazy_m = lazy_on && lazy_multi_on && !keep_rows && !prof_on_ && tb == 0 && te == T;   // (the whole window in this launch: its commit counts every group)
+                        for (int i = 0; lazy_m && i < gg.n; ++i) {
+                            const SessionState& sx = slot_ss(gg.first[i]);
+                            lazy_m = gg.ntok[i] <= strata::kernels::gdn_lazy_multi_rows() && sx.gdn_lazy != nullptr && sx.gdn_lazy->h_v == (int) HV;
+                            if (lazy_m) gp.pend[i] = sx.gdn_lazy->pend + (size_t) (gi - sx.gdn_ord0) * (size_t) sx.gdn_lazy->pend_stride;
+                        }
                         if (lazy) {
                             strata::kernels::gdn_step_norm_groups_lazy(gg, gp, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs,
                                                                        gdn_grp_q ? (void*) ((uint8_t*) xq_ - (size_t) tb * (size_t) (ZV / 32) * 36u) : nullptr);
                             rec_lazy_ = true;
+                        } else if (lazy_m && strata::kernels::gdn_step_norm_groups_lazy_multi(gg, gp, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                                                                               (int) HV, cs, gdn_grp_q ? (void*) ((uint8_t*) xq_ - (size_t) tb * (size_t) (ZV / 32) * 36u) : nullptr)) {
+                            rec_lazy_ = true;
+                            rec_lazy_multi_ = true;
                         } else
 #endif
                         strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
@@ -5770,10 +5783,12 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
     rec_lazy_ = false;
+    rec_lazy_multi_ = false;
 #endif
     const bool ok = record_window(S, cs_, rerr);
 #if __has_include("strata/core/geometry_selected.hpp")
     lazy_bm_[bkey(rows, S, hbase)] = rec_lazy_;
+    lazy_multi_bm_[bkey(rows, S, hbase)] = rec_lazy_multi_;
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
     strata::kernels::qsa_topk_set_capture_reach(0);
@@ -5866,7 +5881,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
 #if __has_include("strata/core/geometry_selected.hpp")
-        bool slots_done = false;
+        bool slots_done = false, lazy_commit = false;
         {   // [claude 12-15] every GDN layer's conv commit and the multi-row groups' recurrence commits: two launches for the window
             int64_t nG = 0;
             for (int64_t l = lb_; l < le_; ++l) nG += !is_qsa_layer(g, l);
@@ -5885,10 +5900,28 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 ++cg.n;
                 if (t < S && cg.n == strata::kernels::kGdnSlotsMax) { cg.n = 0; break; }   // more groups than the table: per layer as before
             }
+            // [claude 12-24] the window left its rows' recurrence updates uncounted beside the state (gdn_step_lazy_multi_kernel): the kept rows are
+            // counted, the state itself is neither read nor written here
+            {
+                const auto lz = lazy_multi_bm_.find(bkey(rows, S, hbase));
+                lazy_commit = lz != lazy_multi_bm_.end() && lz->second && nG > 0;
+            }
+            if (lazy_commit && cg.n < 1) { err = "verify: a lazy window's commit has more slot groups than its table"; ok = false; }
             if (cg.n > 0 && nG > 0)
                 slots_done = gdn_commit_slots(cg, (int64_t) gdn_floats, qkv_L_ + (size_t) gdn_index * MT * C, MT * C, h_L_ + (size_t) gdn_index * MT * C,
                                               MT * C, gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C,
-                                              (int) g.ssm_k_heads, (int) HV, (int) nG, any_multi, cs_);
+                                              (int) g.ssm_k_heads, (int) HV, (int) nG, any_multi && !lazy_commit, cs_);
+            if (lazy_commit && ok) {
+                strata::kernels::GdnPendRef gp;
+                int64_t pstride = 0;
+                for (int i = 0; i < cg.n && ok; ++i) {
+                    const SessionState& sx = *slots_[(size_t) rows[cg.first[i]]];
+                    if (sx.gdn_lazy == nullptr) { err = "verify: a lazy window's slot has no pending block"; ok = false; break; }
+                    gp.pend[i] = sx.gdn_lazy->pend + (size_t) (gdn_index - sx.gdn_ord0) * (size_t) sx.gdn_lazy->pend_stride;
+                    pstride = sx.gdn_lazy->pend_stride;
+                }
+                if (ok) strata::kernels::gdn_lazy_keep(cg, gp, pstride, (int) HV, (int) nG, cs_);
+            }
         }
         bool qsa_slots_done = false;
         {   // [claude 12-15] each slot group's QSA tail restores + indexer appends for every QSA layer in one launch (the solo commit's
@@ -5961,6 +5994,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                         gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                         (int) C, keep, cs_);
                     if (slots_done && t - first > 1) continue;   // committed above (gdn_commit_slots)
+                    if (lazy_commit) continue;                   // [claude 12-24] counted above (gdn_lazy_keep)
 #else
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
@@ -6226,12 +6260,16 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         const auto lz = lazy_bm_.find(key);
         const bool lazy = lz != lazy_bm_.end() && lz->second;
         if (window_launched() != cudaSuccess) { err = "verify batch: the window before could not be launched"; return false; }
+        const auto lm = lazy_multi_bm_.find(key);
+        const bool multi = lazy && lm != lazy_multi_bm_.end() && lm->second;   // a window with drafts: its commit may fill the pending block
         for (int t = 0; t < S; ++t) {
+            if (t > 0 && rows[t] == rows[t - 1]) continue;
             SessionState::GdnLazy* const z = slots_[(size_t) rows[t]]->gdn_lazy.get();
             if (z == nullptr) continue;
-            if (z->dirty && (!lazy || z->stream != (void*) cs_)) gdn_settle(*slots_[(size_t) rows[t]], z->stream != (void*) cs_);
+            // (a one-row step replays one update fewer than a draft window's commit can leave: written back first, on this stream behind that commit)
+            if (z->dirty && (!lazy || z->stream != (void*) cs_ || (z->full && !multi))) gdn_settle(*slots_[(size_t) rows[t]], z->stream != (void*) cs_);
             if (!lazy) continue;
-            z->stream = (void*) cs_; z->device = device_; z->dirty = true;
+            z->stream = (void*) cs_; z->device = device_; z->dirty = true; z->full = z->full || multi;
             const std::shared_ptr<SessionState::GdnLazy>& zp = slots_[(size_t) rows[t]]->gdn_lazy;
             bool known = false;
             for (const auto& w : lazy_seen_) known = known || (!w.owner_before(zp) && !zp.owner_before(w));
