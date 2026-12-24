@@ -1793,7 +1793,7 @@ bool rdna_r8_scratch_init(long long elems) {
         // rdna_gr_once32's fold buffer (1 MiB) only where windows pass 16 rows (STRATA_BATCH_ROWS): without it the head card of a 16-stream
         // IQ4 pair is at the edge of the short prompts' own read buffers - 2 MiB less free sent every 1K read through the loan.
         // (Not at the first such read: that is inside a stream capture, where an allocation fails the capture.)
-        static const bool w32 = [] { const char* e = std::getenv("STRATA_BATCH_ROWS"); return e != nullptr && std::atoi(e) > kGrWideT; }();
+        static const bool w32 = [] { const char* e = std::getenv("STRATA_BATCH_ROWS"); if (!(e && *e)) e = std::getenv("STRATA_BATCH_ROWS_MAX"); return e != nullptr && std::atoi(e) > kGrWideT; }();
         if (w32 && cudaMalloc(&g_gr_fold32[dev], kOnce32Fold * sizeof(float)) != cudaSuccess) return false;
 #endif
     }

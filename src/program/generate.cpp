@@ -196,6 +196,7 @@ namespace {
 [[maybe_unused]] static int batch_rows_max() {
     static const int w = [] {
         const char* e = std::getenv("STRATA_BATCH_ROWS");
+        if (!(e && *e)) e = std::getenv("STRATA_BATCH_ROWS_MAX");   // [claude 12-24] the most, the rows by batch_rows_for's rule (32 with the batched MTP drafter: main)
         int v = e && *e ? std::atoi(e) : 16;   // [claude 12-15] auto (batch_rows_for): up to 16
         if (v < 2) v = 2;
         if (v > strata::kernels::kVerifyMaxT) v = strata::kernels::kVerifyMaxT;
@@ -3774,6 +3775,12 @@ int main(int argc, char** argv) {
             g_prefill_ring_user = std::getenv("STRATA_PREFILL_RING") != nullptr;   // before the TP pair's default (384) lands
 #endif
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, n_dev_all, o.tensor_parallel != 0);
+#if __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
+            if (const char* md = std::getenv("STRATA_BATCH_MTP_DIR"); md != nullptr && *md) {   // [claude 12-24] a draft for each of 16 streams: 32-row windows
+                setenv("STRATA_BATCH_ROWS_MAX", "32", 0);
+                setenv("STRATA_BATCH_DRAFT_SLOTS", "16", 0);
+            }
+#endif
 #if defined(_WIN32)
             const bool win_host = true;
 #else
@@ -18216,7 +18223,7 @@ int main(int argc, char** argv) {
                 struct CtxDefer { int b; int32_t tok; int64_t p; };
                 std::vector<CtxDefer> ctx_defer;   // [claude 12-19] slots whose full buffer passes after every tap copy is queued
                 // [claude 12-24] the batched MTP drafter's window: DFlash2 only keeps its rows (waiting rows of all slots in one pass, no host wait)
-                static const int mtp_from = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FROM"); return e && *e ? std::atoi(e) : 9; }();   // (measurement)
+                static const int mtp_from = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FROM"); return e && *e ? std::atoi(e) : 7; }();   // (measurement)
                 const bool mtp16 = bmtp != nullptr && A >= mtp_from && !plain_win;
                 if (mtp16) {
                     int sum = 0;
