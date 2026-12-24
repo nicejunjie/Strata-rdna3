@@ -18273,9 +18273,13 @@ int main(int argc, char** argv) {
                             who[n++] = active[t];
                         }
                         std::string ce;
-                        const bool ok = strata::core::Dflash2Drafter::context_many(dl, n, tl, nn, p0, tapq, ce);
+                        // TEST: STRATA_TEST_DRAFT_FAIL=<n>: the n-th context pass and the n-th draft round fail and leave the runtime's error set
+                        static int ctx_fail = [] { const char* e = std::getenv("STRATA_TEST_DRAFT_FAIL"); return e ? std::atoi(e) : 0; }();
+                        const bool fail_now = ctx_fail > 0 && --ctx_fail == 0;
+                        if (fail_now) (void) cudaMemcpy(nullptr, nullptr, 8, cudaMemcpyHostToDevice);
+                        const bool ok = !fail_now && strata::core::Dflash2Drafter::context_many(dl, n, tl, nn, p0, tapq, ce);
                         ctx_many = true;
-                        if (!ok) std::fprintf(stderr, "strata batch: the slots' drafter context pass failed (%s)\n", ce.c_str());
+                        if (!ok) { (void) cudaGetLastError(); std::fprintf(stderr, "strata batch: the slots' drafter context pass failed (%s)\n", ce.c_str()); }   // (drafts are optional: an error left set ends the engine at the next check)
                         for (int i = 0; i < n; ++i) {
                             BSlot& sl = bs[(size_t) who[i]];
                             if (ok) dl[i]->note_rows(sl.pend_tok.data(), sl.pend, sl.pend_p0);
@@ -18313,7 +18317,7 @@ int main(int argc, char** argv) {
                             if (cudaMemcpyAsync(slot_df2_taps[(size_t) b] + (size_t) strata::core::Dflash2Drafter::kRows * row_f,
                                                 (tp_on ? tpv[1] : ver).tap_dev() + (size_t) first[t] * row_f, (size_t) row_f * 4,
                                                 cudaMemcpyDeviceToDevice, tapq) != cudaSuccess) {
-                                std::fprintf(stderr, "strata batch: slot %d's taps did not copy; it drafts no more this request\n", b);
+                                std::fprintf(stderr, "strata batch: slot %d's taps did not copy; it drafts no more this request\n", b); (void) cudaGetLastError();
                                 sl.df2_ok = false;
                                 sl.pend = 0;
                                 continue;
@@ -18327,7 +18331,7 @@ int main(int argc, char** argv) {
                             cudaEventRecord(tap_ev, tapq);
                             cudaStreamWaitEvent(slot_df2[(size_t) b]->stream(), tap_ev, 0);
                             if (!slot_df2[(size_t) b]->context(slot_df2_taps[(size_t) b], sl.pend, sl.pend_p0, ce)) {
-                                std::fprintf(stderr, "strata batch: slot %d's drafter context pass failed (%s); it drafts no more this request\n", b, ce.c_str());
+                                std::fprintf(stderr, "strata batch: slot %d's drafter context pass failed (%s); it drafts no more this request\n", b, ce.c_str()); (void) cudaGetLastError();
                                 sl.df2_ok = false;
                                 sl.pend = 0;
                                 continue;
@@ -18339,7 +18343,7 @@ int main(int argc, char** argv) {
                         if (cudaMemcpyAsync(slot_df2_taps[(size_t) b] + (size_t) sl.pend * row_f,
                                             (tp_on ? tpv[1] : ver).tap_dev() + (size_t) first[t] * row_f, (size_t) kept * row_f * 4,
                                             cudaMemcpyDeviceToDevice, tapq) != cudaSuccess) {
-                            std::fprintf(stderr, "strata batch: slot %d's taps did not copy; it drafts no more this request\n", b);
+                            std::fprintf(stderr, "strata batch: slot %d's taps did not copy; it drafts no more this request\n", b); (void) cudaGetLastError();
                             sl.df2_ok = false;
                             sl.pend = 0;
                             continue;
@@ -18375,7 +18379,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d2(slot_df2[(size_t) b]->device());   // [claude 12-15] TP batch: the head card's taps
                     if (cudaMemcpyAsync(slot_df2_taps[(size_t) b], (tp_on ? tpv[1] : ver).tap_dev() + (size_t) first[t] * row_f, (size_t) keep[b] * row_f * 4,
                                         cudaMemcpyDeviceToDevice, tap_cs) != cudaSuccess) {
-                        std::fprintf(stderr, "strata batch: slot %d's taps did not copy; it drafts no more this request\n", b);
+                        std::fprintf(stderr, "strata batch: slot %d's taps did not copy; it drafts no more this request\n", b); (void) cudaGetLastError();
                         sl.df2_ok = false;
                         continue;
                     }
@@ -18517,7 +18521,10 @@ int main(int argc, char** argv) {
                     static const bool dm_all = [] { const char* e = std::getenv("STRATA_DF2_DRAFT_ALL"); return e && e[0] == '1'; }();   // (tests)
                     static const bool dm_share = [] { const char* e = std::getenv("STRATA_BATCH_SHARE"); return !(e && e[0] == '0'); }();
                     const int dm_w = batch_rows_for(A), dm_most = dm_all ? strata::core::Dflash2Drafter::kDrafts : dm_share ? (A > 8 ? 1 : (dm_w + A - 1) / A - 1) : dm_w - A;
-                    const bool dm_ok = strata::core::Dflash2Drafter::draft_many(dl, nd, tl, nn, p0, an, dd, dp, de, dm_most);
+                    static int dm_fail = [] { const char* e = std::getenv("STRATA_TEST_DRAFT_FAIL"); return e ? std::atoi(e) : 0; }();
+                    const bool dm_now = dm_fail > 0 && --dm_fail == 0;
+                    if (dm_now) (void) cudaMemcpy(nullptr, nullptr, 8, cudaMemcpyHostToDevice);
+                    const bool dm_ok = !dm_now && strata::core::Dflash2Drafter::draft_many(dl, nd, tl, nn, p0, an, dd, dp, de, dm_most);
 #else
                     const bool dm_ok = strata::core::Dflash2Drafter::draft_many(dl, nd, tl, nn, p0, an, dd, dp, de);
 #endif
