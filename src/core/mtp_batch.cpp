@@ -66,6 +66,9 @@ void MtpBatch::release() {
     if (h_prob_) cudaFreeHost(h_prob_);
     h_in_ = h_out_ = nullptr;
     h_prob_ = nullptr;
+    if (rounds_ > 0) std::fprintf(stderr, "strata mtp batch: %lld rounds, %lld began before this card's window had ended (they waited)\n", rounds_, early_);
+    if (after_) cudaEventDestroy(after_);
+    after_ = nullptr;
     if (cs_) cudaStreamDestroy(cs_);
     cs_ = nullptr;
     (void) cudaGetLastError();
@@ -89,7 +92,7 @@ bool MtpBatch::init(MtpDrafter& d, int slots, int window, std::string& err) {
     if (d.dhead_ == nullptr || d.dvocab_ == nullptr) return fail("no draft head subset");
     if (d.hc_r8_[0] == nullptr) return fail("needs the int8 hyper-connection images (STRATA_MTP_GR_R8=1)");
     if (native_embed() == nullptr) return fail("needs the GGUF embedding table");
-    if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) return fail("stream");
+    if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess || cudaEventCreateWithFlags(&after_, cudaEventDisableTiming) != cudaSuccess) return fail("stream");
     for (int i = 0; i < 6; ++i) {
         const MtpDrafter::Tensor* t = nullptr;
         for (const auto& x : d.tensors_) if (x.name == kTiled[i] && x.kind == "q8_0") t = &x;
@@ -222,10 +225,10 @@ bool MtpBatch::record(int T, int S, const float* hidden, std::string& err) {
     return true;
 }
 
-bool MtpBatch::round(const float* hidden, const Row* rows, int T, int S, int32_t* out, float* prob, std::string& err) {
-    return begin(hidden, rows, T, S, err) && finish(out, prob, err);
+bool MtpBatch::round(cudaStream_t after, const float* hidden, const Row* rows, int T, int S, int32_t* out, float* prob, std::string& err) {
+    return begin(after, hidden, rows, T, S, err) && finish(out, prob, err);
 }
-bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::string& err) {
+bool MtpBatch::begin(cudaStream_t after, const float* hidden, const Row* rows, int T, int S, std::string& err) {
     if (!ready_ || T < 1 || T > kRows || S < 0 || S > kSlots || S > T) { err = "mtp batch: arguments out of range"; return false; }
     int cur = 0;
     if (cudaGetDevice(&cur) == cudaSuccess && cur != device_) { err = "mtp batch: called on another card"; return false; }
@@ -258,6 +261,12 @@ bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::st
         ((volatile int32_t*) h_out_)[i] = -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    ++rounds_;
+    if (after != cs_) {
+        if (cudaStreamQuery(after) == cudaErrorNotReady) ++early_;
+        (void) cudaGetLastError();
+        if (cudaEventRecord(after_, after) != cudaSuccess || cudaStreamWaitEvent(cs_, after_, 0) != cudaSuccess) { err = "mtp batch: the wait for the window"; return false; }
+    }
     const Key key{Tp, S, hidden};
     auto it = execs_.find(key);
     if (it == execs_.end()) {

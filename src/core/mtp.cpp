@@ -1878,7 +1878,7 @@ struct MtpBatchTest {
             for (int i = 0; i < n; ++i) {
                 MtpBatch::Row rows[MtpBatch::kRows];
                 for (int t = 0; t < T; ++t) rows[t] = {nxt[c + t], i, (int32_t) (cell0 + c + t), H * RT + t};
-                if (!b.round(hold, rows, T, 0, nullptr, nullptr, err)) { std::fprintf(stderr, "strata mtp batch test: %s\n", err.c_str()); n = 0; return; }
+                if (!b.round(d.stream(), hold, rows, T, 0, nullptr, nullptr, err)) { std::fprintf(stderr, "strata mtp batch test: %s\n", err.c_str()); n = 0; return; }
             }
         }
     }
@@ -1908,12 +1908,12 @@ struct MtpBatchTest {
         std::string err;
         bool ok = true;
         if (last.size() + more.size() > (size_t) MtpBatch::kRows) {   // (a long suffix draft was accepted: the K/V rows first)
-            for (size_t c = 0; ok && c < more.size(); c += MtpBatch::kRows) ok = b.round(hold, more.data() + c, (int) std::min<size_t>(MtpBatch::kRows, more.size() - c), 0, nullptr, nullptr, err);
+            for (size_t c = 0; ok && c < more.size(); c += MtpBatch::kRows) ok = b.round(d.stream(), hold, more.data() + c, (int) std::min<size_t>(MtpBatch::kRows, more.size() - c), 0, nullptr, nullptr, err);
             more.clear();
         }
         last.insert(last.end(), more.begin(), more.end());
         const Clock::time_point t0 = Clock::now();
-        if (!ok || !b.round(hold, last.data(), (int) last.size(), S, out, nullptr, err)) { std::fprintf(stderr, "strata mtp batch test: %s\n", err.c_str()); n = 0; return; }
+        if (!ok || !b.round(d.stream(), hold, last.data(), (int) last.size(), S, out, nullptr, err)) { std::fprintf(stderr, "strata mtp batch test: %s\n", err.c_str()); n = 0; return; }
         const double el = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         if (S == n && m > 100) { ms += el; ++timed; }
         for (int i = 0; i < S; ++i) {

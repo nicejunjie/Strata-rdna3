@@ -33,11 +33,16 @@ public:
     int32_t next_cell(int slot) const { return next_[slot]; }     ///< the cell the ring continues at (0 with an empty one: anywhere)
     /// `hidden`: residual rows, hc * n_embd floats each (this card).  rows[0, S): the drafting slots' last rows, one a slot; rows[S, T): the
     /// other new rows.  A slot's rows continue its ring; a gap empties it first.  out / prob: S drafts.  S == 0: the K/V only.
-    bool round(const float* hidden, const Row* rows, int T, int S, int32_t* out, float* prob, std::string& err);
+    /// `after`: the stream that writes `hidden` (a window of this card).  The round runs behind all its work: the tokens that start a round come
+    /// from the pair's other card, so this card's window may still be in its last kernels - its mixer shares the grid barrier's counters and
+    /// buffers with ours (two such kernels at once never end), and `hidden` would be read before it is written.
+    bool round(cudaStream_t after, const float* hidden, const Row* rows, int T, int S, int32_t* out, float* prob, std::string& err);
     /// round() in two halves: begin() returns once the round is launched, finish() with its S drafts.  One round at a time.
-    bool begin(const float* hidden, const Row* rows, int T, int S, std::string& err);
+    bool begin(cudaStream_t after, const float* hidden, const Row* rows, int T, int S, std::string& err);
     bool finish(int32_t* out, float* prob, std::string& err);
     cudaStream_t stream() const { return cs_; }
+    long long rounds() const { return rounds_; }
+    long long early() const { return early_; }   ///< rounds begun before this card's window had ended (they waited for it)
 private:
     bool record(int T, int S, const float* hidden, std::string& err);
     void release();
@@ -45,6 +50,8 @@ private:
     bool ready_ = false;
     int device_ = 0, slots_ = 0, W_ = 0;
     uint64_t vram_ = 0;
+    cudaEvent_t after_ = nullptr;
+    long long rounds_ = 0, early_ = 0;   ///< rounds, and those begun before the window's end on this card
     int live_ = 0;   ///< the launched round's drafts
     cudaStream_t cs_ = nullptr;
     OwnDispatch* od_ = nullptr;

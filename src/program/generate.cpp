@@ -18407,7 +18407,7 @@ int main(int argc, char** argv) {
                         int32_t od[strata::core::MtpBatch::kSlots];
                         float op[strata::core::MtpBatch::kSlots];
                         std::string de;
-                        if (!bmtp->round(tpv[0].final_R_all(), rows, S + m, S, od, op, de)) {
+                        if (!bmtp->round(tpv[0].final_R_stream(), tpv[0].final_R_all(), rows, S + m, S, od, op, de)) {
                             std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", de.c_str());
                             (void) cudaGetLastError();
                             bmtp.reset();
@@ -18446,7 +18446,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     std::string he;
-                    hyb = bmtp->begin(tpv[0].final_R_all(), rows, m, nd, he);
+                    hyb = bmtp->begin(tpv[0].final_R_stream(), tpv[0].final_R_all(), rows, m, nd, he);
                     if (!hyb) {
                         std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", he.c_str());
                         (void) cudaGetLastError();
@@ -18648,6 +18648,10 @@ int main(int argc, char** argv) {
                 bt_draft = 0;
                 bt_reused = 0;
                 bt_ctx_passes = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (bmtp != nullptr && bmtp->rounds() > 0)
+                    std::fprintf(stderr, "strata mtp batch: %lld rounds so far, %lld waited for the end of the first card's window\n", bmtp->rounds(), bmtp->early());
+#endif
 #endif
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
