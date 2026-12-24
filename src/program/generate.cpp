@@ -11949,6 +11949,11 @@ int main(int argc, char** argv) {
             std::vector<std::pair<int32_t, int32_t>> lent;
             bool issued = false;           // its refill copies are queued (DP: early, while the other GPU reads)
             int64_t late_cap = -1;         // [claude] per-context refill parity (segment_plan::head_rows): -1 = today's rule
+#if __has_include("strata/core/geometry_selected.hpp")
+            uint8_t* own = nullptr;        // [claude 12-23] short prompts' own buffers: with them a short read lends nothing
+            uint64_t own_bytes = 0;
+            bool own_tried = false;
+#endif
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -20975,6 +20980,36 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(p.dev);
                     int64_t want_p = want;
                     int32_t first = p.first_now;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude 12-23] --batch on a tensor-parallel pair: prompts below the TP reads (STRATA_TP_PREFILL_MIN) have buffers
+                    // of their own when the card has the room (once, at the first such read; 1 GiB stays free).  A burst of short prompts
+                    // lent ~300 slots a card and copied the experts back for every one: 39 of the 245 ms of a 1K read.
+                    // STRATA_PREFILL_OWN_SHORT=0: always the loan.
+                    static const bool own_short = [] { const char* v = std::getenv("STRATA_PREFILL_OWN_SHORT"); return !(v && v[0] == '0'); }();
+                    constexpr int64_t kOwnChunk = 2048;
+                    constexpr int32_t kOwnFirst = -3;   // first_now: laid out in its own buffers
+                    if (own_short && o.batch > 0 && tp_on && !tp_read && want <= kOwnChunk && !o.prefill_head_alias && srcp != nullptr) {
+                        if (!p.own_tried) {
+                            p.own_tried = true;
+                            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, kOwnChunk, true);
+                            size_t fr = 0, tot = 0;
+                            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && need > 0 && (uint64_t) fr >= need + (1ull << 30) &&
+                                cudaMalloc((void**) &p.own, (size_t) need) == cudaSuccess) p.own_bytes = need;
+                            else { (void) cudaGetLastError(); p.own = nullptr; }
+                            std::fprintf(stderr, "strata prefill: short prompts (up to %lld tokens) on CUDA%d: %s (%.0f MiB, %.0f MiB were free)\n",
+                                         (long long) kOwnChunk, p.dev < 0 ? 0 : p.dev, p.own != nullptr ? "their own buffers" : "buffers lent by the expert cache",
+                                         (double) need / 1048576.0, (double) fr / 1048576.0);
+                        }
+                        if (p.own != nullptr && strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true) <= p.own_bytes) {
+                            if (want_p != p.sp->chunk() || p.first_now != kOwnFirst || tp_mismatch || smin_mismatch) {
+                                if (!p.sp->relayout(want_p, p.own, p.own_bytes, e)) return false;
+                                p.first_now = kOwnFirst;
+                            }
+                            p.lent_chunk = want_p;
+                            continue;
+                        }
+                    }
+#endif
                     // --prefill-head-alias: the loan laid out at start (slot 1 on) is kept; a hybrid layout cannot relayout
                     if (!o.prefill_head_alias) {
                         // #2090: the loan a chunk needs is NOT monotonic in the chunk: a chunk above the scan's small_max
