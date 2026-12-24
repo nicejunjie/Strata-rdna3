@@ -195,13 +195,15 @@ __global__ void __launch_bounds__(256) kern(const uint8_t* __restrict__ w, const
 // super-blocks for each block place j (8 waves), then ((0+1)+(2+3)) + ((4+5)+(6+7)).  Fewer roundings than the 8-value chains, not their bits.
 template <int FMT, int CT, int U>
 __global__ void __launch_bounds__(256) kern32(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
-                                              int n_in, int n_out, int ncols) { STRATA_KACQ();
+                                              int n_in, int n_out, int ncols, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) { STRATA_KACQ();
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     using D = Dec<FMT>;
     constexpr int NC = 16 * CT;
     __shared__ float V[8][16][NC];
     const int l = threadIdx.x & 31, jb = threadIdx.x >> 5, r16 = l & 15, hi = l >> 4;
-    const int nsb = n_in / 256, xs = n_in / 32, row0 = blockIdx.x * 16;
+    const int nsb = n_in / 256, xs = n_in / 32, g1 = (n_out + 15) / 16;
+    int row0 = blockIdx.x * 16;
+    if ((int) blockIdx.x >= g1) { row0 -= g1 * 16; w = w2; y = y2; n_out = n_out2; }   // [claude 12-24] a second matrix of the same input in one launch
     const int row = row0 + r16 < n_out ? row0 + r16 : n_out - 1;
     const uint8_t* __restrict__ wr = w + (size_t) row * nsb * D::B;
     float acc[CT][8];
@@ -385,12 +387,12 @@ inline void go32(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, 
         const int left = ncols - c0, nc = left >= least ? (left < 32 ? left : 32) : (left < 8 ? left : 8);
         const Q81* xc = x + (size_t) c0 * (n_in / 32); float *yc = y + (size_t) c0 * n_out, *yc2 = y2 + (size_t) c0 * n_out2;
         if (left >= least) {
-            for (int m = 0; m < (w2 != nullptr ? 2 : 1); ++m) {
-                const uint8_t* W = m ? w2 : w; float* Y = m ? yc2 : yc; const int no = m ? n_out2 : n_out;
-                const unsigned g = (unsigned) ((no + 15) / 16);
-                if (nc > 16) kern32<FMT, 2, KQW_U><<<g, 256, 0, s>>>(W, xc, Y, n_in, no, nc);
-                else kern32<FMT, 1, KQW_U><<<g, 256, 0, s>>>(W, xc, Y, n_in, no, nc);
-            }
+            // [claude 12-24] both matrices in one launch (qkv + z, 16 rows: 25.4 -> 22.5 us); four super-blocks a pass for the
+            // 6-bit head (engine: 403 -> 378 us; Q5_K was slower with four in the engine, 17.9 -> 18.4, though not in the harness)
+            const unsigned g = (unsigned) ((n_out + 15) / 16 + (w2 != nullptr ? (n_out2 + 15) / 16 : 0));
+            if (nc > 16) kern32<FMT, 2, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
+            else if (FMT == 14) kern32<FMT, 1, 4><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
+            else kern32<FMT, 1, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
         } else {
             const unsigned g = (unsigned) ((n_out + 7) / 8 + (w2 != nullptr ? (n_out2 + 7) / 8 : 0));
 #define KQW_C(N) case N: kern32d<FMT, N><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2); break;

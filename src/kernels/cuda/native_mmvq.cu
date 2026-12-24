@@ -3757,7 +3757,11 @@ void native_mmvq_il_tune(int) {}
 
 bool rdna_mmvq_pair(int type, const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in,
                     int n_out1, int n_out2, int ncols, void* stream) {
+#if __has_include("strata/core/geometry_selected.hpp")   // [claude 12-24] on (13.60 -> 13.45 ms a window at 16 streams; the matrix-core kernel takes both in one launch)
+    static const bool on = [] { const char* v = std::getenv("STRATA_RDNA_PAIR"); return v == nullptr || v[0] != '0'; }();
+#else
     static const bool on = [] { const char* v = std::getenv("STRATA_RDNA_PAIR"); return v != nullptr && v[0] == '1'; }();
+#endif
     if (!on || !rdna_q6k_enabled() || !w1 || !w2 || !xq || !y1 || !y2) return false;
     // only where each matrix's own native_mmvq call would take these same rdna kernels
     switch (type) {
