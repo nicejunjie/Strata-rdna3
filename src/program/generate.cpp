@@ -286,8 +286,11 @@ struct WinEvt {
     // [claude 12-23] measured again after the wide body kernels (a row up to 16 costs less) and the shorter draft round: 3 rows a stream (2 drafts)
     // at 3 .. 5 streams, a 16-row window from 6 to batch_draft_slots().  IQ4, 1K, tok/s against the rule before: C3 541 -> 561, C4 595 -> 647,
     // C5 656 -> 674, C6 657 (no drafts) -> 704, C8 746 -> 752; C2 keeps 8 rows (12: 473 -> 439).  d870 .. d874, replies identical
-    if (A >= 3 && A <= 5) return std::min(batch_rows_max(), 3 * A);
-    if (A > 5 && A <= batch_draft_slots()) return batch_rows_max();
+    // [claude 12-24] and again with launch tapes (rows cost less still): 4 rows a stream at 3 and 4 streams (C4 757 -> 769 tok/s, 5 rows 695), 16 rows
+    // from 5 to 8, above 8 streams the whole window (one draft each).  d989
+    if (A >= 3 && A <= 4) return std::min(batch_rows_max(), 4 * A);
+    if (A == 5) return std::min(batch_rows_max(), 15);
+    if (A > 5 && A <= batch_draft_slots()) return A > 8 ? batch_rows_max() : std::min(batch_rows_max(), 16);
 #else
     if (A == 5) return batch_rows_max();
 #endif
@@ -18213,7 +18216,8 @@ int main(int argc, char** argv) {
                 struct CtxDefer { int b; int32_t tok; int64_t p; };
                 std::vector<CtxDefer> ctx_defer;   // [claude 12-19] slots whose full buffer passes after every tap copy is queued
                 // [claude 12-24] the batched MTP drafter's window: DFlash2 only keeps its rows (waiting rows of all slots in one pass, no host wait)
-                const bool mtp16 = bmtp != nullptr && A > 8 && !plain_win;
+                static const int mtp_from = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FROM"); return e && *e ? std::atoi(e) : 9; }();   // (measurement)
+                const bool mtp16 = bmtp != nullptr && A >= mtp_from && !plain_win;
                 if (mtp16) {
                     int sum = 0;
                     bool full = false;

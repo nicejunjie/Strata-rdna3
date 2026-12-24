@@ -277,7 +277,11 @@ float mtp_half_to_float(uint16_t h) {
 
 bool MtpDrafter::make_hc_r8(std::string& err) {
     static const bool want = [] { const char* v = std::getenv("STRATA_MTP_GR_R8"); return v != nullptr && v[0] == '1'; }();
+#if __has_include("strata/core/geometry_selected.hpp")
     if ((!want && !weights_only_) || hc_r8_[0] != nullptr) return true;
+#else
+    if (!want || hc_r8_[0] != nullptr) return true;
+#endif
     if (!hc_r8_allowed_) {
         std::fprintf(stderr, "strata mtp: STRATA_MTP_GR_R8=1 is off: a draft chain may run beside a verify window on this card "
                              "(--pipeline-windows), and two grid-barrier kernels on one card deadlock\n");
@@ -547,10 +551,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
     if (weights_only_) {
         std::fprintf(stderr, "strata mtp: draft layer loaded for the batch slots, %.0f MiB\n", (double) vram_ / 1048576.0);
         return true;
     }
+#endif
 
     // ---- the layer's own K/V (dense attention: no indexer state is read)
     const strata::kernels::QsaShapes s = shapes_of(g);
@@ -913,7 +919,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
     if (!weights_only_ && head_logits_ == nullptr &&
+#else
+    if (head_logits_ == nullptr &&
+#endif
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";
         return false;
