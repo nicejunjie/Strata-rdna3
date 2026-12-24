@@ -4070,6 +4070,10 @@ bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, co
                    float* out, int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, void* stream) {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_SHEXP"); return v == nullptr || v[0] != '0'; }();
     if (!on || ncols < 1 || ncols > (STRATA_W16 ? 16 : 8) || n_ff != 512 || n_embd % 1024 != 0) return false;
+#if defined(STRATA_Q80_SUM32)
+    // [claude 12-23] from 9 rows the five launches on matrix cores (q80_wmma.cuh, the same bits) beat the two dot launches: 16 rows 15.20 -> 14.82 ms a window
+    if (ncols > 8 && q80w::on()) return false;
+#endif
     if (out == nullptr) return true;   // the query form: applicable, nothing launched
     if (!xq || !wg || !wu || !wd || !h || (scale && (!g || !xf || !wgi)) || !stream) return false;
     if (!scale) xf = nullptr, wgi = nullptr;

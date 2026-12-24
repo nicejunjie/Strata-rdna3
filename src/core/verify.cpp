@@ -428,8 +428,8 @@ bool one_row_per_slot(const int* rows, int S) {
     return S >= 1;
 }
 #if __has_include("strata/core/geometry_selected.hpp")
-// the most plan entries the top-k's launch builds (STRATA_Q4_PLAN_WIDE=0: 16 rows as before)
-int q4_plan_most() { static const int v = [] { const char* e = std::getenv("STRATA_Q4_PLAN_WIDE"); return e && e[0] == '0' ? 128 : 256; }(); return v; }
+// the most plan entries the top-k's launch builds: 16 rows (STRATA_Q4_PLAN_WIDE=1: 32; no gain, 26.86 against 26.76 ms a window)
+int q4_plan_most() { static const int v = [] { const char* e = std::getenv("STRATA_Q4_PLAN_WIDE"); return e && e[0] == '1' ? 256 : 128; }(); return v; }
 #endif
 bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && one_row_per_slot(rows, S); }
 
