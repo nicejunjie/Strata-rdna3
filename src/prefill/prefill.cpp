@@ -2,6 +2,9 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/dsv41/hip_extra.h"
+#endif
 #include "strata/prefill/tp_gdn_layout.hpp"   // [claude] tpq4-20261206: the GDN head-half index math (any shape)
 #include "strata/artifact/gguf_reader.hpp"   // [claude] TP prefill: block_geometry (native_rows)
 #if defined(STRATA_HAVE_DFLASH2)
@@ -1082,6 +1085,12 @@ struct PeerPrefill {
     // GU (free once its own experts are done).  Both cards group the routing with a dummy expert NE that collects the
     // other card's pairs.  On the stage's device: ids_rp, flag_p; on the helper's: the rest (its own stage's buffers).
     bool fused = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] short prompts with buffers of their own (own_buf): the help runs on streams of its own too, so it does not queue behind
+    // the stage that reads the next prompt on that card.  High priority: another set of hardware queues than the decode's streams
+    cudaStream_t hs = nullptr, hcp = nullptr;
+    bool hs_tried = false;
+#endif
     bool borrow_streams = false;          // s / s_cp / s_out are the helper stage's own (cs, copy): not destroyed here
     std::vector<char> fh_layer;           // [layer]: runs the native fused kernels (the help takes its experts)
     int prim_dev = -1;
@@ -1129,6 +1138,10 @@ struct PeerPrefill {
         if (s_cp) cudaStreamSynchronize(s_cp);
         for (cudaEvent_t e : pcopied) if (e) cudaEventDestroy(e);
         for (cudaEvent_t e : pused) if (e) cudaEventDestroy(e);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (hs) { cudaStreamSynchronize(hs); cudaStreamDestroy(hs); }
+        if (hcp) { cudaStreamSynchronize(hcp); cudaStreamDestroy(hcp); }
+#endif
         if (!borrow_streams) {
             if (s_cp) cudaStreamDestroy(s_cp);
             if (s_out) cudaStreamDestroy(s_out);
@@ -2942,7 +2955,7 @@ bool Prefill::bind_fused_helper(int64_t T) {
     {   // [claude 12-24] STRATA_HELP_OWN_BUF=0: the helper stage's buffers
         static const bool own = [] { const char* e = std::getenv("STRATA_HELP_OWN_BUF"); return e == nullptr || e[0] != '0'; }();
         if (own && T <= PeerPrefill::kOwnT) {
-            const int64_t Tb = T <= P.own_T ? P.own_T : std::min<int64_t>((T + 255) / 256 * 256, PeerPrefill::kOwnT);
+            const int64_t Tb = T <= P.own_T ? P.own_T : std::min<int64_t>((std::max<int64_t>(T, m.T <= PeerPrefill::kOwnT ? m.T : 0) + 255) / 256 * 256, PeerPrefill::kOwnT);
             const size_t tkb = (size_t) Tb * K;
             const MoeBufs mb = moe_bufs((size_t) Tb, m.g->n_expert, true);
             const auto up = [](size_t n) { return (n + 255) / 256 * 256; };
@@ -2954,6 +2967,7 @@ bool Prefill::bind_fused_helper(int64_t T) {
                 if (P.own_buf) cudaFree(P.own_buf);
                 P.own_buf = nullptr;
                 P.own_T = 0;
+                help_own_T_.store(0);
                 if (cudaMalloc(&P.own_buf, all) == cudaSuccess) {
                     P.own_T = Tb;
                     std::fprintf(stderr, "strata prefill: the help on GPU %d has its own buffers: %.1f MiB for prompts up to %lld tokens\n",
@@ -2965,6 +2979,21 @@ bool Prefill::bind_fused_helper(int64_t T) {
                     std::fprintf(stderr, "strata prefill: no %.1f MiB on GPU %d for the help's own buffers: it uses the idle stage's\n",
                                  (double) all / 1048576.0, P.dev);
                 }
+            }
+            static const bool own_s = [] { const char* e = std::getenv("STRATA_HELP_OWN_STREAM"); return e == nullptr || e[0] != '0'; }();
+            if (own_s && P.own_T >= T && P.borrow_streams) {
+                if (!P.hs_tried) {
+                    P.hs_tried = true;
+                    const core::OnDevice on(P.dev);
+                    if (cudaStreamCreateWithPriority(&P.hs, cudaStreamNonBlocking, -1) != cudaSuccess ||
+                        cudaStreamCreateWithPriority(&P.hcp, cudaStreamNonBlocking, -1) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (P.hs) cudaStreamDestroy(P.hs);
+                        P.hs = P.hcp = nullptr;
+                    }
+                }
+                if (P.hs != nullptr) { P.s = P.hs; P.s_cp = P.s_out = P.hcp; }
+                help_own_T_.store(P.hs != nullptr ? P.own_T : 0);
             }
             if (P.own_T >= T) {
                 uint8_t* q = (uint8_t*) P.own_buf;
@@ -8152,10 +8181,20 @@ bool Prefill::reserve_uploads(int64_t T) {
 
 #if __has_include("strata/core/geometry_selected.hpp")
 bool Prefill::ahead_ready(int64_t n) const {
-    if (next_ == nullptr || next_->next_ != nullptr || impl_ == nullptr || next_->impl_ == nullptr || dp_active_ || tp_active_) return false;
-    for (const Prefill* p = this; p != nullptr; p = p->next_)
-        if (n > p->impl_->T || p->impl_->help_pp == nullptr || p->impl_->help_pp->own_T < n) return false;
-    return n <= impl_->hand_cap[0] && n <= impl_->hand_cap[1];
+    const char* why = nullptr;
+    if (next_ == nullptr || next_->next_ != nullptr || impl_ == nullptr || next_->impl_ == nullptr) why = "not two stages";
+    else if (dp_active_ || tp_active_) why = "another read path is on";
+    else if (n > impl_->hand_cap[0] || n > impl_->hand_cap[1]) why = "the hand-off buffers";
+    for (const Prefill* p = this; p != nullptr && why == nullptr; p = p->next_) {
+        if (n > p->impl_->T) why = "a stage's buffers";
+        else if (n > p->help_own_T_.load()) why = "the help's buffers";
+    }
+    static const bool say = [] { const char* v = std::getenv("STRATA_TRACE"); return v != nullptr && v[0] != '0'; }();
+    if (why != nullptr && say)
+        std::fprintf(stderr, "strata prefill: %lld tokens cannot be read ahead: %s (layout %lld / %lld, hand-off %lld / %lld)\n", (long long) n, why,
+                     impl_ ? (long long) impl_->T : 0, next_ && next_->impl_ ? (long long) next_->impl_->T : 0,
+                     impl_ ? (long long) impl_->hand_cap[0] : 0, impl_ ? (long long) impl_->hand_cap[1] : 0);
+    return why == nullptr;
 }
 
 bool Prefill::run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -8190,8 +8229,19 @@ bool Prefill::run_rest(std::string& err) {
     next_->single_chunk_ = held_.single;
     next_->pipe_chunked_ = held_.chunked;
     hand_buf_ ^= 1;
-    if (!next_->run_impl(held_tokens_.data(), held_.T, held_.p0, next_err_)) { err = next_err_; return false; }
-    return next_->drain_pipeline(err);
+    if (!on_first_stage) {
+        if (!next_->run_impl(held_tokens_.data(), held_.T, held_.p0, next_err_)) { err = next_err_; return false; }
+        return next_->drain_pipeline(err);
+    }
+    // the later stage on its worker, and this one reads the next prompt meanwhile (its tokens go to held_tokens_: ours move out)
+    if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+    next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, tk = std::move(held_tokens_), T = held_.T, p0 = held_.p0] {
+        const bool r = next_->run_impl(tk.data(), T, p0, next_err_);
+        (void) cudaGetLastError();
+        return r;
+    }));
+    on_first_stage();
+    return drain_pipeline(err);
 }
 #endif
 

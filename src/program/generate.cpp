@@ -416,7 +416,7 @@ static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for park
 static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return "";
-    std::string t = " slot_move=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
+    std::string t = " slot_move=1 read_ahead=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
 }
@@ -11953,6 +11953,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             uint8_t* own = nullptr;        // [claude 12-23] short prompts' own buffers: with them a short read lends nothing
             uint64_t own_bytes = 0;
+            int64_t own_T = 0;       // [claude 12-24] the chunk they were sized for: every short prompt is laid out for it, so the next one always fits too
             bool own_tried = false;
 #endif
         };
@@ -13490,6 +13491,12 @@ int main(int argc, char** argv) {
         // where the conversation's state is: the stages' sessions (the prompt path), or the TP sessions (the windows);
         // tp_to moves it when the next step needs it on the other side (tp_state_move)
         bool tp_state_tp = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-24] READ-AHEAD of a short prompt (--batch on the pair): while the later stage still reads prompt A, the first one
+        // reads the prompt the server announced (B, "BAHEAD").  A's first half moves to the pair before that (`moved`: from
+        // then on the stages are not A's), and B's own request finds its first half done (`on`; `use`: this request is it)
+        struct ReadAhead { bool on = false, moved = false, use = false; std::vector<int32_t> ids; int64_t done = 0, dropped = 0; } ra;
+#endif
         // [claude] STRATA_TP_PRECOPY=1: the streamed K/V's host pages before the DP read's last chunk are final once its
         // first path is done (on_dp_done): CPU threads copy them to the TP sessions beside the second path's last chunk,
         // and the hand-over copies only the pages from there (255K: ~3.1 GB, ~250 ms of the hand-over).
@@ -13574,7 +13581,9 @@ int main(int argc, char** argv) {
             static const bool split_move = [] { const char* v = std::getenv("STRATA_TEST_SPLIT_MOVE"); return v != nullptr && v[0] == '1'; }();
             bool mv_ok = true;
             for (int h = 0; mv_ok && h < (split_move ? 2 : 1); ++h) {
-                const strata::core::StateLayersScope sc(split_move && h == 0 ? slb[1] : 0, split_move && h == 1 ? slb[1] : INT64_MAX);
+                const bool later = want_tp && ra.moved;   // the first half is there already, and the first stage holds the next prompt
+                if (later && split_move && h == 1) break;
+                const strata::core::StateLayersScope sc(later || (split_move && h == 0) ? slb[1] : 0, !later && split_move && h == 1 ? slb[1] : INT64_MAX);
                 mv_ok = strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip);
             }
             strata::core::g_tp_resident_skip_pages = -1;
@@ -15786,6 +15795,9 @@ int main(int argc, char** argv) {
             std::mutex mu;
             std::condition_variable cv;
             std::deque<std::string> lines;
+#if __has_include("strata/core/geometry_selected.hpp")
+            std::string ahead;                   // [claude 12-24] the last "BAHEAD id,id,..": the prompt the server will send next (a hint)
+#endif
             bool eof = false;
         };
         const auto in_shared = std::make_shared<StdinShared>();
@@ -15830,6 +15842,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0) st->stop_own.store(false);
                 if (l == "STOP") st->stop_own.store(true);
+                if (l.rfind("BAHEAD ", 0) == 0) { std::lock_guard<std::mutex> lk(st->mu); st->ahead = l.substr(7); continue; }
 #endif
                 if (l == "STOP") { st->stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
@@ -19685,6 +19698,14 @@ int main(int argc, char** argv) {
             int64_t resume = 0;
             bool from_live = false;
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (ra.moved) {   // the stages hold no conversation: the request before gave them to the prompt read ahead
+                live_ok = false;
+                live.clear();
+                tp_state_tp = false;
+                ra.moved = false;
+            }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
             if (o.prompt_cache <= 0 && live_promo && admit_slot >= 0 && want_cvec == cvec_cached && req_imgs.empty() &&
                 live_imgs.empty() && starts_with(live, live_imgs)) {   // [claude 12-21] the STOPped solo request goes on
                 resume = (int64_t) live.size();
@@ -20109,6 +20130,14 @@ int main(int argc, char** argv) {
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                static const bool ra_drop = [] { const char* v = std::getenv("STRATA_TEST_AHEAD_DROP"); return v != nullptr && v[0] == '1'; }();   // test only: every second one
+                ra.use = ra.on && admit_slot >= 0 && req_imgs.empty() && ra.ids.size() == cur.size() && std::equal(cur.begin(), cur.end(), ra.ids.begin()) &&
+                         sp.ahead_held() && !(ra_drop && (ra.done + ra.dropped) % 2 == 1);
+                if (ra.on && !ra.use) { ++ra.dropped; sp.ahead_drop(); }
+                ra.on = false;
+                if (!ra.use)
+#endif
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
                 for (auto& st : stages) {
@@ -20117,6 +20146,12 @@ int main(int argc, char** argv) {
                     cudaStreamSynchronize(st->stream);
                 }
                 checks.clear();
+#if __has_include("strata/core/geometry_selected.hpp")
+            } else if (ra.on) {
+                std::printf("ERR a prompt read ahead stood where a conversation was\n");   // (never: `moved` cleared the live one)
+                std::fflush(stdout);
+                return 1;
+#endif
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
                 for (ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;
@@ -21023,7 +21058,7 @@ int main(int argc, char** argv) {
                             const bool mi = cudaMemGetInfo(&fr, &tot) == cudaSuccess;
                             for (int64_t c = kOwnChunk; mi && c >= 1024 && took == 0; c -= 256) {
                                 need = strata::prefill::Prefill::bytes_needed(g, *p.ses, c, true);
-                                if (need > 0 && (uint64_t) fr >= need + (1ull << 30) && cudaMalloc((void**) &p.own, (size_t) need) == cudaSuccess) { p.own_bytes = need; took = c; }
+                                if (need > 0 && (uint64_t) fr >= need + (1ull << 30) && cudaMalloc((void**) &p.own, (size_t) need) == cudaSuccess) { p.own_bytes = need; p.own_T = took = c; }
                                 else { (void) cudaGetLastError(); p.own = nullptr; }
                                 if (!tiers) break;
                             }
@@ -21031,6 +21066,7 @@ int main(int argc, char** argv) {
                                          (long long) (took > 0 ? took : kOwnChunk), p.dev < 0 ? 0 : p.dev, p.own != nullptr ? "their own buffers" : "buffers lent by the expert cache",
                                          (double) need / 1048576.0, (double) fr / 1048576.0);
                         }
+                        if (p.own != nullptr && want_p <= p.own_T) want_p = p.own_T;
                         if (p.own != nullptr && strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true) <= p.own_bytes) {
                             if (want_p != p.sp->chunk() || p.first_now != kOwnFirst || tp_mismatch || smin_mismatch) {
                                 if (!p.sp->relayout(want_p, p.own, p.own_bytes, e)) return false;
@@ -21251,8 +21287,86 @@ int main(int argc, char** argv) {
                     ConvCheckpoint::PromptPlan& p;
                     ~SegPlanScope() { p = {}; }
                 } seg_plan_scope{seg_plan};
+#if __has_include("strata/core/geometry_selected.hpp")
+                static const bool ahead_env = [] { const char* v = std::getenv("STRATA_READ_AHEAD"); return v == nullptr || v[0] != '0'; }();
+                // (with the prompt cache on, the stages' state is saved after the read: not yet)
+                auto read_ahead_ok = [&]() -> bool {
+                    return ahead_env && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && o.prompt_cache <= 0 && req_imgs.empty() &&
+                           stages.size() == 1 && n <= 2047 &&   // (2047: the drafter taps from token 0 on, for both prompts)
+                           (!kvg.on || kvg.cells >= 4096);           // (cells below its floor never leave the elastic K/V)
+                };
+                auto read_ahead = [&](int64_t got) {
+                    static const bool ra_say = [] { const char* v = std::getenv("STRATA_TRACE"); return v != nullptr && v[0] != '0'; }();
+                    const auto skip = [&](const char* why) { if (ra_say) std::fprintf(stderr, "strata batch: no read-ahead behind %lld tokens: %s\n", (long long) n, why); };
+                    std::string line;
+                    { std::lock_guard<std::mutex> lk(in_mu); line.swap(in_shared->ahead); }
+                    if (line.empty()) return skip("nothing announced");
+                    std::vector<int32_t> nx;
+                    for (const char* c = line.c_str(); *c != 0;) {
+                        char* z = nullptr;
+                        const long long t = std::strtoll(c, &z, 10);
+                        if (z == c || t < 0 || t >= (long long) n_vocab) return;
+                        nx.push_back((int32_t) t);
+                        c = *z == ',' ? z + 1 : z;
+                    }
+                    if (nx.size() == cur.size() && std::equal(nx.begin(), nx.end(), cur.begin())) return skip("the announced prompt is this one");   // the hint was about this one
+                    const int64_t m = (int64_t) nx.size() - 1;
+                    if (m < 512 || m + 1 > 2047 || !sp.ahead_ready(m)) return skip("its length or the buffers");
+                    // every expert in VRAM: an expert from RAM goes through the stage's ring, which the help of the prompt before would still use
+                    const auto have = [](const std::vector<int32_t>& t) { return (int64_t) std::count_if(t.begin(), t.end(), [](int32_t r) { return r >= 0; }); };
+                    if (have(host_res) + have(host_res1) < g.n_layers * g.n_expert) return skip("experts in RAM");
+                    const auto ra0 = Clock::now();
+                    std::string ae;
+                    strata::core::SessionState* sst[2] = {&ss, &stages[0]->ss};
+                    const int sdev[2] = {0, stages[0]->dev};
+                    const int64_t slb[2] = {0, split_at[0]};
+                    strata::core::SessionState* tst[2] = {&tp_ss[0], &tp_ss[1]};
+                    {
+                        const strata::core::StateLayersScope sc(0, slb[1]);
+                        strata::core::g_tp_resident_skip_pages = 0;
+                        const bool mv = strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, got, true, ae, 0);
+                        strata::core::g_tp_resident_skip_pages = -1;
+                        if (!mv) { std::fprintf(stderr, "strata batch: read-ahead: %s\n", ae.c_str()); return; }   // A goes on as usual
+                    }
+                    ra.moved = true;
+                    const auto ra1 = Clock::now();
+                    strata::core::session_zero(ss, g, nullptr, main_cs);
+                    cudaStreamSynchronize(main_stream);
+                    const auto ra2 = Clock::now();
+                    const std::vector<int64_t> nx64(nx.begin(), nx.end());
+                    ra.on = sp.run_ahead(nx64.data(), m, 0, ae);
+                    if (!ra.on) { ++ra.dropped; std::fprintf(stderr, "strata batch: read-ahead: %s\n", ae.c_str()); return; }
+                    ra.ids = std::move(nx);
+                    static int said = 0;
+                    if (said++ < 3) std::fprintf(stderr, "strata batch: read %lld tokens of the next prompt ahead (%lld used, %lld dropped before): move %.1f, zero %.1f, read %.1f ms\n",
+                                                 (long long) m, (long long) ra.done, (long long) ra.dropped, std::chrono::duration<double, std::milli>(ra1 - ra0).count(),
+                                                 std::chrono::duration<double, std::milli>(ra2 - ra1).count(), std::chrono::duration<double, std::milli>(Clock::now() - ra2).count());
+                };
+#endif
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (ra.use) {
+                        ra.use = false;
+                        if (q == 0 && r == n - 1 && !planned) {
+                            ++ra.done;
+                            if (read_ahead_ok()) sp.on_first_stage = [&, r] { read_ahead(r); };
+                            const bool ok = sp.run_rest(e);
+                            sp.on_first_stage = nullptr;
+                            return ok;
+                        }
+                        ++ra.dropped;   // another path than the one it was read for: from the start
+                        sp.ahead_drop();
+                        strata::core::session_zero(ss, g, nullptr, main_cs);
+                        cudaStreamSynchronize(main_stream);
+                    }
+                    if (q == 0 && r == n - 1 && !planned && read_ahead_ok()) {
+                        sp.on_first_stage = [&, r] { read_ahead(r); };
+                        const bool ok = sp.run(ids.data() + q, r - q, q, e);
+                        sp.on_first_stage = nullptr;
+                        return ok;
+                    }
+#endif
                     return sp.run(ids.data() + q, r - q, q, e);
                 };
                 // (a layer split reads its stages as a pipeline over one run's chunks: beside slots a chunk at a time, with
@@ -22597,6 +22711,13 @@ int main(int argc, char** argv) {
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
             tr("parts read", n);
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (ra.use) {   // (never: every read of a fresh short prompt goes through the pipeline's run)
+                std::printf("ERR the prompt read ahead was not used by its request\n");
+                std::fflush(stdout);
+                return 1;
+            }
+#endif
             if (!late_go && !refill(err)) {   // (STRATA_REFILL_DEFER: the loans go out after the first window)
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
@@ -24025,7 +24146,11 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             const bool turn_was_tp = tp_state_tp;
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (tp_on && !ra.moved && !tp_to(false, (int64_t) consumed.size() + S + 8, err)) {   // (the stages are the next prompt's)
+#else
             if (tp_on && !tp_to(false, (int64_t) consumed.size() + S + 8, err)) {   // TENSOR PARALLEL: back to the stages (snapshots, the next turn)
+#endif
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }

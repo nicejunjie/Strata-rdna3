@@ -18,6 +18,7 @@
 #include "strata/core/weights.hpp"
 
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -497,6 +498,7 @@ private:
 #if __has_include("strata/core/geometry_selected.hpp")
     struct Held { bool on = false, single = false, chunked = false; int64_t T = 0, p0 = 0, tap_rows = 0, tap_t0 = 0; int buf = 0; };
     Held held_;
+    std::atomic<int64_t> help_own_T_{0};   ///< the tokens this stage's help can take with buffers and streams of its own (a running read holds the help itself elsewhere)
     bool hold_ = false;                 ///< run_impl stops before the hand-over (run_ahead)
     std::vector<int64_t> held_tokens_;
 #endif
