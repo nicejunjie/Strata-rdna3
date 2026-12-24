@@ -112,7 +112,7 @@ inline float* gdn_flat(const SessionState& s) {
 #endif
     return s.gdn_state;
 }
-/// (generate.cpp: as a macro, so that main() of the other shapes compiles to the same bytes)
+/// (the callers use this macro: the other shapes compile to the same bytes)
 #if __has_include("strata/core/geometry_selected.hpp")
 #define STRATA_GDN_FLAT(s) strata::core::gdn_flat(s)
 #else

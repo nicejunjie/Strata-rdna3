@@ -5203,7 +5203,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
                     pt.mark(kPfGdn, cs);
                     core::SessionState& gs = ((dp || tp) && dp_foreign_ != nullptr && !owns_gdn(ss, gdn_index)) ? *dp_foreign_ : ss;
-                    float* state = core::gdn_flat(gs) + (size_t) (gdn_index - gs.gdn_ord0) * gdn_floats;
+                    float* state = STRATA_GDN_FLAT(gs) + (size_t) (gdn_index - gs.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     if (tp) {
                         // [claude] TP prefill: this GPU's GDN head half over every token of the chunk.  Its rows' a/b gates
@@ -7940,7 +7940,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bad(m.R + last * D, D);
         if (PR.ready()) { std::fprintf(stderr, "; PLE history"); bad(PR.hist, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM); }
         std::fprintf(stderr, "; GDN state 0");
-        bad(core::gdn_flat(ss), 64 * 1024);
+        bad(STRATA_GDN_FLAT(ss), 64 * 1024);
         std::fprintf(stderr, "\n");
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -8041,7 +8041,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::string line;
         char h[8];
         for (int64_t i = 0; i < ss.gdn_alloc; ++i) {
-            cudaMemcpy(b.data(), core::gdn_flat(ss) + (size_t) i * gdn_floats, b.size(), cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), STRATA_GDN_FLAT(ss) + (size_t) i * gdn_floats, b.size(), cudaMemcpyDeviceToHost);
             uint64_t x = 1469598103934665603ull;
             for (uint8_t c : b) x = (x ^ c) * 1099511628211ull;
             std::snprintf(h, sizeof(h), "%04llx ", (unsigned long long) (x & 0xffff));
@@ -8186,7 +8186,7 @@ namespace {
 // the state of a GDN / QSA ordinal in whichever of a DP path's two sessions holds it
 float* dp_gdn_of(core::SessionState& own, core::SessionState* foreign, int64_t gi, uint64_t floats) {
     core::SessionState& S = (gi >= own.gdn_ord0 && gi < own.gdn_ord0 + own.gdn_alloc) || foreign == nullptr ? own : *foreign;
-    return core::gdn_flat(S) + (size_t) (gi - S.gdn_ord0) * floats;
+    return STRATA_GDN_FLAT(S) + (size_t) (gi - S.gdn_ord0) * floats;
 }
 core::QsaState& dp_qsa_of(core::SessionState& own, core::SessionState* foreign, int64_t qi) {
     return (qi >= own.qsa_ord0 && qi < own.qsa_ord0 + own.qsa_alloc) || foreign == nullptr ? own.qsa_states[qi]
@@ -8380,7 +8380,7 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             F->ple_prev[0] = pv0; F->ple_prev[1] = pv1; F->ple_token = pt;
         }
         if (F->gdn_alloc > 0)
-            cp(core::gdn_flat(*F), core::gdn_flat(O) + (size_t) (F->gdn_ord0 - O.gdn_ord0) * floats, (size_t) (F->gdn_alloc * floats) * 4);
+            cp(STRATA_GDN_FLAT(*F), STRATA_GDN_FLAT(O) + (size_t) (F->gdn_ord0 - O.gdn_ord0) * floats, (size_t) (F->gdn_alloc * floats) * 4);
         const strata::kernels::QsaShapes qs = strata::kernels::qsa_real_shapes();
         const int64_t Di = g.idx_key_dim, blk = qs.idx_block;
         for (int64_t q = F->qsa_ord0; q < F->qsa_ord0 + F->qsa_alloc; ++q) {
@@ -8563,7 +8563,7 @@ bool Prefill::tp_gdn_back(std::string& err) {
     if (bytes > (size_t) ym.dm_rows * N * 4) { err = "prefill TP: no room for the GDN hand-back"; return false; }   // [claude] loan-20261128: Dm's carved rows
     {
         const core::OnDevice on(m.device);
-        if (cudaMemcpyPeerAsync(ym.Dm, ym.device, core::gdn_flat(*F), m.device, bytes, m.cs) != cudaSuccess ||
+        if (cudaMemcpyPeerAsync(ym.Dm, ym.device, STRATA_GDN_FLAT(*F), m.device, bytes, m.cs) != cudaSuccess ||
             cudaStreamSynchronize(m.cs) != cudaSuccess) {
             err = std::string("prefill TP: the GDN hand-back copy: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -8574,7 +8574,7 @@ bool Prefill::tp_gdn_back(std::string& err) {
         err = "prefill TP: the foreign GDN layers are not the owner's";
         return false;
     }
-    tp_gdn_merge(core::gdn_flat(O) + (size_t) (F->gdn_ord0 - O.gdn_ord0) * floats, ym.Dm, F->gdn_alloc, (int64_t) floats, dp_index_, ym.cs);
+    tp_gdn_merge(STRATA_GDN_FLAT(O) + (size_t) (F->gdn_ord0 - O.gdn_ord0) * floats, ym.Dm, F->gdn_alloc, (int64_t) floats, dp_index_, ym.cs);
     if (cudaStreamSynchronize(ym.cs) != cudaSuccess) {
         err = std::string("prefill TP: the GDN hand-back: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -8826,7 +8826,7 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             F->ple_prev[0] = pv0; F->ple_prev[1] = pv1; F->ple_token = pt;
         }
         if (F->gdn_alloc > 0)
-            cp(core::gdn_flat(*F), core::gdn_flat(O) + (size_t) (F->gdn_ord0 - O.gdn_ord0) * floats, (size_t) (F->gdn_alloc * floats) * 4);
+            cp(STRATA_GDN_FLAT(*F), STRATA_GDN_FLAT(O) + (size_t) (F->gdn_ord0 - O.gdn_ord0) * floats, (size_t) (F->gdn_alloc * floats) * 4);
         const strata::kernels::QsaShapes qs = strata::kernels::qsa_real_shapes();
         const int64_t Di = g.idx_key_dim, blk = qs.idx_block;
         for (int64_t q = F->qsa_ord0; q < F->qsa_ord0 + F->qsa_alloc; ++q) {
