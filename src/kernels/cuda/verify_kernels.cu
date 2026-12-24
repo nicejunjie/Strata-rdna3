@@ -1542,17 +1542,29 @@ __global__ void __launch_bounds__(S) q4f_conv_ab_groups_kernel(int conv_blocks, 
     }
 }
 
+// [claude 12-24] the convolutions alone (the a/b rows went beside the qkv projection)
+__global__ void __launch_bounds__(S) gdn_conv_groups_kernel(GdnConvGroups gr, const float* __restrict__ qkv, const float* __restrict__ w,
+                                                            float* __restrict__ h, int C, int qk_heads, float eps, bool commit) { STRATA_KACQ();
+    const int r = (int) blockIdx.y, g = gr.row_grp[r], f = gr.first[g];
+    gdn_conv_l2_body((int) blockIdx.x, r - f, gr.hist[g], qkv + (size_t) f * C, w, h + (size_t) f * C, C, qk_heads, eps, 0, commit);
+}
+
 void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                         float eps, bool commit, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
-                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream) {
+                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream, int part) {
     if (!qkv || !conv_w || !h || channels % S != 0 || n_rows < 1 || n_rows > kVerifyMaxT || n_rows > 32 || n_embd % 8 != 0 ||
         groups.n < 1 || groups.n > kGdnSlotsMax) {
         std::fprintf(stderr, "gdn_conv_ab_groups: invalid arguments\n");
         std::exit(1);
     }
     const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 1) / 2;
-    const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_rows);
+    const dim3 grid((unsigned) (part == 1 ? ab_blocks : conv_blocks + ab_blocks), (unsigned) n_rows);
     cudaStream_t st = (cudaStream_t) stream;
+    if (part == 2) {
+        gdn_conv_groups_kernel<<<dim3((unsigned) conv_blocks, (unsigned) n_rows), S, 0, st>>>(groups, qkv, conv_w, h, channels, qk_heads, eps, commit);
+        check("gdn_conv_groups");
+        return;
+    }
     static const bool q4_abs = [] { const char* v = std::getenv("STRATA_Q4_ABSPLIT"); return v == nullptr || v[0] != '0'; }();
     if (q4_abs && n_embd == 2048)
         q4f_conv_ab_groups_kernel<2048><<<grid, S, 0, st>>>(conv_blocks, groups, qkv, conv_w, h, channels, qk_heads, eps, commit, x,

@@ -275,6 +275,110 @@ __global__ void __launch_bounds__(256) kern32(const uint8_t* __restrict__ w, con
     }
 #endif
 }
+// [claude 12-24] kern32 with a wave on P of a super-block's 8 places instead of one: the 8 waves of a group asked for the same 128-byte lines (the
+// header and high bits by all of them).  A group holds P sets of 16 rows; every (row, place) chain and the final sum as in kern32: the same bits.
+// Harness places: 5-bit 2048 -> 6144, 16 columns 23.2 -> 18.7 us, 32: 31.2 -> 28.7; 6-bit head 16 columns 201 -> 170 (P 4), 32: 281 -> 266 (P 2)
+template <int FMT, int CT, int P>
+__global__ void __launch_bounds__(256) kern32p(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int ncols,
+                                               const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    using D = Dec<FMT>;
+    constexpr int NC = 16 * CT;
+    __shared__ float V[P][8 / P][16][NC];   // P sets of 16 rows a group, a set's 8 places over 8 / P waves
+    const int l = threadIdx.x & 31, wv = threadIdx.x >> 5, set = wv / (8 / P), part = wv % (8 / P), jb = part * P, r16 = l & 15, hi = l >> 4;
+    // the group's sets of 16 rows count on from the first matrix into the second (w2, the same input); a set past the end stores nothing
+    const int n_first = n_out, g1 = (n_out + 15) / 16, sx = blockIdx.x * P + set;
+    const bool two = sx >= g1;
+    const int row0 = (two ? sx - g1 : sx) * 16;
+    if (two) { w = w2 != nullptr ? w2 : w; n_out = w2 != nullptr ? n_out2 : n_out; }
+    const int row = row0 + r16 < n_out ? row0 + r16 : n_out - 1;
+    float acc[P][CT][8];
+#pragma unroll
+    for (int p = 0; p < P; ++p)
+#pragma unroll
+        for (int t = 0; t < CT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[p][t][i] = 0.0f;
+    const int nsb = n_in / 256, xs = n_in / 32;
+    const uint8_t* __restrict__ wr = w + (size_t) row * nsb * D::B;
+    struct Act { i4 a, b; float d8; };
+    for (int s0 = 0; s0 < nsb; ++s0) {
+        Raw raw[P]; Act act[P][CT];
+#pragma unroll
+        for (int p = 0; p < P; ++p) D::load(wr + (size_t) s0 * D::B, jb + p, raw[p]);
+#pragma unroll
+        for (int p = 0; p < P; ++p)
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const int c = t * 16 + r16;
+                act[p][t] = Act{i4{0, 0, 0, 0}, i4{0, 0, 0, 0}, 0.0f};
+                if (c < ncols) {
+                    const Q81* xb = x + (size_t) c * xs + s0 * 8 + jb + p;
+                    const int* q = reinterpret_cast<const int*>(xb->qs);
+                    act[p][t] = Act{i4{q[0], q[1], q[2], q[3]}, i4{q[4], q[5], q[6], q[7]}, __low2float(xb->ds)};
+                }
+            }
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            const Row r = D::row(raw[p], jb + p);
+            float f1[8], f2[8], fm[8];
+            share8(turn(r.fa, hi), f1);
+            if constexpr (FMT == 14) share8(turn(r.fb, hi), f2);
+            if constexpr (D::MIN) share8(turn(r.fm, hi), fm);
+#pragma unroll
+            for (int t = 0; t < CT; ++t) {
+                const Act& k = act[p][t];
+                const float d8 = k.d8;
+                float m = 0.0f;
+                if constexpr (D::MIN) {
+                    int q = 0;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) q = __builtin_amdgcn_sudot4(true, 0x01010101, true, k.b[i], __builtin_amdgcn_sudot4(true, 0x01010101, true, k.a[i], q, false), false);
+                    m = (float) q;
+                }
+                const i8 z = i8{0, 0, 0, 0, 0, 0, 0, 0};
+                if constexpr (FMT == 14) {   // a scale covers 16 values
+                    const i8 D1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.a, true, k.a, z, false);
+                    const i8 D2 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.b, true, k.b, z, false);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[p][t][i] = fmaf(d8, fmaf(f2[i], (float) D2[i], f1[i] * (float) D1[i]), acc[p][t][i]);
+                } else {
+                    const i8 D1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.b, true, k.b, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.a, true, k.a, z, false), false);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if constexpr (D::MIN) acc[p][t][i] = fmaf(d8, f1[i] * (float) D1[i] - fm[i] * m, acc[p][t][i]);
+                        else acc[p][t][i] = fmaf(d8 * f1[i], (float) D1[i], acc[p][t][i]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < CT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float a[P];
+#pragma unroll
+            for (int p = 0; p < P; ++p) a[p] = acc[p][t][i];
+#pragma unroll
+            for (int h = P; h > 1; h >>= 1) for (int p = 0; p < h / 2; ++p) a[p] = a[2 * p] + a[2 * p + 1];
+            V[set][part][2 * i + hi][t * 16 + r16] = a[0];
+        }
+    __syncthreads();
+    for (int e = threadIdx.x; e < P * 16 * NC; e += 256) {
+        const int z = e / (16 * NC), mr = (e / NC) % 16, c = e % NC, sy = blockIdx.x * P + z;
+        const bool t2 = sy >= g1;
+        const int rr = (t2 ? sy - g1 : sy) * 16 + mr, no = t2 ? (w2 != nullptr ? n_out2 : 0) : n_first;
+        if (c >= ncols || rr >= no) continue;
+        float a[8 / P];
+#pragma unroll
+        for (int p = 0; p < 8 / P; ++p) a[p] = V[z][p][mr][c];
+#pragma unroll
+        for (int h = 8 / P; h > 1; h >>= 1) for (int p = 0; p < h / 2; ++p) a[p] = a[2 * p] + a[2 * p + 1];
+        (t2 ? y2 : y)[(size_t) c * no + rr] = a[0];
+    }
+#endif
+}
 // few columns: kern32's bits from dot instructions, a wave a row: lane = (block j, 8 of its weights); the block's integer sum over its four lanes
 template <int FMT, int NC, int UNR = (NC == 8 ? 1 : NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
 __global__ void __launch_bounds__(256) kern32d(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
@@ -390,6 +494,14 @@ inline void go32(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, 
             // [claude 12-24] both matrices in one launch (qkv + z, 16 rows: 25.4 -> 22.5 us); four super-blocks a pass for the
             // 6-bit head (engine: 403 -> 378 us) and for qkv + z (25.7 -> 23.5); a 5-bit qkv alone was slower with four (17.9 -> 18.4)
             const unsigned g = (unsigned) ((n_out + 15) / 16 + (w2 != nullptr ? (n_out2 + 15) / 16 : 0));
+            static const bool places = [] { const char* e = std::getenv("STRATA_KQ_PLACES"); return !(e != nullptr && e[0] == '0'); }();
+            if constexpr (FMT == 13 || FMT == 14) if (places) {
+                if (nc > 16) kern32p<FMT, 2, 2><<<(g + 1) / 2, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
+                else if (FMT == 14) kern32p<FMT, 1, 4><<<(g + 3) / 4, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
+                else kern32p<FMT, 1, 2><<<(g + 1) / 2, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
+                c0 += nc;
+                continue;
+            }
             if (nc > 16) kern32<FMT, 2, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
             else if (FMT == 14 || (FMT == 13 && g > 256)) kern32<FMT, 1, 4><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
             else kern32<FMT, 1, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);

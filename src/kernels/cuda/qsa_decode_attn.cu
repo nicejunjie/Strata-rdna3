@@ -564,12 +564,12 @@ template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VB_ = 4>
 #else
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
 #endif
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+__device__ __forceinline__ void attn_pre75_body(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) { STRATA_KACQ();
+                                                             int n_chunks, int cap, long long scratch_stride) {
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -728,6 +728,37 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VB_ = 4>
+#else
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+#endif
+__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+                                                             const int32_t* __restrict__ ids,
+                                                             const int32_t* __restrict__ step, int n_kv_heads,
+                                                             int page_size, float scale, float* __restrict__ part_acc,
+                                                             float* __restrict__ part_m, float* __restrict__ part_l,
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) { STRATA_KACQ();
+#if __has_include("strata/core/geometry_selected.hpp")
+    attn_pre75_body<KV_MODE, NC_, DPP_, VB_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+#else
+    attn_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+#endif
+}
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] attn_chunk_kernel_pre75 for a batch window: query blockIdx.z over its own slot's pools.  The window ran attn_chunk_rows_kernel (the
+// plain body) while the solo path had this one since 12-07: 16 rows 45 -> 28 us, 32 rows 76 -> 46 us, every partial the same bytes (harness attnrows)
+template <int KV_MODE, int NC_, bool DPP_, int VB_>
+__global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
+                                                             const int32_t* __restrict__ ids,
+                                                             const int32_t* __restrict__ step, int n_kv_heads,
+                                                             int page_size, float scale, float* __restrict__ part_acc,
+                                                             float* __restrict__ part_m, float* __restrict__ part_l,
+                                                             int n_chunks, int cap, long long scratch_stride) { STRATA_KACQ();
+    attn_pre75_body<KV_MODE, NC_, DPP_, VB_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+#endif
 #endif  // STRATA_ATTN_PRE75_BUILT
 
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
@@ -1274,9 +1305,22 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
+                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                const float* q_full, float* gated, void* y_q81)
+#else
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
-                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
-    if (n_q <= 0) return;
+                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream)
+#endif
+{
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool gq = false;
+#define STRATA_ROWS_RET gq
+#else
+#define STRATA_ROWS_RET
+#endif
+    if (n_q <= 0) return STRATA_ROWS_RET;
     const QsaAttnPools& pools = rows.p[0];
     if (rows.n != n_q || n_q > kAttnRowsMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 ||
         !scratch || !ids || !steps) {
@@ -1308,8 +1352,22 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
             qsa_decode_attn_batch(q + (size_t) r * s.n_head * HD, rows.p[r], ids + (size_t) r * cap,
                                   steps + (size_t) r * kStepCount, cap, s, scratch + (size_t) r * stride,
                                   attn + (size_t) r * s.n_head * HD, 1, stream);
-        return;
+        return STRATA_ROWS_RET;
     }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_ATTN_PRE75_BUILT) && defined(__HIPCC__)
+    static const bool rows75 = [] { const char *a = std::getenv("STRATA_ATTN_ROWS75"), *b = std::getenv("STRATA_ATTN_PRE75"); return !(a && a[0] == '0') && !(b && b[0] == '0'); }();
+    if (rows75) {
+#define STRATA_ATTN_ROWS(M) attn_chunk_rows_pre75_kernel<M, 8, true, 16><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
+        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+        if (kv_mode == 3) STRATA_ATTN_ROWS(3);
+        else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
+        else if (kv_mode == 1) STRATA_ATTN_ROWS(1);
+        else STRATA_ATTN_ROWS(0);
+#undef STRATA_ATTN_ROWS
+    } else {
+#else
+    {
+#endif
 #define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (kv_mode == 3) STRATA_ATTN_ROWS(3);
@@ -1317,6 +1375,15 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     else if (kv_mode == 1) STRATA_ATTN_ROWS(1);
     else STRATA_ATTN_ROWS(0);
 #undef STRATA_ATTN_ROWS
+    }
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const bool gq_on = [] { const char *a = std::getenv("STRATA_ATTN_ROWS_GQ"), *b = std::getenv("STRATA_Q4_MERGE_GQ"); return !(a && a[0] == '0') && !(b && b[0] == '0'); }();
+    if (gq_on && attn_merge_v2() && q_full != nullptr && gated != nullptr && y_q81 != nullptr) {
+        gq = true;
+        attn_merge_v2_gq_kernel<kMergeU><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
+            part_acc, part_m, part_l, n_chunks, steps, attn, stride, q_full, gated, static_cast<GqQ81*>(y_q81));
+    } else
+#endif
     launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
                  (unsigned) n_q, st);
     const cudaError_t e = cudaGetLastError();
@@ -1324,6 +1391,8 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+    return STRATA_ROWS_RET;
+#undef STRATA_ROWS_RET
 }
 
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {

@@ -56,9 +56,10 @@ struct GdnConvGroups {
     int n = 0;
     int row_grp[32] = {};
 };
+// part 0: both in one launch; [claude 12-24] 1: the a/b rows only (they read this layer's input, not qkv), 2: the convolutions only - the same bytes
 void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                         float eps, bool commit, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
-                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream);
+                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream, int part = 0);
 #endif
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);

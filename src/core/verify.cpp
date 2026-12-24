@@ -2286,9 +2286,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             ++cg.n;
                         }
                         if (fits) {
+                            // [claude 12-24] the a/b rows read this layer's input only: beside the qkv projection just launched (STRATA_GDN_AB_BESIDE=0: with the conv)
+                            static const bool ab_beside_env = [] { const char* e = std::getenv("STRATA_GDN_AB_BESIDE"); return !(e && e[0] == '0'); }();
+                            const bool ab_beside = ab_beside_env && !prof_on_ && !side_proj && (int64_t) N == 2048;
+                            for (int part = ab_beside ? 1 : 0; part >= 0; part = part == 1 ? 2 : -1) {
+                            if (part == 1) strata::kernels::own_dispatch_mark(cs);
                             strata::kernels::gdn_conv_ab_groups(cg, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows,
                                                                 xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                                                                (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs);
+                                                                (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs, part);
+                            }
                             fuse_ab_b = true;
                         }
                     }
@@ -3042,9 +3048,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return false;
                         }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+                    const bool gq = !st.kv_rot && !st.kv_hybrid && qb && strata::kernels::q4_gate_quantize_q8_1(nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr);
+                    gq_merged = qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
+                                               cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                               attn_ + tb * NH * HD, n_rows, cs, gq ? qfull_ + tb * NH * 2 * HD : nullptr,
+                                               gq ? attn32_ + tb * NH * HD : nullptr, gq ? xq_ : nullptr);
+#else
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
+#endif
                 } else
                 if (batch_rec_ && g_qsa_slots && !streamed) {
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
