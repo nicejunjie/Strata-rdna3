@@ -1729,7 +1729,10 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
                 }
             }
 #endif
-            if (inj_up && fused && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
+            // [claude 12-24] at 8 rows two launches: a WGP holds 4 groups of rdna_gr_fused<8> at most (176 registers), so its 168 groups needed 24
+            // WGPs filled to the last wave slot; beside another queue's kernel (a memset is enough) one group never found a place and the
+            // others waited at the grid barrier for good.  1..7 rows: 5 or more a WGP.  The same bytes, +2.7 us
+            if (inj_up && fused && T < 8 && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
                 rdna_gr_fused<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
                 return;
             }
