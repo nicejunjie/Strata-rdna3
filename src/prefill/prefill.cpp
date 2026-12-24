@@ -1094,6 +1094,14 @@ struct PeerPrefill {
     size_t fh_layers = 0;                 // layers the flag buffers hold
     cudaEvent_t ev_pdone = nullptr;       // on the stage: its own experts of the layer are done (GU is free)
     std::vector<uint8_t> flag_host;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] the help's own buffers on the helper card (a short prompt): the helper stage may read the next prompt
+    // in its own meanwhile.  One block, grown to the longest prompt seen up to kOwnT; without the VRAM for it the helper
+    // stage's buffers are used as before (the same sums)
+    static constexpr int64_t kOwnT = 2048;
+    void* own_buf = nullptr;
+    int64_t own_T = 0, own_no = 0;        // tokens the block holds / tokens it could not be had for
+#endif
     ~PeerPrefill() {
         if (dev < 0) return;
         int prev = 0;
@@ -1111,6 +1119,9 @@ struct PeerPrefill {
         for (void* p : owned) cudaFree(p);
         if (ids_rh) cudaFree(ids_rh);
         if (flag_h) cudaFree(flag_h);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (own_buf) cudaFree(own_buf);
+#endif
         if (ev_done) cudaEventDestroy(ev_done);
         if (s_out) cudaStreamSynchronize(s_out);
         for (cudaEvent_t e : ev_grp) if (e) cudaEventDestroy(e);
@@ -2927,6 +2938,43 @@ bool Prefill::bind_fused_helper(int64_t T) {
     P.plive.assign((size_t) P.RP, 0);
     P.hXq = h.Xq; P.hids = h.ids; P.hw = h.w; P.hGU = h.GU; P.hslot = h.slot_dev; P.hsrc = h.src_dev;
     P.hH = h.H; P.hDm = h.Dm; P.hsum = reinterpret_cast<uint16_t*>(h.bo);
+#if __has_include("strata/core/geometry_selected.hpp")
+    {   // [claude 12-24] STRATA_HELP_OWN_BUF=0: the helper stage's buffers
+        static const bool own = [] { const char* e = std::getenv("STRATA_HELP_OWN_BUF"); return e == nullptr || e[0] != '0'; }();
+        if (own && T <= PeerPrefill::kOwnT) {
+            const int64_t Tb = T <= P.own_T ? P.own_T : std::min<int64_t>((T + 255) / 256 * 256, PeerPrefill::kOwnT);
+            const size_t tkb = (size_t) Tb * K;
+            const MoeBufs mb = moe_bufs((size_t) Tb, m.g->n_expert, true);
+            const auto up = [](size_t n) { return (n + 255) / 256 * 256; };
+            const size_t b_ids = up(tkb * 4), b_xq = up(mb.xq), b_gu = up(mb.gu * 4), b_h = up(mb.h * 4), b_dm = up(tkb * N * 4),
+                         b_sum = up((size_t) Tb * N * 2), all = b_ids * 4 + b_xq + b_gu + b_h + b_dm + b_sum;
+            if (P.own_T < T && (P.own_no == 0 || T < P.own_no)) {
+                const core::OnDevice on(P.dev);
+                cudaStreamSynchronize(P.s);   // the last help's kernels are done with the smaller block
+                if (P.own_buf) cudaFree(P.own_buf);
+                P.own_buf = nullptr;
+                P.own_T = 0;
+                if (cudaMalloc(&P.own_buf, all) == cudaSuccess) {
+                    P.own_T = Tb;
+                    std::fprintf(stderr, "strata prefill: the help on GPU %d has its own buffers: %.1f MiB for prompts up to %lld tokens\n",
+                                 P.dev, (double) all / 1048576.0, (long long) Tb);
+                } else {
+                    cudaGetLastError();
+                    P.own_buf = nullptr;
+                    P.own_no = T;
+                    std::fprintf(stderr, "strata prefill: no %.1f MiB on GPU %d for the help's own buffers: it uses the idle stage's\n",
+                                 (double) all / 1048576.0, P.dev);
+                }
+            }
+            if (P.own_T >= T) {
+                uint8_t* q = (uint8_t*) P.own_buf;
+                const auto take = [&q](size_t n) { uint8_t* r = q; q += n; return r; };
+                P.hids = (int32_t*) take(b_ids); P.hw = (float*) take(b_ids); P.hslot = (int32_t*) take(b_ids); P.hsrc = (int32_t*) take(b_ids);
+                P.hXq = take(b_xq); P.hGU = take(b_gu); P.hH = take(b_h); P.hDm = (float*) take(b_dm); P.hsum = (uint16_t*) take(b_sum);
+            }
+        }
+    }
+#endif
     const size_t tk = (size_t) std::max<int64_t>(m.T, T) * K;
     const size_t nl = (size_t) m.g->n_layers;
     if (P.fh_cap < tk || P.fh_layers < nl || P.ev_pdone == nullptr) {
