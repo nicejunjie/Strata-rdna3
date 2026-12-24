@@ -39,6 +39,12 @@ struct NativeSharedWeights {
     const void* down_data = nullptr;
     void* q8_1 = nullptr;
     const void* x_q8_1 = nullptr;   // optional pre-quantized Q8_1 input for gate/up in shared_expert_multi
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] a launch of the caller's that needs nothing of the shared expert: put beside the down projection when set (then *beside_done)
+    void (*beside)(void*) = nullptr;
+    void* beside_arg = nullptr;
+    bool* beside_done = nullptr;
+#endif
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON

@@ -19,6 +19,7 @@
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/kacq.cuh"
+#include "strata/kernels/own_dispatch_mark.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -313,8 +314,20 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (!rpair && !(pair && nw.gate_type == nw.up_type &&
           native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+        own_dispatch_mark(cs);   // (up beside gate)
+#endif
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] the scalar gate's projection beside them: it reads x and its weight only
+    static const bool batch_g = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool g_early = !gate_deferred && native_bf16 && batch_g && n_tok > 1;
+    if (g_early) {
+        own_dispatch_mark(cs);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+    }
+#endif
     const int n = (int) (n_ff * n_tok);
     if (fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
@@ -323,6 +336,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!gate_deferred && nw.beside != nullptr && nw.beside_done != nullptr && !*nw.beside_done) {
+        own_dispatch_mark(cs);
+        nw.beside(nw.beside_arg);
+        *nw.beside_done = true;
+    }
+#endif
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
@@ -330,6 +350,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!g_early)
+#endif
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
     } else if (native_bf16 && n_tok == 1) {

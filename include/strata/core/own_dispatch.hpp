@@ -20,7 +20,7 @@
 //   replay   from then on the window's packets are written into the SAME HSA queue HIP uses for the stream (found once
 //            by a probe kernel reading its queue pointer), so no extra hardware queue competes with HIP's (an extra
 //            user queue was hit by 1-2.6 ms over-subscription stalls in the harness).  Per packet:
-//              - barrier bit 1 everywhere (no chaining);
+//              - barrier bit 1, but on a packet marked by own_dispatch_mark (own_dispatch_mark.hpp);
 //              - acquire NONE when the kernel's code begins with the in-kernel acquire (checked by reading the first
 //                instructions of its code: buffer_gl1_inv, buffer_gl0_inv, s_gl1_inv, s_dcache_inv), else AGENT as HIP
 //                had it (blit kernels, any kernel without the prologue); the magic goes into such a kernel's arguments;
@@ -47,6 +47,7 @@
 #include <hsa/amd_hsa_signal.h>
 #include <hsa/hsa_ven_amd_loader.h>
 #include "strata/kernels/kacq.cuh"   // STRATA_KACQ_MAGIC
+#include "strata/kernels/own_dispatch_mark.hpp"
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -488,7 +489,27 @@ private:
         }
         return build(graph, t, nodes);
     }
+    // [claude 12-24] the empty kernels of own_dispatch_mark: dropped here, the packet behind one loses its barrier bit
+    static std::vector<char> take_marks(Tape& t) {
+        std::vector<char> beside;
+        size_t o = 0;
+        bool mark = false;
+        for (size_t i = 0; i < t.cap.size(); ++i) {
+            const auto& p = t.cap[i];
+            uint64_t m = 0;
+            if (t.cap_args[i].size() >= sizeof m) std::memcpy(&m, t.cap_args[i].data(), sizeof m);
+            if (m == STRATA_OD_MARK_MAGIC && p.grid_size_x == 1 && p.workgroup_size_x == 1 && p.grid_size_y == 1 && p.grid_size_z == 1) { mark = o > 0; continue; }
+            if (o != i) { t.cap[o] = t.cap[i]; t.cap_args[o] = std::move(t.cap_args[i]); }
+            beside.push_back(mark);
+            mark = false;
+            ++o;
+        }
+        t.cap.resize(o);
+        t.cap_args.resize(o);
+        return beside;
+    }
     bool build(cudaGraphExec_t graph, Tape& t, size_t nodes) {
+        const std::vector<char> beside = take_marks(t);
         const size_t n = t.cap.size();
         std::vector<size_t> off(n);
         size_t total = 0;
@@ -535,7 +556,7 @@ private:
                 ++keep;
                 if (own_dispatch_log()) ++kept[kname(p.kernel_object)];
             }
-            const uint16_t h = (uint16_t) ((HSA_PACKET_TYPE_KERNEL_DISPATCH << HSA_PACKET_HEADER_TYPE) | (1 << HSA_PACKET_HEADER_BARRIER) |
+            const uint16_t h = (uint16_t) ((HSA_PACKET_TYPE_KERNEL_DISPATCH << HSA_PACKET_HEADER_TYPE) | ((beside[i] && !last ? 0 : 1) << HSA_PACKET_HEADER_BARRIER) |
                                            (acq << HSA_PACKET_HEADER_ACQUIRE_FENCE_SCOPE) | (rel << HSA_PACKET_HEADER_RELEASE_FENCE_SCOPE));
             t.hdr[i] = (uint32_t) h | ((uint32_t) t.cap[i].setup << 16);
         }

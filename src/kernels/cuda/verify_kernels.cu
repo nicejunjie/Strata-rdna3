@@ -4,6 +4,9 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/own_dispatch_mark.hpp"
+#endif
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
@@ -2478,6 +2481,12 @@ __global__ void own_dispatch_probe_kernel(unsigned long long* out) {
 }
 }  // namespace
 void own_dispatch_probe(unsigned long long* out, cudaStream_t stream) { own_dispatch_probe_kernel<<<1, 32, 0, stream>>>(out); }
+namespace {   // [claude 12-24] own_dispatch_mark.hpp
+__global__ void own_dispatch_mark_kernel(unsigned long long magic) { (void) magic; }
+thread_local bool t_od_marks = false;
+}  // namespace
+void own_dispatch_marks(bool on) { t_od_marks = on; }
+void own_dispatch_mark(cudaStream_t stream) { if (t_od_marks) own_dispatch_mark_kernel<<<1, 1, 0, stream>>>(STRATA_OD_MARK_MAGIC); }
 namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
 struct StreamProbeReg {
     StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }

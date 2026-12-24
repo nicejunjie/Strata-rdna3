@@ -42,6 +42,7 @@
 #include "strata/kernels/native_router.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/router_top10.hpp"   // [claude] q4topk: router_top10_attach_plan
+#include "strata/kernels/own_dispatch_mark.hpp"
 #include "strata/core/own_dispatch.hpp"      // [claude] q4aql: own-packet window dispatch
 #endif
 #include "strata/kernels/native_moe.hpp"
@@ -1796,6 +1797,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 try {
                     bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
                                               xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    strata::kernels::own_dispatch_mark(cs);   // (the value beside the key: both read ple_ only)
+#endif
                     bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
                                               z_ + (size_t) tb * N, N, N, N, n, cs);
                 } catch (const std::exception& e) {
@@ -2297,6 +2301,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                                  n, cs);
                     stamp(l, 4, grp);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude 12-24] (z beside the conv + a/b launch, own_dispatch_mark: slower - z 7.8 -> 18.8 us next to it, 3.6 us more for the two)
+#endif
                     if (!side_proj && !z_paired) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                     stamp(l, 5, grp);
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
@@ -2680,6 +2687,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         int fc[strata::kernels::kQ4SlotsMax + 1];
                         for (int i = s0; i <= s1; ++i) fc[i - s0] = first[i] - r0;
+                        if (s0 > 0) strata::kernels::own_dispatch_mark(cs);   // [claude 12-24] (other rows, other slots' states)
                         if (!strata::kernels::q4_nr_append_slots(g3, (int) s.n_rot, EPS, as + s0, fc, s1 - s0, s, rope_scaling(), cs, r0s + s0)) {
                             if (s0 > 0) throw std::runtime_error("verify: q4_nr_append_slots refused a later slot chunk");
                             return false;
@@ -2697,6 +2705,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     for (int64_t c0 = 0; q4ik && c0 < n; c0 += 8) {
                         const int64_t t = tb + c0;
                         const int m = (int) std::min<int64_t>(8, n - c0);
+                        if (c0 > 0) strata::kernels::own_dispatch_mark(cs);   // [claude 12-24] (other rows of the same projections)
                         const bool ok = strata::kernels::q4_bf16_mmvf_pair(mixed_ + t * N, N, (const uint16_t*) wik->data, idx_raw + t * ID, ID,
                                                                            ID, (const uint16_t*) wiq->data, qidx_ + t * IQ * ID, IQ * ID,
                                                                            IQ * ID, N, m, cs);
@@ -2713,8 +2722,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!mm2(wk, kcur_ + tb * NKV * HD, (int) (NKV * HD), wv, vcur_ + tb * NKV * HD, (int) (NKV * HD), (int) N))
 #endif
                 {
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-24] K, V and Q beside the indexer's projections: they read this layer's input only, each writes its own rows
+                auto il_of = [&](const WeightRef* w, int64_t no) { return g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, (int) no); };
+                const bool kvq_beside = q4nr && q4ik && !il_of(wk, NKV * HD) && !il_of(wv, NKV * HD) && wk->native_type != 30 && wv->native_type != 30 && !prof_on_;
+                if (kvq_beside) strata::kernels::own_dispatch_mark(cs);
+#endif
                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (kvq_beside) strata::kernels::own_dispatch_mark(cs);
+#endif
                 mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (kvq_beside && wq->native_type != 30) strata::kernels::own_dispatch_mark(cs);   // (mm(wq) is the next launch: q4nr)
+#endif
                 }
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (q4nr) {
@@ -3130,6 +3151,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool rs_fused = false;   // [claude 12-18] the routing send is attached to the plan's launch
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         bool sh_done = false;
+        bool rs_got = false;   // [claude 12-24] the routing's receive ran beside the shared expert's down projection
+        auto rs_take = [&]() { tp_xchg(rs_buf, rs_n, 2); };
         auto shexp_run = [&]() -> bool {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
@@ -3142,6 +3165,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
+            if (rs_recv && batch_rec_ && !sh_fork && !noxchg) {
+                nsw.beside = [](void* a) { (*static_cast<decltype(rs_take)*>(a))(); };
+                nsw.beside_arg = &rs_take;
+                nsw.beside_done = &rs_got;
+            }
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
@@ -3204,7 +3232,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (rs_recv) {
             if (!shexp_run()) return false;
             sh_done = true;
-            tp_xchg(rs_buf, rs_n, 2);
+            if (!rs_got) rs_take();
+            else strata::kernels::own_dispatch_mark(cs);   // the plan (the next launch) beside the shared expert's sigmoid x rows
         } else
 #endif
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
@@ -5693,6 +5722,11 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         return false;
     }
     batch_rec_ = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] own_dispatch_mark.hpp (STRATA_OD_BESIDE=0: every launch waits for the one before)
+    static const bool od_beside = [] { const char* v = std::getenv("STRATA_OD_BESIDE"); return !(v && v[0] == '0'); }();
+    strata::kernels::own_dispatch_marks(od_beside && own_dispatch_enabled() && !prof_on_);
+#endif
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
@@ -5704,6 +5738,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     strata::kernels::qsa_topk_set_capture_reach(0);
 #endif
     batch_rec_ = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    strata::kernels::own_dispatch_marks(false);
+#endif
     row_base_ = 0;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
