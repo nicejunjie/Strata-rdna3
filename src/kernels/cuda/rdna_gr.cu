@@ -55,6 +55,8 @@ struct RdnaGr { FusedGrArgs a[kFusedGrMaxT]; float* part; float* ss; unsigned* b
 // argument block; T <= kFusedGrMaxT keep RdnaGr (the same type, so their code objects are unchanged)
 constexpr int kGrWideT = 16;
 struct RdnaGrWide { FusedGrArgs a[kGrWideT]; float* part; float* ss; unsigned* bar = nullptr; };
+struct RdnaGrOnce { FusedGrArgs a[kGrWideT]; float* fold; unsigned* bar; int n; };   // rdna_gr_once.cuh
+float* g_gr_fold[64] = {};
 template <int T> using GrArgT = typename std::conditional<(T > kFusedGrMaxT), RdnaGrWide, RdnaGr>::type;
 #endif
 
@@ -926,6 +928,13 @@ __device__ unsigned long long g_gr2_tr[256 * 8];
 #define GR2_ST(i)   // nothing: "GR2_ST(i);" is an empty statement in every normal build
 #define GR2_STH(i)
 #endif
+// [claude 12-24] the int8 dots' order (every row count, so batched == alone): the 32 products under one scale pair are summed as integers,
+// a group's value is gr_leaf, the groups are summed in the plain binary tree (g with g ^ 1, ^ 2, ^ 4, ...).  Fewer roundings than the
+// 8-value chains before it, and the order rdna_gr_once reaches on the matrix cores with every weight read once.
+__device__ __forceinline__ int dot8i(uint2 w, uint2 a, int acc) {
+    return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y, __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, acc, false), false);
+}
+__device__ __forceinline__ float gr_leaf(float scale, int sum) { return fmaf(scale, (float) sum, 0.0f); }   // + 0.0f: never contracted into the tree's adds
 template <int T> constexpr int gr2_rw() { return 4; }
 template <int T> constexpr int gr2_nbx() { return LR / (gr2_rw<T>() * WV) + 1; }   // + the inject group
 static_assert(LR % (4 * WV) == 0, "rdna_gr_fused2: whole row groups at 4 rows a wave");
@@ -978,10 +987,11 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const bool up = !inj_blk && ub < UB2;
     const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
     uint2 w8[2][UQ];
-    uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
+    uint4 s8[2];   // the row's UQ fp16 scales
     static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
     uint2 wq[RW2][HQ];
-    float wd[RW2][HQ];
+    float wd[RW2];
+    static_assert(HQ == 4 && H == 1024, "rdna_gr_fused2: a lane is one 32-value group of the slice");
     if (!inj_blk) {
         // the staging inputs first (L2), then the DRAM rows: vector loads return in order, so the staging below
         // waits for its own loads only
@@ -1005,7 +1015,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + e0);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + e0 / 32;
 #pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) { wq[r][qq] = ntload2(w2 + lane + 32 * qq); wd[r][qq] = h2f(s2[(lane + 32 * qq) >> 2]); }
+            for (int qq = 0; qq < HQ; ++qq) wq[r][qq] = ntload2(w2 + 4 * lane + qq);   // lane = one group of 32 values (gr_leaf)
+            wd[r] = h2f(s2[lane]);
         }
         // stage R'[c,h] * w_norm, token k = iteration k (thread t: elements 4t..4t+3); row group 0 also takes the sums of squares
 #pragma unroll
@@ -1018,7 +1029,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
             }
             const float4 v = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
-            quant4(v, &xq[k][t], &xd[k][t >> 3], (t & 7) == 0);
+            quant4(v, &xq[k][((t & 7) >> 1) * 64 + (t >> 3) * 2 + (t & 1)], &xd[k][t >> 3], (t & 7) == 0);   // 8-byte words of the groups side by side: no LDS bank conflicts
             if (rg == 0) {
                 const float s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f))));
                 const float ws = wsum(s);
@@ -1034,7 +1045,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const size_t row = (size_t) ui + x * UC;
             const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
 #pragma unroll
-            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + q + 4 * u);
+            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + UQ * q + u);   // lane quarter q: the 32-value groups 2 q, 2 q + 1
             s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
         }
     }
@@ -1089,21 +1100,20 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         }
 #pragma unroll
         for (int k = 0; k < T; ++k) {
-            float acc[RW2];
+            int acc[RW2];
 #pragma unroll
-            for (int r = 0; r < RW2; ++r) acc[r] = 0.0f;
+            for (int r = 0; r < RW2; ++r) acc[r] = 0;
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) {
-                const int ch = lane + 32 * qq;
-                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
-                const float ad = xd[k][ch >> 2];
+                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][qq * 64 + lane * 2]);
 #pragma unroll
-                for (int r = 0; r < RW2; ++r) acc[r] = fmaf(wd[r][qq] * ad, (float) dot8i(wq[r][qq], av), acc[r]);
+                for (int r = 0; r < RW2; ++r) acc[r] = dot8i(wq[r][qq], av, acc[r]);
             }
+            const float ad = xd[k][lane];
 #pragma unroll
             for (int r = 0; r < RW2; ++r) {
                 const int row = (rg * WV + wv) * RW2 + r;
-                const float v = wsum(acc[r]);
+                const float v = wsum(gr_leaf(wd[r] * ad, acc[r]));
                 if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
             }
         }
@@ -1197,27 +1207,25 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
     }
     lds_barrier();
-    float d8[2][UQ];
+    float d8[2][2];
 #pragma unroll
-    for (int x = 0; x < 2; ++x)
-#pragma unroll
-        for (int u = 0; u < UQ; ++u) {
-            const unsigned w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
-                             : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
-            d8[x][u] = h2f((uint16_t) w);
-        }
+    for (int x = 0; x < 2; ++x) {
+        const unsigned w = q == 0 ? s8[x].x : q == 1 ? s8[x].y : q == 2 ? s8[x].z : s8[x].w;
+        d8[x][0] = h2f((uint16_t) w); d8[x][1] = h2f((uint16_t) (w >> 16));
+    }
     float acc[2][T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {   // token-major: a token's int8 lo chunks serve both rows, then die
-        float a0 = 0.0f, a1 = 0.0f;
+        int i0[2] = {0, 0}, i1[2] = {0, 0};
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][j >> 2]);
-            const float ld = lod[k][j >> 5];
-            a0 = fmaf(d8[0][u] * ld, (float) dot8i(w8[0][u], lq), a0);
-            a1 = fmaf(d8[1][u] * ld, (float) dot8i(w8[1][u], lq), a1);
+            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]);
+            i0[u >> 2] = dot8i(w8[0][u], lq, i0[u >> 2]);
+            i1[u >> 2] = dot8i(w8[1][u], lq, i1[u >> 2]);
         }
+        const float l0 = lod[k][2 * q], l1 = lod[k][2 * q + 1];
+        float a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
+        float a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
         a0 += STRATA_DPP(a0, 0xB1);   // = __shfl_xor(a, 1): quad_perm [1,0,3,2]
         a0 += STRATA_DPP(a0, 0x4E);   // = __shfl_xor(a, 2): quad_perm [2,3,0,1]
         a1 += STRATA_DPP(a1, 0xB1);
@@ -1324,10 +1332,11 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const bool up = !inj_blk && ub < UB2;
     const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
     uint2 w8[2][UQ];
-    uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
+    uint4 s8[2];   // the row's UQ fp16 scales
     static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
     uint2 wq[RW2][HQ];
-    float wd[RW2][HQ];
+    float wd[RW2];
+    static_assert(HQ == 4 && H == 1024, "rdna_gr_fused2: a lane is one 32-value group of the slice");
     if (!inj_blk) {
         // the staging inputs first (L2), then the DRAM rows: vector loads return in order, so the staging below
         // waits for its own loads only
@@ -1351,7 +1360,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + e0);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + e0 / 32;
 #pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) { wq[r][qq] = ntload2(w2 + lane + 32 * qq); wd[r][qq] = h2f(s2[(lane + 32 * qq) >> 2]); }
+            for (int qq = 0; qq < HQ; ++qq) wq[r][qq] = ntload2(w2 + 4 * lane + qq);   // lane = one group of 32 values (gr_leaf)
+            wd[r] = h2f(s2[lane]);
         }
         // stage R'[c,h] * w_norm, token k = iteration k (thread t: elements 4t..4t+3); row group 0 also takes the sums of squares
 #pragma unroll
@@ -1364,7 +1374,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
             }
             const float4 v = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
-            quant4(v, &xq[k][t], &xd[k][t >> 3], (t & 7) == 0);
+            quant4(v, &xq[k][((t & 7) >> 1) * 64 + (t >> 3) * 2 + (t & 1)], &xd[k][t >> 3], (t & 7) == 0);   // 8-byte words of the groups side by side: no LDS bank conflicts
             if (rg == 0) {
                 const float s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f))));
                 const float ws = wsum(s);
@@ -1380,7 +1390,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const size_t row = (size_t) ui + x * UC;
             const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
 #pragma unroll
-            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + q + 4 * u);
+            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + UQ * q + u);   // lane quarter q: the 32-value groups 2 q, 2 q + 1
             s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
         }
     }
@@ -1435,21 +1445,20 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         }
 #pragma unroll
         for (int k = 0; k < T; ++k) {
-            float acc[RW2];
+            int acc[RW2];
 #pragma unroll
-            for (int r = 0; r < RW2; ++r) acc[r] = 0.0f;
+            for (int r = 0; r < RW2; ++r) acc[r] = 0;
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) {
-                const int ch = lane + 32 * qq;
-                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
-                const float ad = xd[k][ch >> 2];
+                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][qq * 64 + lane * 2]);
 #pragma unroll
-                for (int r = 0; r < RW2; ++r) acc[r] = fmaf(wd[r][qq] * ad, (float) dot8i(wq[r][qq], av), acc[r]);
+                for (int r = 0; r < RW2; ++r) acc[r] = dot8i(wq[r][qq], av, acc[r]);
             }
+            const float ad = xd[k][lane];
 #pragma unroll
             for (int r = 0; r < RW2; ++r) {
                 const int row = (rg * WV + wv) * RW2 + r;
-                const float v = wsum(acc[r]);
+                const float v = wsum(gr_leaf(wd[r] * ad, acc[r]));
                 if (lane == 0) (m.part + (size_t) to * 2 * HC * PR)[((size_t) k * 2 * HC + slice) * PR + row] = v;
             }
         }
@@ -1543,27 +1552,25 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
     }
     lds_barrier();
-    float d8[2][UQ];
+    float d8[2][2];
 #pragma unroll
-    for (int x = 0; x < 2; ++x)
-#pragma unroll
-        for (int u = 0; u < UQ; ++u) {
-            const unsigned w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
-                             : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
-            d8[x][u] = h2f((uint16_t) w);
-        }
+    for (int x = 0; x < 2; ++x) {
+        const unsigned w = q == 0 ? s8[x].x : q == 1 ? s8[x].y : q == 2 ? s8[x].z : s8[x].w;
+        d8[x][0] = h2f((uint16_t) w); d8[x][1] = h2f((uint16_t) (w >> 16));
+    }
     float acc[2][T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {   // token-major: a token's int8 lo chunks serve both rows, then die
-        float a0 = 0.0f, a1 = 0.0f;
+        int i0[2] = {0, 0}, i1[2] = {0, 0};
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][j >> 2]);
-            const float ld = lod[k][j >> 5];
-            a0 = fmaf(d8[0][u] * ld, (float) dot8i(w8[0][u], lq), a0);
-            a1 = fmaf(d8[1][u] * ld, (float) dot8i(w8[1][u], lq), a1);
+            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]);
+            i0[u >> 2] = dot8i(w8[0][u], lq, i0[u >> 2]);
+            i1[u >> 2] = dot8i(w8[1][u], lq, i1[u >> 2]);
         }
+        const float l0 = lod[k][2 * q], l1 = lod[k][2 * q + 1];
+        float a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
+        float a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
         a0 += STRATA_DPP(a0, 0xB1);   // = __shfl_xor(a, 1): quad_perm [1,0,3,2]
         a0 += STRATA_DPP(a0, 0x4E);   // = __shfl_xor(a, 2): quad_perm [2,3,0,1]
         a1 += STRATA_DPP(a1, 0xB1);
@@ -1637,6 +1644,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     }
     GR2_STH(4);
 }
+#include "rdna_gr_once.cuh"
 #include "rdna_gr_wmma.cuh"
 #endif
 #endif
@@ -1778,6 +1786,9 @@ bool rdna_r8_scratch_init(long long elems) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (g_gr_bar[dev] == nullptr) {   // STRATA_GR_FUSED's barrier words
         if (cudaMalloc(&g_gr_bar[dev], 64) != cudaSuccess || cudaMemset(g_gr_bar[dev], 0, 64) != cudaSuccess) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (cudaMalloc(&g_gr_fold[dev], kOnceFold * sizeof(float)) != cudaSuccess) return false;
+#endif
     }
     for (int r = 0; r < 2; ++r)
         if (g_r8_scratch[dev][r] == nullptr && cudaMalloc(&g_r8_scratch[dev][r], (size_t) elems * 2) != cudaSuccess) return false;
@@ -1862,6 +1873,21 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     // bytes are fused2<(n+1)/2>'s as for an even count (C9 profile: 8 + 1 slices cost +0.46 ms a window)
     static const bool odd16 = [] { const char* v = std::getenv("STRATA_GR_ODD16"); return !(v && v[0] == '0'); }();
     const bool odd = odd16 && n_tok % 2 == 1;
+    // [claude 12-24] STRATA_GR_ONCE (default on): rdna_gr_once for 9..16 rows (one kernel, the count an argument)
+    static const bool once = [] { const char* v = std::getenv("STRATA_GR_ONCE"); return !(v && v[0] == '0'); }();
+    if (once && half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && scratch != nullptr &&
+        a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr && g_gr_fold[dev] != nullptr) {
+            RdnaGrOnce m{};
+            for (int t = 0; t < kGrWideT; ++t) m.a[t] = a[t < n_tok ? t : 0];
+            m.n = n_tok; m.fold = g_gr_fold[dev]; m.bar = g_gr_bar[dev];
+            cudaStream_t st = (cudaStream_t) stream;
+            g_wide_q8 = a[0].q8_mixed != nullptr;
+            rdna_gr_once<<<ONCE_GRID, TH, 0, st>>>(m);
+            return true;
+        }
+    }
     if (half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && (n_tok % 2 == 0 || odd) &&
         scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
         const int np = n_tok + (odd ? 1 : 0);
