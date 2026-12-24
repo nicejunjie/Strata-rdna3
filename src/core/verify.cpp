@@ -5976,10 +5976,22 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     if (way == 1 && own_tapes_on(prof_on_)) ll.begin(LaunchList::OBSERVE, cs_);
 #endif
     bool ok = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] the commit in two waves (own_dispatch_mark): the kept counts of every slot, then the conv states, the recurrence
+    // counts, each slot's indexer appends and token history beside each other - every launch writes its own state of its own slot, none
+    // reads what another writes.  48 launches of ~3 us one after another took 0.33 ms a window (STRATA_COMMIT_BESIDE=0: as before)
+    static const bool beside_on = [] { const char* v = std::getenv("STRATA_COMMIT_BESIDE"), *w = std::getenv("STRATA_OD_BESIDE"); return !(v && v[0] == '0') && !(w && w[0] == '0'); }();
+    struct Marks { ~Marks() { strata::kernels::own_dispatch_marks(false); } } marks_off;
+    strata::kernels::own_dispatch_marks(beside_on && own_dispatch_enabled() && !prof_on_);
+#endif
     try {
         for (int t = 0; t < S; ++t)
-            if (t == 0 || rows[t] != rows[t - 1])
+            if (t == 0 || rows[t] != rows[t - 1]) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (t > 0) strata::kernels::own_dispatch_mark(cs_);
+#endif
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
+            }
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -6022,6 +6034,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     gp.pend[i] = sx.gdn_lazy->pend + (size_t) (gdn_index - sx.gdn_ord0) * (size_t) sx.gdn_lazy->pend_stride;
                     pstride = sx.gdn_lazy->pend_stride;
                 }
+                if (ok && slots_done) strata::kernels::own_dispatch_mark(cs_);
                 if (ok) strata::kernels::gdn_lazy_keep(cg, gp, pstride, (int) HV, (int) nG, cs_);
             }
         }
@@ -6060,6 +6073,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 for (size_t k = 0; k < grp_rows.size(); ++k) {
                     const int first = grp_rows[k].first, row = rows[first];
                     const RopeTabAs own(slot_rope_tab_, rope0(row));
+                    if (k > 0 || slots_done) strata::kernels::own_dispatch_mark(cs_);
                     native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) (qsa_index * MT + first) * ID, MT * ID, commitb_ + (size_t) row * CB + 2, 1,
                                                            grp_rows[k].second, 0, EPS, ils[k], nq, s, mc[k], rope_scaling(), cs_);
                 }
@@ -6149,6 +6163,10 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             for (int t = 0; t < S;) {
                 const int first = t;
                 while (t < S && rows[t] == rows[first]) ++t;
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (first > 0) strata::kernels::own_dispatch_mark(cs_);
+                else if (qsa_slots_done && slots_done) strata::kernels::own_dispatch_mark(cs_);
+#endif
                 copy_indexed(slots_[(size_t) rows[first]]->ple_hist, hist_snap_ + (size_t) first * HS,
                              HS, commitb_ + (size_t) rows[first] * CB + 1, HS, cs_);
             }
