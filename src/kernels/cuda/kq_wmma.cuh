@@ -388,10 +388,10 @@ inline void go32(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, 
         const Q81* xc = x + (size_t) c0 * (n_in / 32); float *yc = y + (size_t) c0 * n_out, *yc2 = y2 + (size_t) c0 * n_out2;
         if (left >= least) {
             // [claude 12-24] both matrices in one launch (qkv + z, 16 rows: 25.4 -> 22.5 us); four super-blocks a pass for the
-            // 6-bit head (engine: 403 -> 378 us; Q5_K was slower with four in the engine, 17.9 -> 18.4, though not in the harness)
+            // 6-bit head (engine: 403 -> 378 us) and for qkv + z (25.7 -> 23.5); a 5-bit qkv alone was slower with four (17.9 -> 18.4)
             const unsigned g = (unsigned) ((n_out + 15) / 16 + (w2 != nullptr ? (n_out2 + 15) / 16 : 0));
             if (nc > 16) kern32<FMT, 2, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
-            else if (FMT == 14) kern32<FMT, 1, 4><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
+            else if (FMT == 14 || (FMT == 13 && g > 256)) kern32<FMT, 1, 4><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
             else kern32<FMT, 1, KQW_U><<<g, 256, 0, s>>>(w, xc, yc, n_in, n_out, nc, w2, yc2, n_out2);
         } else {
             const unsigned g = (unsigned) ((n_out + 7) / 8 + (w2 != nullptr ? (n_out2 + 7) / 8 : 0));
