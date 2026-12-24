@@ -1690,6 +1690,38 @@ static volatile float* inj_rec() {
     if (!d) cudaHostGetDevicePointer(&d, (void*) h, 0);
     return (volatile float*) d;
 }
+// [claude 12-24] A grid-barrier kernel needs every one of its groups on the card at the same time, so the card must have clearly more places
+// than the grid has groups: with few to spare, one kernel of another queue (or of another program) leaves holes no group fits, and the
+// groups that did get a place wait at the barrier for good.  Measured beside a small kernel on a second queue (7900 XTX, some with WGPs
+// masked off): 168 groups on 192 or 200 places, 160 on 192 and 144 on 160 or 168 stood still, 160 on 210 and 144 on 192 never did.
+// Asked once per card from the built kernel's registers and local memory; a launch without room takes the form without a barrier (or with
+// a smaller grid), which writes the same bytes.
+bool gr_room_of(const void* kernel, int grid, int dev, const char* what) {
+#if defined(STRATA_USE_HIP)
+    // (not hipOccupancyMaxActiveBlocksPerMultiprocessor: it counts half of a WGP's local memory)
+    int cus = 0, regs = 0, lds = 0;
+    hipFunction_t f = nullptr;
+    hipDeviceProp_t pr;
+    if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || cus <= 0 || hipGetFuncBySymbol(&f, kernel) != hipSuccess ||
+        hipFuncGetAttribute(&regs, HIP_FUNC_ATTRIBUTE_NUM_REGS, f) != hipSuccess || hipFuncGetAttribute(&lds, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, f) != hipSuccess ||
+        regs <= 0 || hipGetDeviceProperties(&pr, dev) != hipSuccess)
+        return true;   // unknown: as before
+    // a WGP: 4 SIMDs of 16 wave32 slots, 128 KiB of local memory; a SIMD's registers: 1536 in steps of 24, gfx1102 / gfx1103 1024 in steps of 16
+    const bool small = std::strncmp(pr.gcnArchName, "gfx1102", 7) == 0 || std::strncmp(pr.gcnArchName, "gfx1103", 7) == 0;
+    const int file = small ? 1024 : 1536, step = small ? 16 : 24, waves = std::min(16, file / ((regs + step - 1) / step * step)) * 4;
+    const int per = std::min(waves / WV, lds > 0 ? (128 << 10) / ((lds + 1023) / 1024 * 1024) : 1 << 20);
+    static const int test_cus = [] { const char* v = std::getenv("STRATA_TEST_GR_WGPS"); return v ? std::atoi(v) : 0; }();   // a smaller card, for the tests
+    if (test_cus > 0) cus = test_cus;
+    const bool ok = (long long) grid * 100 <= (long long) cus * per * 77;
+    static const bool log = std::getenv("STRATA_GR_ROOM_LOG") != nullptr;
+    if (log || !ok) std::fprintf(stderr, "strata mixer: %s needs %d groups on the card at once, GPU %d holds %d x %d (%d registers, %d bytes): %s\n", what, grid, dev, cus, per, regs, lds, ok ? "ok" : "too few to spare, the form without that barrier runs instead");
+    return ok;
+#else
+    return true;
+#endif
+}
+#define GR_ROOM(grid, ...) ([](int g_) { static signed char c_[64] = {}; int d_ = 0; if (cudaGetDevice(&d_) != cudaSuccess || d_ < 0 || d_ >= 64) return true; \
+    if (c_[d_] == 0) c_[d_] = gr_room_of(reinterpret_cast<const void*>(&__VA_ARGS__), g_, d_, #__VA_ARGS__) ? 1 : 2; return c_[d_] == 1; }(grid))
 template <int T>
 void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
     static const int only = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();   // bench: 1 down, 2 up
@@ -1717,22 +1749,19 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude 12-15] profiled too: the production kernel, its time in the "down" stamp ("up" ~0) - the profiler no longer
             // switches to the two-kernel read
-            if (inj_up && fused && m.bar != nullptr) {
+            if (inj_up && fused && m.bar != nullptr && GR_ROOM(gr2_nbx<T>() * 2 * HC, rdna_gr_fused2<T>)) {
                 static const bool gr2 = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
                 if (gr2) {
                     // [claude 12-15] STRATA_GR_HALF=1: even 4..8 rows as two half-grids of fused2<T/2> (exact; opt-in)
                     static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return v && v[0] == '1'; }();
                     if constexpr (T % 2 == 0 && T >= 4) {
-                        if (half) { rdna_gr_fused2h<T / 2><<<gr2_nbx<T / 2>() * 2 * HC * 2, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return; }
+                        if (half && GR_ROOM(gr2_nbx<T / 2>() * 2 * HC * 2, rdna_gr_fused2h<T / 2>)) { rdna_gr_fused2h<T / 2><<<gr2_nbx<T / 2>() * 2 * HC * 2, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return; }
                     }
                     rdna_gr_fused2<T><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return;
                 }
             }
 #endif
-            // [claude 12-24] at 8 rows two launches: a WGP holds 4 groups of rdna_gr_fused<8> at most (176 registers), so its 168 groups needed 24
-            // WGPs filled to the last wave slot; beside another queue's kernel (a memset is enough) one group never found a place and the
-            // others waited at the grid barrier for good.  1..7 rows: 5 or more a WGP.  The same bytes, +2.7 us
-            if (inj_up && fused && T < 8 && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
+            if (inj_up && fused && m.bar != nullptr && sb == nullptr && GR_ROOM(NBX * 2 * HC, rdna_gr_fused<T>)) {   // one launch (the profiler's stamps need two)
                 rdna_gr_fused<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
                 return;
             }
@@ -1878,6 +1907,7 @@ bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
     if (!on || n_tok <= kGrWideT || n_tok > kOnce32T || a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr) return false;
+    if (!GR_ROOM(ONCE32_GRID, rdna_gr_once32)) return false;   // (two rdna_gr_once launches)
     if (g_gr_fold32[dev] == nullptr) return false;   // (rdna_r8_scratch_init: only where windows pass 16 rows)
     RdnaGrOnce32 m{};
     for (int t = 0; t < kOnce32T; ++t) {
@@ -1920,7 +1950,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     // [claude 12-24] STRATA_GR_ONCE (default on): rdna_gr_once for 9..16 rows (one kernel, the count an argument)
     static const bool once = [] { const char* v = std::getenv("STRATA_GR_ONCE"); return !(v && v[0] == '0'); }();
     if (once && half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && scratch != nullptr &&
-        a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
+        a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(ONCE_GRID, rdna_gr_once)) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr && g_gr_fold[dev] != nullptr) {
             RdnaGrOnce m{};
@@ -1933,7 +1963,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
         }
     }
     if (half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && (n_tok % 2 == 0 || odd) &&
-        scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
+        scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(gr2_nbx<8>() * 2 * HC * 2, rdna_gr_fused2h<8>)) {
         const int np = n_tok + (odd ? 1 : 0);
         RdnaGrWide m;
         for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
@@ -1968,7 +1998,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
             return true;
         }
     }
-    if (!on || !a8 || !inj_up || !fused || !gr2 || only != 0 || n_tok <= kFusedGrMaxT || n_tok > 14 || scratch == nullptr) return false;
+    if (!on || !a8 || !inj_up || !fused || !gr2 || only != 0 || n_tok <= kFusedGrMaxT || n_tok > 14 || scratch == nullptr || !GR_ROOM(gr2_nbx<14>() * 2 * HC, rdna_gr_fused2<14>)) return false;
     if (a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     RdnaGrWide m;
     for (int t = 0; t < n_tok; ++t) { m.a[t] = a[t]; m.a[t].q8_mixed = nullptr; }   // [claude 12-19] q8 image: the half path only
