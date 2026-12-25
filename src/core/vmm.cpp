@@ -162,6 +162,8 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -175,7 +177,7 @@ namespace {
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4ctx-20261208: the elastic K/V on a tensor-parallel pair - each card's chunks on that card (the device
 // current at the call, not the first one), and every range readable and writable from every card that can reach it
-// (the prompt path copies K/V pages card to card)
+// (the prompt path copies K/V pages card to card).  12-25: from another card only once a copy needs it (vmm_peer_ready)
 #define STRATA_VMM_PER_DEVICE 1
 #else
 #define STRATA_VMM_PER_DEVICE 0
@@ -316,6 +318,57 @@ bool vmm_reserve_arena(uint64_t bytes) {
 }
 #endif
 
+#if STRATA_VMM_PER_DEVICE
+namespace {
+struct Ranges {
+    std::mutex m;
+    std::vector<VmmRange*> all;
+};
+Ranges& ranges() {
+    static Ranges& r = *new Ranges;   // never destroyed (as the arena)
+    return r;
+}
+}  // namespace
+bool vmm_peer_ready(const void* p, uint64_t bytes, int dev) {
+    const Api& a = api();
+    if (!a.ok || bytes == 0 || dev < 0 || dev >= 8) return true;
+    const uint64_t at = (uint64_t) (uintptr_t) p;
+    Ranges& rs = ranges();
+    std::lock_guard<std::mutex> lk(rs.m);
+    for (VmmRange* r : rs.all) {
+        if (at < r->base_ || at >= r->base_ + r->h_.size() * a.gran) continue;
+        const int64_t lo = (int64_t) ((at - r->base_) / a.gran), hi = std::min<int64_t>(r->chunks(), (int64_t) ((at + bytes - r->base_ + a.gran - 1) / a.gran));
+        int64_t given = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int64_t c = lo; c < hi; ++c) {
+            if (r->h_[(size_t) c] == 0 || (r->on_[(size_t) c] >> dev & 1)) continue;
+            hipMemAccessDesc dl[8];
+            int nd = 0;
+            const uint8_t on = (uint8_t) (r->on_[(size_t) c] | 1u << dev);
+            for (int d = 0; d < 8; ++d) if (on >> d & 1) {
+                dl[nd] = hipMemAccessDesc{};
+                dl[nd].location.type = hipMemLocationTypeDevice;
+                dl[nd].location.id = d;
+                dl[nd++].flags = hipMemAccessFlagsProtReadWrite;
+            }
+            if (const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (r->base_ + (uint64_t) c * a.gran), (size_t) a.gran, dl, (size_t) nd); e != hipSuccess) {
+                fail("hipMemSetAccess (the other card)", e);
+                return false;
+            }
+            r->on_[(size_t) c] = on;
+            ++given;
+        }
+        if (given > 0) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > 20.0 || vmm_trace())
+                std::fprintf(stderr, "strata vmm: %lld chunks opened to CUDA%d in %.1f ms (a copy between the cards needs them)\n", (long long) given, dev, ms);
+        }
+        return true;
+    }
+    return true;
+}
+#endif
+
 bool VmmRange::reserve(uint64_t bytes) {
     release();
     const Api& a = api();
@@ -348,12 +401,25 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), 0, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
     base_ = (unsigned long long) (uintptr_t) p;
     h_.assign((size_t) n, 0);
+#if STRATA_VMM_PER_DEVICE
+    on_.assign((size_t) n, 0);
+    Ranges& rs = ranges();
+    std::lock_guard<std::mutex> lk(rs.m);
+    rs.all.push_back(this);
+#endif
     return true;
 }
 
 
 void VmmRange::release() {
     if (base_ == 0) return;
+#if STRATA_VMM_PER_DEVICE
+    {
+        Ranges& rs = ranges();
+        std::lock_guard<std::mutex> lk(rs.m);
+        rs.all.erase(std::remove(rs.all.begin(), rs.all.end(), this), rs.all.end());
+    }
+#endif
     const Api& a = api();
     for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
     const uint64_t bytes = (uint64_t) h_.size() * a.gran;
@@ -400,8 +466,9 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = a.dev; }
     hipMemAccessDesc dl[8];
     int nd = 0;
-    // [claude 12-24] STRATA_VMM_PEER=0: this card only.  Every other card is an import of each 2 MiB chunk: ~0.3 ms, on some kernels 20 (minutes a start)
-    static const bool peers = [] { const char* e = std::getenv("STRATA_VMM_PEER"); return !(e && e[0] == '0'); }();
+    // [claude 12-25] this card only; another one when a copy needs it (vmm_peer_ready).  STRATA_VMM_PEER=1: every card at once, as before
+    static const bool peers = [] { const char* e = std::getenv("STRATA_VMM_PEER"); return e && std::atoi(e) != 0; }();
+    uint8_t on = 0;
     for (int d = 0; d < a.n_dev && nd < 8; ++d) {
         if (d != cur && !peers) continue;
         int can = d == cur ? 1 : 0;
@@ -412,6 +479,7 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
         dl[nd].location.id = d;
         dl[nd].flags = hipMemAccessFlagsProtReadWrite;
         ++nd;
+        on |= (uint8_t) (1u << d);
     }
     const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
                                          dl, (size_t) nd);
@@ -425,6 +493,12 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
 #endif
     const bool ok = e == hipSuccess;
     if (!ok) fail("hipMemSetAccess", e);
+#if STRATA_VMM_PER_DEVICE
+    if (ok) {
+        std::lock_guard<std::mutex> lk(ranges().m);
+        std::fill(on_.begin() + (ptrdiff_t) lo, on_.begin() + (ptrdiff_t) hi, on);
+    }
+#endif
     return ok;
 }
 
@@ -443,6 +517,9 @@ VmmChunk VmmRange::unmap(int64_t i) {
     const VmmChunk h = h_[(size_t) i];
     if (const hipError_t e = hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran); e != hipSuccess) { fail("hipMemUnmap", e); return 0; }
     h_[(size_t) i] = 0;
+#if STRATA_VMM_PER_DEVICE
+    on_[(size_t) i] = 0;
+#endif
     return h;
 }
 }  // namespace strata::core

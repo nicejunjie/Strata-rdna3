@@ -568,6 +568,7 @@ static inline void read_thread_place() {}
 static cudaError_t read_peer_copy(void* dst, int dd, const void* src, int sd, size_t n, cudaStream_t s) {
 #if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp")
     static const bool eng = [] { const char* e = std::getenv("STRATA_READ_PEER_SDMA"); return e && std::atoi(e) != 0; }();
+    if (eng && (!core::vmm_peer_ready(dst, n, sd) || !core::vmm_peer_ready(src, n, dd))) return hipErrorInvalidValue;
     if (eng) return hipMemcpyAsync(dst, src, n, hipMemcpyDeviceToDeviceNoCU, s);
 #endif
     return cudaMemcpyPeerAsync(dst, dd, src, sd, n, s);
