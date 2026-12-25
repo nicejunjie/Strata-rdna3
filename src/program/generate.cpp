@@ -275,6 +275,11 @@ struct WinEvt {
     static const int v = [] { const char* e = std::getenv("STRATA_BATCH_DRAFT_SLOTS"); return e && e[0] ? std::atoi(e) : 8; }();
     return v;
 }
+// [claude 12-24] 2 to 4 drafting streams with three rows each or more: a stream with unlikely drafts takes fewer rows (see the allocation)
+[[maybe_unused]] static bool batch_uneven(int A, int rows) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_UNEVEN"); return !(e && e[0] == '0'); }();
+    return on && A >= 2 && A <= 4 && A <= batch_draft_slots() && rows / A >= 3;
+}
 #endif
 [[maybe_unused]] static int batch_rows_for(int A) {
     static const bool fixed = [] { const char* e = std::getenv("STRATA_BATCH_ROWS"); return e && *e; }();
@@ -18003,6 +18008,21 @@ int main(int argc, char** argv) {
 #endif
                     }
                     spare = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude 12-24] few streams: one whose drafts after the first are unlikely gives their rows up (a row costs about 0.3 ms, a token about 1.1).
+                    // All or nothing, so 4 streams have 16 layouts (3 ms each, once), and the draft round stays as it is.  Replayed on 16 texts: +3.4 % for good,
+                    // +1.6 % when every layout is new; a fourth draft for the likely ones cost more than it gave (d1042).  Proposals only: the replies
+                    // stay the same.  STRATA_BATCH_UNEVEN=0: equal shares; STRATA_BATCH_ROW_WORTH: tokens a row must bring
+                    if (batch_uneven(A, W)) {
+                        static const double worth = [] { const char* e = std::getenv("STRATA_BATCH_ROW_WORTH"); return e && e[0] ? std::atof(e) : 0.3; }();
+                        for (int a = 0; a < A; ++a) {
+                            if (extra[a] < 2) continue;
+                            double p = (double) bs[(size_t) active[a]].d2p[0], sum = 0.0;
+                            for (int q = 1; q < extra[a]; ++q) sum += p *= (double) bs[(size_t) active[a]].d2p[(size_t) q];
+                            if (sum < worth * (extra[a] - 1)) extra[a] = 1;
+                        }
+                    }
+#endif
                 } else if (rr) {
                     for (bool more = true; spare > 0 && more;) {
                         more = false;
@@ -18379,7 +18399,11 @@ int main(int argc, char** argv) {
                         // every draft it verified was accepted and the target's next pick is its next draft: the drafts after it stand
                         // (proposals at the positions they were drafted for); the next window verifies them as any other
                         const int left = nd_before - used - 1;
-                        if (kept - 1 == used && left >= 1 && sl.x == sl.d2[(size_t) used] &&
+                        static const bool reuse = [] { const char* e = std::getenv("STRATA_BATCH_DRAFT_REUSE"); return !(e && e[0] == '0'); }();   // (0: a round at every position, for STRATA_BATCH_DRAFT_LOG)
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (batch_uneven(A, batch_rows_for(A))) {} else   // (what is left is shorter than a share: a new round)
+#endif
+                        if (reuse && kept - 1 == used && left >= 1 && sl.x == sl.d2[(size_t) used] &&
                             sl.pend + 1 + left <= strata::core::Dflash2Drafter::kRows) {
                             for (int i = 0; i < left; ++i) { sl.d2[(size_t) i] = sl.d2[(size_t) (i + used + 1)]; sl.d2p[(size_t) i] = sl.d2p[(size_t) (i + used + 1)]; }
                             sl.nd = left;
