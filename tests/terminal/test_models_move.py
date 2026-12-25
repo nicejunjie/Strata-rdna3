@@ -1,6 +1,7 @@
 """Moving the models to another folder (strata models move): same drive, another drive, stop, a failed check, disk full, resume."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -291,6 +292,35 @@ class MoveTests(MoveCase):
         cfg = json.loads(self.config.read_text())
         self.assertTrue(all(str(self.new) not in str(v) for v in cfg.values()))
         self.assertIn(str(self.old / "models/gyro-s/a.gguf"), cfg["args"])
+
+    def test_a_file_the_new_folder_had_is_never_lost(self):
+        for copy in (True, False):                                                   # another drive, the same drive
+            for other in (b"theirs", b"Z" * 300_000):                                # another size, the same size
+                with self.subTest(copy=copy, size=len(other)):
+                    self.setUp()
+                    dst, kept = self.new / "models/gyro-s/a.gguf", self.new / "models/gyro-s/a.gguf.strata-old"
+                    same = self.new / "models/gyro-s/b.gguf"
+                    dst.parent.mkdir(parents=True)
+                    dst.write_bytes(other)
+                    same.write_bytes(self.files["models/gyro-s/b.gguf"])
+                    with (self.copy_mode() if copy else contextlib.nullcontext()):
+                        done = {"n": 0}
+
+                        def stop_after(e):
+                            done["n"] = e.get("index", 0)
+                        r = mm.move(self.old, self.new, on_progress=stop_after, cancelled=lambda: done["n"] >= 5)
+                        self.assertTrue(r["stopped"])
+                        self.assertEqual(kept.read_bytes(), other)
+                        self.assertEqual(dst.read_bytes(), self.files["models/gyro-s/a.gguf"])
+                        mm.leave(self.old, self.new)
+                    self.check_old_whole()
+                    self.assertEqual(dst.read_bytes(), other)
+                    self.assertFalse(kept.exists())
+                    self.assertEqual(same.read_bytes(), self.files["models/gyro-s/b.gguf"])   # had been there: stays
+
+    def check_old_whole(self):
+        for rel, data in self.files.items():
+            self.assertEqual((self.old / rel).read_bytes(), data, rel)
 
     def test_leave_after_a_crash_removes_the_duplicate(self):
         self.cut_off(1)
