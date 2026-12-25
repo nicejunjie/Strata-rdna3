@@ -18199,7 +18199,29 @@ int main(int argc, char** argv) {
         };
 #endif
         // [claude 12-24] true: the batch goes on (a stream that failed has ended by itself: BDONE fault); false: the engine cannot, ERR is printed
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-25] the running replies' time beside prompt reads (docs: the request scheduler).  read_slice_ms: how long a reply may stand
+        // still before a read stops for it, between two layers (Prefill::tp_pause) or before the next request is taken; 0: only between chunks.
+        // The windows then get reply_share() x the time that went by: STRATA_READ_REPLY_SHARE, or unset: the replies running / the requests to be
+        // read (the one being read and those the server holds that a free slot could take), 1/8 .. 2, so few replies do not hold up a long
+        // queue in badly filled windows, and many get most of the time
+        static const double read_slice_ms = [] { const char* v = std::getenv("STRATA_READ_SLICE_MS"); return v ? std::max(0.0, std::atof(v)) : 0.0; }();
+        static const double read_share_set = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : -1.0; }();
+        Clock::time_point last_win = Clock::now();   // the last window's end, and whether replies went on after it
+        bool last_win_live = false;
+        auto since_win = [&] { return last_win_live ? std::chrono::duration<double, std::milli>(Clock::now() - last_win).count() : 0.0; };
+        auto reply_share = [&]() -> double {
+            if (read_share_set >= 0.0) return read_share_set;
+            int run = 0;
+            for (const BSlot& x : bs) run += x.active ? 1 : 0;
+            return std::clamp((double) run / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
+        };
+#endif
         auto batch_step = [&](bool concurrent_read = false) -> bool {
+#if __has_include("strata/core/geometry_selected.hpp")
+            struct WinEnd { std::function<void()> f; ~WinEnd() { f(); } } win_end{[&] { last_win = Clock::now(); last_win_live = batch_on(); }};
+            if (const double gap = since_win(); gap >= 300.0) std::fprintf(stderr, "strata batch: the running replies stood still for %.0f ms\n", gap);
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
             const bool busy_before = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);   // (the waits before the window are watched too; an error leaves it on: so is the way out)
@@ -19415,6 +19437,14 @@ int main(int argc, char** argv) {
             } else
 #endif
             if (batch_on() || (piped && pipe_inflight())) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (const double gap = since_win(); tp_on && read_slice_ms > 0.0 && gap >= read_slice_ms && batch_on()) {   // short reads one after another
+                    const auto t = Clock::now();
+                    const double budget = reply_share() * gap;
+                    do { if (!batch_step()) return 1; } while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - t).count() < budget);
+                    continue;   // (what else there is to do between two requests; the windows are paid for now)
+                }
+#endif
                 if (!try_next_line(line)) {
 #if __has_include("strata/core/geometry_selected.hpp")
                     WinEvt::get().mark(1);
@@ -22297,19 +22327,14 @@ int main(int argc, char** argv) {
                     static const int64_t tp_piece = [] { const char* v = std::getenv("STRATA_TP_READ_PIECE"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 1; }();
                     static const double tp_share = [] { const char* v = std::getenv("STRATA_TP_DECODE_SHARE"); return v ? std::max(0.0, std::atof(v)) : 0.2; }();
                     bool tp_read_ok = false;
-                    // [claude 12-25] pauses between two layers (Prefill::tp_pause): with replies running, the read stops when STRATA_READ_SLICE_MS
-                    // have gone by since their last window, and the windows get a time for it: STRATA_READ_REPLY_SHARE x the slice, or unset: the
-                    // replies running / the requests to be read (this one and those the server holds that a free slot could take), 1/8 .. 2: every
-                    // request gets about the same share of the cards, so few replies do not hold up a long queue in badly filled windows, and
-                    // many get most of the time.  The chunks, and so the reply, stay as they are.  Only windows and BSTOP inside a stop: no admission, no give-way (the running
+                    // [claude 12-25] pauses between two layers (Prefill::tp_pause): with replies running, the read stops when read_slice_ms have gone
+                    // by since their last window (reply_share says how long).  The chunks, and so the reply, stay as they are.  Only windows and BSTOP inside a stop: no admission, no give-way (the running
                     // state is new below the layer and old above it).  0: only between chunks, as before
-                    static const double slice_ms = [] { const char* v = std::getenv("STRATA_READ_SLICE_MS"); return v ? std::max(0.0, std::atof(v)) : 0.0; }();
-                    static const double slice_share = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : -1.0; }();
-                    Clock::time_point slice_t0 = Clock::now();   // (written on this thread only while the other path waits)
+                    Clock::time_point slice_t0 = last_win_live ? last_win : Clock::now();   // (written on this thread only while the other path waits)
                     double slice_dec = 0, slice_most = 0;
                     int64_t slice_n = 0;
-                    if (slice_ms > 0.0 && o.batch > 0 && slice_share != 0.0) {
-                        sp.tp_pause_due = [&] { return batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - slice_t0).count() >= slice_ms; };
+                    if (read_slice_ms > 0.0 && o.batch > 0 && read_share_set != 0.0) {
+                        sp.tp_pause_due = [&] { return batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - slice_t0).count() >= read_slice_ms; };
                         sp.tp_pause = [&](std::string& pe) -> bool {
                             {
                                 std::lock_guard<std::mutex> lk(in_mu);
@@ -22322,13 +22347,7 @@ int main(int argc, char** argv) {
                             }
                             const auto t = Clock::now();
                             const double gap = std::chrono::duration<double, std::milli>(t - slice_t0).count();
-                            double share = slice_share;
-                            if (share < 0.0) {
-                                int run = 0;
-                                for (const BSlot& x : bs) run += x.active ? 1 : 0;
-                                share = std::clamp((double) run / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
-                            }
-                            const double budget = share * gap;
+                            const double budget = reply_share() * gap;
                             in_prompt_read = true;
                             bool ok = true;
                             do ok = batch_step();
