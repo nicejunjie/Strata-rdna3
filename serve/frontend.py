@@ -900,7 +900,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     objects/arrays/numbers/booleans)."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
-        raise ValueError("malformed tool call: " + body[:80])
+        raise ValueError("malformed tool call: it does not begin with <function=NAME>")   # (no text of the reply: it goes to the log)
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}

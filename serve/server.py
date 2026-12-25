@@ -32,6 +32,8 @@ import collections
 import base64
 import hashlib
 import hmac
+import io
+import ipaddress
 import codecs
 import ctypes
 import json
@@ -42,6 +44,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import struct
 import shutil
 import subprocess
@@ -51,7 +54,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -1029,6 +1032,22 @@ def parse_stage_in_flight_sample(line: str) -> dict | None:
     return {"elapsed_us": elapsed_us, "in_flight_us": in_flight_us}
 
 
+def same_start(a: list[int], b: list[int], k: int) -> bool:
+    """a[:k] == b[:k] (0 < k <= both lengths); two that differ mostly do in one of the 16 places it looks at first, without a copy."""
+    return all(a[j] == b[j] for j in range(k - 1, -1, -(k // 15 + 1))) and a[:k] == b[:k]
+
+
+def last_index(h: list[int], x: int) -> int:
+    """The last place of `x` in `h`, 0 when it is not there (searched from the end, a piece at a time)."""
+    end = len(h)
+    while end > 0:
+        piece = h[max(0, end - 1024):end]
+        if x in piece:
+            return end - 1 - piece[::-1].index(x)
+        end -= len(piece)
+    return 0
+
+
 class _Leave:
     """[claude 12-24] A request's `cancel` as its engine side sees it: the client's own, or its consumer is gone (`gone`)."""
 
@@ -1660,10 +1679,14 @@ class StrataEngine:
         """The slot whose reply is CLIENT_BACKLOG tokens ahead of its consumer ends here (its BDONE says "cancel": ClientStalled there)."""
         if self.proc is proc:
             print(f"[strata] parallel: the client of slot {slot} is {CLIENT_BACKLOG} tokens behind its reply: the request ends", flush=True)
-            try:
-                self._send(f"BSTOP {slot}")
-            except EngineDied:
-                pass
+
+            def stop():                                 # not on the pump's thread: another one may be writing a long prompt, which the
+                if self.proc is proc:                   # engine takes only while somebody reads what it prints
+                    try:
+                        self._send(f"BSTOP {slot}")
+                    except EngineDied:
+                        pass
+            threading.Thread(target=stop, daemon=True, name="strata-stop").start()
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
@@ -1829,8 +1852,24 @@ class StrataEngine:
         with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
         if not self.alive():
             raise EngineDied("the engine is not running")
-        self.proc.stdin.write("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}") + "\n")
-        self.proc.stdin.flush()
+        if self.batch and self.ctl_held_by != threading.get_ident():
+            # [claude 12-25] parallel requests do not hold the FIFO: without the control lines this read the answer lines of the request
+            # being admitted
+            if not self.ctl.acquire(timeout=timeout):
+                raise ValueError("a prompt is being read; the VRAM reserve was not changed")
+            try:
+                return self._vram(reserve_mib, timeout)
+            finally:
+                self.ctl.release()
+        return self._vram(reserve_mib, timeout)
+
+    def _vram(self, reserve_mib: int | None, timeout: float) -> dict:
+        line = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}")
+        if self.batch:
+            self._send(line)                            # (its slots' requests write too)
+        else:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
         deadline = time.time() + timeout
         while True:
             try:
@@ -2475,7 +2514,6 @@ class StrataEngine:
         cancel = side.cancel
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
@@ -2487,6 +2525,13 @@ class StrataEngine:
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
+        ids_text = ",".join(str(int(t)) for t in ids)   # [claude 12-25] once, before the control lines (a million digits take a while)
+
+        def prompt_text() -> str:
+            """`prompt` as the engine reads it: the request's ids and the output it went on from."""
+            more = prompt[len(ids):]
+            return ids_text + "," + ",".join(str(int(t)) for t in more) if more else ids_text
+        go_solo = os.environ.get("STRATA_PARALLEL_SOLO") != "0"
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
@@ -2586,11 +2631,12 @@ class StrataEngine:
                 if alone and (left > 1 or not fits):   # [claude 12-22] longer than a slot with max_new 1: the solo path too (the slot refused it)
                     head = f"GENI {left}{leg_keys()} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
+                    self.progress, self.progress_ms, self.reused = None, 0, 0    # (the control lines': set by whoever holds them)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self._asked(len(prompt))
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {prompt_text()}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2671,11 +2717,13 @@ class StrataEngine:
                                     slot = self._low_slot(slot, prompt, seat_need())
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
-                                    if self.gen != born:     # claimed in the new process: given back
-                                        self.slot_busy[slot] = False
-                                        self.slot_claims.discard(slot)
-                                        slot = None
-                                        mine()
+                                if slot is not None and self.gen != born:     # claimed in the new process: given back
+                                    self.slot_busy[slot] = False
+                                    self.slot_claims.discard(slot)
+                                    slot = None
+                                    if out or full is not None:
+                                        mine()               # (one that had not begun waits for the new engine like the others)
+                                if slot is not None:
                                     if full is not None:     # from its full seat to a longer one: the same state, moved
                                         if int((self.info or {}).get("slot_move") or 0) == 1:
                                             self._send(f"BMOVE {full} {slot}")
@@ -2758,7 +2806,7 @@ class StrataEngine:
                             self._send("BAHEAD " + ",".join(str(int(t)) for t in ids_))
                     announce()                              # before this prompt: when its first half was read ahead, the next one's starts at once
                     self._asked(len(prompt))
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {prompt_text()}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2877,7 +2925,7 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
+                        if go_solo and not going_solo and not stop_sent and self.slot_busy.count(True) == 1 and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: on with the drafts (below)
                             going_solo = True
@@ -2984,11 +3032,14 @@ class StrataEngine:
                 if bd is not None:
                     self._apply_bdone(bd.split())
                     bdone_in = True
+            if self.gen != born:                        # (it was replaced while this waited for its last lines)
+                phase, slot, reserved = "none", None, None
             if reused0 is not None and isinstance(self.last, dict):
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
             if side.holding:
+                self._yielded = None                    # (left by a read that gave way and then failed: the next request's is another)
                 self.ctl.release()
             if admit_wait:
                 with self.slot_cv:
@@ -3054,13 +3105,14 @@ class StrataEngine:
             h = self.slot_held[b]
             if not h:
                 return 0
-            if len(h) < len(prompt) and prompt[:len(h)] == h:
+            if len(h) < len(prompt) and same_start(prompt, h, len(h)):
                 return len(h)
-            k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
-            return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
-        best = max(free, key=held_prefix)
+            k = last_index(h, self.TURN_ID)
+            return k if 0 < k < len(prompt) and same_start(prompt, h, k) else 0
+        prefix = {b: held_prefix(b) for b in free}
+        best = max(free, key=prefix.get)
         # without --batch-groups a held prefix of any length is taken, as before
-        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
+        if prefix[best] >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
         # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
         # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
@@ -3441,6 +3493,8 @@ class StrataEngine:
                 self.progress_ms, self.reused = 0, 0
 
 
+IMAGE_URL_S = 120.0             # ... within this time in all
+IMAGE_URL_HOPS = 5              # ... after at most this many redirects
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -3561,6 +3615,16 @@ class Vision:
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
             self._start()
+
+    # [claude 12-25] a GPU encoder on a card of the engine must not run beside its windows.  The FIFO sees to that for one request at a time;
+    # with --batch the Service gives `alone` (engine_alone), and an encode of a new picture runs inside it.
+    engine_card = True       # its GPU is one of the engine's (main() says False for a card of its own)
+    alone = None
+    leaving = None           # the request's cancel, while its pictures are encoded
+
+    def beside_engine(self) -> bool:
+        """Whether an encode uses a GPU of the engine (a reader that fell back to the CPU does not)."""
+        return self.engine_card and "--gpu" in self.spawn[0]
 
     # What a picture may become when the config does not say (setup writes the same numbers, setup.VISION): an old, hand-edited or migrated
     # config without vision.max_tokens left the reader unclamped, and #3690 saw one picture become 93,700 image tokens (I7).  A key that is
@@ -3701,7 +3765,14 @@ class Vision:
                              "file://host/...) are not read")
         if path and os.path.isfile(path):
             try:
-                return Path(path).read_bytes()
+                # [claude 12-25] what was opened decides, not what the path named before: a pipe or a device would never end
+                with open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NONBLOCK", 0))) as f:
+                    data = f.read(IMAGE_URL_MAX + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+                if data is None:
+                    raise ValueError("an image file must be a regular file")
+                if len(data) > IMAGE_URL_MAX:
+                    raise ValueError(f"the image file is over {IMAGE_URL_MAX >> 20} MiB")
+                return data
             except OSError as e:
                 raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
@@ -3711,14 +3782,60 @@ class Vision:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
+        # [claude 12-25] IMAGE_URL_S in all, IMAGE_URL_HOPS redirects: urlopen's timeout is for one read, so a server that sends a byte now
+        # and then held the request for ever.  At the end the connection is shut down under the read.
+        socks, late = [], threading.Event()
+
+        def opened(kind):
+            def connect(self):
+                kind.connect(self)
+                socks.append(self.sock)
+                if late.is_set():
+                    raise TimeoutError
+            return type(kind.__name__, (kind,), {"connect": connect})
+
+        class Http(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(opened(HTTPConnection), req)
+
+        class Https(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(opened(HTTPSConnection), req, context=self._context)
+
+        class Redirects(urllib.request.HTTPRedirectHandler):
+            max_redirections = IMAGE_URL_HOPS
+
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if not newurl.lower().startswith(("http://", "https://")):
+                    raise ValueError("the image URL leads to an address that is not http(s)")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        def end():
+            late.set()
+            for s in list(socks):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except (OSError, AttributeError):
+                    pass
+        timer = threading.Timer(IMAGE_URL_S, end)
+        timer.daemon = True
+        timer.start()
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            opener = urllib.request.build_opener(Http, Https, Redirects)
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
                 data = r.read(IMAGE_URL_MAX + 1)
+                if size.isdigit() and len(data) < int(size):     # (a read with a size does not say so itself)
+                    raise ValueError("the image URL could not be read: it ended early")
         except (OSError, HTTPException) as e:
-            raise ValueError(f"the image URL could not be read: {e}") from None
+            why = f"it took more than {IMAGE_URL_S:g} s" if late.is_set() else e
+            raise ValueError(f"the image URL could not be read: {why}") from None
+        finally:
+            timer.cancel()
+        if late.is_set():
+            raise ValueError(f"the image URL could not be read: it took more than {IMAGE_URL_S:g} s")
         if len(data) > IMAGE_URL_MAX:
             raise ValueError(too_big)
         return data
@@ -3772,10 +3889,14 @@ class Vision:
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
         had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
         out: list[tuple[Path, int]] = []
-        for src in sources:
-            if cancel is not None and cancel.is_set():
-                raise ClientGone()
-            out.append(self.encode(src, keep=[p for p, _ in out]))
+        self.leaving = cancel
+        try:
+            for src in sources:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                out.append(self.encode(src, keep=[p for p, _ in out]))
+        finally:
+            self.leaving = None
         return out
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
@@ -3793,13 +3914,14 @@ class Vision:
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
-                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
-                self.proc.stdin.flush()
-                try:
-                    line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
-                except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
-                    self.stopped = True                   # alive() is False, so the next request starts it again
-                    raise ValueError(str(e)) from None
+                with self.alone(self.leaving) if self.alone is not None and self.beside_engine() else contextlib.nullcontext():
+                    self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                    self.proc.stdin.flush()
+                    try:
+                        line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                    except RuntimeError as e:             # silent for VISION_ENCODE_S: the encoder was ended (#1317)
+                        self.stopped = True               # alive() is False, so the next request starts it again
+                        raise ValueError(str(e)) from None
             finally:                                                   # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
             if not line.startswith("OK"):
@@ -4599,6 +4721,13 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
     return env
 
 
+def shares_card(vision: dict, engine: dict, hip: bool) -> bool:
+    """[claude 12-25] Whether the encoder's environment lets it see a GPU of the engine's (both numbered the same way; not said: every GPU)."""
+    a, b = ({x.strip() for x in (e.get("HIP_VISIBLE_DEVICES" if hip else "CUDA_VISIBLE_DEVICES") or "").split(",") if x.strip()}
+            for e in (vision, engine))
+    return not a or not b or bool(a & b)
+
+
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -4815,6 +4944,9 @@ class Service:
         # "parallel" (the engine's batch slots): every running request's own status and rate window; self.status
         # then says busy while any runs and shows the newest one
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
+        self.alone_wanted = 0                           # [claude 12-25] jobs that need the engine to themselves (engine_alone)
+        if hasattr(vision, "alone"):
+            vision.alone = self.engine_alone
         # Privacy-safe correlation for terminal telemetry. No prompts, client identity or tool text is stored.
         self.terminal_requests: dict[str, dict] = {}
         self.terminal_events = collections.deque(maxlen=128)  # fixed-shape request transitions only
@@ -5148,7 +5280,7 @@ class Service:
         started with, a segment or more below the size it had)."""
         return self.vram_reserve if self.vram_reserve_asked else 0
 
-    def _vision_up(self):
+    def _vision_up(self, cancel=None):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
         warm-up, a few seconds).  If the cache cannot shrink (an engine without --vram-elastic, the resident low-RAM mode)
@@ -5156,6 +5288,11 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False) or v.alive():
             return
+        beside = getattr(v, "beside_engine", None)
+        with self.engine_alone(cancel) if beside is not None and beside() else contextlib.nullcontext():
+            self._vision_start(v)                       # (its warm-up runs on the GPU)
+
+    def _vision_start(self, v):
         if hasattr(self.engine, "vram") and self.loaded():
             try:
                 out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
@@ -5333,6 +5470,8 @@ class Service:
         if ctl is not None and not ctl.acquire(timeout=self.vram_wait_s):
             self.fifo.release()
             raise ModelBusy("a request is still running; try again when it has finished")
+        if ctl is not None:
+            self.engine.ctl_held_by = threading.get_ident()
         try:
             if not self.loaded():
                 self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
@@ -5346,6 +5485,7 @@ class Service:
             return {"status": "ok", **out}
         finally:
             if ctl is not None:
+                self.engine.ctl_held_by = None
                 ctl.release()
             self.fifo.release()
 
@@ -5758,6 +5898,43 @@ class Service:
         finally:
             self.fifo.release()
 
+    @contextlib.contextmanager
+    def engine_alone(self, cancel=None):
+        """[claude 12-25] The engine with no request on it, for a job that uses its GPU (the caller holds self.fifo).  Without --batch the
+        fifo is enough.  With it, new requests wait before they begin, and the ones that run finish first - they need the control lines
+        for that (a budget's wrap-up, a longer seat, a read that gave way), so the lines are taken only after the last of them: a job that
+        held them while it waited stopped both sides for good.  Yields a function that gives the lines back early."""
+        eng = self.engine
+        ctl = getattr(eng, "ctl", None) if getattr(eng, "batch", 0) else None
+        if ctl is None:
+            yield lambda: None
+            return
+        held = False
+
+        def give_back():
+            nonlocal held
+            if held:
+                held, eng.ctl_held_by = False, None
+                ctl.release()
+        with self.status_lock:
+            self.alone_wanted += 1
+        try:
+            while not held:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                with self.status_lock:
+                    busy = bool(self.live_reqs)
+                if busy or any(eng.slot_busy):          # (a request that is over: its slot computes until its BDONE)
+                    time.sleep(0.05)
+                else:
+                    held = ctl.acquire(timeout=0.25)
+            eng.ctl_held_by = threading.get_ident()
+            yield give_back
+        finally:
+            give_back()
+            with self.status_lock:
+                self.alone_wanted -= 1
+
     def _note_unreadable_tool_images(self, messages, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
@@ -5796,7 +5973,7 @@ class Service:
                             prepared[item["source"]] = ds4_pics.prepare(data, self.dsi)
                             continue
                         with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                            self._vision_up()         # an elastic encoder is not running until a picture needs it
+                            self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
                             if keeps:
                                 held.append(self.vision.encode(src, keep=held)[0])
                             else:
@@ -5859,7 +6036,7 @@ class Service:
                 # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
                 # same FIFO as the requests.
                 with self._turn(cancel):
-                    self._vision_up()
+                    self._vision_up(cancel)
                     try:
                         encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
                                    else [self.vision.encode(src) for src in images])
@@ -6082,10 +6259,10 @@ class Service:
                 elif ev.kind == "content":
                     s["phase"] = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                    s["phase"] = "writing a tool call"
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
-                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+                # [claude 12-25] (no text of the reply here, nor the tool's name: GET /status shows it to every client)
 
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -6278,25 +6455,43 @@ class Service:
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
                     # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
-                    if not par:
-                        self.ensure_loaded()
-                    elif not (self.loaded() and not self._vision_down()):
-                        with self._inference_fifo(deadline, cancel):
-                            self.ensure_loaded()
-                    with self.status_lock:
+                    def begin():                        # (the caller holds status_lock)
+                        nonlocal queued_counted
                         if par:
                             self.status["queued"] -= 1
                             queued_counted = False
                             self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                                  generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                  generated=0, started=time.time(), first_token=None,
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
                         self.last_request_at = time.time()
                         rate.clear()                    # the previous request's samples must not leak into this one
+                    if not par:
+                        self.ensure_loaded()
+                        with self.status_lock:
+                            begin()
+                    while par:
+                        beat = time.monotonic()
+                        while self.alone_wanted:        # [claude 12-25] a job needs the engine to itself: not begun before it ends
+                            if cancel.is_set():
+                                raise QueueCancelled("the client disconnected while waiting for the engine")
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            if time.monotonic() - beat >= QUEUE_BEAT_S:
+                                beat = time.monotonic()
+                                yield "ping", None
+                            cancel.wait(0.05)
+                        if not (self.loaded() and not self._vision_down()):
+                            with self._inference_fifo(deadline, cancel):
+                                self.ensure_loaded()
+                        with self.status_lock:
+                            if not self.alone_wanted:
+                                begin()
+                                break
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
@@ -6635,19 +6830,15 @@ class Service:
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
-                                print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
-                                print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
+                                print(f"[strata] raw: {len(raw_ids)} tokens, {len(self.tok.decode(raw_ids))} characters, last "
+                                      f"token {raw_ids[-1]}, the parser ended in {parser.state}", flush=True)   # (never the text)
                         st["busy"] = False
-                        st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
-                        st.pop("tool", None)
                         if par:
                             self.live_reqs.pop(id(st), None)
                             if self.live_reqs:              # the newest request still running
                                 self.status.update(list(self.live_reqs.values())[-1][0])
                             else:
                                 self.status.update(busy=False)
-                                self.status.pop("tail", None)
-                                self.status.pop("tool", None)
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -6678,10 +6869,9 @@ class Service:
             print(f"[strata] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept as "
                   f"reasoning (quoted, or the turn did not end on a stop)", flush=True)
         if parser.unread:
-            named = getattr(parser, "unread_names", None)
             print(f"[strata] {parser.unread} <tool_call> block(s) in the answer did not read as a call of a declared "
                   "tool and went back as text (a name the request did not declare, or a form the template does "
-                  "not use)" + (f"; the names the model wrote: {', '.join(named)}" if named else ""), flush=True)
+                  "not use)", flush=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string after all
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
@@ -6787,11 +6977,10 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     body = last.get("content")
     if isinstance(body, list):
         body = " ".join(p.get("text", "") for p in body if isinstance(p, dict))
-    preview = (str(body or "")[:80]).replace("\n", " ")
     print(f"[strata] req {api}: msgs={len(messages)} tools={len(tools or [])} "
           f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
           f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
-          f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
+          f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{len(str(body or ''))} characters", flush=True)
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
@@ -7170,12 +7359,82 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+HEAD_S = 60.0       # [claude 12-25] how long a request's line and headers may take in all
+BODY_S = 120.0      # ... and one read of its body
+
+
+class _Head(io.RawIOBase):
+    """[claude 12-25] A connection's input whose first part (the request's head) must be there within `seconds` (TimeoutError)."""
+
+    def __init__(self, sock, seconds: float):
+        self.sock, self.end = sock, time.monotonic() + seconds
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self.end is not None:
+            left = self.end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the request's headers did not come in time")
+            self.sock.settimeout(left)
+        while True:
+            try:
+                return self.sock.recv_into(b)
+            except InterruptedError:
+                continue
+
+    def done(self):
+        if self.end is not None:
+            self.end = None
+            self.sock.settimeout(None)
+
+
 class BadBody(Exception):
     """A request body that cannot be read (a malformed or oversized chunked body): the status and the sentence."""
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+# [claude 12-25] request fields that are switches of the engine: from the config or a client on this computer only
+OWN_SWITCHES = ("strata_tune", "strata_checkpoint", "experimental_speed_projection", "strata_img_keys")
+
+
+def loopback_address(x: str) -> bool:
+    x = x.strip("[]")
+    try:
+        ip = ipaddress.ip_address(x)
+    except ValueError:
+        x = x.rpartition(":")[0].strip("[]")            # with its port
+        try:
+            ip = ipaddress.ip_address(x)
+        except ValueError:
+            return False
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+
+def parse_body(body) -> object:
+    """[claude 12-25] A request's JSON.  NaN, Infinity and numbers too large for a float (1e999) are not JSON numbers: a ValueError (400),
+    whatever field they are in - the engine must never be sent one."""
+    def no(name):
+        raise ValueError(f"{name} is not a number JSON has")
+
+    def number(text):
+        x = float(text)
+        return x if math.isfinite(x) else no("a number too large for a float")
+    return json.loads(body, parse_constant=no, parse_float=number)
+
+
+def for_the_log(e: Exception) -> str:
+    """[claude 12-25] An error's message without what it quotes: that is text of the request or the reply."""
+    text = str(e)
+    for q in "'\"":
+        a, b = text.find(q), text.rfind(q)
+        if 0 <= a < b:
+            text = text[:a] + "[...]" + text[b + 1:]
+    return text[:300]
 
 
 def make_handler(svc: Service):
@@ -7221,12 +7480,10 @@ def make_handler(svc: Service):
                 line = self.rfile.readline(1025)
                 if not line.endswith(b"\n"):
                     raise BadBody(400, "malformed chunked request body")
-                try:
-                    size = int(line.split(b";", 1)[0].strip(), 16)
-                except ValueError:
-                    raise BadBody(400, "malformed chunk size in the request body") from None
-                if size < 0:
+                digits = line.split(b";", 1)[0].strip()
+                if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", digits):   # (int() alone takes 0x10, +10 and 1_0)
                     raise BadBody(400, "malformed chunk size in the request body")
+                size = int(digits, 16)
                 if size == 0:
                     for _ in range(64):                       # the trailers, including the final blank line
                         trailer = self.rfile.readline(8193)
@@ -7250,7 +7507,24 @@ def make_handler(svc: Service):
                 if self.rfile.read(2) != b"\r\n":
                     raise BadBody(400, "malformed chunked request body")
 
+        def setup(self):
+            super().setup()
+            # the request line and the headers, in all HEAD_S: a client that sends them slowly for ever kept a thread for ever
+            self.head = _Head(self.connection, HEAD_S)
+            self.rfile.close()
+            self.rfile = io.BufferedReader(self.head)
+
         def _body(self) -> bytes:
+            self.connection.settimeout(BODY_S)          # one read, not the whole body: a slow client may take its time
+            try:
+                return self._body_bytes()
+            except TimeoutError:
+                self.close_connection = True
+                raise BadBody(408, f"the request body stopped coming for {BODY_S:g} s") from None
+            finally:
+                self.connection.settimeout(None)
+
+        def _body_bytes(self) -> bytes:
             self.body_read = True
             limit = body_limit()
             if self._chunked():
@@ -7306,6 +7580,7 @@ def make_handler(svc: Service):
             proxies that pass their own name on keep working."""
             if not super().parse_request():
                 return False
+            self.head.done()
             host = self.headers.get("Host")
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
@@ -7734,7 +8009,7 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/status":
-                if not self._authorized():                  # #212: it shows the end of the last answer
+                if not self._authorized():                  # #212
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
@@ -7857,9 +8132,10 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}")
+                req = parse_body(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                req = self._own_switches(req)
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -7929,7 +8205,7 @@ def make_handler(svc: Service):
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
-                print(f"[strata] 400 invalid request: {e}", flush=True)
+                print(f"[strata] 400 invalid request: {for_the_log(e)}", flush=True)
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
@@ -7949,14 +8225,14 @@ def make_handler(svc: Service):
                 ra = getattr(e, "retry_after", None)       # #1997 / #1994: a refusal that is worth retrying
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}},
                            headers={"Retry-After": int(ra)} if ra else None)
-            except (TypeError, KeyError, AttributeError, IndexError, UnicodeError) as e:
+            except (TypeError, KeyError, AttributeError, IndexError, UnicodeError, OverflowError) as e:
                 # a body that is JSON but the wrong shape ("messages": 5, a content part that is a number): a 400 that
                 # says so, with the traceback in the log, instead of a dropped connection - unless the answer began
                 if getattr(self, "answer_started", False):
                     raise
                 import traceback
-                print(f"[strata] 400 malformed request ({type(e).__name__}: {e}):\n" + traceback.format_exc(),
-                      flush=True)
+                print(f"[strata] 400 malformed request ({type(e).__name__}):\n" + "".join(traceback.format_tb(e.__traceback__)),
+                      flush=True)                       # (not its message: it can hold the request's text)
                 body = {"error": {"type": "invalid_request_error",
                                   "message": f"the request is malformed ({type(e).__name__}: {e})"}}
                 self._json(400, responses_error_body(body["error"]["message"]) if path == "/v1/responses" else body)
@@ -8110,10 +8386,14 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "this server was started without a run config"}})
                 return
             try:
-                req = json.loads(body or b"{}")
+                req = parse_body(body or b"{}")
                 with svc.config_lock:
                     cfg = runconfig.load(svc.config_path)
-                    new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
+                    asked = req.get("set") if isinstance(req, dict) else None
+                    if isinstance(asked, dict) and asked.get("api_monitor") and not svc.api_key and not self._on_this_pc():
+                        raise ValueError("api_monitor shows every request's text: without an API key it can be turned on only on "
+                                         "the server's own computer")
+                    new, changed = runconfig.apply(cfg, asked)
                     if changed:
                         bak = runconfig.save(svc.config_path, new)
             except ValueError as e:
@@ -8135,14 +8415,33 @@ def make_handler(svc: Service):
             return bool(origin) and origin.split("://", 1)[-1] != self.headers.get("Host", "") and \
                 origin not in svc.trusted_origins
 
+        def _on_this_pc(self) -> bool:
+            """[claude 12-25] The client is a program on this computer: a loopback address, and no proxy on this computer says that it passes
+            on somebody else's request (such a header can only take this away: anyone can write one)."""
+            said = [self.headers.get(h) or "" for h in ("X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP")]
+            said += re.findall(r'for="?([^;,"]+)', self.headers.get("Forwarded") or "", re.IGNORECASE)
+            names = [self.client_address[0], *(x.strip() for s in said for x in s.split(",") if x.strip())]
+            return all(loopback_address(x) for x in names)
+
+        def _own_switches(self, req: dict) -> dict:
+            """[claude 12-25] The request without the engine's own switches, unless it comes from this computer (the calibration and the
+            benchmarks): they change how the engine works, not only this reply.  The config's `sampling` still sets them."""
+            if not any(k in req for k in OWN_SWITCHES) or self._on_this_pc():
+                return req
+            return {k: v for k, v in req.items() if k not in OWN_SWITCHES}
+
         def _no_local_images(self, messages):
             """A web page of another origin must not have a file on this computer read as an image.  Without an
             api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a page cors_origins lets
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+            if all(src.startswith(("data:", "http://", "https://")) for src in images_of(messages)):
+                return
+            if not self._on_this_pc():                  # [claude 12-25] (it could read any picture here, and learn which files exist)
+                raise ValueError("a file on the server's computer is read as an image only for a client on that computer: send "
+                                 "the image as a data: URL")
+            if self._foreign_origin():
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
                                  "image: send it as a data: URL (or add the page's origin to the config's "
                                  "trusted_origins)")
@@ -8153,13 +8452,14 @@ def make_handler(svc: Service):
             if not self._own_page("settings can be changed"):
                 return
             try:
-                req = json.loads(body or b"{}")
+                req = parse_body(body or b"{}")
                 if not isinstance(req, dict) or "defaults" not in req:
                     self._json(400, {"error": {"type": "invalid_request_error",
                                               "message": 'the body must be {"defaults": {...}} to set them, '
                                                          'or {"defaults": null} to clear them'}})
                     return
-                shared = svc.set_shared(req["defaults"])
+                defaults = req["defaults"]
+                shared = svc.set_shared(self._own_switches(defaults) if isinstance(defaults, dict) else defaults)
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -8283,7 +8583,7 @@ def make_handler(svc: Service):
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
-            except ValueError as e:                          # the engine's ERR after the stream started: the
+            except (ValueError, GpuBusy, EngineStarting, EngineStuck) as e:   # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
@@ -8389,7 +8689,7 @@ def make_handler(svc: Service):
                 self._responses_failed(asm, str(e), "queue_wait_timeout", send)
             except StructuredOutputError as e:
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
-            except ValueError as e:                          # the engine's ERR after the stream started
+            except (ValueError, GpuBusy, EngineStarting, EngineStuck) as e:   # the engine's ERR after the stream started
                 self._responses_failed(asm, str(e), "server_error", send)
 
         def _responses_failed(self, asm, message, code, send):
@@ -8513,7 +8813,7 @@ def make_handler(svc: Service):
                                                    "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
-            except ValueError as e:                          # the engine's ERR after the stream started
+            except (ValueError, GpuBusy, EngineStarting, EngineStuck) as e:   # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
@@ -9125,7 +9425,11 @@ def check_request_sampling(req) -> None:
             if num != num or num in (float("inf"), float("-inf")):
                 raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
             req[key] = value = num
-        if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
+        try:
+            fits = isinstance(value, bool) or not isinstance(value, (int, float)) or math.isfinite(value)
+        except OverflowError:                             # an integer no float holds
+            fits = False
+        if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)) or not fits:
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 
@@ -9487,6 +9791,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 vcfg["elastic"] = False
             vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                             env=vision_env(cfg, env), lazy=lazy)
+            vision.engine_card = shares_card(vision_env(cfg, env), env, cfg.get("backend") == "hip")
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])      # #1080

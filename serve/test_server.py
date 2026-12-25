@@ -5430,7 +5430,7 @@ class ImageSources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.png"
             f.write_bytes(b"x")
-            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
+            with mock.patch("os.open", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
                 Vision.load(str(f))
 
     def test_a_url_is_read_up_to_the_cap(self):
