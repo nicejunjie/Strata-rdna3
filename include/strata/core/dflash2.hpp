@@ -92,6 +92,7 @@ public:
         ctx_many_wait();
         if (ctx_pending_) { cudaEventSynchronize(ctx_ev_); ctx_pending_ = false; }
         for (Dflash2Drafter* c : clones_) if (c->ctx_pending_) { cudaEventSynchronize(c->ctx_ev_); c->ctx_pending_ = false; }
+        if (parent_ != nullptr && !wide_) const_cast<Dflash2Drafter*>(parent_)->ctx_wait();   // a clone without its own scratch: its siblings' passes too
     }
 #endif
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
