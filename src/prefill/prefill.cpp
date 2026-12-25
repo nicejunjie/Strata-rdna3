@@ -1178,7 +1178,12 @@ struct PeerPrefill {
     int64_t own_T = 0, own_no = 0;        // tokens the block holds / tokens it could not be had for
 #endif
     ~PeerPrefill() {
-        if (dev < 0) return;
+        if (dev < 0) {   // set_peer gave up before the card was named: what it had made on the primary
+            if (ev_in) cudaEventDestroy(ev_in);
+            if (x_stream) cudaStreamDestroy(x_stream);
+            if (ev_x) cudaEventDestroy(ev_x);
+            return;
+        }
         int prev = 0;
         cudaGetDevice(&prev);
         if (prim_dev >= 0) {

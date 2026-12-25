@@ -1,6 +1,7 @@
 // src/prefill/moe_mmq.cu - see include/strata/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) is compiled
 // from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
 // few host symbols of ggml-cuda.cu it references.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
 #include "common.cuh"
@@ -59,8 +60,7 @@ bool kq_ok() {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "prefill mmq: %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("prefill mmq: %s: %s\n", what, cudaGetErrorString(e));
     }
 }
 
@@ -355,8 +355,7 @@ bool tab_has_type(int t) {
 }
 #else
 bool run_tab(ggml_backend_cuda_context*, const mmq_args*, const void*, cudaStream_t) {
-    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (STRATA_MMQ_TAB)\n");
-    std::exit(1);
+    strata::kernels::launch_failed("prefill mmq: this build has no pointer-table MMQ (STRATA_MMQ_TAB)\n");
 }
 bool tab_has_type(int) { return false; }
 #endif
@@ -379,8 +378,7 @@ Nvfp4Mode nvfp4_mode() {
         if (e == nullptr || std::strcmp(e, "w4a8") == 0) return Nvfp4Mode::W4A8;
         if (std::strcmp(e, "w4a4") == 0) return Nvfp4Mode::W4A4;
         if (std::strcmp(e, "fp16") == 0) return Nvfp4Mode::FP16;
-        std::fprintf(stderr, "STRATA_PREFILL_NVFP4=%s: expected w4a8, w4a4 or fp16\n", e);
-        std::exit(1);
+        strata::kernels::launch_failed("STRATA_PREFILL_NVFP4=%s: expected w4a8, w4a4 or fp16\n", e);
     }();
     return m;
 }
@@ -502,7 +500,7 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     if (rows <= 0) return;
 #if !defined(GGML_USE_HIP)
     if (fp4_activations(t)) {
-        if (yscale == nullptr) { std::fprintf(stderr, "prefill mmq: NVFP4 activations need a scale buffer\n"); std::exit(1); }
+        if (yscale == nullptr) { strata::kernels::launch_failed("prefill mmq: NVFP4 activations need a scale buffer\n"); }
         const bool aligned = ((uintptr_t) x % 32 == 0) && ((size_t) ld * sizeof(float)) % 32 == 0;
         quantize_nvfp4_w4a4(x, ids, xq, yscale, aligned, cols, ld, rows, pad512(cols), (cudaStream_t) stream);
         ck(cudaGetLastError(), "quantize");
@@ -540,7 +538,7 @@ void decide_tile_cap(int engine_default) {
     if (g_tile_cap.load(std::memory_order_relaxed) >= 0) return;
     const char* e = std::getenv("STRATA_PREFILL_MMQ_TILE_ROWS");
     const int n = strata::core::mmq_tile_cap_choose(e, engine_default);
-    if (n < 0) { std::fprintf(stderr, "Invalid STRATA_PREFILL_MMQ_TILE_ROWS\n"); std::exit(1); }
+    if (n < 0) { strata::kernels::launch_failed("Invalid STRATA_PREFILL_MMQ_TILE_ROWS\n"); }
     if (e != nullptr && *e != '\0') std::fprintf(stderr, "strata: experimental MMQ tile row cap %d\n", n);
     else if (n > 0) std::fprintf(stderr, "strata: MMQ tile row cap %d (TP-pair default)\n", n);
     g_tile_cap.store(n, std::memory_order_release);
@@ -575,16 +573,14 @@ void Context::run(const Product& p, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (p.tab) {
         if (p.n > kGatherGroupMax) {
-            std::fprintf(stderr, "prefill mmq: a pointer table holds at most %d experts (got %d)\n", kGatherGroupMax, p.n);
-            std::exit(1);
+            strata::kernels::launch_failed("prefill mmq: a pointer table holds at most %d experts (got %d)\n", kGatherGroupMax, p.n);
         }
 #if defined(STRATA_MMQ_TAB) && !defined(__HIPCC__)
         mmq_x_tab tab{};
         for (int z = 0; z < p.n; ++z) tab.p[z] = (const char*) p.tab->p[z];
         if (!run_tab(&ctx, &a, &tab, s)) {
-            std::fprintf(stderr, "prefill mmq: no pointer-table MMQ for %s with %lld rows\n", type_label((int) t),
+            strata::kernels::launch_failed("prefill mmq: no pointer-table MMQ for %s with %lld rows\n", type_label((int) t),
                          (long long) p.w_rows);
-            std::exit(1);
         }
 #else
         run_tab(&ctx, &a, nullptr, s);
@@ -614,8 +610,7 @@ void Context::run(const Product& p, void* stream) {
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_1: {
             const int e = kq::run((int) t, &a, s);
             if (e != 0) {
-                std::fprintf(stderr, "prefill mmq: the K-quant library failed on type %d (error %d)\n", (int) t, e);
-                std::exit(1);
+                strata::kernels::launch_failed("prefill mmq: the K-quant library failed on type %d (error %d)\n", (int) t, e);
             }
             break;
         }
@@ -632,8 +627,7 @@ void Context::run(const Product& p, void* stream) {
             break;
 #endif
         default:
-            std::fprintf(stderr, "prefill mmq: type %d is not covered\n", (int) t);
-            std::exit(1);
+            strata::kernels::launch_failed("prefill mmq: type %d is not covered\n", (int) t);
     }
     ck(cudaGetLastError(), "mul_mat_q");
 }
@@ -725,8 +719,7 @@ void prep_group(const GuardTab& g, size_t guard_bytes, void* tail_gu, void* tail
 #if !defined(STRATA_MMQ_TAB) || defined(__HIPCC__)
     // never reached: only a direct group calls it, and direct_mode() is 0 without the pointer-table MMQ
     (void) g; (void) guard_bytes; (void) tail_gu; (void) tail_d; (void) tail_bytes; (void) stream;
-    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (STRATA_MMQ_TAB)\n");
-    std::exit(1);
+    strata::kernels::launch_failed("prefill mmq: this build has no pointer-table MMQ (STRATA_MMQ_TAB)\n");
 #else
     const int n = g.n > 0 ? std::min(g.n, kGatherGroupMax) : 0;
     const size_t guard = n > 0 ? guard_bytes : 0;
@@ -847,7 +840,7 @@ void swiglu_quantize(const float* gu, float* h, void* hq, int type, int64_t rows
         case MMQ_Q8_1_DS_LAYOUT_D4: RUN_LAYOUT(MMQ_Q8_1_DS_LAYOUT_D4);break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: RUN_LAYOUT(MMQ_Q8_1_DS_LAYOUT_DS4);break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6: RUN_LAYOUT(MMQ_Q8_1_DS_LAYOUT_D2S6);break;
-        default:std::abort();
+        default: strata::kernels::launch_failed("prefill mmq: a weight type without a layout\n");
     }
 #undef RUN_LAYOUT
     ck(cudaGetLastError(),"fused swiglu quantize");

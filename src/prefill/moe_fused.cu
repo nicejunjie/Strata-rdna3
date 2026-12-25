@@ -17,6 +17,7 @@
 // bytes - (word >> 2t) & 0x03030303 holds weights t, t+4, t+8, t+12 of a 16-weight word.  So the kernels use that order
 // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
@@ -35,8 +36,7 @@ namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "prefill fused experts: %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("prefill fused experts: %s: %s\n", what, cudaGetErrorString(e));
     }
 }
 
@@ -720,8 +720,7 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
            void* stream) {
     if (n_expert < 1 || n_expert > 1024) {
-        std::fprintf(stderr, "prefill fused experts: %d experts (the grouping takes 1 to 1024)\n", n_expert);
-        std::exit(1);
+        strata::kernels::launch_failed("prefill fused experts: %d experts (the grouping takes 1 to 1024)\n", n_expert);
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(scratch, n_expert);

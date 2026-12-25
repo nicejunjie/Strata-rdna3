@@ -9,6 +9,7 @@
 // Per CTA: one (v head, 32-column slice) of the state, all chunks in order (the state slice lives in
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 
 #include <cuda_runtime.h>
@@ -46,8 +47,7 @@ constexpr int WMMA_SMEM = (2 * CH * S + S * NS) * (int) sizeof(__half) + S * NS 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "gdn_chunk %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("gdn_chunk %s: %s\n", what, cudaGetErrorString(e));
     }
 }
 
@@ -481,10 +481,9 @@ struct Ws {
             cudaGetDevice(&dev);
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "gdn_chunk: workspace alloc failed (%zu chunks, device %d, %.1f of %.1f MiB free): %s\n",
+            strata::kernels::launch_failed("gdn_chunk: workspace alloc failed (%zu chunks, device %d, %.1f of %.1f MiB free): %s\n",
                          chunks, dev, (double) fb / 1048576.0, (double) tb / 1048576.0,
                          cudaGetErrorString(cudaGetLastError()));
-            std::exit(1);
         }
     }
     ~Ws() {

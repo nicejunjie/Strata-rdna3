@@ -19,6 +19,7 @@
 // to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments come by
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -60,8 +61,7 @@ namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "prefill fused experts (native): %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("prefill fused experts (native): %s: %s\n", what, cudaGetErrorString(e));
     }
 }
 
@@ -2216,8 +2216,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
     if (!d.ok || !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d)) {
-        std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
-        std::exit(1);
+        strata::kernels::launch_failed("prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
@@ -2237,8 +2236,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL;
 #endif
         if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
-            std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
-            std::exit(1);
+            strata::kernels::launch_failed("prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
         }
         const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / NW_ROWS),
                                                            (int64_t) d.sms * (occ_gu ? occ_blocks(d.w12, g.gu_type, true) : wgp_blocks(d.occ)));
@@ -2380,8 +2378,7 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
 #else
     if (!d.ok || d.w12 || !gu_covered(g.gu_type) || !d_covered(g.d_type)) {
 #endif
-        std::fprintf(stderr, "prefill fused experts (FP16): types %d / %d are not covered here\n", g.gu_type, g.d_type);
-        std::exit(1);
+        strata::kernels::launch_failed("prefill fused experts (FP16): types %d / %d are not covered here\n", g.gu_type, g.d_type);
     }
     static const int occ = [] {   // blocks per WGP (STRATA_PF_F16_OCC, an experiment knob)
         const char* v = std::getenv("STRATA_PF_F16_OCC");
