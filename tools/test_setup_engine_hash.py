@@ -354,6 +354,16 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu")
 
+    def test_a_refused_first_choice_leaves_the_older_engine_known(self):
+        """An engine older than this setup wants was moved aside (its BUILD.json) before the download: a refusal puts it back."""
+        eng = Path(self.tmp.name) / "engine"
+        (eng / setup.EXE).write_bytes(b"old")
+        (eng / "BUILD.json").write_text('{"version": "0.0.1", "archs": [89]}')
+        with mock.patch.object(setup, "download", self.fake_download), mock.patch.object(setup, "engine_digest", return_value=None):
+            with self.assertRaises(SystemExit):
+                setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu")
+        self.assertIn("0.0.1", (eng / "BUILD.json").read_text())
+
     def test_the_cuda_and_amd_paths_both_verify(self):
         # get_prebuilt_hip downloads the AMD engine from a SECOND `download(base + ...)` call site, which
         # the first version of this change missed entirely - so AMD users got nothing from it.

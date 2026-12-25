@@ -3,6 +3,7 @@
     python -m unittest serve.test_slot_search -v
 """
 import random
+import threading
 import unittest
 from unittest import mock
 
@@ -59,6 +60,37 @@ class Search(unittest.TestCase):
                 self.assertIs(e._next_ask(), first, info)
             server.os.environ["STRATA_SCHEDULE"] = "fifo"
             self.assertIs(e._next_ask(), long)
+
+    def test_the_engine_hears_how_long_the_oldest_has_waited(self):
+        from serve import admission
+        e = test_parallel.PickSlot().engine(2)
+        e.asks, said = [admission.Ask(plen=9, since=90.0), admission.Ask(plen=9, since=95.0)], []
+        with mock.patch.object(e, "alive", return_value=True), mock.patch.object(e, "_send", said.append), \
+                mock.patch.object(server.time, "monotonic", return_value=100.0):
+            for e.info in ({}, {"queue_len": 1}, {"queue_len": 2}):
+                e._tell_queue()
+            e.reading_since = 30.0          # the one being read came first
+            e._tell_queue()
+            e.asks, e.reading_since = [], None
+            e._tell_queue()
+        self.assertEqual(said, ["BQUEUE 2", "BQUEUE 2 10000", "BQUEUE 2 70000", "BQUEUE 0 0"])
+
+    def test_a_read_gives_way_by_what_it_has_to_read(self):
+        from serve import admission
+        e = test_parallel.PickSlot().engine(2)
+        e._fair, e._next_ask = (lambda: True), (lambda: admission.Ask(plen=12000))
+        e.slot_cv = threading.Condition()
+        for reading, gives in ((None, True), (30000, True), (10000, False)):
+            e.reading_left = reading
+            self.assertIs(e._shorter_waiting(30000), gives, reading)
+
+    def test_priority_is_an_integer(self):
+        req = {"priority": "1"}
+        server.check_request_sampling(req)
+        self.assertEqual(req["priority"], 1)
+        for bad in ("high", 1.5, True, [1]):
+            with self.assertRaises(ValueError, msg=bad):
+                server.check_request_sampling({"priority": bad})
 
     def test_a_pick_copies_no_conversation_that_differs(self):
         """16 slots of 256K tokens each: every copy of one is a millisecond in which nobody else gets a slot."""

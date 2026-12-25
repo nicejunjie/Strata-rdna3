@@ -463,7 +463,7 @@ static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for park
 static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return "";
-    std::string t = " slot_move=1 read_ahead=1 read_yields=1 queue_len=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
+    std::string t = " slot_move=1 read_ahead=1 read_yields=1 queue_len=2 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
 }
@@ -16041,7 +16041,8 @@ int main(int argc, char** argv) {
             std::condition_variable cv;
             std::deque<std::string> lines;
 #if __has_include("strata/core/geometry_selected.hpp")
-            std::atomic<int> queued{0};          // [claude 12-25] the last "BQUEUE n": requests the server holds back
+            std::atomic<int> queued{0};          // [claude 12-25] the last "BQUEUE n [ms]": requests the server holds back,
+            std::atomic<int64_t> oldest_ms{0};   // and when the longest waiting one of them and of the one being read came (steady clock, ms; 0: not said)
             std::string ahead;                   // [claude 12-24] the last "BAHEAD id,id,..": the prompt the server will send next (a hint)
 #endif
             bool eof = false;
@@ -16088,7 +16089,14 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (st->stops.read(l)) continue;
                 if (l.rfind("BAHEAD ", 0) == 0) { std::lock_guard<std::mutex> lk(st->mu); st->ahead = l.substr(7); continue; }
-                if (l.rfind("BQUEUE ", 0) == 0) { st->queued.store(std::max(0, std::atoi(l.c_str() + 7))); continue; }
+                if (l.rfind("BQUEUE ", 0) == 0) {
+                    int n = 0;
+                    long long age = -1;
+                    const int got = std::sscanf(l.c_str() + 7, "%d %lld", &n, &age);
+                    st->queued.store(std::max(0, n));
+                    st->oldest_ms.store(got == 2 && age >= 0 ? std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - age : 0);
+                    continue;
+                }
 #endif
                 if (l == "STOP") { st->stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
@@ -18230,6 +18238,10 @@ int main(int argc, char** argv) {
         auto since_win = [&] { return last_win_live ? std::chrono::duration<double, std::milli>(Clock::now() - last_win).count() : 0.0; };
         auto reply_share = [&]() -> double {
             if (read_share_set >= 0.0) return read_share_set;
+            // one has waited a minute: more comes in than the cards can do, and the full windows of `throughput` clear it soonest.  (Simulated, a
+            // request every 0.6 s: the longest wait of a 100K prompt 168 -> 127 s; nothing changes where nobody waits that long)
+            if (const int64_t since = in_shared->oldest_ms.load(); since > 0 &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count() - since >= 60000) return 0.05;
             int run = 0;
             int before = 0;
             for (const BSlot& x : bs) { run += x.active ? 1 : 0; before += x.active && 2 * x.asked <= reading ? 1 : 0; }

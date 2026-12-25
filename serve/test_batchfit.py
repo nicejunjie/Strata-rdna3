@@ -22,6 +22,25 @@ class Fit(unittest.TestCase):
         self.assertNotEqual(a, server.batch_fit_key(exe, ["--batch", "16"], {}))
         server.batch_fit_key(self.tmp / "none", [], {})      # no such file: still a key
 
+    def test_the_pool_size_does_not_hide_what_fitted(self):
+        exe, started = self.tmp / "engine", []
+        exe.write_bytes(b"one")
+        env = {"STRATA_KV_POOL": "1"}
+        key = server.batch_fit_key(exe, ["--batch", "16"], env)
+        server.batch_fit_remember("pool:" + key, 98304)
+        server.batch_fit_remember(key, 8)
+
+        class Started(Exception):
+            pass
+
+        def popen(cmd, *a, **k):
+            started.append(list(cmd))
+            raise Started
+        for name in ("--batch", "--slots"):
+            with unittest.mock.patch.object(server.subprocess, "Popen", popen), self.assertRaises(Started):
+                server.StrataEngine(str(exe), [name, "16"], env=dict(env))
+        self.assertEqual([c[c.index("--batch") + 1] for c in started], ["8", "8"])
+
     def failed_start(self, alive):
         """The part of a start after the self-test said no, with an engine that is alive or gone."""
         starts = []

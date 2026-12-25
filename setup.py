@@ -4991,7 +4991,7 @@ def engine_digest(asset: str, base: str) -> tuple[int, str] | None:
 
     GitHub populates `digest` for every asset, including ones uploaded before the field existed
     (measured on v0.1.34 through v0.1.40.1).  None means no answer - no network, a rate limit, or a
-    release that does not publish one - and the caller warns and installs anyway (never refuses).
+    release that does not publish one - and the caller refuses what came over a network.
     """
     where = release_of(base)
     if where is None:                  # a local folder or a plain mirror: nothing published to check against
@@ -5248,6 +5248,9 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
     try:
         verify_engine_archive(z, asset, base)
     except UnverifiedEngine as e:
+        aside = eng / "BUILD.json.prev"                # the installed engine stays: with its BUILD.json, or the next run does not know it
+        if aside.exists() and not info.exists() and (eng / EXE).exists():
+            aside.replace(info)
         engine_refused(asset, e, updating)
         return None
     tmp = eng / "_unpack"

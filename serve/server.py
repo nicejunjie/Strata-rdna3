@@ -697,6 +697,9 @@ def batch_fit_key(exe, args, env) -> str:
     return hashlib.sha256(json.dumps([str(exe), build, [str(a) for a in args], sorted(keep.items())]).encode()).hexdigest()[:24]
 
 
+schedule.policy(os.environ.get("STRATA_SCHEDULE"))            # a name that is none stops the server here, not at the first request
+
+
 def batch_fit_load() -> dict:
     try:
         with open(BATCH_FIT_FILE, encoding="utf-8") as f:
@@ -1184,6 +1187,7 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
+        args = ["--batch" if a == "--slots" else a for a in args]     # (the engine's other name for it: one name from here on)
         if _attempt == 0 and "--batch" in args:
             self._fit_key0 = batch_fit_key(exe, args, env)   # [claude 12-21] the self-test remembers its answer for the asked config
             self._asked0 = (int(args[args.index("--batch") + 1]) if args[args.index("--batch") + 1].isdigit() else 0,
@@ -1195,7 +1199,7 @@ class StrataEngine:
                 env = dict(env if env is not None else os.environ)
                 env["STRATA_KV_POOL_CELLS"] = str(kp)
         if _attempt == 0 and "--batch" in args:   # [claude 12-16] a configuration that fit fewer slots before starts with them
-            fit = batch_fit_load().get(batch_fit_key(exe, args, env))
+            fit = batch_fit_load().get(self._fit_key0)      # (the key it is remembered under: the pool size above is not part of it)
             i = args.index("--batch")
             # [claude 12-17] a negative entry: it fit with the slots' K/V streamed past -fit cells (INFO batch_stream)
             if isinstance(fit, int) and fit < 0 and "STRATA_MS_SLOT_RESIDENT" not in (env if env is not None else os.environ) \
@@ -1350,7 +1354,7 @@ class StrataEngine:
                 i = args.index("--batch")
                 self.info["batch_fit"] = int(args[i + 1]) // 2 if args[i + 1].isdigit() else 1
             elif not timed_out and self.proc.returncode == 75 and isinstance(sr, int) and sr > 0 and _attempt < 6 and "--batch" in args:
-                batch_fit_remember(batch_fit_key(exe, args, env), -sr)
+                batch_fit_remember(getattr(self, "_fit_key0", None) or batch_fit_key(exe, args, env), -sr)
                 env = dict(env if env is not None else os.environ)
                 env["STRATA_MS_SLOT_RESIDENT"] = str(sr)
                 print(f"[strata] parallel requests: the slots' K/V does not fit in VRAM beside every expert; starting the engine again "
@@ -1362,7 +1366,7 @@ class StrataEngine:
                 i = args.index("--batch")
                 asked = args[i + 1]
                 if fit < int(asked):
-                    key = batch_fit_key(exe, args, env)
+                    key = getattr(self, "_fit_key0", None) or batch_fit_key(exe, args, env)
                     args = list(args)
                     if fit > 1:
                         args[i + 1] = str(fit)
@@ -2334,6 +2338,8 @@ class StrataEngine:
         new = new and not own
         entry = [plen, time.monotonic(), new]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST)
         seatless = False
+        if not self._fair():
+            self.reading_left = None
         ask = ask if self._fair() else None             # [claude 12-23] its place in the queue (serve/admission.py)
         with self.slot_cv:
             self.waiting += 1
@@ -2413,6 +2419,8 @@ class StrataEngine:
                     self.admitting = max(0, self.admitting - 1)
                 if ask is not None and ask in self.asks:
                     self.asks.remove(ask)
+                    self.reading_since = ask.since
+                    self.reading_left = admission.left(ask)
                     self._tell_queue()
                     self.slot_cv.notify_all()
         with self.slot_cv:
@@ -2426,9 +2434,12 @@ class StrataEngine:
     def _tell_queue(self):
         """[claude 12-25] the engine learns how many requests wait here (the caller holds slot_cv): how much of a long read's time the running
         replies get depends on it.  Only a hint."""
-        if (self.info or {}).get("queue_len") == 1 and self.alive():
+        knows = (self.info or {}).get("queue_len")
+        if knows in (1, 2) and self.alive():
+            came = min([a.since for a in self.asks] + [getattr(self, "reading_since", None) or time.monotonic()])
             try:
-                self._send(f"BQUEUE {len(self.asks)}")
+                # (2: and for how long the longest waiting one has been here, the one being read among them)
+                self._send(f"BQUEUE {len(self.asks)}" + (f" {int(1000 * (time.monotonic() - came))}" if knows == 2 else ""))
             except EngineDied:
                 pass
 
@@ -2548,6 +2559,8 @@ class StrataEngine:
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
+            if getattr(self, "reading_left", None) is not None:
+                plen = min(plen, self.reading_left)     # [claude 12-25] what this read had to read when it began: a follow-up's 10K of 30K are 10K
             if self._fair():                            # [claude 12-23] ... and that can go in: giving way to one without a seat gains nothing
                 a = self._next_ask()
                 return a is not None and admission.left(a) * 2 <= plen
@@ -2599,6 +2612,7 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         since = time.monotonic()
+        rank = max(-2, min(2, int((sampling or {}).get("priority") or 0)))     # the client's "priority" (serve/schedule.py)
 
         full = None               # [claude 12-22] the slot this request filled: kept for it until its state is elsewhere
 
@@ -2611,7 +2625,7 @@ class StrataEngine:
             """[claude 12-23] its place in the queue: it keeps the time it came; what it already generated, or a slot it holds, needs no new seat"""
             need, move = self._seat_need(len(prompt), left, embeddings), longer()
             return admission.Ask(ids=None if embeddings else prompt, plen=len(prompt), seat=need, now=len(prompt) + 2, most=need + 2, since=since,
-                                 slot=full if move else None,
+                                 priority=rank, slot=full if move else None,
                                  anywhere=held or (bool(out) and not move) or solo_only or self._slot_room(len(prompt), left, embeddings) <= 0)
         ok = yield from self._take_control(cancel, len(prompt), new=True, ask=place())
         if not ok:
@@ -2952,6 +2966,7 @@ class StrataEngine:
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
+                    self._yielded = None                    # (it gave way and its client left: not the next request's)
                     break
                 self.ctl.release()
                 side.holding = False
@@ -9518,7 +9533,7 @@ def check_request_sampling(req) -> None:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("seed", True)):
+                         ("penalty_last_n", True), ("seed", True), ("priority", True)):
         value = (req or {}).get(key)
         if value is None:
             continue

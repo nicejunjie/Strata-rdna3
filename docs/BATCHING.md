@@ -578,6 +578,12 @@ With several requests at once, something has to wait. `--schedule NAME` (Qwen4-3
 "Short first" is arrival plus an allowance of up to two minutes that grows with what is left to read, so a long prompt cannot be passed for ever.
 A follow-up turn counts with its new tokens only. No plan changes what is read or written, only when: replies stay the same.
 
+A request may carry `"priority"`, a whole number from -2 to 2 (higher goes first, 0 when absent); `radiance` puts it before everything else, for the
+"short first" order one step is worth a minute of waiting, `fifo` ignores it. It orders requests of people who trust each other: any client can set it.
+
+Once a request has waited a minute, the running replies get only the least time beside a read (as `throughput`) until the queue is shorter: more is
+coming in than the cards can do, and that way it clears soonest.
+
 Single values can be set after the name: `--schedule balanced,slice=40,weight=1`
 
 - `slice`: how long a reply may stand still for a read, in ms (0: until the read's chunk ends)
