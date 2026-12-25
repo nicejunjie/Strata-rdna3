@@ -1,3 +1,4 @@
+import '../scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import { fileURLToPath } from 'node:url';
 /**
  * The tuning and Time-skip client routes.

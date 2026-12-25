@@ -30,6 +30,7 @@ import { setTranslationLanguage, tr, validLanguage, type Language } from './i18n
  */
 import { useSyncExternalStore } from 'react';
 import { api, onEvent, streamPost, type StreamEvent } from './client';
+import { hostFetch } from './host-fetch';
 import type {
   Workspace,
   ChatMessage,
@@ -1719,7 +1720,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         model: state.library?.loaded ?? state.library?.current ?? null,
         remoteModel: state.remoteModel,
         nativeModelId:nativeState()?.instances.length?nativeState()?.defaultId:undefined,
-        ...(pictures.length ? { imageIds: await uploadChatPhotos(pictures, sessionId) } : {}),
+        ...(pictures.length ? { imageIds: await uploadChatPhotos(pictures, sessionId, hostFetch) } : {}),
         useTools:state.sessions.find(s=>s.id===sessionId)?.preferences?.useTools===true,
         // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
         ...(state.sessions.find(s=>s.id===sessionId)?.preferences?.agent===false?{agent:false}:{}),

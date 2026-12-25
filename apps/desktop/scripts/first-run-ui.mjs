@@ -13,6 +13,7 @@
  * Per-user folders (STRATA_HOME, APPDATA, LOCALAPPDATA, the components and install folders) are all under --work.
  * No model is downloaded and no engine runs.
  */
+import '../../host/scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';

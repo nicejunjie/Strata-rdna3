@@ -1,5 +1,6 @@
 // Shared helpers for driving a throwaway host with Playwright (the app page in a real browser). STRATA_UI_BASE = the host's address, CHROME_PATH = the browser.
 export { chromium } from 'playwright-core';
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 import { chromium as browserType } from 'playwright-core';
 export const BASE = process.env.STRATA_UI_BASE ?? 'http://127.0.0.1:18791';
 export const CHROME = process.env.CHROME_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';

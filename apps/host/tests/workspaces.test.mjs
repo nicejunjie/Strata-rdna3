@@ -2,6 +2,7 @@
  * The first workspace is never the app's own folder, and any workspace can be renamed (a display name; the path stays).
  * A real host process with a scratch user profile; no STRATA_WORKSPACE, started inside the host folder like the installed app.
  */
+import '../scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';

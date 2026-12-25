@@ -6,6 +6,7 @@
  * What is exercised: /api/chat/stream (NDJSON), /api/chat/approval, /api/chat/stop, /api/agent/status,
  * resume across a host restart, two chats at once, and the visible fallback when the component is absent.
  */
+import '../scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';

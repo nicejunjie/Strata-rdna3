@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useStore } from './store';
 import { useNative } from './native';
+import { hostFetch } from './host-fetch';
 import { appVersionLabel } from './app-version';
 import { readUpdateCache, saveUpdateCache, type InstalledVersions } from './update-cache';
 import type { UpdateCheckResult } from './types';
@@ -15,7 +16,7 @@ export function useInstalledVersions(): InstalledVersions {
 
 /** The one place the app asks the host to check for updates. Called only from a button press. */
 export async function fetchUpdateCheck(signal?: AbortSignal): Promise<UpdateCheckResult> {
-  const response = await fetch('/api/updates/check', { signal });
+  const response = await hostFetch('/api/updates/check', { signal });
   if (!response.ok) throw new Error('Could not check for updates. Try again.');
   const data = await response.json() as UpdateCheckResult;
   if (!data.strata?.status || !data.engine?.status || !data.checkedAt) throw new Error('The update service returned an incomplete result.');

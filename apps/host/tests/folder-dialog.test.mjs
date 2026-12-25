@@ -1,3 +1,4 @@
+import '../scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';

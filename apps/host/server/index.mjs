@@ -10,6 +10,7 @@ import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
 import { guarded, keepRunning, streamFile } from './http-guard.mjs';
+import { createAppSession } from './app-session.mjs';
 import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
@@ -932,13 +933,18 @@ await cloudflare.inspect();
 
 /* --------------------------------------------------------------- routing --- */
 
+const appSession = createAppSession({ port: PORT, bind: HOST });
 const server = http.createServer(guarded(async (req, res, url) => {
   const path = url.pathname;
   const method = req.method ?? 'GET';
 
-  res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
-  res.setHeader('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  if (!appSession.hostAllowed(req, path)) return error(res, 403, 'This address is not one of this computer. Names you use on purpose go in STRATA_ALLOWED_HOSTS.');
+  // The inference API is for programs and pages of the person's choice; the host's own routes are for the app's page, which needs no permission here.
+  if (!path.startsWith('/api/')) {
+    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
+    res.setHeader('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  }
   if (method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -946,11 +952,13 @@ const server = http.createServer(guarded(async (req, res, url) => {
   }
 
   try {
-    if (path.startsWith('/api/') && req.headers.origin) {
-      const origin = new URL(req.headers.origin);
-      if (!['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) return error(res, 403, 'Open the local Strata app to use host controls.');
-    }
     if (path.startsWith('/api/')) {
+      const refusal = appSession.refusal(req, path, method);
+      if (refusal) {
+        if (refusal.renew) res.setHeader('x-strata-session', 'renew');
+        return error(res, refusal.status, refusal.message);
+      }
+      if (path === '/api/session' && method === 'GET') { res.writeHead(204, { 'set-cookie': appSession.cookie, 'cache-control': 'no-store' }); res.end(); return; }
       const modelOperation = !['GET', 'OPTIONS'].includes(method) && /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/.test(path) && !['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect'].includes(path);
       if (modelOperation) modelOperations++;
       try { return await api(req, res, path, method, url); }
@@ -1291,7 +1299,7 @@ async function api(req, res, path, method, url) {
   // Which window the person is using: the page shows "Quit Strata" in browser mode only.
   if (path === '/api/app/mode' && method === 'GET') return json(res, 200, appUi.state());
   if (path === '/api/app/quit' && method === 'POST') {
-    // A web page cannot send this header without the browser asking the host first, and the host refuses pages that are not local (above).
+    // A second look at a route that ends the app: a form or a link cannot send this header.
     if (!req.headers['x-strata-client']) return error(res, 403, 'Not allowed.');
     const verdict = appUi.quit();
     return verdict.ok ? json(res, verdict.status, { stopping: true }) : error(res, verdict.status, verdict.error);
@@ -2184,6 +2192,7 @@ async function staticFile(req, res, path) {
   const type = MIME[extname(file)] ?? 'application/octet-stream';
   const size=statSync(file).size;
   const headers={'content-type':type,'cache-control':file.endsWith('index.html')?'no-store':'public, max-age=3600','accept-ranges':'bytes'};
+  if(file.endsWith('index.html'))headers['set-cookie']=appSession.cookie;     // the app's page may use the host's own routes (app-session.mjs)
   if(req.headers.range) {
     const match=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
     const start=match?.[1]?Number(match[1]):match?.[2]?Math.max(0,size-Number(match[2])):NaN;

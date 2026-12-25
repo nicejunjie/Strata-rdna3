@@ -127,8 +127,11 @@ class App:
         raise RuntimeError("the app did not come up")
 
     def call(self, path, method="GET", body=None):
+        # the host's own routes want the cookie its page gets (apps/host/server/app-session.mjs)
+        with urllib.request.urlopen(self.base + "/api/session", timeout=20) as r:
+            cookie = (r.headers.get("set-cookie") or "").split(";")[0]
         req = urllib.request.Request(self.base + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                     headers={"content-type": "application/json"})
+                                     headers={"content-type": "application/json", "cookie": cookie})
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 return json.loads(r.read() or b"null")

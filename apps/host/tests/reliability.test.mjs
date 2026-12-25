@@ -1,3 +1,4 @@
+import '../scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import { ROOMY_HOST } from './helpers/hardware.mjs';
 /** Host regressions use a disposable demo home. No browser automation or model downloads. */
 import assert from 'node:assert/strict';

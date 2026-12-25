@@ -1,3 +1,4 @@
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 import ts from 'typescript';
 import {readdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';

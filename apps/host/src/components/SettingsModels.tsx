@@ -1,6 +1,7 @@
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { removeModelConnection, saveModelConnection, useStore } from '../lib/store';
+import { hostFetch } from '../lib/host-fetch';
 import type { ApiModel, ModelConnection, ModelConnectionDraft, ModelProtocol } from '../lib/types';
 import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
 const protocols: {
@@ -53,7 +54,7 @@ export function SettingsModels() {
         setError('');
         setNotice('');
         try {
-            const response = await fetch('/api/model-providers/discover', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(draft), signal: controller.signal });
+            const response = await hostFetch('/api/model-providers/discover', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(draft), signal: controller.signal });
             const data = await response.json() as {
                 models?: ApiModel[];
                 error?: string;

@@ -1,3 +1,4 @@
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 /**
  * Drive the host over HTTP (no browser) against a real model and print what the page would receive.
  *

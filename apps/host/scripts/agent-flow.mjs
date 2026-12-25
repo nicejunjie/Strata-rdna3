@@ -20,6 +20,7 @@
  *
  * It prints one line per checkpoint and exits non-zero if a checkpoint fails.
  */
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 import { chromium } from 'playwright-core';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';

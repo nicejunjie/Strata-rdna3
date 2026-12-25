@@ -1,4 +1,5 @@
 import { userError } from './format';
+import { hostFetch, renewSession } from './host-fetch';
 /** Thin HTTP client for the Strata host. Zero deps, works in browser and Electron renderer. */
 
 const BASE = (globalThis as { __STRATA_HOST__?: string }).__STRATA_HOST__ ?? '';
@@ -15,7 +16,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await hostFetch(`${BASE}${path}`, {
     method,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -46,6 +47,7 @@ export interface StreamEvent {
 /** Subscribe to the host event stream. Returns an unsubscribe function. */
 export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live' | 'offline') => void) {
   let source: EventSource;
+  let closed = false;
   let seenAt = Date.now();
   const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue'];
   const connect = () => {
@@ -73,9 +75,9 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   const watchdog = setInterval(() => {
     if (Date.now() - seenAt <= 10000) return;
     onStatus?.('offline');
-    connect();
+    void renewSession().then(() => { if (!closed) connect(); });     // the host may be a new one (EventSource cannot say why it was refused)
   }, 5000);
-  return () => { clearInterval(watchdog); source.close(); };
+  return () => { closed = true; clearInterval(watchdog); source.close(); };
 }
 
 /** POST a JSON body and consume an NDJSON/SSE-ish stream of JSON frames. */
@@ -85,7 +87,7 @@ export async function streamPost(
   onFrame: (frame: Record<string, unknown>) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await hostFetch(`${BASE}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
