@@ -1078,6 +1078,21 @@ __global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float*
     const float g = gate[i];
     quant_block(g / (1.0f + __expf(-g)) * up[i], blk, b, I, xq, xd);
 }
+/// W: 32-blocks a wave takes, one after the other: fewer waves, each of which starts with an invalidation in the own-dispatch window
+template <int W>
+__global__ void swiglu_quant_w_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
+    const int b = blockIdx.y, lane = threadIdx.x & 31, b0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * W;
+    float v[W];
+#pragma unroll
+    for (int j = 0; j < W; ++j) {
+        const size_t i = (size_t) b * I + (b0 + j) * 32 + lane;
+        v[j] = 0.0f;
+        if ((b0 + j) * 32 < I) { const float g = gate[i]; v[j] = g / (1.0f + __expf(-g)) * up[i]; }
+    }
+#pragma unroll
+    for (int j = 0; j < W; ++j)
+        if ((b0 + j) * 32 < I) quant_block(v[j], b0 + j, b, I, xq, xd);
+}
 
 // GGUF Q8_0 blocks (34 bytes: fp16 d, 32 int8) of a [n_out][n_in] matrix -> the tiled qs plane (n_out * n_in bytes) and the tiled d plane; one thread per block
 __global__ void q8_tile_kernel(const uint8_t* __restrict__ blocks, int8_t* __restrict__ qs, __half* __restrict__ dpl, int n_in, int64_t count) {
@@ -1479,6 +1494,10 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 }
 
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
+    static const int w = [] { const char* e = std::getenv("STRATA_DF2_ACT_W"); return e ? std::atoi(e) : 1; }();
+    if (w == 4) swiglu_quant_w_kernel<4><<<dim3((I / 128 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
+    else if (w == 2) swiglu_quant_w_kernel<2><<<dim3((I / 64 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
+    else
     swiglu_quant_kernel<<<dim3((I / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
     check("swiglu_quant");
 }
