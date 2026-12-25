@@ -21790,6 +21790,47 @@ int main(int argc, char** argv) {
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-25] with replies running: 256 slots a card at a time, and a window when one is due (3,000 slots took 190-220 ms at the end of
+                // every long read, on top of its last layers and its first token).  The tables learn of the slots when every copy has landed: until then
+                // the windows read these experts as they did beside the prompt.  STRATA_REFILL_WINDOWS=0: as before
+                static const bool refill_windows = [] { const char* v = std::getenv("STRATA_REFILL_WINDOWS"); return v == nullptr || v[0] != '0'; }();
+                bool in_pieces = refill_windows && n_parts > 0 && park_window && batch_on() && !refill_blocking() && !refill_serial;
+                for (const PfPart& p : pf_parts) in_pieces = in_pieces && !p.issued;
+                if (in_pieces) {
+                    size_t most = 0;
+                    for (const PfPart& p : pf_parts) most = std::max(most, p.lent.size());
+                    if (!park_window()) { e = "a batch window failed"; return false; }
+                    for (size_t t0 = 0; t0 < most; t0 += 256) {
+                        for (PfPart& p : pf_parts) {
+                            const strata::core::OnDevice on(p.dev);
+                            for (size_t j = t0; j < std::min(p.lent.size(), t0 + 256); ++j) {
+                                const auto [i, slot] = p.lent[j];
+                                strata::core::BlobPart parts[3];
+                                const int np = refill_parts ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+                                if (np > 0) {
+                                    if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
+                                    continue;
+                                }
+                                const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                                if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert)))
+                                    return false;
+                                srcp->note_async_read(b, nullptr);   // #1237
+                            }
+                        }
+                        for (PfPart& p : pf_parts) {
+                            const strata::core::OnDevice on(p.dev);
+                            if (p.lent.size() > t0 && !p.cache->sync_queued(e)) return false;
+                        }
+                        if (!park_window()) { e = "a batch window failed"; return false; }
+                    }
+                    for (PfPart& p : pf_parts) {
+                        for (const auto& [i, slot] : p.lent) tbl_of(p)[(size_t) i] = slot;
+                        if (!p.lent.empty()) p.lent_chunk = 0;
+                        p.lent.clear();
+                    }
+                } else
+#endif
                 if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !p.issued && !refill_issue(p, e)) return false;
