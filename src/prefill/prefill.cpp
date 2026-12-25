@@ -4847,23 +4847,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else m.rsum_dev_n = tn;
                 }
             }
-            cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
+            // [claude 12-25] a layer whose experts all sit on one of the cards has nothing to plan: its flags are the same for every
+            // routing, so the host does not wait for the routing (that wait stood behind the other prompt's work on this card
+            // when two prompts are read at once).  STRATA_READ_PLAN_SYNC=1: wait at every layer, as before
+            bool plan = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+            static const bool plan_sync = [] { const char* v = std::getenv("STRATA_READ_PLAN_SYNC"); return v && std::atoi(v) != 0; }();
+            if (!plan_sync && !cpu_on) {
+                plan = false;
+                for (int32_t e = 0; e < E && !plan; ++e) plan = rcode[(size_t) (l * E + e)] == 2;
+            }
+#endif
+            if (plan) cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
             if (cpu_on) {
                 cudaMemcpyAsync(m.rw_h, m.w, tk * 4, cudaMemcpyDeviceToHost, m.cs);
                 cudaMemcpyAsync(m.cpu_x, m.mixed, tn * 4, cudaMemcpyDeviceToHost, m.cs);
             }
-            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            if (plan && cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: the routed walk's download: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             const int32_t* ids = m.ids_host.data();
             std::vector<int32_t> cnt((size_t) E, 0);
-            for (size_t i = 0; i < tk; ++i) {
+            for (size_t i = 0; plan && i < tk; ++i) {
                 if (ids[i] < 0 || ids[i] >= E) { err = "prefill: routed id out of range"; return false; }
                 ++cnt[(size_t) ids[i]];
             }
             skip.assign((size_t) E, 0);
-            for (int32_t e = 0; e < E; ++e) m.rprev_cnt[(size_t) (l * E + e)] = cnt[(size_t) e];   // the next read's prefetch
+            for (int32_t e = 0; plan && e < E; ++e) m.rprev_cnt[(size_t) (l * E + e)] = cnt[(size_t) e];   // the next read's prefetch
             std::vector<std::pair<int32_t, int32_t>> cand;
             int64_t n_routed = 0;
             for (int32_t e = 0; e < E; ++e) {
