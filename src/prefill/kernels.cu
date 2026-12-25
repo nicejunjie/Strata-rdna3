@@ -3898,7 +3898,7 @@ __global__ void f16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __
     dst[2 * i + 1] = make_float4(c.x, c.y, e.x, e.y);
 }
 // [claude] the layer split's fused-path help: the routed pairs one card computes, the other's sums
-__global__ void copy_words_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, int64_t n) { STRATA_KACQ();
+__global__ void copy_words_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
