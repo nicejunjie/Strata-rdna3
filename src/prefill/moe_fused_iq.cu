@@ -2204,8 +2204,8 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
     ck(cudaGetLastError(), "quantize_act_native");
 }
 
-static void (*g_mid_fn)(void*) = nullptr;
-static void* g_mid_ctx = nullptr;
+static thread_local void (*g_mid_fn)(void*) = nullptr;   // (a thread each: two stages launch at once)
+static thread_local void* g_mid_ctx = nullptr;
 void set_mid_hook(void (*fn)(void*), void* ctx) {
     g_mid_fn = fn;
     g_mid_ctx = ctx;
