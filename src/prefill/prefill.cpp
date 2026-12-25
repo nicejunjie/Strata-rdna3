@@ -572,6 +572,12 @@ static cudaError_t read_peer_copy(void* dst, int dd, const void* src, int sd, si
 #endif
     return cudaMemcpyPeerAsync(dst, dd, src, sd, n, s);
 }
+// STRATA_TEST_READ_HELP_FAIL=N (tests): the N-th layer that asks the helping card fails as a lost copy does
+static bool read_help_fault() {
+    static const int at = [] { const char* e = std::getenv("STRATA_TEST_READ_HELP_FAIL"); return e ? std::atoi(e) : 0; }();
+    static std::atomic<int> seen{0};
+    return at > 0 && ++seen == at;
+}
 struct HandWorker {
     std::mutex mu;
     std::condition_variable cv;
@@ -5066,9 +5072,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const size_t rb = fused::f16_on() ? (size_t) N * 2 : fused::act_bytes(1, N);   // one token's activations
             for (int64_t t0 = 0; t0 < r.T; t0 += m.ds_th) {
                 const int64_t nt = std::min<int64_t>(m.ds_th, r.T - t0);
-                cudaMemcpyPeerAsync(m.ds_xq, m.device, (const uint8_t*) r.xq + (size_t) t0 * rb, pdev, (size_t) nt * rb, hs);
-                cudaMemcpyPeerAsync(m.ds_ids, m.device, r.ids + t0 * K, pdev, (size_t) (nt * K) * 4, hs);
-                cudaMemcpyPeerAsync(m.ds_w, m.device, r.w + t0 * K, pdev, (size_t) (nt * K) * 4, hs);
+                if (cudaMemcpyPeerAsync(m.ds_xq, m.device, (const uint8_t*) r.xq + (size_t) t0 * rb, pdev, (size_t) nt * rb, hs) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(m.ds_ids, m.device, r.ids + t0 * K, pdev, (size_t) (nt * K) * 4, hs) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(m.ds_w, m.device, r.w + t0 * K, pdev, (size_t) (nt * K) * 4, hs) != cudaSuccess) {
+                    err = std::string("prefill DP share: a copy between the cards: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
                 help_remap(m.ds_ids, m.ds_help + (size_t) l * m.g->n_expert, 1, m.ds_idr, nt * K, (int) m.g->n_expert, hs);
                 fused::group(m.ds_idr, nt * K, (int) K, ne1, m.ds_gu, m.ds_slot, m.ds_src, hs);
                 for (size_t j = 0; j < mine.size();) {   // batches of the share's experts in id order
@@ -5086,7 +5095,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 help_sum16(m.ds_dm, m.ds_slot, m.ds_w, m.ds_idr, (int) m.g->n_expert, m.ds_sum, nt, hs);
                 if (t0 == 0) cudaStreamWaitEvent(hs, L.ev_pdone[peer][(size_t) l], 0);   // its H is free
-                cudaMemcpyPeerAsync((uint8_t*) r.h + (size_t) t0 * N * 2, pdev, m.ds_sum, m.device, (size_t) nt * N * 2, hs);
+                if (cudaMemcpyPeerAsync((uint8_t*) r.h + (size_t) t0 * N * 2, pdev, m.ds_sum, m.device, (size_t) nt * N * 2, hs) != cudaSuccess) {
+                    err = std::string("prefill DP share: the sums' copy back: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             }
             if (cudaEventRecord(L.ev_sum[me][(size_t) l], hs) != cudaSuccess) {
                 err = std::string("prefill DP share: ") + cudaGetErrorString(cudaGetLastError());
@@ -6422,11 +6434,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             cudaEventRecord(P.ev_in, m.cs);
                             const core::OnDevice on(P.dev);
                             const cudaStream_t ps = P.s;
-                            cudaStreamWaitEvent(ps, P.ev_in, 0);
                             const size_t xb = fused::f16_on() ? (size_t) T * N * 2 : fused::act_bytes(T, N);
-                            read_peer_copy(P.hXq, P.dev, m.Xq, m.device, xb, ps);
-                            read_peer_copy(P.hids, P.dev, m.ids, m.device, (size_t) T * K * 4, ps);
-                            read_peer_copy(P.hw, P.dev, m.w, m.device, (size_t) T * K * 4, ps);
+                            if (read_help_fault() || cudaStreamWaitEvent(ps, P.ev_in, 0) != cudaSuccess ||
+                                read_peer_copy(P.hXq, P.dev, m.Xq, m.device, xb, ps) != cudaSuccess ||
+                                read_peer_copy(P.hids, P.dev, m.ids, m.device, (size_t) T * K * 4, ps) != cudaSuccess ||
+                                read_peer_copy(P.hw, P.dev, m.w, m.device, (size_t) T * K * 4, ps) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                err = "prefill: a copy to the helping card failed (layer " + std::to_string(l) + ")";
+                                return false;
+                            }
                             help_remap(P.hids, P.flag_h + (size_t) l * NE, 1, P.ids_rh, T * K, (int) NE, ps);
                             fused::group(P.ids_rh, T * K, (int) K, ne_grp, P.hGU, P.hslot, P.hsrc, ps);
                             const auto& f = lay.fmt[(size_t) l];
@@ -6596,11 +6612,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         if (fh_now) {   // [claude] the helper's sums into H, which this card's experts no longer read
                             PeerPrefill& P = *m.pp;
-                            cudaEventRecord(P.ev_pdone, m.cs);
+                            const bool rec = cudaEventRecord(P.ev_pdone, m.cs) == cudaSuccess;
                             const core::OnDevice on(P.dev);
-                            cudaStreamWaitEvent(P.s, P.ev_pdone, 0);
-                            read_peer_copy(m.H, m.device, P.hsum, P.dev, (size_t) T * N * 2, P.s);
-                            cudaEventRecord(P.ev_done, P.s);
+                            if (!rec || cudaStreamWaitEvent(P.s, P.ev_pdone, 0) != cudaSuccess ||
+                                read_peer_copy(m.H, m.device, P.hsum, P.dev, (size_t) T * N * 2, P.s) != cudaSuccess ||
+                                cudaEventRecord(P.ev_done, P.s) != cudaSuccess) {   // (else the combine reads sums that never came)
+                                (void) cudaGetLastError();
+                                err = "prefill: the helping card's sums did not come (layer " + std::to_string(l) + ")";
+                                return false;
+                            }
                         }
                     } else {
                         // group the (token, k) pairs by expert on the host
