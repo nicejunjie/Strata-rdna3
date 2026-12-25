@@ -1764,6 +1764,10 @@ print(r.choices[0].message.content)
 
 **Anthropic API:** an `image` block with a `base64` (or `url`) source, as usual.
 
+An `http(s)` image URL is read only from a public address: one that leads to this computer or its network (directly, through a redirect or
+through its name) is refused, because any client could otherwise look around in there. For pictures on a server of your own, set
+`"image_url_private": true` in the run config or `STRATA_IMAGE_URL_PRIVATE=1`.
+
 JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last ones are converted to PNG first; agents such as omp send
 WebP). Chat apps with image upload work the same way.
 

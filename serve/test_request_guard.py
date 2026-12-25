@@ -218,6 +218,11 @@ class Slow(Http):
 
 
 class Download(unittest.TestCase):
+    def setUp(self):                 # the servers here are on this computer
+        allowed = mock.patch.object(server, "IMAGE_URL_PRIVATE", True)
+        allowed.start()
+        self.addCleanup(allowed.stop)
+
     def serve(self, get):
         class H(http.server.BaseHTTPRequestHandler):
             do_GET = get
