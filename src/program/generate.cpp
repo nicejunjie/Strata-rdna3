@@ -16490,16 +16490,17 @@ int main(int argc, char** argv) {
             // [claude 12-25] three quarters of the longest contexts are enough of a pool (STRATA_KV_POOL_ENOUGH: percent).  What goes before its last quarter:
             // the buffers a short prompt is read into (own_short below: taken at the first request, `after` is its rule), without which prompts are read into
             // the pool's free end and the next prompt cannot be read ahead; a pool that left nothing also had the driver page the drafter out (Q4_K_M:
-            // 4 MiB free, drafts 0.95 -> 1.3 ms a window).  STRATA_KV_POOL_READ_BUFFERS=0: the pool takes them, as before
+            // 4 MiB free, drafts 0.95 -> 1.3 ms a window).  448 MiB: what the first requests take besides (d1094: 590 MiB after the buffers on the head
+            // card, with 128 to stay free).  STRATA_KV_POOL_READ_BUFFERS=0: the pool takes them, as before
             static const int64_t enough = [] { const char* e = std::getenv("STRATA_KV_POOL_ENOUGH"); const int v = e ? std::atoi(e) : 0; return (int64_t) (v > 0 && v <= 100 ? v : 75); }();
             const int64_t kvp_want = std::min<int64_t>(g_kvp_most, (int64_t) std::min<size_t>(bslot_ss[0].size(), (size_t) std::max<int64_t>(g_kvp_longs, 1)) * g_ms_slot_ctx);
             if (const char* v = std::getenv("STRATA_KV_POOL_READ_BUFFERS"); !(v && v[0] == '0')) {
                 const uint64_t none[2] = {0, 0}, need = strata::prefill::Prefill::bytes_needed(g, ss, 2048, true);
-                leave = leave0 + need + need / 4 + (256ull << 20);
+                leave = leave0 + need + need / 4 + (448ull << 20);
                 const int64_t with = reach(none);
                 if (need == 0 || with < kvp_want / 100 * enough) leave = leave0;
                 std::fprintf(stderr, "strata serve: shared K/V pool: %.0f MiB a card %s for the buffers short prompts are read into (%lld cells would be left)\n",
-                             (double) (need + need / 4 + (256ull << 20)) / 1048576.0, leave == leave0 ? "are not kept" : "stay free", (long long) with);
+                             (double) (need + need / 4 + (448ull << 20)) / 1048576.0, leave == leave0 ? "are not kept" : "stay free", (long long) with);
             }
             // [claude 12-23] every seat has been made and everything is loaded, so what a seat takes is known, not guessed.  The pool comes first: it is to
             // hold every long seat's whole context; short seats are given back, the last first, until it does (or none is left)
