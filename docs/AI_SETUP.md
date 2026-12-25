@@ -1,13 +1,18 @@
 # Installing Strata for a user (instructions for AI agents)
 
 This page is written for an AI coding assistant (Claude Code, Cursor, Codex, GitHub Copilot, ...) that a user asked to
-set up Strata on their PC. Strata runs the Qwen3.8-Flash-Next model locally on one NVIDIA or AMD graphics card plus
+set up Strata on their PC. Strata runs the Qwen3.8-Flash-Next model locally on an AMD graphics card plus
 system RAM (or on an Apple Silicon Mac), and serves an OpenAI- and Anthropic-compatible API on `http://127.0.0.1:8080`.
 The human-oriented version of everything below is [INSTALL.md](INSTALL.md).
 
-You use the **Terminal**: the `strata` command. Install it with one line, then `strata launch` downloads the engine
-for the card and the model, and starts the server. If the Terminal cannot run on this PC, step 9 has the older route
-from source.
+> **NVIDIA cards are not supported by Strata-rdna3**: [the original Strata project](https://github.com/Niko1221/Strata) supports them.
+> If the PC has only NVIDIA cards, tell the user that and stop. An AMD card beside an NVIDIA one is used.
+
+**Install from source (step 9)**: `./setup.sh` compiles the engine for the card. This project publishes no ready-made engine, app or Terminal
+download, and the original project's one-line installers would give the user its engine, without this project's work: do not use them. On
+Windows there is no ready-made engine either; it has to be built first ([AMD_HIP.md](AMD_HIP.md#windows)), and Linux is the tested system.
+Setup starts the model with its own script, `run-<model>.sh`. `strata launch` (steps 3 to 6) does not use the engine setup compiled: it needs an
+engine *package* in the components folder ([packaging/UPDATES.md](../packaging/UPDATES.md)), so skip it unless the user has one.
 
 Work through the steps in order. Tell the user what you are doing in plain words; they may not be technical.
 
@@ -32,16 +37,14 @@ Work through the steps in order. Tell the user what you are doing in plain words
 
 Requirements (details: [INSTALL.md](INSTALL.md#what-you-need)):
 
-- **GPU:** NVIDIA RTX 20, 30, 40 or 50 series, or AMD Radeon RX 7900 XT / XTX, RX 7800 XT / 7700 XT, RX 9060 XT,
-  RX 9070 / 9070 XT, Radeon AI PRO R9700, RX 6800 / 6900 series; 12 GB of VRAM or more (an NVIDIA card with 8 GB runs,
-  slowly). GTX 10 series and older, and integrated GPUs, are not supported; Pascal / Volta cards (P40, V100) and some
-  older AMD cards have experimental paths the user opts into ([OLDER_GPUS.md](OLDER_GPUS.md)). A **Mac** needs Apple
+- **GPU:** AMD Radeon RX 7900 XT / XTX, RX 7800 XT / 7700 XT, RX 9060 XT,
+  RX 9070 / 9070 XT, Radeon AI PRO R9700, RX 6800 / 6900 series; 12 GB of VRAM or more.
+  NVIDIA cards and most integrated GPUs are not supported; some older AMD cards have experimental paths the user opts into ([OLDER_GPUS.md](OLDER_GPUS.md)). A **Mac** needs Apple
   Silicon (M1 or newer), macOS 15 or newer and 16 GB of memory or more ([MAC.md](MAC.md)).
-- **Driver:** NVIDIA 580 or newer. AMD on Linux: the kernel's amdgpu driver; on Windows: a current AMD Adrenalin
-  driver. If the driver is missing or too old, tell the user to update it (NVIDIA App / nvidia.com/drivers, or AMD
-  Software) and restart; do not install drivers yourself unless they ask.
+- **Driver:** on Linux: the kernel's amdgpu driver; on Windows: a current AMD Adrenalin
+  driver. If the driver is missing or too old, tell the user to update it (AMD Software) and restart; do not install drivers yourself unless they ask.
 - **RAM:** 32 GB or more (see step 3). **Disk:** ~80 GB free, ideally on an NVMe SSD. **CPU:** x86-64 with AVX2.
-  Without AVX2 (Xeon E5 v1/v2 and older) the ready-made engine refuses to start; the route from source builds an
+  Without AVX2 (Xeon E5 v1/v2 and older) a normal engine build refuses to start; setup builds an
   experimental and slow engine on the PC (10-20 minutes): tell the user that before starting
   ([INSTALL.md](INSTALL.md#older-cpus-experimental)).
 - **OS:** Windows 10/11, Linux x86-64 (Ubuntu 22.04/24.04 and Debian 12/13 are fully automatic), or macOS on Apple Silicon.
@@ -51,7 +54,6 @@ To check by hand:
 | What | Windows (PowerShell) | Linux | Mac |
 | --- | --- | --- | --- |
 | OS | `[Environment]::OSVersion` | `cat /etc/os-release` | `sw_vers` |
-| NVIDIA GPU, VRAM, driver | `nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv` | the same | - |
 | AMD GPU | `Get-CimInstance Win32_VideoController \| Select-Object Name, AdapterRAM` (AdapterRAM is capped at 4 GB; trust the model name) | `lspci \| grep -i -E 'vga\|display'`; VRAM: `cat /sys/class/drm/card*/device/mem_info_vram_total` (bytes); `rocm-smi` only if ROCm is installed | - |
 | RAM | `(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB` | `free -g` | `sysctl -n hw.memsize` (bytes) |
 | Free disk | `Get-PSDrive -PSProvider FileSystem` | `df -h .` | `df -h ~` |
@@ -63,16 +65,8 @@ If the PC does not meet them, say which part is missing and stop.
 > **This fork publishes no release files.** The installers and the app below are upstream's (Niko1221/Strata), without this fork's work. For this
 > fork, clone the repository and run `./setup.sh` ([README](../README.md)).
 
-One line. It needs no administrator rights. It checks what kind of PC this is, downloads the Terminal archive, checks
-its SHA-256, unpacks it into the user's home folder, checks the release's signed update feed, and puts `strata` on the
-PATH.
-
-```
-Linux, Mac:           curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh
-Windows (PowerShell): irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
-```
-
-On Windows, open a new terminal window afterwards (the PATH changed). Check it: `strata --version`.
+Nothing to download: go to step 9 for the install. `strata` in the commands below is `bin/strata` in the checkout; check it with
+`bin/strata --version`.
 
 ## 3. Pick the model
 
@@ -127,15 +121,15 @@ The flags (all of them, with examples: `strata launch --help`):
 Notes:
 - **No engine for this PC.** `strata launch` does not refuse. It says "Strata couldn't find an engine for this computer",
   goes on to download the model (with `--yes` it does not ask), and ends without starting anything (exit code 0; with `--output json` the answer
-  has `"serving": false` and an `engine_problem`). Tell the user which card was not recognised and stop. Updating the
-  engine later with `strata update` can fix it.
+  has `"serving": false` and an `engine_problem`). Tell the user which card was not recognised and stop. On a PC with only NVIDIA
+  cards it stops before the model download and says why.
 - **Exit codes:** 0 done, 2 a flag or name is wrong, 5 the Terminal or the engine cannot do it, 6 an install or the
   server start failed (the engine log is named in the message), 130 stopped.
 - **Linux:** nothing needs `sudo`: the Terminal does not install packages. **Windows:** the first start may ask once
   whether to allow Strata on the network if you used `--access lan`.
-- **AMD on Windows:** only the AMD driver is needed. The AMD engine is a ready-made download. It has not been run with a
-  model on a real AMD card on Windows by us: ask the user to report how it runs ([AMD_HIP.md](AMD_HIP.md)).
-- **Mac:** the Metal engine is fetched like any other. Pictures are on by default and read on the Mac's GPU ([MAC.md](MAC.md)).
+- **AMD on Windows:** only the AMD driver is needed. There is no ready-made engine: build one with `tools\hip\build_windows.bat` first
+  ([AMD_HIP.md](AMD_HIP.md#windows)). The Windows build is not tested by us.
+- **Mac:** `./setup.sh` builds the Metal engine. Pictures are on by default and read on the Mac's GPU ([MAC.md](MAC.md)).
 
 ## 5. While it downloads, tell the user
 
@@ -195,16 +189,15 @@ With an API key, add `-H "Authorization: Bearer <key>"`.
 - Strata answers one request at a time; `--parallel N` in `strata launch` decodes up to N together
   ([BATCHING.md](BATCHING.md)). API details: [DETAILS.md](DETAILS.md#using-it).
 
-## 9. If the Terminal cannot run: install from source
+## 9. Install from source
 
-Use this only when step 2 does not work on the PC (for example a CPU without AVX2, or no internet access to GitHub
-Releases). It needs git or the zip, and on Linux `sudo` for Python and build tools.
+It needs git or the zip, and on Linux `sudo` for Python and build tools.
 
 ```
-git clone https://github.com/Niko1221/Strata.git
+git clone https://github.com/nicejunjie/Strata-rdna3.git
 ```
 
-Without git: download https://github.com/Niko1221/Strata/archive/refs/heads/main.zip and unzip it. Pick a drive with
+Without git: download https://github.com/nicejunjie/Strata-rdna3/archive/refs/heads/main.zip and unzip it. Pick a drive with
 enough free space: the model files go to a `Strata-data` folder next to the Strata folder (or `--data-dir <path>`
 on another drive). Setup's own check prints the GPU(s), driver, RAM, CPU, free disk and whether this PC can run
 Strata, and installs nothing except Python and the `.venv` it needs to run:
@@ -232,7 +225,7 @@ The flags (all of them: `START-HERE.bat --help`):
 | `--context N` | context in tokens; default by VRAM: 32768 under 14 GB, 65536 under 20 GB, else 131072 |
 | `--vision yes\|no\|gpu\|cpu` | read pictures. Pass `yes` to get the best reader for the card (the CPU under 24 GB, the GPU from 24 GB, any make); `no` turns them off |
 | `--gpu N` / `--gpus 0,1` / `--gpus all` | one card, or several sharing the model (default: the card with the most VRAM) |
-| `--backend cuda\|hip` | NVIDIA or AMD engine; chosen by itself on a PC with only one kind of card |
+| `--prebuilt FOLDER` | an engine you built yourself (Windows: the `dist` folder of `tools\hip\build_windows.bat`) |
 | `--data-dir PATH` | where new model files go. Nothing is moved unless you add `--move-data`; the saved default folder changes only with `--move-data` or `--set-default-data-dir` |
 | `--port N` | the server port (default 8080) |
 | `--host H --api-key K` | listen beyond this PC; only together with a key |
@@ -258,21 +251,17 @@ Notes:
   (e.g. `sudo apt install python3-venv build-essential git`) and then rerun setup.
 - **AMD on Linux:** setup installs ROCm into `.venv` (~10 GB, no sudo) unless a system ROCm 7 exists, and compiles the
   engine for the card (10-20 minutes, once).
-- **AMD on Windows:** setup downloads the ready-made AMD engine (~550 MB, ROCm included) - nothing is compiled and only
-  the AMD driver is needed. Before the model download it runs `engine\strata-device.exe --list-devices`; if that does
-  not list the card, the driver is the problem (tell the user to update AMD Software). One card per model. Pictures use
-  the 24 GB rule like everywhere else.
-- **NVIDIA with no ready-made engine for the card:** setup offers to install build tools and compile (20-40 minutes);
-  `--yes` accepts.
+- **AMD on Windows:** setup stops before any download unless an engine is named: build it with `tools\hip\build_windows.bat`, then add
+  `--prebuilt dist\` to the command. One card per model.
 - **Mac:** `./setup.sh` builds the Metal engine on the Mac (needs Apple's Command Line Tools, `xcode-select --install`).
 
 ## 10. When something fails
 
 | Symptom | What to do |
 | --- | --- |
-| `the NVIDIA driver is too old` | The user updates the driver (NVIDIA App or nvidia.com/drivers) and restarts; run the command again. |
+| `NVIDIA cards are not supported` | The PC has no AMD card Strata can use: tell the user, and stop. |
 | Download or install stopped | Run the same command again; it continues. |
-| `Strata couldn't find an engine for this computer` | The card is not one the engine packages cover, or the update feed was not reachable. Check the card against the list in step 1, check the internet, run `strata doctor`, then `strata update`. |
+| `Strata couldn't find an engine for this computer` | No engine is installed yet. Check the card against the list in step 1, then run `./setup.sh` (step 9). |
 | `port 8080 is already in use` | Strata is already running (check `/health` and `strata launch --status`), or use `--port 8081`. |
 | Very slow, disk busy, or "the engine stopped unexpectedly" | Not enough free RAM: close programs, or choose a smaller size (`q2_0` or `iq2_xs`). |
 | `ExpertCache: cudaMalloc(...) failed: out of memory` with free VRAM (Windows) | The page file is off or tiny: set a fixed size (Custom size, the same initial and maximum size, e.g. 65536 MB) and restart; a page file Windows grows on demand ("System managed") may not grow in time (#60). |

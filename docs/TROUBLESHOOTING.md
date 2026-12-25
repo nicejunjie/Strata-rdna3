@@ -8,10 +8,10 @@ error messages, with the older engine fixes, is in the [details](DETAILS.md#trou
 **A warning says Strata "couldn't find an engine for this computer".**
 The engine is the part that talks to your graphics card. Strata only warns and still downloads the
 model, and the model files stay on your computer, but the model may not run until the right engine is installed. The usual
-reasons are that no engine is installed yet and the update source has none for your card, that the engine found is for
+reasons are that no engine is installed yet (on Linux `./setup.sh` compiles one; Strata-rdna3 publishes no ready-made ones), that the engine found is for
 another make of card, or that the graphics driver is too old. In the app, open Settings, then Engine. In the Terminal, the
-message names the next step: run `strata update` and start again. If your computer has no NVIDIA or AMD graphics card
-(only an Intel UHD or Iris chip, an AMD processor graphics chip, a virtual machine, or Windows on ARM), Strata says so and
+message names the next step. If your computer has no AMD graphics card
+(only an NVIDIA card, which [the original Strata project](https://github.com/Niko1221/Strata) supports, or only an Intel UHD or Iris chip, an AMD processor graphics chip, a virtual machine, or Windows on ARM), Strata says so and
 there is nothing to install: it needs a computer that has one. The model files stay where they are.
 
 **"This model needs a newer engine." (the app), or a button called Update engine.**
@@ -125,9 +125,8 @@ can freeze or slow to a few tokens a second with a very small reserve.
 **It stopped while downloading or installing.**
 Run `START-HERE.bat` (Linux: `./setup.sh`) again. It continues where it stopped.
 
-**It says the NVIDIA driver is too old.**
-Update it (NVIDIA App or [nvidia.com/drivers](https://www.nvidia.com/drivers)), restart the PC, and run
-`START-HERE.bat` again.
+**It says NVIDIA cards are not supported.**
+Strata-rdna3 is for AMD Radeon cards. [The original Strata project](https://github.com/Niko1221/Strata) supports NVIDIA cards.
 
 **It says port 8080 is already in use.**
 Strata is already running. Look for its window. Or another program uses the port: `START-HERE.bat --port 8081`.
@@ -177,7 +176,7 @@ for `MADV_HUGEPAGE` on top (a fragmented machine spent minutes compacting memory
 that request on any setting.
 
 **Setup says the engine does not match GitHub's checksum.**
-Setup checks the downloaded ready-made engine against the SHA-256 GitHub publishes. On a mismatch the file is corrupt or was changed on the way, so setup deletes it and stops; run setup again to download it afresh. If GitHub gives no checksum (offline, rate limited, another mirror), setup stops too: run it again later. `STRATA_SKIP_SHA256=1` skips the check, only if you insist. An engine from a folder of your own (`--prebuilt FOLDER`) is installed with a warning.
+This is about an engine you named by address (`--prebuilt URL`): setup downloads none by itself. It checks the file against the SHA-256 GitHub publishes. On a mismatch the file is corrupt or was changed on the way, so setup deletes it and stops; run setup again to download it afresh. If GitHub gives no checksum (offline, rate limited, another mirror), setup stops too: run it again later. `STRATA_SKIP_SHA256=1` skips the check, only if you insist. An engine from a folder of your own (`--prebuilt FOLDER`) is installed with a warning.
 
 ## While it answers
 
@@ -310,7 +309,7 @@ R9700) in the `env` block of the server JSON, then a restart. Experimental, one 
 ## Still stuck?
 
 Look in the [full troubleshooting table](DETAILS.md#troubleshooting), or open an
-[issue](https://github.com/Niko1221/Strata/issues) and attach one file: the one `--debug` writes (see
+[issue](https://github.com/nicejunjie/Strata-rdna3/issues) and attach one file: the one `--debug` writes (see
 [above](#the-desktop-app-and-the-terminal)). If you cannot start Strata from a terminal, attach the log: in the app, the file Save logs writes (see
 [above](#the-desktop-app-and-the-terminal)); in the Terminal, the output of `strata doctor`; with the installer,
 `strata-<model>.log` from the Strata folder. Say which one you use (app, Terminal or the installer), your Strata and

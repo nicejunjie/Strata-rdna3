@@ -1,15 +1,19 @@
 # Installing Strata
 
-Everything about installing, starting, updating and configuring Strata, on Windows, Linux and Mac, with an NVIDIA
-or an AMD graphics card or an Apple Silicon Mac. The short version is in the [README](../UPSTREAM_README.md#install). An AI
+Everything about installing, starting, updating and configuring Strata, on Linux with an AMD
+graphics card (tested), Windows and Mac. The short version is in the [README](../UPSTREAM_README.md#install). An AI
 coding assistant can do all of this for you with [AI_SETUP.md](AI_SETUP.md).
 
-There are three ways to install it. Take the first one unless you have a reason not to:
+> **NVIDIA cards are not supported by Strata-rdna3**: [the original Strata project](https://github.com/Niko1221/Strata) supports them.
 
-1. **[The app](#the-app):** a desktop program with the engine inside. Install it, pick a model, chat.
+Strata-rdna3 publishes no ready-made engine, app or Terminal download, and fetches none from the original project. **Install from source**
+(way 3 below; on Linux setup compiles the engine for your card). The app and `strata launch` do not use the engine setup
+compiled: they need an engine package in their components folder ([packaging/UPDATES.md](../packaging/UPDATES.md)):
+
+1. **[The app](#the-app):** a desktop program: pick a model, chat.
 2. **[The Terminal](#the-terminal):** one line in a terminal, then `strata launch`. For scripts, servers and AI agents.
-3. **[From source](#from-source-windows):** `START-HERE.bat` on Windows, `./setup.sh` on Linux and Mac. It builds or
-   fetches the engine itself.
+3. **[From source](#from-source-windows):** `START-HERE.bat` on Windows, `./setup.sh` on Linux and Mac. On Linux and Mac
+   it builds the engine itself; on Windows you build it first ([AMD cards](#amd-cards)).
 
 > **On this page:** [What you need](#what-you-need) · [The app](#the-app) · [The Terminal](#the-terminal) ·
 > [From source: Windows](#from-source-windows) · [Linux](#from-source-linux) ([build from git](#build-from-git-on-linux-to-try-a-pull-request-or-change-the-code)) · [Mac](#from-source-mac) ·
@@ -21,21 +25,17 @@ There are three ways to install it. Take the first one unless you have a reason 
 
 | | |
 | --- | --- |
-| **GPU** | **NVIDIA** RTX 20, 30, 40 or 50 series, **12 GB VRAM or more** (8 GB runs, slowly). Measured on an RTX 5070 and an RTX 3090; RTX 20 (Turing, since 0.1.27) was tested by a contributor on an RTX 2070. **AMD** Radeon RX 7900 XT / XTX, RX 9070 / 9070 XT and Radeon AI PRO R9700 (validated), RX 7800 XT / 7700 XT and RX 9060 XT (validated by their owners), RX 6800 / 6900 series (community-reported), with 12 GB of VRAM or more. See [AMD cards](#amd-cards). |
+| **GPU** | **AMD** Radeon RX 7900 XT / XTX, RX 9070 / 9070 XT and Radeon AI PRO R9700 (validated), RX 7800 XT / 7700 XT and RX 9060 XT (validated by their owners), RX 6800 / 6900 series (community-reported), with 12 GB of VRAM or more. See [AMD cards](#amd-cards). |
 | **RAM** | Enough for the size you pick ([which model](MODELS.md#pick-by-memory)); **64 GB** runs every size. A big GPU makes up for less RAM - the [low-RAM mode](MODELS.md#a-big-graphics-card-and-little-ram). |
 | **CPU** | x86-64 with AVX2 (any Intel/AMD desktop CPU from the last ~8 years). AVX-512 (Ryzen 7000/9000) is a bit faster. Older CPUs without AVX2 are experimental and slow: [Older CPUs](#older-cpus-experimental). |
 | **Disk** | The app and its engine take about 1-3 GB. ~70-80 GB free for the model, ~6 GB for the MTP layer (+1 GB with images). Q2_0 on an AVX-512 CPU also writes a one-time ~40 GB copy of its experts for the fast CPU kernel. On Linux with an AMD card, ROCm takes ~10 GB more when setup installs it. An NVMe SSD is strongly recommended: it makes the first start much faster. |
 | **OS** | Windows 10/11, Linux (Ubuntu 22.04/24.04 and Debian 12/13 get everything installed automatically; the app also runs on Fedora 44), or a Mac with Apple Silicon (M1 or newer) and macOS 15 or newer ([Mac](MAC.md)). |
-| **Driver** | **NVIDIA:** a current driver, version 580 or newer ([nvidia.com/drivers](https://www.nvidia.com/drivers) or the NVIDIA App). **AMD:** on Linux the kernel's amdgpu driver (no ROCm install needed); on Windows a current AMD Software: Adrenalin Edition driver ([amd.com/support](https://www.amd.com/en/support)). |
+| **Driver** | On Linux the kernel's amdgpu driver (no ROCm install needed); on Windows a current AMD Software: Adrenalin Edition driver ([amd.com/support](https://www.amd.com/en/support)). |
 
-The driver is the only thing you install yourself. With the app, the engine is inside the installer. With the
-Terminal, `strata launch` fetches the engine for your card from the signed update feed, and nothing is compiled.
-Installing from source sets up the rest as well, the first time: Python 3.12 if you have none (for your user
+The driver is the only thing you install yourself. Installing from source sets up the rest, the first time: Python 3.12 if you have none (for your user
 account, no admin), a private Python environment in `.venv/`, the Strata engine, the model and the MTP draft layer.
-On NVIDIA it uses the ready-made engine for RTX
-20/30/40/50 and NVIDIA's CUDA libraries from pip (~0.4 GB); if no ready-made engine fits your PC, it offers to install
-the build tools (Visual Studio Build Tools + CUDA Toolkit on Windows, `build-essential` + CUDA on Ubuntu) and compiles
-the engine for your GPU (asks first; 20-40 minutes once). More: [details](DETAILS.md#before-you-start).
+The engine is compiled on your PC for your card (Linux: 10-20 minutes, once; it asks before it installs build tools).
+More: [details](DETAILS.md#before-you-start).
 
 The normal Python install uses `requirements.txt` and does not install CMake or Ninja. If setup has to compile an
 engine or image encoder, it uses existing CMake/Ninja tools when available and installs missing pinned helpers from
@@ -44,27 +44,10 @@ packages during an update.
 
 ## The app
 
-> **This fork publishes no release files.** The installers and the app below are upstream's (Niko1221/Strata), without this fork's work. For this
-> fork, clone the repository and run `./setup.sh` ([README](../README.md)).
+> Strata-rdna3 publishes no app installer. The app's sources are in `apps/`; it needs an engine package in its components folder. The rest of
+> this section describes the app once it is there.
 
-The app is the easiest way. It has the engine inside, so there is nothing to build and no setup window.
-
-1. Download the installer for your system from the [releases page](https://github.com/Niko1221/Strata/releases/latest).
-   The page says which installer is for which graphics card (NVIDIA or AMD). Take the one that matches yours.
-   - **Windows 10 / 11:** run the `.exe`. It installs for your user and needs no administrator rights. Windows may
-     say "Windows protected your PC", because the installer is not code-signed yet. Choose **More info**, then
-     **Run anyway**. The installer asks for the folder (by default `%LOCALAPPDATA%\Programs\Strata`): on a PC
-     with little space on C:, pick a folder on another drive that you can write to (not Program Files, which needs
-     an administrator). Updates from inside the app go into the same folder. The engine inside the app
-     (`%LOCALAPPDATA%\Strata\components`) stays on C:; `STRATA_COMPONENTS_DIR` moves it, and the models go to the
-     folder you choose in the app.
-   - **Linux:** the `.AppImage`. Make it runnable (right-click, Properties, Permissions, "Allow executing file as
-     program", or `chmod +x`), then double-click it. It needs FUSE 2: `sudo apt install libfuse2` on Ubuntu 22.04,
-     `sudo apt install libfuse2t64` on Ubuntu 24.04 and newer, `sudo dnf install fuse fuse-libs` on Fedora. Without
-     FUSE you can still start it with `--appimage-extract-and-run` after the file name. The NVIDIA build needs
-     driver 580 or newer.
-   - **Mac:** the `.dmg`. Open it, drag Strata onto Applications, then open Strata from there. It needs Apple
-     Silicon and macOS 15 or newer. If macOS says the app is "damaged", the file is fine: see [MAC.md](MAC.md).
+1. Get the app and an engine package ([packaging/UPDATES.md](../packaging/UPDATES.md) says how both are built).
 2. Start Strata. The first start is a little slower on Linux and Mac, because the engine inside the app is copied
    into your home folder.
 3. The first screen reads your PC and recommends a model that fits. Press the install button. The download is
@@ -87,45 +70,26 @@ On a Mac pictures are on by default and read on the GPU ([MAC.md](MAC.md)). Ever
 The Terminal is the `strata` command. It uses the same engine, models and saved settings as the app, and it is the
 way for scripts, servers and AI agents. Linux (x86-64), Mac (Apple Silicon) and Windows (x64) are supported.
 
-Linux and Mac:
-
-```sh
-curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh
-```
-
-Windows (PowerShell):
-
-```powershell
-irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
-```
-
-The installer finds out which computer this is, downloads the Terminal archive, checks its SHA-256, unpacks it into
-your home folder (`~/.local/share/strata/terminal`, or `%LOCALAPPDATA%\Strata\terminal` on Windows; no
-administrator rights), checks the release's signed update feed with the Terminal it just unpacked (if that check
-fails it removes what it unpacked), and puts `strata` on your PATH. On Windows, open a new terminal window
-afterwards. Then:
+`strata` is `bin/strata` in a clone of this repository; there is no installer to download.
 
 ```sh
 strata launch                                 # guided screens: model, context, pictures, who may connect, then serve
 strata launch --model q2_0 --yes --no-tui    # the same without questions (scripts, agents)
 ```
 
-`strata launch` downloads the engine for your graphics card (signed, and test-started before it is used) and the
-model, starts serving on `http://127.0.0.1:8080` and shows the monitor. It never opens a browser unless you add
+`strata launch` needs an engine package in the components folder (it fetches one only from a source you name with
+`--feed` or `STRATA_UPDATE_FEED`: signed, and test-started before it is used). It downloads the model, starts serving on `http://127.0.0.1:8080` and shows the monitor. It never opens a browser unless you add
 `--open`. Its flags and screens: [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md).
 
 **Update:** `strata update --check` says what would change, `strata update` installs the new engine (it is test-started
 first and switched only if that works; the previous engine is kept), `strata components rollback` goes back. It
 refuses while a model is being served. **Check your PC and the installed engine:** `strata doctor`.
 
-To read the install script before you run it, download it first (`curl -fsSL <address> -o install.sh`), read it,
-then run `sh install.sh`.
-
 ## From source: Windows
 
-1. [Download this project](https://github.com/Niko1221/Strata/archive/refs/heads/main.zip) and unzip it (or
-   `git clone` it).
-2. Double-click **`START-HERE.bat`**.
+1. [Download this project](https://github.com/nicejunjie/Strata-rdna3/archive/refs/heads/main.zip) and unzip it (or
+   `git clone` it), and build the engine once with `tools\hip\build_windows.bat` ([AMD cards](#amd-cards)).
+2. Run **`START-HERE.bat --prebuilt dist\`** in the Strata folder.
 3. Answer a few questions - or just press Enter each time for the recommended choice ([the questions](#setups-questions)).
 
 Then it downloads everything (the model is ~70 GB, so the first time takes a while - you can stop and it picks up
@@ -163,17 +127,16 @@ You do not need the app or the AppImage for this: the source install builds the 
 everything in the checkout, so you can edit, rebuild and test.
 
 ```bash
-git clone https://github.com/Niko1221/Strata.git && cd Strata
-./setup.sh              # first run: .venv, the engine build (build/, or build-hip/ on a Radeon), the model, then it serves
+git clone https://github.com/nicejunjie/Strata-rdna3.git && cd Strata-rdna3
+./setup.sh              # first run: .venv, the engine build (build-hip/), the model, then it serves
 ```
 
 - **What it needs:** `git`, a C++ compiler and `cmake` (setup installs the build tools through `sudo apt` on
-  Debian and Ubuntu; elsewhere install them first), and the CUDA Toolkit for NVIDIA or ROCm with the HIP compiler for
-  a Radeon card ([AMD_HIP.md](AMD_HIP.md)). Python goes into `.venv` of the checkout.
+  Debian and Ubuntu; elsewhere install them first), and ROCm with the HIP compiler
+  ([AMD_HIP.md](AMD_HIP.md); setup can install it). Python goes into `.venv` of the checkout.
 - **After you change the code:** run `./setup.sh` again. It compiles only what changed and starts the model. To
   update without starting: `git pull`, then `./update.sh`. By hand, the build folder is an ordinary CMake build:
-  `cmake --build build --target strata -j8` (`build-hip` for a Radeon card; the options are in
-  [AMD_HIP.md](AMD_HIP.md)).
+  `cmake --build build-hip --target strata -j8` (the options are in [AMD_HIP.md](AMD_HIP.md)).
 - **To try a pull request:** `git fetch origin pull/<number>/head:pr-<number> && git checkout pr-<number>`, then
   `./setup.sh`. `git checkout main` goes back; the next `./setup.sh` rebuilds.
 - **Settings for the engine** (for example `STRATA_HIPBLASLT_TUNING=/path/to/table.txt`) go into the `"env"` object of
@@ -187,10 +150,8 @@ git clone https://github.com/Niko1221/Strata.git && cd Strata
   ```
 
   (`bin/strata` is the same `strata` command as the Terminal's: `bin/strata --help` lists the rest.)
-- **Only compile, without the installer:** the engine is a normal CMake project. For NVIDIA:
-  `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native &&
-  cmake --build build --target strata -j8`. The options, and the flags setup passes, are in `setup.py` (search for
-  `-DSTRATA_`).
+- **Only compile, without the installer:** the engine is a normal CMake project: [AMD_HIP.md](AMD_HIP.md) has the commands. The
+  options, and the flags setup passes, are in `setup.py` (search for `-DSTRATA_`).
 
 ## From source: Mac
 
@@ -201,27 +162,23 @@ questions. The app and the Terminal do not build anything. All of it, and what f
 
 ## AMD cards
 
-The app and the Terminal pick the AMD engine for a Radeon card by themselves. From source the steps are the same as with NVIDIA: `START-HERE.bat` on Windows, `./setup.sh` on Linux. Setup finds the Radeon
-card and chooses the AMD (HIP) engine by itself on a PC with no NVIDIA card Strata can use; `--backend hip` chooses
-it on a PC that has both. Supported cards: RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX 9060 XT
+Linux: `./setup.sh`. Setup finds the Radeon card and compiles the AMD (HIP) engine for it, also on a PC that has an NVIDIA card beside it.
+
+Windows: there is no ready-made engine yet. Build one with `tools\hip\build_windows.bat`, then run `START-HERE.bat --prebuilt <its dist folder>`
+([AMD_HIP.md](AMD_HIP.md#windows)). Without one, setup stops before it downloads anything. Linux is the system this project is tested on.
+
+ Supported cards: RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX 9060 XT
 (gfx1200), RX 9070 / 9070 XT and Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030). Integrated
 Radeon GPUs are listed as not supported.
 
 On Linux setup uses a system ROCm 7 when there is one, or installs ROCm into `.venv` from AMD's wheels (~10 GB, no
 sudo), and compiles the engine on your PC for the card (10-20 minutes, once; it needs a C++ compiler and git:
-`sudo apt install build-essential git`). Several AMD cards share the model with `--gpus`, as on NVIDIA.
+`sudo apt install build-essential git`). Several AMD cards share the model with `--gpus`.
 
-What differs from NVIDIA for now: `--calibrate` is NVIDIA-only, and Unsloth's 4-bit model needs an NVIDIA card. Measurements per card, the
+Measurements per card, the
 build by hand and the tuning tables: [AMD_HIP.md](AMD_HIP.md).
 
 ## Two or three cards
-
-**Two or three NVIDIA cards?** Just run `START-HERE.bat`: it lists your cards, says which ones Strata can use, and
-asks whether to share the model across them (recommended when two can). An install made on one card asks once at
-its next start. Or choose yourself: `START-HERE.bat --gpus 0,2` (both, remembered), `--gpus all`, or `--gpu 0` (one
-card, this start only). Each card keeps the experts of its own layers, and prompts flow through the cards in a
-pipeline: on an RTX 5080 + RTX 3090 prompts were read 18-20% faster than on the 5080 alone, decoding on par.
-Every card must be an RTX 20 series or newer with 8 GB or more. See [MULTI_GPU.md](MULTI_GPU.md).
 
 **Several AMD cards:** setup takes one card (the one with the most VRAM, or `--gpu N`) unless you name more:
 `--gpus 1,0` splits the model's layers across them, the faster card goes last and is the Main card (`--gpu-roles 1=main,0=helper` says it yourself; docs/MULTI_GPU.md; numbers as setup lists them). A
@@ -229,19 +186,15 @@ split pays only when no single card holds the model's experts ([AMD_HIP.md](AMD_
 
 ## Docker (Linux)
 
-Ready-made images for NVIDIA (CUDA 13 and CUDA 12), AMD (RX 9000 / R9700 and RX 7000) and Intel Arc cards, with the Terminal
-inside: `docker run` one command, the model downloads on the first start into a volume, nothing is compiled on your computer.
-Which image for which card, the commands, Docker Compose, the API key, updating and troubleshooting: [DOCKER.md](DOCKER.md).
-Building from source: `docker build -t strata:src .` (CUDA 13; [DOCKER.md](DOCKER.md#build-it-yourself)).
+Strata also runs as a container. This project publishes no ready-made images: you build the image from an engine package of your own.
+The commands, Docker Compose, the API key, updating and troubleshooting: [DOCKER.md](DOCKER.md).
 
 ## Older CPUs (experimental)
 
-Strata's ready-made engine needs AVX2 (Intel Haswell 2013, AMD Zen 2017 or newer). Since 0.1.39 an older CPU - AVX
+A normal engine build needs AVX2 (Intel Haswell 2013, AMD Zen 2017 or newer). Since 0.1.39 an older CPU - AVX
 only (Sandy Bridge / Ivy Bridge, Xeon E5 v1/v2, AMD Bulldozer) or SSE4.2 only (Nehalem / Westmere, Xeon X5600) - runs
 as an **experimental** build that setup compiles on that PC. Run setup as usual: it says the CPU has no AVX2, warns
-that this is experimental and slow, and compiles the engine (10-20 minutes, once; Windows needs the Visual Studio Build
-Tools and the CUDA Toolkit, which setup offers to install). It does not stop. The ready-made engine still refuses such
-a CPU, and says so.
+that this is experimental and slow, and compiles the engine (10-20 minutes, once). It does not stop.
 
 What differs in that build (`STRATA_ISA_FLOOR=avx` or `none`, chosen from the CPU):
 
@@ -257,7 +210,7 @@ What differs in that build (`STRATA_ISA_FLOOR=avx` or `none`, chosen from the CP
   token as the normal build (ggml-cpu rounds the CPU experts differently, as the AVX2 kernel does from the AVX-512
   one). Contributors ran earlier versions of the same approach on a Xeon E5-2680 (2.87 tok/s with a GTX 1080 Ti)
   and on Xeon E5-2687W / X5690 machines.
-- AMD cards: Linux only (setup compiles the AMD engine there anyway); NVIDIA on Windows and Linux.
+- Linux only (setup compiles the engine there anyway).
 - Two-socket Xeons: memory on the other socket is slow; keep the RAM on one CPU if you can.
 
 By hand: `cmake ... -DSTRATA_ISA_FLOOR=avx` (or `none`) builds it; `STRATA_ISA_FLOOR=avx` set for setup builds it on
@@ -274,9 +227,9 @@ how it checks it: [SAFETY.md](SAFETY.md).
 
 **From source: `UPDATE.bat`** (Linux: `./update.sh`) updates Strata without starting the model - for when the GPU is busy with
 something else, or you just want the new version ready. In a `git clone` it runs `git pull`, then does what
-`START-HERE.bat` does before a start: the engine (a new ready-made one when the new version needs it; on Linux a
-compiled engine is compiled again when its source changed), the Python packages, and each installed model's settings
-and draft subset. The model files are not touched (at most a new engine is downloaded) and no question is asked.
+`START-HERE.bat` does before a start: the engine (on Linux it is
+compiled again when its source changed; one you named with `--prebuilt` is kept), the Python packages, and each installed model's settings
+and draft subset. The model files are not touched and no question is asked.
 Close the model's window first (a running engine cannot be replaced); start the model later with `START-HERE.bat` as
 usual. In a copy that was downloaded as a zip it says to download the new zip (below): it cannot fetch new files
 itself.
@@ -379,7 +332,7 @@ START-HERE.bat --gpus 0,2                       several GPUs sharing the model
 START-HERE.bat --vram-reserve-mib 2048          leave 2 GB of VRAM free for other programs (remembered)
 START-HERE.bat --no-browser                     do not open the chat page when the model is ready (remembered;
                                                 --browser undoes it)
-START-HERE.bat --setup --backend hip            the AMD engine on a PC that also has an NVIDIA card
+START-HERE.bat --setup --prebuilt dist\         an engine you built yourself (tools\hip\build_windows.bat)
 START-HERE.bat --setup --host 0.0.0.0 --api-key <secret>     reachable from other devices, with a key
 START-HERE.bat --calibrate                      tune the engine for this PC (about 15-30 minutes, longer on a slow card), then start
 START-HERE.bat --check                          only check this PC

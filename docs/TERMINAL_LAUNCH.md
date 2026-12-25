@@ -4,22 +4,16 @@ One command for the whole path: choose a model, tune it, start serving, and watc
 in the Terminal's look, with presets, an Advanced table, an access choice and a Connect view for your coding apps. Text previews of every screen are in
 [docs/terminal-previews/](terminal-previews/) (`launch-*.txt`).
 
-## Install (one line)
+## Install
 
-```sh
-curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh          # Linux, macOS
-irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex                # Windows PowerShell
-```
+`strata` is `bin/strata` in a clone of this repository. `strata launch` needs an engine package in its components folder
+([packaging/UPDATES.md](../packaging/UPDATES.md)); it does not use the engine `./setup.sh` compiles, which setup starts by itself. Strata-rdna3
+publishes no release files, and nothing here fetches the original project's: `strata update` says there is nothing to update from
+(`strata_control/release_source.json`), unless a source is named with `--feed` or `STRATA_UPDATE_FEED`. A PC with only NVIDIA cards is told
+that they are not supported, before any download.
 
-It finds out which computer this is, downloads the Terminal archive named in the release folder's `install-manifest.txt`, checks its SHA-256, unpacks it into your
-home (`~/.local/share/strata/terminal`, `%LOCALAPPDATA%\Strata\terminal`; no administrator rights), checks the release's signed feed with the Terminal it just unpacked
-(`strata update --check`; if that fails it removes what it unpacked), puts `strata` on your PATH and prints `Installed. Run: strata launch`. The engine (the part that talks
-to your graphics card) comes with the first model: `strata launch` fetches the one for your card from the same release folder, signed, and test-starts it before using it.
-**This fork publishes no release files**: these one-line installers install upstream's Strata, without this fork's work. For this fork, clone
-the repository and run `./setup.sh`; `strata update` then says there is nothing to update from (`strata_control/release_source.json`), unless a
-source is named with `--feed` or `STRATA_UPDATE_FEED`.
-
-Upstream's release folder is the latest GitHub release of Niko1221/Strata (`https://github.com/Niko1221/Strata/releases/latest/download`). The script only fetches and checks; read it first if you like (it is the same file as `install.sh` / `install.ps1` in the repository's `packaging` folder and in the release). Set `STRATA_FEED` to another folder to try a local one; `packaging/make_local_feed.py` builds a test-signed one. How far to trust a piped installer is in [SECURITY.md](../SECURITY.md).
+`packaging/install.sh` and `install.ps1` install a Terminal archive from a release folder you name in `STRATA_FEED`;
+`packaging/make_local_feed.py` builds a test-signed one. How far to trust a piped installer is in [SECURITY.md](../SECURITY.md).
 
 ## The screens (`strata launch`)
 
@@ -89,7 +83,7 @@ words (for example: Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; OpenCode
 
 ## Boxes the installer cannot set up
 
-`setup.py` sets up NVIDIA (CUDA) and AMD (HIP) cards. For an Intel Arc card its Linux path is a container build that the Terminal does not run: if the model's files and their prepared pack are
+`setup.py` sets up AMD (HIP) cards. For an Intel Arc card its Linux path is a container build that the Terminal does not run: if the model's files and their prepared pack are
 already on the disk, `strata launch` writes the run settings itself and says so; otherwise it says which file is missing. Nothing is downloaded or compiled in that case.
 
 ## Models you already have

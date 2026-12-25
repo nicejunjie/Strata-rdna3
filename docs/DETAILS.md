@@ -543,10 +543,9 @@ What the first start installs: in this folder `.venv/`, `engine/` and `third_par
 elsewhere) finds them and sets itself up the same way. The place is remembered per user (`%APPDATA%\Strata\settings.json`,
 `~/.config/strata/settings.json`); `--data-dir` chooses another. Installs from before 0.1.16 are moved there by the next
 start (a rename on the same drive; files on another drive are used where they are).
-Python 3.12 if you have none (for your user account, no admin), a private Python environment, NVIDIA's CUDA libraries
-(from pip, ~0.4 GB), the ready-made Strata engine for RTX 20/30/40/50, the model and the MTP draft layer. If no
-ready-made engine fits your PC, it offers to install the build tools (Visual Studio Build Tools + CUDA Toolkit on
-Windows, `build-essential` + CUDA on Ubuntu) and compiles the engine for your GPU (asks first; 20-40 minutes once).
+Python 3.12 if you have none (for your user account, no admin), a private Python environment, the Strata engine (compiled on Linux for your
+AMD card, 10-20 minutes once; on Windows the one you built, [AMD_HIP.md](AMD_HIP.md#windows)), the model and the MTP draft layer.
+NVIDIA cards are not supported by Strata-rdna3.
 
 ---
 

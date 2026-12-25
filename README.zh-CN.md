@@ -1,3 +1,7 @@
+> [!NOTE]
+> This is the original [Niko1221/Strata](https://github.com/Niko1221/Strata) README, kept for reference; its downloads are that project's.
+> **Strata-rdna3** is for AMD Radeon cards and is built from source, NVIDIA cards are not supported: see [README.md](README.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="apps/host/public/brand/strata-lockup-dark.svg">

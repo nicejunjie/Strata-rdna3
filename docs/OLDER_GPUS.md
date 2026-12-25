@@ -1,5 +1,8 @@
 # Older GPUs (experimental)
 
+> **NVIDIA cards are not supported by Strata-rdna3**: [the original Strata project](https://github.com/Niko1221/Strata) supports them.
+> Its cards are described here only because the sources are shared; setup stops on a PC with only NVIDIA cards.
+
 Strata's supported cards are NVIDIA RTX 20 / 30 / 40 / 50 and the AMD cards in [AMD_HIP.md](AMD_HIP.md). The cards
 below run through **opt-in, experimental** paths that community members wrote and measured on their own machines. The
 maintainers have one of these cards, a Tesla P100, and test on it; they have none of the others: each path is

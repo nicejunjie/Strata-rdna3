@@ -60,8 +60,8 @@ That is the full list found in the code. Some details:
 
 - **Nothing checks for updates in the background.** The app does not check when it starts, and not when you open Settings,
   Engine either: that screen shows the result of your last check, or nothing if you have not checked. The checks in the table
-  run when you press a button or run a command. With no connection, the check says so and nothing else happens. The Terminal fetches an engine by itself only when none is
-  installed, and `strata launch` asks first.
+  run when you press a button or run a command. With no connection, the check says so and nothing else happens. The Terminal fetches an engine only from a source you
+  name (`--feed`, `STRATA_UPDATE_FEED`); Strata-rdna3 fetches no ready-made engine by default.
 - **Starting and serving never download.** `strata serve` and the app's load button fetch nothing. The app sets
   `STRATA_PACKAGED=1` and `STRATA_NO_ACQUIRE=1` for its parts (`apps/desktop/src-tauri/src/main.rs`), and the downloaders
   refuse to run under them (`strata_control/acquisition.py`, `apps/host/server/acquisition.mjs`). That is why the app
@@ -69,8 +69,7 @@ That is the full list found in the code. Some details:
 - **The engine itself has no network code.** The part of Strata that runs the model (`src/`, `include/`, `sycl/`, `metal/`)
   contains no networking. The app's own pages load no fonts, scripts or trackers from the internet.
 - **Building from source** reaches more places. Python from python.org or winget (`START-HERE.bat`), a standalone Python
-  from GitHub on a Mac (`setup.sh`), Python packages from PyPI (`requirements.txt`, pinned versions), NVIDIA's CUDA libraries
-  from PyPI and, on Ubuntu and Debian, NVIDIA's apt key and packages, AMD's ROCm wheels, the Vulkan SDK from LunarG, and
+  from GitHub on a Mac (`setup.sh`), Python packages from PyPI (`requirements.txt`, pinned versions), AMD's ROCm wheels, the Vulkan SDK from LunarG, and
   llama.cpp and stable-diffusion.cpp source from GitHub. These run only while you run the setup.
 
 ## What stays on your PC
@@ -189,7 +188,7 @@ it and compare. Strata has not had an outside security audit yet.
 
 To report a security problem, use GitHub's private reporting (the repository's **Security** tab), as described in
 [SECURITY.md](../SECURITY.md). Ordinary questions and ideas can go to an
-[issue](https://github.com/Niko1221/Strata/issues).
+[issue](https://github.com/nicejunjie/Strata-rdna3/issues).
 
 ## Where to check this in the code
 

@@ -1,5 +1,8 @@
 # Strata on a Mac (Apple Silicon, Metal)
 
+> Strata-rdna3 publishes no Mac app or ready-made engine: use `./setup.sh`, which builds it. What this page says about the `.dmg` and the
+> Terminal's download describes [the original project](https://github.com/Niko1221/Strata).
+
 Strata runs on Apple Silicon Macs through its own engine on Metal. This is the same engine as on a PC. The NVIDIA
 kernels are replaced by Metal ones (`metal/`), and the host code and the server are the PC's. There are two ways in:
 
