@@ -788,5 +788,33 @@ class AnotherCardFamilyNote(unittest.TestCase):
         self.assertEqual(report["note"], "This build of Strata is for AMD RX 7000 cards. This computer has an AMD RX 9000 card (gfx1201). Ask for the RX 9000 build.")
 
 
+class DirectServer(unittest.TestCase):
+    """10-control 4: a server started by its run script is seen by the updater, whose test start loads a second model."""
+
+    def test_a_directly_started_server_counts_as_serving(self):
+        import subprocess
+        import sys as _sys
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder, "run.json")
+            config.write_text(json.dumps({"exe": "/nonexistent/strata", "args": [], "tokenizer": folder}))
+            for name, text in (("vocab.json", '{"a": 0}'), ("merges.txt", "a a"), ("token_type.json", "[1]")):
+                Path(folder, name).write_text(text)
+            code = ("import sys; from serve import server\n"
+                    "def loaded(cfg): print('READY', flush=True); sys.stdin.readline(); raise SystemExit(0)\n"
+                    "server.with_component_engine = loaded\n"
+                    f"server.main(['--engine', 'strata', '--config', {str(config)!r}])\n")
+            env = {**os.environ, "STRATA_RUNTIME_DIR": str(Path(folder, "runtime")), "PYTHONPATH": str(root)}
+            with mock.patch.dict(os.environ, {"STRATA_RUNTIME_DIR": env["STRATA_RUNTIME_DIR"]}):
+                self.assertEqual(updater.serving_now(), [])
+                with subprocess.Popen([_sys.executable, "-c", code], cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+                    for line in p.stdout:
+                        if line.strip() == "READY":
+                            break
+                    self.assertEqual([x["state"] for x in updater.serving_now()], ["serving"])
+                    p.communicate("\n")
+                self.assertEqual(updater.serving_now(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

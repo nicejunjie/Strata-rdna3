@@ -9274,6 +9274,22 @@ def lift_reasoning_effort_arg(cfg: dict) -> None:
 SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
 
 
+_activity_lease = None
+
+
+def hold_activity_lease() -> None:
+    """A server started by its run script tells `strata update` and a calibration that a model is serving here, as `strata serve` and the
+    runtime host do (strata_control/runtime.py): neither then loads a second model beside it.  Held until the process ends; a start never
+    fails because of it."""
+    global _activity_lease
+    if _activity_lease is None:
+        try:
+            from strata_control import runtime
+            _activity_lease = runtime.acquire_activity_lease(shared=True)
+        except Exception:   # noqa: BLE001 - a calibration's own server, a folder that cannot be made private
+            pass
+
+
 def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
     """The run config with the active saved tuning for its choices put on top (strata_control/presets.py), with no measurement.
     Every start path runs this (the Terminal, `runtime start`, the app's load, a restart of the app, an unload and a load), so the
@@ -9798,6 +9814,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
+        if lifecycle_event is None:                     # (`strata serve` and the runtime host hold their own)
+            hold_activity_lease()
         cfg = with_component_engine(cfg)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
