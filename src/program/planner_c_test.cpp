@@ -38,6 +38,10 @@ int main(int argc, char** argv) {
     }
     std::vector<int64_t> rank;
     if (!load_rank(prof, 48, 512, rank, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    {   // another model's profile (this one, read for a smaller table) is refused, not written past the table's end
+        std::vector<int64_t> small; std::string why;
+        if (load_rank(prof, 2, 2, small, why) || why.empty()) { std::fprintf(stderr, "FAIL: a 48 x 512 profile was read into a 2 x 2 table\n"); return 1; }
+    }
     // review 14 F7: the configured one-card values in production since deploy14 (= the rule's X); rule_c.py (frozen, not edited) still
     // carries the old CONFIGURED 4097 / 6145 / 8193, so each vector's stored `acted` is checked against THAT map, ours against this one
     const std::map<std::string, int64_t> configured = {{"iq3", 4609}, {"iq4", 6145}, {"q4", 8705}};

@@ -4927,7 +4927,7 @@ int main(int argc, char** argv) {
     {
         std::vector<std::string> trunk = o.native_shards;
         trunk.insert(trunk.end(), o.native_dense_gguf.begin(), o.native_dense_gguf.end());
-        for (const std::string& path : trunk) {
+        for (const std::string& path : trunk) try {
             const strata::GgufFile f(path);
             for (const auto& t : f.tensors())
                 if (t.name.ends_with(".attn_qkv_gate.weight") || t.name.ends_with("_down_inject.weight") ||
@@ -4938,6 +4938,9 @@ int main(int argc, char** argv) {
                                          "shard 2\n", path.c_str(), t.name.c_str());
                     return 2;
                 }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata generate: %s: %s\n", path.c_str(), e.what());
+            return 2;
         }
     }
 #endif
@@ -7162,7 +7165,10 @@ int main(int argc, char** argv) {
                 const bool poison = num("STRATA_KV_POOL_SCRAMBLE", 0) != 0;
                 const int64_t nq = tp_g[0].n_qsa_layers();
                 kvp_rp = RC / page;
-                if (kvp_rp % 8 != 0) throw std::runtime_error("the shared K/V pool: a run must be a multiple of 8 pages (the key scorer looks one page up for eight blocks)");
+                if (kvp_rp % 8 != 0) {
+                    std::fprintf(stderr, "strata generate: the shared K/V pool: a run must be a multiple of 8 pages (the key scorer looks one page up for eight blocks)\n");
+                    return 1;
+                }
                 // addresses for `cells`, memory for one whole context: the rest once everything else is loaded, from the VRAM then measured (kvp_fill)
                 bool ok = true;
                 // [claude 12-23] STRATA_KV_POOL_LANE=1 (step 2 of docs/MULTISTREAM-SOLO-POOL.md): the solo TP session's first cells are pool memory too
@@ -7249,9 +7255,19 @@ int main(int argc, char** argv) {
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);
         const int n = slots_in_windows(fit);
         for (auto& v : bslot_ss) if ((int) v.size() > n) v.resize((size_t) n);
+        const size_t kept = n < 2 ? 0 : (size_t) n;
+        if (kept == 0) bslot_ss.clear();
+        for (int r = 0; r < 2; ++r) {   // [claude 12-25] a seat only one of the cards could hold gives its memory back
+            const strata::core::OnDevice on_r(tp_dev[r]);
+            if (bslot_mem[r].size() > kept) cudaDeviceSynchronize();
+            for (; bslot_mem[r].size() > kept; bslot_mem[r].pop_back()) cudaFree(bslot_mem[r].back());
+        }
+        if (g_ms_seat_ctx.size() > kept) g_ms_seat_ctx.resize(kept);
         if (n < 2) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two TP slot sessions fit\n");
-            bslot_ss.clear();
+            if (g_kvp_cells > 0 && g_kvp_lane == 0)   // (with a lane the solo session's own cells are in it: the memory stays)
+                for (int r = 0; r < 2; ++r) { const strata::core::OnDevice on_r(tp_dev[r]); strata::core::kv_shared_close(kvp_mem[r]); }
+            g_kvp_cells = g_kvp_most = 0;
             o.batch = 0;
         } else {
             o.batch = n;
@@ -7262,6 +7278,16 @@ int main(int argc, char** argv) {
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
+        std::vector<std::vector<void*>> mem(bslot_ss.size());
+        auto keep = [&](size_t n) {   // [claude 12-25] the same count on every stage; the memory of the others goes back
+            for (size_t k = 0; k < mem.size(); ++k) {
+                if (mem[k].size() <= n) continue;
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                cudaDeviceSynchronize();
+                bslot_ss[k].resize(n);
+                for (; mem[k].size() > n; mem[k].pop_back()) cudaFree(mem[k].back());
+            }
+        };
         uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -7286,6 +7312,7 @@ int main(int argc, char** argv) {
                 }
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
+                mem[k].push_back(buf);
             }
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
@@ -7293,7 +7320,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
-        for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        keep(fit < 2 ? 0 : (size_t) fit);
         if (fit < 2) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
@@ -7304,7 +7331,7 @@ int main(int argc, char** argv) {
             if (n < fit) {
                 std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyPolicyT, n);
-                for (auto& v : bslot_ss) v.resize((size_t) n);
+                keep((size_t) n);
                 fit = n;
             }
             o.batch = fit;
@@ -9671,7 +9698,7 @@ int main(int argc, char** argv) {
     // points at its mapped host blob - the window plans it like a hit and the same expert kernel reads it over PCIe, so the
     // zero-doorbell graph stays and the miss is computed exactly as a hit (on the card that owns it: on a pair the rows'
     // summation order stays the deal's).  The host tables keep -1 (the prompt path streams those experts).
-    struct VirtTbl { int32_t* dst; int64_t n_slots; const std::vector<char>* own; std::atomic<bool>* rings; int idx; };
+    struct VirtTbl { int32_t* dst; int64_t n_slots; const std::vector<char>* own; std::atomic<bool>* rings; int idx; int dev; };
     std::atomic<bool> virt_rings0{false}, virt_rings1{false};
     std::vector<VirtTbl> virt_tbls;
     // [claude 12-13] a card that lost more than virt_max of its experts leaves them -1 (the host rings) - see the Q8_0 pair below
@@ -9684,13 +9711,18 @@ int main(int argc, char** argv) {
     std::vector<int32_t> virt_last[2];
     int64_t virt_lost[2] = {0, 0};
     auto virt_upload = [&](const VirtTbl& v, const std::vector<int32_t>& tbl, bool rings) -> cudaError_t {
+        const strata::core::OnDevice on_v(v.dev);   // [claude 12-25] a flip writes the other card's table too: its copy is waited for on its own card
+        const auto put = [&](const std::vector<int32_t>& t) -> cudaError_t {
+            const cudaError_t e = cudaMemcpy(v.dst, t.data(), t.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+        };
         if (!rings && v.own->size() == tbl.size()) {
             std::vector<int32_t> m(tbl);
             for (size_t i = 0; i < m.size(); ++i)
                 if (m[i] < 0 && (*v.own)[i]) m[i] = (int32_t) (v.n_slots + (int64_t) i);
-            return cudaMemcpy(v.dst, m.data(), m.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            return put(m);
         }
-        return cudaMemcpy(v.dst, tbl.data(), tbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        return put(tbl);
     };
     auto res_put_tbl = [&](int32_t* dst, const std::vector<int32_t>& tbl) -> cudaError_t {
         const VirtTbl* vt = nullptr;
@@ -9714,8 +9746,7 @@ int main(int argc, char** argv) {
                          rings ? "through the host rings (the doorbell graph)" : "at their virtual slots");
             if (&v != vt && !virt_last[v.idx].empty() && e == cudaSuccess) e = virt_upload(v, virt_last[v.idx], rings);
         }
-        if (e == cudaSuccess) e = virt_upload(*vt, tbl, rings);
-        return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+        return e != cudaSuccess ? e : virt_upload(*vt, tbl, rings);
     };
 #else
     auto res_put_tbl = [](int32_t* dst, const std::vector<int32_t>& tbl) -> cudaError_t {
@@ -12920,8 +12951,8 @@ int main(int argc, char** argv) {
             if (on) {
                 vh.virt_off = virt_off0.data();
                 vh.n_virt = (int64_t) N;
-                virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0, 0});
-                if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1, 1});
+                virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0, 0, 0});
+                if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1, 1, stages[0]->dev});
                 vh.virt_rings = &virt_rings0;
                 if (pin_virt) {   // [claude 12-22] both cards' tables again, now that the experts that never fitted have their virtual slots
                     const int64_t out_n = std::count_if(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }) +
@@ -13520,7 +13551,12 @@ int main(int argc, char** argv) {
             if (!why.empty()) {
                 std::fprintf(stderr, "strata serve: --batch (tensor parallel): the slots' DFlash2 drafts are off: %s\n", why.c_str());
                 slot_df2.clear();
+                for (float* t : slot_df2_taps) cudaFree(t);   // [claude 12-25] a second making can fail too: no taps for drafters that are gone
+                slot_df2_taps.clear();
+                if (slot_df2_mem != nullptr) cudaFree(slot_df2_mem);
+                slot_df2_mem = nullptr;
                 batch_df2 = false;
+                tpv[1].set_batch_taps(false);
             } else {
                 tpv[1].set_batch_taps(true);
                 std::fprintf(stderr, "strata serve: --batch %zu (tensor parallel): each slot drafts with DFlash2 on CUDA%d, the head card "
@@ -13575,7 +13611,7 @@ int main(int argc, char** argv) {
         // before it are still the prompt's: the TP windows wrote only their own sessions)
         static const bool tp_precopy_env = [] { const char* v = std::getenv("STRATA_TP_PRECOPY"); return v != nullptr && std::atoi(v) != 0; }();
         static const bool tp_back_skip_env = [] { const char* v = std::getenv("STRATA_TP_BACK_SKIP"); return v != nullptr && std::atoi(v) != 0; }();
-        std::thread tp_pre_th;
+        struct PreTh : std::thread { using std::thread::operator=; ~PreTh() { if (joinable()) join(); } } tp_pre_th;   // (every way out of the serve loop waits for it)
         bool tp_pre_ok = false;
         int64_t tp_pre_pages = 0;      // the host pages the precopy moved (valid for the next move to the TP sessions only)
         int64_t tp_moved_cells = -1;   // the cells of the last move to the TP sessions (the way back skips their pages)

@@ -700,6 +700,11 @@ inline bool load_rank(const std::string& path, int layers, int experts, std::vec
     for (uint32_t i = 0; i < h[4]; ++i) {
         uint16_t le[2];
         if (std::fread(le, sizeof le, 1, fh) != 1) break;
+        if (le[0] >= layers || le[1] >= experts) {   // another model's profile, or a damaged one
+            std::fclose(fh);
+            err = "the profile names expert " + std::to_string(le[0]) + "/" + std::to_string(le[1]) + ", the table has " + std::to_string(layers) + " x " + std::to_string(experts);
+            return false;
+        }
         rank[(size_t) le[0] * experts + le[1]] = i;
     }
     std::fclose(fh);
