@@ -740,6 +740,17 @@ const int64_t g_test_stall = [] {
     const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
+#if __has_include("strata/core/geometry_selected.hpp")
+// test hook: STRATA_TEST_WINDOW_HANG=N - in the N-th window (1-based) of a layout that rings no doorbells the PLE rows are never announced: the
+// window does not end, and Verifier::window_end (or batch_poll) must end it cleanly
+const int64_t g_test_hang = [] {
+    const char* e = std::getenv("STRATA_TEST_WINDOW_HANG");
+    return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
+}();
+inline bool test_hang(int64_t windows) { return g_test_hang > 0 && windows + 1 == g_test_hang; }
+#else
+inline bool test_hang(int64_t) { return false; }
+#endif
 // The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 30000, 0 = no bound).
 // The host's own per-layer wait (20 s, #267) normally ends a stalled window first; this bound is the backstop for
 // a host that is gone (a killed process must not leave a kernel spinning on its card).
@@ -930,6 +941,25 @@ cudaError_t Verifier::window_query() {
 cudaError_t Verifier::window_sync() {
     const cudaError_t e = window_launched();
     return e != cudaSuccess ? e : cudaStreamSynchronize(cs_);
+}
+
+bool Verifier::window_end(const char* who, std::string& err, Verifier* other) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-25, review 4] a window that raises no doorbell had nothing but the engine's watchdog to end it
+    uint32_t looks = 0;
+    cudaError_t q = cudaErrorNotReady;
+    if (!wait_bounded([&] { if ((looks++ & 15u) == 0) q = window_query(); return q != cudaErrorNotReady; }, [] { _mm_pause(); }, gpu_stall_s())) {
+        bool drained = release_gpu_waits(2000);
+        if (other != nullptr) drained = other->release_gpu_waits(2000) && drained;
+        err = std::string(who) + "the window did not end within " + std::to_string((int) gpu_stall_s()) + " s" + released_note(drained);
+        return false;
+    }
+#else
+    (void) other;
+#endif
+    const cudaError_t se = window_sync();
+    if (se != cudaSuccess) { err = std::string(who) + cudaGetErrorString(se); return false; }
+    return true;
 }
 
 cudaError_t Verifier::stream_op(std::function<cudaError_t()> fn) {   // behind a pending launch, on its thread
@@ -5022,9 +5052,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     trace_ev("SYNC", -1, -1, 0);
-    const cudaError_t se = window_sync();
-    trace_ev("SYNCED", -1, -1, (int64_t) se);
-    if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    const bool ended = window_end("verify: ", err);
+    trace_ev("SYNCED", -1, -1, ended ? 0 : 1);
+    if (!ended) return false;
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -5144,6 +5174,7 @@ bool Verifier::serve_rings(int T, PoolMultiFn pool, void* user, bool do_ple, con
         std::memcpy(peer->h_ple_, h_ple_, (size_t) T * (size_t) g.n_embd * sizeof(float));
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
+        if (test_hang(windows)) return;
         *(volatile uint32_t*) h_ple_flag_ = tp_epoch_ + 1;
         *(volatile uint32_t*) peer->h_ple_flag_ = tp_epoch_ + 1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5160,7 +5191,7 @@ bool Verifier::serve_rings(int T, PoolMultiFn pool, void* user, bool do_ple, con
             std::atomic_thread_fence(std::memory_order_seq_cst);
             _mm_sfence();
             if (ple_peer != nullptr) tp_ple_ready(ple_peer);
-            *flag = 1;
+            if (!test_hang(windows)) *flag = 1;
             ms_host += ms_since(tp);
         } else {
             *flag = 1;
@@ -5485,9 +5516,9 @@ bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn po
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
         x->trace_ev("SYNC", -1, -1, 0);
-        const cudaError_t se = x->window_sync();
-        x->trace_ev("SYNCED", -1, -1, (int64_t) se);
-        if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        const bool ended = x->window_end("verify: ", err, x == v[0] ? v[1] : v[0]);
+        x->trace_ev("SYNCED", -1, -1, ended ? 0 : 1);
+        if (!ended) return false;
         if (x->ar_on() && x->h_plan_err_ != nullptr && *(volatile uint32_t*) x->h_plan_err_ != 0) {
             *(volatile uint32_t*) x->h_plan_err_ = 0;
             err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
@@ -6713,10 +6744,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (ss_->ple.ready() && ple_stage()) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             _mm_sfence();
-            *flag = 1;
+            if (!test_hang(windows)) *flag = 1;
         }
-        const cudaError_t se = window_sync();
-        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+        if (!window_end("verify batch: ", err)) return false;
 #if __has_include("strata/core/geometry_selected.hpp")
         if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // [claude 12-19] #871: never a silent wrong window
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -6792,8 +6822,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
-    const cudaError_t se = window_sync();
-    if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+    if (!window_end("verify batch: ", err)) return false;
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();
     ++windows;
@@ -6877,7 +6906,7 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     for (Verifier* x : v)   // each card gathered its rows' PLE inputs (stage_batch): both PLE waits open
-        if (!ple_later && has_ple(x)) *(volatile uint32_t*) x->h_ple_flag_ = tp_epoch_ + 1;
+        if (!ple_later && has_ple(x) && !test_hang(windows)) *(volatile uint32_t*) x->h_ple_flag_ = tp_epoch_ + 1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     for (Verifier* x : v)
@@ -6913,7 +6942,8 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         std::memcpy(v[1]->h_ple_, v[0]->h_ple_, (size_t) S * PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
-        for (Verifier* x : v) *(volatile uint32_t*) x->h_ple_flag_ = tp_epoch_ + 1;
+        if (!test_hang(windows))
+            for (Verifier* x : v) *(volatile uint32_t*) x->h_ple_flag_ = tp_epoch_ + 1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         g_wph.ple += ms_since(tg) * 1000.0;
@@ -6931,9 +6961,9 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
     g_wph.at(WinPhases::SERVE);
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
-        const cudaError_t se = x->window_sync();
+        const bool ended = x->window_end("verify TP batch: ", err, x == v[0] ? v[1] : v[0]);
         g_wph.at(x == v[0] ? WinPhases::SYNC_A : WinPhases::SYNC_B);
-        if (se != cudaSuccess) { err = std::string("verify TP batch: ") + cudaGetErrorString(se); return false; }
+        if (!ended) return false;
         if (x->ar_on() && x->h_plan_err_ != nullptr && *(volatile uint32_t*) x->h_plan_err_ != 0) {
             *(volatile uint32_t*) x->h_plan_err_ = 0;
             lost = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
@@ -7116,6 +7146,9 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;   // [claude 12-25] as run_slot_rows; batch_poll reads it
+#endif
     // The commit behind this window keeps every row: its record.  Written here only: elsewhere commit_slot_prefixes writes the window's own once its
     // results are known.  Staging wrote it for every window, while the commit of the window before - asynchronous, and behind the drafts' round -
     // could still have to read it: a late card would have kept rejected rows at the next window's positions [claude 12-25, review 4]
@@ -7155,7 +7188,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     if (ar_on() && ss_->ple.ready() && ple_stage()) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
-        *h_flag_ = 1;
+        if (!test_hang(windows)) *h_flag_ = 1;
     }
     for (;;) {
         // the window's row count is read after the served-layer count: with external serving the window this call
@@ -7247,8 +7280,26 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         return 0;
     }
     const cudaError_t q = window_query();
-    if (q == cudaErrorNotReady) return 0;
+    if (q == cudaErrorNotReady) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-25] every layer is served (or none rings): the window's own end was waited for without a bound
+        if (std::chrono::duration<double>(Clock::now() - last_ring()).count() > gpu_stall_s()) {
+            err = "verify batch: the window did not end within " + std::to_string((int) gpu_stall_s()) + " s" + released_note(release_gpu_waits(2000));
+            b_running_ = false;
+            return -1;
+        }
+#endif
+        return 0;
+    }
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // [claude 12-25] never a silent wrong window
+        *(volatile uint32_t*) h_plan_err_ = 0;
+        err = "verify batch: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+        b_running_ = false;
+        return -1;
+    }
+#endif
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
     if (prof_on_) collect_profile();
