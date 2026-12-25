@@ -2562,6 +2562,16 @@ bool Prefill::carve(size_t T, void* alloc) {
     return ok;
 }
 
+bool Prefill::settle() {
+    Impl& m = *impl_;
+    const core::OnDevice on(m.device);
+    bool ok = cudaStreamSynchronize(m.cs) == cudaSuccess;
+    ok = cudaStreamSynchronize(m.copy) == cudaSuccess && ok;
+    if (m.kv_copy) ok = cudaStreamSynchronize(m.kv_copy) == cudaSuccess && ok;
+    if (m.tp_cs) ok = cudaStreamSynchronize(m.tp_cs) == cudaSuccess && ok;
+    return ok;
+}
+
 bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
     Impl& m = *impl_;
     if (m.borrow_spill) {

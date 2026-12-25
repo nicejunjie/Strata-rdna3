@@ -321,6 +321,7 @@ struct KvSharedPool {
     std::vector<Layer> layers;
     std::shared_ptr<VmmRange> tail;          ///< [claude 12-24] the pool's last pages a second time, as one stretch of addresses (kv_shared_tail)
     uint64_t tail_bytes = 0;
+    std::vector<int64_t> tail_from;          ///< whoever uses the first c + 1 chunks of `tail` must hold every page from tail_from[c] on
     int64_t lane_page = 0, lane_pages = 0;   ///< [claude 12-23] physical pages [lane_page, + lane_pages) of the K and V arrays ARE the solo session's first cells
 };
 /// Bytes of one physical cell over `n_layers` layers.
@@ -338,8 +339,11 @@ int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit
 bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison);
 void kv_shared_close(KvSharedPool& pool);
 /// [claude 12-24] Once, after the last extend: the whole chunks that hold only pages from `first_page` on, of every array, mapped a second time one after the
-/// other: `tail_bytes` of plain memory at tail->base() for whoever holds all those pages (a prompt read's buffers).  false: nothing mapped.
+/// other, the pool's last pages first: plain memory at tail->base(), `tail_bytes` long, for whoever holds the pages under it (a prompt read's buffers).
+/// false: nothing mapped.
 bool kv_shared_tail(KvSharedPool& pool, int64_t first_page);
+/// The first page that must be held (with all behind it) to use `bytes` of the tail; -1: the tail is shorter.
+int64_t kv_shared_tail_page(const KvSharedPool& pool, uint64_t bytes);
 /// The states initialised from now on take their K/V from `pool` (layer by layer) and `table` as their page table's host copy; null: their own again.
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages);
 /// The device tables' pages [p0, p1) of one state from its host table (on the state's device).

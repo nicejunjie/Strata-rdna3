@@ -83,6 +83,8 @@ public:
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
+    /// [claude 12-24] Waits for every stream of this object that may still touch its buffers.  false: a stream failed.
+    bool settle();
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
     int64_t chunk() const;
 

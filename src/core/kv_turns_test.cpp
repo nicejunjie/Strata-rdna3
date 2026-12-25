@@ -16,7 +16,9 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
     std::mt19937 r(seed);
     auto u = [&] { return std::uniform_real_distribution<double>(0, 1)(r); };
     KvTurns k;
-    k.init(1, total, host, n, seed);
+    k.init(1, total, host, n, seed % 2 ? seed : 0);   // even seeds: the pool in order, as in the engine, with its end on loan to prompt reads
+    double loan_end = -1;
+    int64_t loans = 0;
     k.lanes = lanes;
     std::vector<Req> q, on(n);
     const double dt = 0.02;
@@ -38,7 +40,8 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
         }
         std::vector<size_t> ev;
         std::vector<KvTurns::Move> mv;
-        for (size_t j = 0; j < q.size();) {
+        if (!k.lent.empty() && t >= loan_end) k.lend_back();
+        for (size_t j = 0; j < q.size() && k.lent.empty();) {   // (nobody is admitted while a prompt is read)
             size_t b = n;
             for (size_t i = 0; i < n; ++i) if (!k.in(i) && (b == n || k.held(i) < k.held(b))) b = i;
             if (b == n) break;
@@ -54,6 +57,9 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
             } else if (t - q[j].came >= k.starve) break;   // an aged one: nobody goes before it
             else ++j;
         }
+        if (seed % 2 == 0 && u() < 0.2 && k.lend(1 + (int32_t) (total / 2 + (int64_t) (u() * (double) total / 2)))) {   // a read, or its next part, for up to 0.4 s
+            if (loan_end <= t) { loan_end = t + 0.4 * u(); ++loans; }
+        }
         std::vector<int64_t> need(n, 0);
         for (size_t i = 0; i < n; ++i) if (k.in(i)) need[i] = KvTurns::runs_for(on[i].cells + 9);
         int64_t peak = 0, out = k.host_used();   // while the bytes move: a parked state holds its host room until it is back in VRAM
@@ -62,7 +68,8 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
         peak = out;
         CHECK(peak <= std::max(host, (int64_t) 0), "seed %u: host pool over while moving: %lld of %lld", seed, (long long) peak, (long long) host);
         std::set<int32_t> seen(k.free_runs.begin(), k.free_runs.end());
-        size_t cnt = k.free_runs.size();
+        seen.insert(k.lent.begin(), k.lent.end());
+        size_t cnt = k.free_runs.size() + k.lent.size();
         for (size_t i = 0; i < n; ++i) { cnt += k.s[i].runs.size(); seen.insert(k.s[i].runs.begin(), k.s[i].runs.end()); }
         CHECK(cnt == (size_t) total && seen.size() == cnt, "seed %u t %.2f: runs lost or shared (%zu, %zu)", seed, t, cnt, seen.size());
         CHECK(k.live() <= lanes, "seed %u: %lld live, %lld places", seed, (long long) k.live(), (long long) lanes);
@@ -79,6 +86,7 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
             }
         }
     }
+    CHECK(seed % 2 || total < 16 || loans > 0, "seed %u: the pool's end was never lent", seed);
     CHECK(done == asked, "seed %u: %lld of %lld ended", seed, (long long) done, (long long) asked);
     // a small stream stands still for one turn of each stream that starved, at most; a big one until all the others above their share had theirs
     CHECK(small_frozen <= k.starve + 2.0 * (double) n / (double) lanes * (k.quantum + 0.1), "seed %u: a small stream stood still %.1f s", seed, small_frozen);
@@ -135,7 +143,8 @@ static int lend_checks() {
     ck(!k.lend(71), "stream 1 may still need it"); ck(k.lent.empty() && k.free_runs.size() == 65, "a refusal changes nothing");
     k.step({30, 60, 0, 0}, 3, ev, mv); k.idle(0, 4); k.release(0);
     ck(!k.lend(71), "stream 1 is in it");
-    k.release(1); ck(k.lend(71), "free again"); k.lend_back(); ck(k.free_runs.size() == 100, "whole");
+    k.release(1); ck(k.lend(71), "free again"); ck(k.lend(41) && k.lent.size() == 60, "made longer"); ck(k.lend(90) && k.lent.size() == 60, "a shorter one fits in it");
+    k.lend_back(); ck(k.free_runs.size() == 100, "whole");
     return bad;
 }
 
@@ -144,7 +153,7 @@ int main(int argc, char** argv) {
     fixed_cases();
     const int seeds = argc > 1 ? std::atoi(argv[1]) : 40;
     for (int i = 1; i <= seeds; ++i) {
-        sim((uint32_t) i, 71, 64 * 65, 64, 16, 120, 0.05, 1.5, i <= 3);         // the pool of the round that froze
+        sim((uint32_t) i, 71, 64 * 65, 64, 16, 120, 0.05, 1.5, i <= 2);         // the pool of the round that froze
         sim((uint32_t) i + 1000, 256, 64 * 65, 64, 16, 120, 0.2, 1.5, i <= 3);  // a large pool, many without a limit
         sim((uint32_t) i + 2000, 66, 130, 8, 8, 60, 0.3, 1.0, i <= 3);         // little host RAM: requests queue, nothing else
         sim((uint32_t) i + 3000, 71, 0, 16, 16, 60, 0.0, 0.5, i <= 1);          // no host pool: nothing may be parked

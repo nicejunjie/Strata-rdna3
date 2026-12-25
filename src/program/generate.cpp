@@ -11992,6 +11992,7 @@ int main(int argc, char** argv) {
             uint64_t own_bytes = 0;
             int64_t own_T = 0;       // [claude 12-24] the chunk they were sized for: every short prompt is laid out for it, so the next one always fits too
             bool own_tried = false;
+            uint64_t laid_need = 0;        // [claude 12-24] what the layout in its own or the K/V pool's buffers was made for: another need, another layout
 #endif
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
@@ -16470,17 +16471,17 @@ int main(int argc, char** argv) {
             if (ok) g_kvp_cells = std::max(g_kvp_cells, to);   // (else the cells both cards have had from the start)
             kvp.init(1, (g_kvp_cells + g_kvp_lane) / RC, host_runs, bslot_ss[0].size(), poison ? 20261222u : 0u,
                      (int32_t) (kvp_mem[0].lane_page / kvp_rp), g_kvp_lane / RC);
-            // [claude 12-24] a long prompt's read buffers in the pool's last quarter while no stream needs it: the read lends no expert slots, so none is copied
+            // [claude 12-24] a long prompt's read buffers at the pool's end while no stream needs it: the read lends no expert slots, so none is copied
             // back behind it (57 of 440 ms at 2.8K, 99 of 815 ms at 6.7K).  Mapped here once.  STRATA_KV_POOL_LEND=0: always the expert cache's slots
             if (const char* v = std::getenv("STRATA_KV_POOL_LEND"); !(v != nullptr && v[0] == '0')) {
-                const int64_t all = (g_kvp_cells + g_kvp_lane) / RC + 1, from = all - all * 3 / 10;
+                const int64_t all = (g_kvp_cells + g_kvp_lane) / RC + 1, from = all - all / 2;   // (a read takes only what it needs, from the end)
                 bool got = true;
                 for (int r = 0; r < 2 && got; ++r) {
                     const strata::core::OnDevice on_r(tp_dev[r]);
                     got = strata::core::kv_shared_tail(kvp_mem[r], from * kvp_rp);
                 }
                 if (got) kvp_tail_run = (int32_t) from;
-                std::fprintf(stderr, "strata serve: shared K/V pool: %s\n", got ? ("the last " + std::to_string(all - from) + " runs (" + std::to_string(kvp_mem[0].tail_bytes >> 20) + " MiB a card) hold a long prompt's read buffers while they are free").c_str() : "no loan for prompt reads");
+                std::fprintf(stderr, "strata serve: shared K/V pool: %s\n", got ? ("the last " + std::to_string(all - from) + " runs (" + std::to_string(kvp_mem[0].tail_bytes >> 20) + " MiB a card) can hold a long prompt's read buffers while they are free").c_str() : "no loan for prompt reads");
             }
             auto secs = [](const char* n, double d) { const char* v = std::getenv(n); return v != nullptr && v[0] ? std::atof(v) : d; };   // tests: short turns
             kvp.quantum = secs("STRATA_KV_TURN_S", kvp.quantum);
@@ -17520,7 +17521,14 @@ int main(int argc, char** argv) {
             kvp_peak = std::max(kvp_peak, used);
         };
         // slot b takes a request of `cells` cells now and at most `most`, which has waited `waited` seconds here; 0: it waits; -1: err
+        auto kvp_loan_end = [&]() {   // [claude 12-24] the pool's end back from the last prompt read: only once nothing on either card can touch it any more
+            if (kvp.lent.empty()) return;
+            for (PfPart& p : pf_parts)
+                if (p.first_now == -4 && !p.sp->settle()) std::fprintf(stderr, "strata serve: a prompt read's stream failed as its buffers went back to the K/V pool\n");
+            kvp.lend_back();
+        };
         auto kvp_admit = [&](int b, int64_t cells, int64_t most, double waited) -> int {
+            kvp_loan_end();
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }   // the last window's commit has landed
             if (!kvp_sync(-1)) return -1;
             const int64_t had = kvp.held((size_t) b);
@@ -17533,7 +17541,7 @@ int main(int argc, char** argv) {
         };
         auto kvp_grow = [&]() -> bool {   // before a window: every live slot holds the cells its rows may write, or goes out until its turn
             using strata::core::KvTurns;
-            if (!in_prompt_read) kvp.lend_back();
+            if (!in_prompt_read) kvp_loan_end();
             if (!kvp_sync(admit_slot)) return false;
             std::vector<int64_t> need(bs.size(), 0), had(bs.size(), 0);
             for (size_t b = 0; b < bs.size(); ++b) {
@@ -19038,7 +19046,7 @@ int main(int argc, char** argv) {
             }
             admit_slot = -1;
 #if __has_include("strata/core/geometry_selected.hpp")
-            kvp.lend_back();   // (no prompt is being read here)
+            kvp_loan_end();   // (no prompt is being read here)
             if (line.rfind("BMOVE ", 0) == 0) {
                 int a = -1, b = -1;
                 if (std::sscanf(line.c_str() + 6, "%d %d", &a, &b) == 2 && !slot_move(a, b)) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -21325,9 +21333,10 @@ int main(int argc, char** argv) {
                                          (double) need / 1048576.0, (double) fr / 1048576.0);
                         }
                         if (p.own != nullptr && want_p <= p.own_T) want_p = p.own_T;
-                        if (p.own != nullptr && strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true) <= p.own_bytes) {
-                            if (want_p != p.sp->chunk() || p.first_now != kOwnFirst || tp_mismatch || smin_mismatch) {
+                        if (const uint64_t nd = p.own != nullptr ? strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true) : 0; nd > 0 && nd <= p.own_bytes) {
+                            if (want_p != p.sp->chunk() || p.first_now != kOwnFirst || nd != p.laid_need || tp_mismatch || smin_mismatch) {
                                 if (!p.sp->relayout(want_p, p.own, p.own_bytes, e)) return false;
+                                p.laid_need = nd;
                                 p.first_now = kOwnFirst;
                             }
                             p.lent_chunk = want_p;
@@ -21339,9 +21348,11 @@ int main(int argc, char** argv) {
                     if (constexpr int32_t kTailFirst = -4; kvp_tail_run > 0 && tp_read && !o.prefill_head_alias && srcp != nullptr) {   // [claude 12-24] the K/V pool's free end
                         const strata::core::KvSharedPool& pm = kvp_mem[p.dev == tp_dev[1] ? 1 : 0];
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true);
-                        if (need > 0 && need <= pm.tail_bytes && kvp.lend(kvp_tail_run)) {
-                            if (want_p != p.sp->chunk() || p.first_now != kTailFirst || tp_mismatch || smin_mismatch || ring_moved) {
-                                if (!p.sp->relayout(want_p, pm.tail->base(), pm.tail_bytes, e)) return false;
+                        const int64_t pg = need > 0 ? strata::core::kv_shared_tail_page(pm, need) : -1;
+                        if (pg >= 0 && kvp.lend((int32_t) (pg / kvp_rp))) {
+                            if (want_p != p.sp->chunk() || p.first_now != kTailFirst || need != p.laid_need || tp_mismatch || smin_mismatch || ring_moved) {
+                                if (!p.sp->relayout(want_p, pm.tail->base(), need, e)) return false;   // (`need`: a layout past it is an error, not another stream's cells)
+                                p.laid_need = need;
                                 p.first_now = kTailFirst;
                             }
                             p.lent_chunk = want_p;
@@ -21563,6 +21574,7 @@ int main(int argc, char** argv) {
                 static const bool ahead_env = [] { const char* v = std::getenv("STRATA_READ_AHEAD"); return v == nullptr || v[0] != '0'; }();
                 auto read_ahead_ok = [&]() -> bool {
                     return ahead_env && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && req_imgs.empty() && fs_swap == nullptr &&
+                           std::none_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return p.first_now == -4; }) &&   // (what it leaves in the buffers outlives the loan)
                            stages.size() == 1 && n <= 2047 &&   // (2047: the drafter taps from token 0 on, for both prompts)
                            (!kvg.on || kvg.cells >= 4096);           // (cells below its floor never leave the elastic K/V)
                 };

@@ -1320,7 +1320,7 @@ int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit
 bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison) {
     const uint64_t G = vmm_granularity();
     if (pages <= pool.pages) return true;
-    if (pages > pool.max_pages) return false;
+    if (pages > pool.max_pages || pool.tail != nullptr) return false;   // (the tail is the pool's END)
     std::vector<int64_t> fresh;
     bool ok = true;
     for (const auto& a : pool.arrays) {
@@ -1341,27 +1341,37 @@ bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison) {
     pool.bytes = kv_shared_chunks(pool, pages) * G;
     return true;
 }
-void kv_shared_close(KvSharedPool& pool) { pool = KvSharedPool{}; }
+void kv_shared_close(KvSharedPool& pool) {
+    pool.tail.reset();   // the second mapping goes before the one that owns the chunks
+    pool = KvSharedPool{};
+}
+int64_t kv_shared_tail_page(const KvSharedPool& pool, uint64_t bytes) {
+    if (pool.tail == nullptr || bytes == 0 || bytes > pool.tail_bytes) return -1;
+    return pool.tail_from[(size_t) ((bytes + vmm_granularity() - 1) / vmm_granularity() - 1)];
+}
 bool kv_shared_tail(KvSharedPool& pool, int64_t first_page) {
     const uint64_t G = vmm_granularity();
     if (G == 0 || pool.range == nullptr || pool.tail != nullptr || first_page <= pool.lane_page + pool.lane_pages || first_page >= pool.pages) return false;
-    std::vector<VmmChunk> hs;
+    std::vector<std::pair<int64_t, VmmChunk>> hs;   // (first page in the chunk, the chunk)
     for (const auto& a : pool.arrays) {
         const int64_t lo = (int64_t) ((a.first + a.second * (uint64_t) first_page + G - 1) / G), hi = (int64_t) (a.first / G + (a.second * (uint64_t) pool.pages + G - 1) / G);
         for (int64_t c = lo; c < hi; ++c) {
             const VmmChunk h = pool.range->handle(c);
             if (h == 0) return false;
-            hs.push_back(h);
+            hs.emplace_back((int64_t) (((uint64_t) c * G - a.first) / a.second), h);
         }
     }
     if (hs.empty()) return false;
+    std::stable_sort(hs.begin(), hs.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
     auto n = std::make_shared<int64_t>(0);   // mapped here; the pool's own range owns and frees every one
     std::shared_ptr<VmmRange> t(new VmmRange, [n](VmmRange* r) { for (int64_t c = 0; c < *n; ++c) (void) r->unmap(c); delete r; });
     if (!t->reserve((uint64_t) hs.size() * G)) return false;
     for (size_t c = 0; c < hs.size(); ++c) {
-        if (!t->map_range((int64_t) c, (int64_t) c + 1, [&] { return hs[c]; })) { (void) cudaGetLastError(); return false; }
+        if (!t->map_range((int64_t) c, (int64_t) c + 1, [&] { return hs[c].second; })) { (void) cudaGetLastError(); return false; }
         *n = (int64_t) c + 1;
     }
+    pool.tail_from.clear();
+    for (const auto& h : hs) pool.tail_from.push_back(h.first);
     pool.tail = std::move(t);
     pool.tail_bytes = (uint64_t) hs.size() * G;
     return true;
