@@ -16505,7 +16505,10 @@ int main(int argc, char** argv) {
                         seat_b[r].push_back(strata::core::session_bytes(tp_g[r], slot_ctx_of((int) b), K, 0, g.n_layers, stage_rope(tp_dev[r])));
                         strata::core::kv_shared_bind(nullptr, nullptr, 0);
                     }
-                while (n > std::max<size_t>(longs, 2) && reach(back) < want) {
+                // [claude 12-25] three quarters of that is enough: a seat is worth 1 stream of 16 and gives back less than 1 % of the pool (Q4_K_M ended at 10
+                // seats for the pool's last 4 %); streams whose contexts do not fit together change places through host RAM.  STRATA_KV_POOL_ENOUGH: percent
+                static const int64_t enough = [] { const char* e = std::getenv("STRATA_KV_POOL_ENOUGH"); const int v = e ? std::atoi(e) : 0; return (int64_t) (v > 0 && v <= 100 ? v : 75); }();
+                while (n > std::max<size_t>(longs, 2) && reach(back) < want / 100 * enough) {
                     --n;
                     back[0] += seat_b[0][n];
                     back[1] += seat_b[1][n] + ring;
