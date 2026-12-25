@@ -7,6 +7,7 @@ Only tiny local zip files and the standard library are used; no GPU, model or ne
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import sys
 import tempfile
@@ -42,9 +43,34 @@ class LlamaSourceArchive(unittest.TestCase):
         stack.enter_context(mock.patch.object(setup, "ROOT", self.root))
         # a plain path: download() copies it (file:// plus a Windows drive letter is not one)
         stack.enter_context(mock.patch.object(setup, "LLAMA_CPP_ZIP", str(self.source)))
+        stack.enter_context(mock.patch.object(setup, "LLAMA_CPP_TREE", self.tree()))
         stack.enter_context(mock.patch.object(setup.urllib.request, "urlopen",
                                              side_effect=AssertionError("test must not use the network")))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def tree(self):
+        total = hashlib.sha256()
+        with zipfile.ZipFile(self.source) as z:
+            for name in sorted(z.namelist()):
+                total.update(f"{name.partition('/')[2]}\0{hashlib.sha256(z.read(name)).hexdigest()}\n".encode())
+        return total.hexdigest()
+
+    def test_another_source_is_refused_and_removed(self):
+        with zipfile.ZipFile(self.source, "a") as z:
+            z.writestr(self.prefix + "/ggml/extra.cmake", "one file more")
+        with self.assertRaises(SystemExit):
+            setup.get_llama_cpp()
+        self.assertFalse(self.llama.exists())
+        self.assert_cache_removed()
+
+    def test_the_same_files_packed_differently_are_the_same_source(self):
+        with zipfile.ZipFile(self.source) as z:
+            files = {name: z.read(name) for name in z.namelist()}
+        with zipfile.ZipFile(self.source, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for name in reversed(files):
+                z.writestr(name.replace(self.prefix, "another-top-folder"), files[name])
+        setup.get_llama_cpp()
+        self.assertEqual((self.llama / "gguf-py/fixture.txt").read_text(), "gguf fixture")
 
     def cached(self, data):
         self.archive.write_bytes(data)
@@ -92,7 +118,7 @@ class LlamaSourceArchive(unittest.TestCase):
         self.assert_installed(setup.get_llama_cpp())
 
     def test_crc_failure_during_extraction_is_removed_and_the_next_call_recovers(self):
-        # Keep the ZIP directory intact; the second member fails its CRC after the first was extracted.
+        # Keep the ZIP directory intact; the second member fails its CRC.
         self.cached(self.source.read_bytes().replace(b"gguf fixture", b"BAD! fixture", 1))
         self.llama.mkdir()
         user_file = self.llama / "user-file.txt"
@@ -100,7 +126,7 @@ class LlamaSourceArchive(unittest.TestCase):
         with self.assertRaisesRegex(zipfile.BadZipFile, "Bad CRC-32"):
             setup.get_llama_cpp()
         self.assert_cache_removed()
-        self.assertTrue((self.archive.parent / "_unpack" / self.prefix / "ggml/CMakeLists.txt").is_file())
+        self.assertFalse((self.archive.parent / "_unpack").exists())       # found while the source is checked, before anything is unpacked
         self.assertEqual(user_file.read_text(), "keep until a source was unpacked")
         self.assert_installed(setup.get_llama_cpp())
 

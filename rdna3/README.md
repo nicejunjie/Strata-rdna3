@@ -88,11 +88,14 @@ Notes on what differs from the production files, and why:
 | rocWMMA | headers at commit `1ab208f4` (tag `rocm-7.1.1`), fetched by `setup.py` |
 | llama.cpp (ggml, gguf-py) | commit `3cf03257`, fetched by `setup.py` |
 | cmake, ninja | from `PATH` when present (here cmake 4.2.3, ninja 1.13.2), else 4.4.3 / 1.13.2 from pip (`requirements.txt`) |
-| Engine | this branch (`rdna3`), compiled by `./setup.sh --build` |
+| Engine | this repository (`main`), compiled by `./setup.sh --build` |
 
 RAM: a 1-GPU setup keeps the experts that do not fit the card in RAM, so you need roughly the size of the pack's
 `experts.bin` plus ~15 GB: IQ3_S 50 GB, UD-IQ4_XS 60 GB, UD-Q4_K_XL 77 GB. With less, the engine reads experts from
-the SSD while it answers and is much slower than the table. No `ulimit -l` change and no root are needed.
+the SSD while it answers and is much slower than the table.
+
+No root is needed to install and run. For the speeds here set the OS settings of [docs/SYSTEM_SETUP.md](../docs/SYSTEM_SETUP.md)
+once (they do need root): without the memlock limit the engine works, but it can stall for 0.4-1.4 s now and then.
 
 ## 1. System packages
 
@@ -118,7 +121,8 @@ shards from Hugging Face (checked against their published sha256), writes its pa
 
 > [!WARNING]
 > `setup.py` (upstream behaviour) **moves** the model files of every Strata install it ran from before, listed in
-> `~/.config/strata/settings.json`, into the data folder you give it. If this PC already has a Strata install whose
+> `~/.config/strata/settings.json`, and of the `Strata*` folders next to this one, into the data folder you give it when
+> that is the folder it used before (files another install runs from stay where they are, unless you add `--move-data`). If this PC already has a Strata install whose
 > models you want to keep where they are, give this one its own settings: `export XDG_CONFIG_HOME=$PWD/.config`
 > before the commands below (and before every later `./setup.sh`).
 

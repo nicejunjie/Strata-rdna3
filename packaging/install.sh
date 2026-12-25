@@ -80,6 +80,8 @@ line=$(awk -v p="$platform" '$1 == p { print; exit }' "$work/manifest.txt")
 [ -n "$line" ] || die "this release has no Terminal for $platform."
 set -- $line
 version=$2; rel=$3; want=$4
+# the version names a folder that is emptied below, and the manifest is not signed: nothing but a plain name gets there
+case "$version" in ""|.*|*[!0-9A-Za-z._+-]*) die "the release's manifest is damaged (version \"$version\"). Nothing was installed." ;; esac
 say "  Terminal $version ($(( ${5:-0} / 1048576 )) MB)"
 say "Downloading…"
 fetch "$FEED/$rel" "$work/terminal.tar.gz" || die "the download failed. Check your internet connection and run this again; nothing was installed."

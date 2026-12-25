@@ -11,6 +11,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -33,6 +34,27 @@ def fill(value, subst):
     return value
 
 
+def tuning_table(cfg):
+    """The configs name the hipBLASLt table of the pinned ROCm.  The engine takes a table only for the hipBLASLt it was made with, so with
+    another ROCm this names that one's table, or says that there is none (the prompt is then read more slowly)."""
+    named = Path(cfg.get("env", {}).get("STRATA_HIPBLASLT_TUNING", ""))
+    if not named.name:
+        return
+    sys.path.insert(0, str(ROOT))
+    from setup import hipblaslt_version
+    version = hipblaslt_version(cfg["lib_dirs"])
+    if version is None:
+        print("rdna3/run.py: the hipBLASLt version of this ROCm could not be read; if the engine log says that the tuning table was "
+              "rejected, prompts are read more slowly", file=sys.stderr)
+        return
+    table = named.with_name(re.sub(r"\d+(?=\.txt$)", str(version), named.name))
+    if table.is_file():
+        cfg["env"]["STRATA_HIPBLASLT_TUNING"] = str(table)
+    else:
+        print(f"rdna3/run.py: there is no tuning table for this ROCm's hipBLASLt ({version}): prompts are read more slowly than in the "
+              f"README. The numbers there are with the ROCm that ./setup.sh installs into .venv", file=sys.stderr)
+
+
 def config(setup, data, gpus=None, vision=True):
     """The filled-in server config of one setup; exits with what is missing."""
     data = Path(data).resolve()
@@ -46,6 +68,7 @@ def config(setup, data, gpus=None, vision=True):
     if not build.is_file() or json.loads(build.read_text()).get("backend") != "hip":
         sys.exit("no HIP engine: run ./setup.sh --build first (rdna3/README.md, step 3)")
     cfg["lib_dirs"] = json.loads(build.read_text()).get("lib_dirs", [])
+    tuning_table(cfg)
     if not vision:
         cfg.pop("vision", None)
         cfg["args"] = [a for a in cfg["args"] if a != "--vision"]
