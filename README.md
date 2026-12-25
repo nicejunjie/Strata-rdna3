@@ -15,7 +15,7 @@
 >
 > **👉 欢迎开发者使用 AMD Radeon Cloud：[developer.amd.com.cn/radeon](https://developer.amd.com.cn/radeon/)**
 
-Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for RDNA3 (gfx1100), from short chats up to a 1M-token context. This page describes only what the fork adds and how fast it runs. To learn what Strata is and how to install, use the app or use agents, see **[UPSTREAM_README.md](UPSTREAM_README.md)**. That file is the upstream README, unchanged.
+Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for RDNA3 (gfx1100). This page describes only what the fork adds and how fast it runs. To learn about the original Strata, see **[UPSTREAM_README.md](UPSTREAM_README.md)**.
 
 > [!NOTE]
 > **Thank you, [Niko1221/Strata](https://github.com/Niko1221/Strata).** This fork is built on upstream Strata's work. We will give back by sending our improvements upstream as much as we can.
