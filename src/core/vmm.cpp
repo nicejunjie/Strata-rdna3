@@ -329,6 +329,20 @@ Ranges& ranges() {
     return r;
 }
 }  // namespace
+int vmm_owner(const void* p) {
+    const Api& a = api();
+    if (!a.ok) return -1;
+    const uint64_t at = (uint64_t) (uintptr_t) p;
+    {   // almost every copy: outside the arena, where no range is
+        static const bool all_in = [] { const char* e = std::getenv("STRATA_VMM_ARENA_FALLBACK"); return !(e != nullptr && e[0] == '1'); }();
+        if (all_in && va_arena().base != 0 && !in_arena(at)) return -1;
+    }
+    Ranges& rs = ranges();
+    std::lock_guard<std::mutex> lk(rs.m);
+    for (const VmmRange* r : rs.all)
+        if (at >= r->base_ && at < r->base_ + r->h_.size() * a.gran) return r->dev_;
+    return -1;
+}
 bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying) {
     const Api& a = api();
     if (!a.ok || bytes == 0 || dev < 0 || dev >= 8) return true;
@@ -360,9 +374,9 @@ bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying) {
         }
         if (given > 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (copying || ms > 20.0 || vmm_trace())
+            if (ms > 20.0 || vmm_trace())
                 std::fprintf(stderr, "strata vmm: %lld chunks opened to CUDA%d in %.1f ms%s\n", (long long) given, dev, ms,
-                             copying ? " by a copy that nobody prepared" : "");
+                             copying ? " for a copy" : "");
         }
         return true;
     }
@@ -498,6 +512,7 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (ok) {
         std::lock_guard<std::mutex> lk(ranges().m);
         std::fill(on_.begin() + (ptrdiff_t) lo, on_.begin() + (ptrdiff_t) hi, on);
+        dev_ = cur;
     }
 #endif
     return ok;

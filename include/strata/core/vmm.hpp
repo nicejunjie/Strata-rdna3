@@ -26,11 +26,12 @@ void vmm_chunk_free(VmmChunk h);
 /// the TP pair's elastic K/V).  False: not reserved (the ranges reserve their own addresses, as before).
 bool vmm_reserve_arena(uint64_t bytes);
 /// [claude 12-25] a range's chunks are mapped on their own card only.  Another card is given its access to the chunks of [p, p + bytes) here:
-/// a read opens the buffers it exchanges before it starts, while nothing uses them (Prefill::open_exchange).  Not in the middle of a read: two
-/// paths copying to each other then never ended.  launch_list.cpp still does it for a copy nobody prepared (`copying`: it says so).
+/// a read opens the buffers it exchanges before it starts, while nothing uses them (Prefill::run_tp); any other copy is prepared when it is
+/// queued (launch_list.cpp: vmm_owner).  A copy that touches a chunk its card cannot reach never ends, without a word from the driver.
 /// It is an import of each 2 MiB chunk: 0.3 ms, on some kernels 20 to 100 - for the whole expert cache and K/V, minutes at the start.
 /// Addresses outside every range: true, nothing to do.
 bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying = false);
+int vmm_owner(const void* p);   ///< the card a range's chunk at `p` is on (-1: not in a range)
 #endif
 
 class VmmRange {
@@ -66,7 +67,9 @@ private:
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 #if __has_include("strata/core/geometry_selected.hpp")
     friend bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying);
+    friend int vmm_owner(const void* p);
     std::vector<uint8_t> on_;   // per chunk: the cards it is mapped on (bit = card)
+    int dev_ = -1;              // the card its chunks are on
 #endif
 };
 
