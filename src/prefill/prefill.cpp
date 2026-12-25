@@ -1495,6 +1495,10 @@ struct Prefill::Impl {
     int32_t* hist_dev = nullptr;           // [claude] Prefill::route_hist: [n_layers * NE] counts, this chunk's
     int64_t ds_th = 0;
     cudaStream_t ds_hs = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    cudaEvent_t pause_ev[2] = {};   // tp_pause_here: the starts of the last two layers on `cs`
+    int64_t pause_n = 0;
+#endif
     bool ds_on = false;                    // this prompt runs the DP share (set by run_dp)
     // [claude] TP prefill (run_tp): the stream of this GPU's copies to the other one, "the compute stream reached the
     // copies' data" / "this GPU's copies are done" (its buffers may be written again), which experts it computes per
@@ -1563,6 +1567,13 @@ struct Prefill::DpLink {
     // there asks, the other takes the answer: both read the same chunks
     std::function<bool(int64_t)> stop;
     int64_t stop_asked = 0, stop_at = -1;
+    // Prefill::tp_pause, for this read: per layer the chunk it was last asked about and the answer (the first path there asks), then the
+    // meeting: path 0 is there (pause_here), path 1 has run it (pause_done)
+    std::function<bool()> pause_due;
+    std::function<bool(std::string&)> pause;
+    std::vector<int64_t> pause_at;
+    std::vector<char> pause_go;
+    int64_t pause_here = -1, pause_done = -1;
 #endif
     ~DpLink() {
         for (int i = 0; i < 2; ++i) {
@@ -5220,6 +5231,9 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
             }
             host_l0 = Clock::now();
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (tp && !tp_pause_here(l, err)) return false;
+#endif
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
             const core::LayerView v(*m.wt, l);
             pt.layer = l; pt.p0 = p0; pt.dev = m.device;
@@ -8961,6 +8975,55 @@ bool Prefill::tp_stop_here(int64_t c0) {
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Prefill::tp_pause_here(int64_t l, std::string& err) {
+    DpLink& L = *dp_link_;
+    if (!L.pause || !L.pause_due) return true;
+    Impl& m = *impl_;
+    auto gpu = [&](bool ok, const char* what) {
+        if (!ok) err = std::string("prefill TP: a pause: ") + what + ": " + cudaGetErrorString(cudaGetLastError());
+        return ok;
+    };
+    // the host at most two layers ahead of the card: a pause that is due waits for two layers, not for the rest of the chunk
+    cudaEvent_t& ev = m.pause_ev[m.pause_n & 1];
+    if (ev == nullptr && !gpu(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess, "its event")) return false;
+    if (m.pause_n >= 2 && !gpu(cudaEventSynchronize(ev) == cudaSuccess, "the layers before")) return false;
+    if (!gpu(cudaEventRecord(ev, m.cs) == cudaSuccess, "its event")) return false;
+    ++m.pause_n;
+    {
+        std::lock_guard<std::mutex> lk(L.mu);
+        if (L.pause_at[(size_t) l] != tp_chunk_) {
+            L.pause_at[(size_t) l] = tp_chunk_;
+            L.pause_go[(size_t) l] = L.pause_due() ? 1 : 0;
+        }
+        if (!L.pause_go[(size_t) l]) return true;
+    }
+    bool ok = cudaStreamSynchronize(m.cs) == cudaSuccess && cudaStreamSynchronize(m.copy) == cudaSuccess;
+    if (m.kv_copy != nullptr) ok = cudaStreamSynchronize(m.kv_copy) == cudaSuccess && ok;
+    if (m.tp_cs != nullptr) ok = cudaStreamSynchronize(m.tp_cs) == cudaSuccess && ok;
+    if (!gpu(ok, "finishing the layers before")) return false;
+    const int64_t id = tp_chunk_ * 4096 + l;
+    std::unique_lock<std::mutex> lk(L.mu);
+    if (dp_index_ == 0) {
+        L.pause_here = id;
+        L.cv.notify_all();
+        L.cv.wait(lk, [&] { return L.abort || L.pause_done == id; });
+    } else {
+        L.cv.wait(lk, [&] { return L.abort || L.pause_here == id; });
+        if (!L.abort) {
+            lk.unlock();
+            const bool ran = L.pause(err);
+            if (!gpu(cudaSetDevice(m.device) == cudaSuccess, "its card") || !ran) return false;   // (run_tp tells the other path)
+            lk.lock();
+            L.pause_done = id;
+            L.cv.notify_all();
+        }
+    }
+    if (L.abort) { err = "prefill TP: the other GPU's path stopped"; return false; }
+    return true;
+}
+#endif
+
 bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                      int64_t min_last, std::string& err) {
 #if STRATA_PF_POOL
@@ -9178,6 +9241,12 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         a.dp_link_->stop = a.tp_stop;
         a.dp_link_->stop_asked = 0;
         a.dp_link_->stop_at = -1;
+        a.dp_link_->pause_due = a.tp_pause_due;
+        a.dp_link_->pause = a.tp_pause;
+        a.dp_link_->pause_at.assign((size_t) a.impl_->g->n_layers, -1);
+        a.dp_link_->pause_go.assign((size_t) a.impl_->g->n_layers, 0);
+        a.dp_link_->pause_here = a.dp_link_->pause_done = -1;
+        a.impl_->pause_n = b.impl_->pause_n = 0;
 #endif
     }
     // the foreign sessions start from the owners' state at pos0 (as run_dp)

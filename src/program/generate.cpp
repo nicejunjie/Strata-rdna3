@@ -22295,6 +22295,45 @@ int main(int argc, char** argv) {
                     static const int64_t tp_piece = [] { const char* v = std::getenv("STRATA_TP_READ_PIECE"); return v ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 1; }();
                     static const double tp_share = [] { const char* v = std::getenv("STRATA_TP_DECODE_SHARE"); return v ? std::max(0.0, std::atof(v)) : 0.2; }();
                     bool tp_read_ok = false;
+                    // [claude 12-25] pauses between two layers (Prefill::tp_pause): with replies running, the read stops when STRATA_READ_SLICE_MS
+                    // have gone by since their last window, and the windows get STRATA_READ_REPLY_SHARE x the slice (1.0: half the time); the
+                    // chunks, and so the reply, stay as they are.  Only windows and BSTOP inside a stop: no admission, no give-way (the running
+                    // state is new below the layer and old above it).  0: only between chunks, as before
+                    static const double slice_ms = [] { const char* v = std::getenv("STRATA_READ_SLICE_MS"); return v ? std::max(0.0, std::atof(v)) : 0.0; }();
+                    static const double slice_share = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : 1.0; }();
+                    Clock::time_point slice_t0 = Clock::now();   // (written on this thread only while the other path waits)
+                    double slice_dec = 0, slice_most = 0;
+                    int64_t slice_n = 0;
+                    if (slice_ms > 0.0 && o.batch > 0 && slice_share > 0.0) {
+                        sp.tp_pause_due = [&] { return batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - slice_t0).count() >= slice_ms; };
+                        sp.tp_pause = [&](std::string& pe) -> bool {
+                            {
+                                std::lock_guard<std::mutex> lk(in_mu);
+                                for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                    if (it->rfind("BSTOP ", 0) != 0) { ++it; continue; }
+                                    const int b = std::atoi(it->c_str() + 6);
+                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                    it = in_lines.erase(it);
+                                }
+                            }
+                            const auto t = Clock::now();
+                            const double gap = std::chrono::duration<double, std::milli>(t - slice_t0).count(), budget = slice_share * gap;
+                            in_prompt_read = true;
+                            bool ok = true;
+                            do ok = batch_step();
+                            while (ok && batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - t).count() < budget);
+                            std::string we;
+                            if (ok && !tpv[0].wait_commit(we)) { ok = false; pe = we; }   // nothing of the windows beside the next layer
+                            in_prompt_read = false;
+                            slice_t0 = Clock::now();
+                            slice_dec += std::chrono::duration<double, std::milli>(slice_t0 - t).count();
+                            slice_most = std::max(slice_most, gap);
+                            ++slice_n;
+                            if (!ok) { batch_fatal = true; pe = pe.empty() ? "a batch window failed" : pe; }
+                            return ok;
+                        };
+                    }
+                    struct PauseOff { strata::prefill::Prefill& p; ~PauseOff() { p.tp_pause_due = nullptr; p.tp_pause = nullptr; } } pause_off{sp};
                     // whole read chunks a piece: the same chunk boundaries as one run (the reply is the solo read's, bitwise)
                     const int64_t rc = std::max<int64_t>(seg_cur.read_chunk, 1), tp_pc = (tp_piece + rc - 1) / rc * rc;
                     if (tp_piece > 0 && o.batch > 0 && tn > tp_pc) {
@@ -22340,6 +22379,7 @@ int main(int argc, char** argv) {
                             if (look(true) && give_way(want_yield, q, e)) return false;
                             want_yield = -1;
                             if (tp_share <= 0.0 || !batch_on()) continue;
+                            if (slice_n > 0) continue;   // (the next pause comes when it is due)
                             const double budget = tp_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                             const auto td = Clock::now();
                             in_prompt_read = true;
@@ -22359,6 +22399,9 @@ int main(int argc, char** argv) {
                     const bool tp_read_ok = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
                                                                              seg_cur.read_chunk, kDpMinLast, te);
 #endif
+                    if (slice_n > 0)
+                        std::fprintf(stderr, "strata batch: the read of %lld tokens stopped %lld times between layers for %.0f ms of windows; the longest stretch without one %.0f ms\n",
+                                     (long long) tn, (long long) slice_n, slice_dec, slice_most);
                     sp.on_tp_final = nullptr;
                     if (!tp_read_ok) tp_pre_join();   // (a read that failed or did not run: its precopy is not used)
                     // [claude lctx-20261211] STRATA_PF_HASH=1 (debug, off by default; nothing runs without it): after a TP read, a
