@@ -42,6 +42,7 @@
 #include <filesystem>
 #include <cuda_runtime.h>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -768,6 +769,15 @@ uint64_t pool_array_mapped_bytes(const ElasticPool& p, size_t a) {
     return (uint64_t) live_chunks(p, a) * strata::core::vmm_granularity();
 }
 #endif
+#if STRATA_ELASTIC_IDX
+double g_grow_ms[3] = {0, 0, 0};   // a growth's parts: chunks mapped, rows filled, chunks cleared
+double grow_lap(std::chrono::steady_clock::time_point& t) {
+    const auto n = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(n - t).count();
+    t = n;
+    return ms;
+}
+#endif
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
@@ -779,6 +789,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         std::vector<int64_t> fresh;
 #if STRATA_ELASTIC_IDX
         auto filled = [&] { if (kv_fixed()) p.live[a] = c1 - c0; };   // live only once their content is: a failed fill is done again by the next grow
+        auto lap = std::chrono::steady_clock::now();
         if (kv_fixed()) {   // the chunks past the live ones: mapped at load (the plan), only their content is new
             for (int64_t c = c0 + p.live[a]; c < c1; ++c) {
                 if (!p.range.mapped(c)) {   // past the plan (new VRAM): mapped once, here, and never unmapped
@@ -789,6 +800,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                 }
                 fresh.push_back(c);
             }
+            g_grow_ms[0] += grow_lap(lap);
             if (fresh.empty()) continue;
         } else
 #endif
@@ -816,6 +828,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                 std::fprintf(stderr, "strata: the elastic K/V could not fill a RoPE chunk: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+            g_grow_ms[1] += grow_lap(lap);
             filled();
             continue;
         }
@@ -828,6 +841,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                 return false;
             }
 #if STRATA_ELASTIC_IDX
+        g_grow_ms[2] += grow_lap(lap);
         filled();
 #endif
     }
@@ -1041,10 +1055,28 @@ int64_t qsa_kv_elastic_need_grp(int64_t cells, int dev, int32_t group) {
     return n;
 }
 bool qsa_kv_elastic_grow_grp(int64_t cells, const std::function<strata::core::VmmChunk()>& take, int dev, int32_t group) {
+#if STRATA_ELASTIC_IDX
+    for (double& x : g_grow_ms) x = 0;
+    auto lap = std::chrono::steady_clock::now();
+    const auto t0 = lap;
+#endif
     for (auto& p : g_pools)
         if (p->dev == dev && !p->alias && p->group == group && !pool_grow(*p, cells, take)) return false;
+#if STRATA_ELASTIC_IDX
+    (void) grow_lap(lap);
+#endif
     const bool ok = alias_sync_dev(dev);
+#if STRATA_ELASTIC_IDX
+    const double alias = grow_lap(lap);
+    const bool quiet = cudaDeviceSynchronize() == cudaSuccess;
+    const double wait = grow_lap(lap), all = std::chrono::duration<double, std::milli>(lap - t0).count();
+    if (all > 20.0)
+        std::fprintf(stderr, "strata: CUDA%d K/V growth took %.1f ms: mapping %.1f, rows filled %.1f, chunks cleared %.1f, the second mappings %.1f, the card's work %.1f\n",
+                     dev, all, g_grow_ms[0], g_grow_ms[1], g_grow_ms[2], alias, wait);
+    return quiet && ok;
+#else
     return cudaDeviceSynchronize() == cudaSuccess && ok;
+#endif
 }
 int64_t qsa_kv_elastic_shrink_grp(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give, int dev, int32_t group) {
     const uint64_t G = strata::core::vmm_granularity();

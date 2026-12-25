@@ -329,7 +329,7 @@ Ranges& ranges() {
     return r;
 }
 }  // namespace
-bool vmm_peer_ready(const void* p, uint64_t bytes, int dev) {
+bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying) {
     const Api& a = api();
     if (!a.ok || bytes == 0 || dev < 0 || dev >= 8) return true;
     const uint64_t at = (uint64_t) (uintptr_t) p;
@@ -360,8 +360,9 @@ bool vmm_peer_ready(const void* p, uint64_t bytes, int dev) {
         }
         if (given > 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (ms > 20.0 || vmm_trace())
-                std::fprintf(stderr, "strata vmm: %lld chunks opened to CUDA%d in %.1f ms (a copy between the cards needs them)\n", (long long) given, dev, ms);
+            if (copying || ms > 20.0 || vmm_trace())
+                std::fprintf(stderr, "strata vmm: %lld chunks opened to CUDA%d in %.1f ms%s\n", (long long) given, dev, ms,
+                             copying ? " by a copy that nobody prepared" : "");
         }
         return true;
     }

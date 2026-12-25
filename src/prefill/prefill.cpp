@@ -568,7 +568,7 @@ static inline void read_thread_place() {}
 static cudaError_t read_peer_copy(void* dst, int dd, const void* src, int sd, size_t n, cudaStream_t s) {
 #if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp")
     static const bool eng = [] { const char* e = std::getenv("STRATA_READ_PEER_SDMA"); return e && std::atoi(e) != 0; }();
-    if (eng && (!core::vmm_peer_ready(dst, n, sd) || !core::vmm_peer_ready(src, n, dd))) return hipErrorInvalidValue;
+    if (eng && (!core::vmm_peer_ready(dst, n, sd, true) || !core::vmm_peer_ready(src, n, dd, true))) return hipErrorInvalidValue;
     if (eng) return hipMemcpyAsync(dst, src, n, hipMemcpyDeviceToDeviceNoCU, s);
 #endif
     return cudaMemcpyPeerAsync(dst, dd, src, sd, n, s);
@@ -3099,6 +3099,11 @@ bool Prefill::bind_fused_helper(int64_t T) {
             }
         }
     }
+#if defined(STRATA_USE_HIP)
+    if (!core::vmm_peer_ready(P.hXq, moe_bufs((size_t) T, m.g->n_expert, true).xq, m.device) || !core::vmm_peer_ready(P.hids, (size_t) T * K * 4, m.device) ||
+        !core::vmm_peer_ready(P.hw, (size_t) T * K * 4, m.device) || !core::vmm_peer_ready(m.H, (size_t) T * N * 2, P.dev))
+        return no("the other card's access to the buffers");
+#endif
 #endif
     const size_t tk = (size_t) std::max<int64_t>(m.T, T) * K;
     const size_t nl = (size_t) m.g->n_layers;
@@ -9150,6 +9155,21 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         X.tp_report_from_ = pos0 + std::max<int64_t>(0, n - min_last);
         X.force_chunk(C, false, false);
     }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+    for (int i = 0; i < 2; ++i) {   // what the other path writes here, open to its card while both are quiet (vmm.hpp)
+        Impl& xm = *P[i]->impl_;
+        const int other = P[1 - i]->impl_->device;
+        const uint8_t* const in0 = reinterpret_cast<const uint8_t*>(xm.tp_in_ab);
+        const uint8_t* const in1 = reinterpret_cast<const uint8_t*>(xm.tp_in_sum) + tp_half_rows((size_t) xm.T) * N * 2;
+        const int64_t rrows = xm.own_rows ? std::min<int64_t>(min_last, xm.r_cap) : xm.T;
+        if (in1 <= in0 || !core::vmm_peer_ready(in0, (uint64_t) (in1 - in0), other) || !core::vmm_peer_ready(xm.mixed_h, (uint64_t) xm.T * N * 2, other) ||
+            !core::vmm_peer_ready(xm.own_rows ? xm.R_a : xm.R, (uint64_t) rrows * D * 4, other)) {
+            err = "prefill TP: the exchange buffers could not be opened to the other card";
+            restore();
+            return false;
+        }
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(a.dp_link_->mu);
         for (int i = 0; i < 2; ++i) std::fill(a.dp_link_->tseq[i].begin(), a.dp_link_->tseq[i].end(), (int64_t) -1);

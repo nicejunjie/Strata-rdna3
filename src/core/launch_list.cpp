@@ -92,11 +92,16 @@ hipError_t __wrap_hipStreamIsCapturing(hipStream_t s, hipStreamCaptureStatus* st
     hipError_t __real_##name decl;       \
     hipError_t __wrap_##name decl { return swallowed(#name) ? hipSuccess : __real_##name args; }
 STRATA_LL_CALL(hipMemcpyAsync, (void* d, const void* s, size_t n, hipMemcpyKind k, hipStream_t q), (d, s, n, k, q))
-// (either card's queue may run the copy: each side open to the other card first, vmm.hpp)
+// (the card whose queue it is runs the copy: the other side is open to it first, vmm.hpp)
 hipError_t __real_hipMemcpyPeerAsync(void* d, int dd, const void* s, int sd, size_t n, hipStream_t q);
 hipError_t __wrap_hipMemcpyPeerAsync(void* d, int dd, const void* s, int sd, size_t n, hipStream_t q) {
     if (swallowed("hipMemcpyPeerAsync")) return hipSuccess;
-    if (dd != sd && (!strata::core::vmm_peer_ready(d, n, sd) || !strata::core::vmm_peer_ready(s, n, dd))) return hipErrorInvalidValue;
+    if (dd != sd) {
+        hipDevice_t on = -1;
+        const bool known = q != nullptr && hipStreamGetDevice(q, &on) == hipSuccess;
+        if ((!known || on != dd) && !strata::core::vmm_peer_ready(d, n, sd, true)) return hipErrorInvalidValue;
+        if ((!known || on != sd) && !strata::core::vmm_peer_ready(s, n, dd, true)) return hipErrorInvalidValue;
+    }
     return __real_hipMemcpyPeerAsync(d, dd, s, sd, n, q);
 }
 STRATA_LL_CALL(hipMemcpy2DAsync, (void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, hipMemcpyKind k, hipStream_t q), (d, dp, s, sp, w, h, k, q))

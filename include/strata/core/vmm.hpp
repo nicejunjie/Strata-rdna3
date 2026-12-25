@@ -25,11 +25,12 @@ void vmm_chunk_free(VmmChunk h);
 /// freed pageable host buffer that was a copy source, and the GPU then faults in chunks mapped there ("page not present",
 /// the TP pair's elastic K/V).  False: not reserved (the ranges reserve their own addresses, as before).
 bool vmm_reserve_arena(uint64_t bytes);
-/// [claude 12-25] a range's chunks are mapped on their own card only.  Another card is given its access to the chunks of [p, p + bytes) here, the
-/// first time a copy between the cards needs it (launch_list.cpp: every hipMemcpyPeerAsync; the sending card writes the receiver's memory).
-/// It is an import of each 2 MiB chunk: 0.3 ms, on some kernels 20 to 100 - for the whole expert cache and K/V, minutes at the start and
-/// half a minute at the first long prompt.  Addresses outside every range: true, nothing to do.
-bool vmm_peer_ready(const void* p, uint64_t bytes, int dev);
+/// [claude 12-25] a range's chunks are mapped on their own card only.  Another card is given its access to the chunks of [p, p + bytes) here:
+/// a read opens the buffers it exchanges before it starts, while nothing uses them (Prefill::open_exchange).  Not in the middle of a read: two
+/// paths copying to each other then never ended.  launch_list.cpp still does it for a copy nobody prepared (`copying`: it says so).
+/// It is an import of each 2 MiB chunk: 0.3 ms, on some kernels 20 to 100 - for the whole expert cache and K/V, minutes at the start.
+/// Addresses outside every range: true, nothing to do.
+bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying = false);
 #endif
 
 class VmmRange {
@@ -64,7 +65,7 @@ private:
     unsigned long long base_ = 0;
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 #if __has_include("strata/core/geometry_selected.hpp")
-    friend bool vmm_peer_ready(const void* p, uint64_t bytes, int dev);
+    friend bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying);
     std::vector<uint8_t> on_;   // per chunk: the cards it is mapped on (bit = card)
 #endif
 };

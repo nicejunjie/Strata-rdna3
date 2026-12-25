@@ -4129,6 +4129,22 @@ int main(int argc, char** argv) {
         }
     }
     bool multi_gpu = !split_devs.empty() && !split_same;   // cleared by --split-skip-if-fits before any stage loads
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+    // [claude 12-25] the split's cards may read and write each other's memory from the start.  Turned on later (tp.cpp, prefill.cpp), the
+    // runtime first maps every allocation made so far on the other card, one by one: thousands of 2 MiB chunks, minutes on some kernels.
+    if (multi_gpu) {
+        std::vector<int> cards{0};
+        cards.insert(cards.end(), split_devs.begin(), split_devs.end());
+        for (const int a : cards)
+            for (const int b : cards) {
+                int can = 0;
+                if (a == b || cudaDeviceCanAccessPeer(&can, a, b) != cudaSuccess || !can) continue;
+                const strata::core::OnDevice on(a);
+                (void) cudaDeviceEnablePeerAccess(b, 0);   // (a failure shows where it is needed: the same call again)
+            }
+        (void) cudaGetLastError();
+    }
+#endif
     // STRATA_PRIMARY_DEVICE: a later stage's list (`--split-device` values must be > 0) still assumes the
     // primary is device 0 - refuse the combination rather than mis-place a stage.  The peer tier takes the
     // primary into account (peer_experts.cpp).
