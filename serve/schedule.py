@@ -6,14 +6,15 @@ shared K/V pool) and that nobody waits without an end stay in serve/admission.py
 STRATA_SCHEDULE=<name>[:<setting>]
   fifo         arrival order
   radiance     Radiance 2.13's model: priority; within it a request that waited `setting` seconds (120), then the least prompt left to read
-  strata       arrival + an allowance for the class: a chat 0, a long prompt `setting` seconds (60), a very long one twice that; a step of
-               priority moves it by the same.  Only a request that came within the allowance can pass, so every wait has a bound at any load
+  strata       arrival + an allowance that grows with the prompt left to read: `setting` seconds (60) for each 32K tokens, two of them at most;
+               a step of priority moves it by one.  Only a request that came within the allowance can pass, so every wait has a bound at any
+               load, and among those that came together the shortest is read first
   random       a fixed random order for the seed `setting` (tests: an order may never change a reply)"""
 from __future__ import annotations
 
 import random as _random
 
-CHAT, LONG = 4096, 32768        # prompt tokens left to read: a chat up to the first, a long one up to the second
+LONG = 32768
 
 
 def _left(a) -> int:
@@ -31,7 +32,7 @@ def radiance(setting):
 
 def strata(setting):
     step = 60.0 if setting is None else setting
-    return lambda a, now: (a.since + step * ((_left(a) > CHAT) + (_left(a) > LONG) - a.priority), a.order)
+    return lambda a, now: (a.since + step * (min(2.0, _left(a) / LONG) - a.priority), a.order)
 
 
 def random(setting):
