@@ -29,6 +29,7 @@
 #include <cstring>
 #include "strata/kernels/megakernel.hpp"   // [claude 12-15] MkMat (q80_wmma.cuh)
 #endif
+#include "strata/kernels/wave_wait.cuh"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -4050,9 +4051,7 @@ __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __res
         // [claude] q4split (SPLIT): the down tile's weights are loaded before it waits for the gate/up tiles
         SplitW<Q4sF, 16> wpre;
         if constexpr (SPLIT) split_load<Q4sF, 16>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * (j.n_ff / Q8K), tid & 31);
-        if (tid == 0)
-            while (__hip_atomic_load(&c->gu, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < unsigned(sgu))
-                __builtin_amdgcn_s_sleep(1);
+        wave_wait_ge<false>(&c->gu, unsigned(sgu));
         __syncthreads();
         __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
         q4s_down_body<NC, SPLIT>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0,

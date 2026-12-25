@@ -442,15 +442,15 @@ __global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restric
 // [claude 12-24] router_recv_plan: tp_exchange_kernel's mode 2 in one block, then resident_plan_kernel's body
 template <int PM>
 __global__ void __launch_bounds__(256) q4_recv_plan_kernel(float4* __restrict__ mine, int n4, TpXArgs x, RouterPlanArgs pa) { STRATA_KACQ();
+#if defined(STRATA_WAVE_WAIT)
+    wave_wait_ge<true>(x.my_flag, *x.epoch_d + x.k);
+#else
     if (threadIdx.x == 0) {
         const uint32_t want = *x.epoch_d + x.k;
-#if defined(__HIP_PLATFORM_AMD__)
-        if (x.vram) { while (__hip_atomic_load(x.my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
-        else
-#endif
         while (*(const volatile uint32_t*) x.my_flag < want) strata_spin_pause();
         __threadfence_system();
     }
+#endif
     __syncthreads();
     tp_race_delay(x.epoch_d, x.rank);
     __threadfence_system();   // every wave's acquire (else stale lines of the reused inbox)

@@ -4,6 +4,7 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/wave_wait.cuh"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/own_dispatch_mark.hpp"
@@ -2391,6 +2392,10 @@ __global__ void __launch_bounds__(kTpThreads) tp_exchange_kernel(float4* __restr
         }
     }
     if (MODE == 1) return;
+#if defined(STRATA_WAVE_WAIT)
+    if (VRAM) wave_wait_ge<true>((const uint32_t*) my_flag, want);
+    else
+#endif
     if (threadIdx.x == 0) {
 #if defined(__HIP_PLATFORM_AMD__)
         if (VRAM) { while (__hip_atomic_load((const uint32_t*) my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
