@@ -1,6 +1,6 @@
 """python3 admission_test.py - the queue's rule against a random load (no engine)."""
 import random
-from admission import Ask, Stream, admitted, pick, pool_ok
+from admission import Ask, Stream, admitted, pick, pool_ok, turns
 
 
 def simulate(seed, seats, total, n=300, max_passes=16, max_wait=30.0, fifo=False, load=0.45):
@@ -53,6 +53,13 @@ if __name__ == '__main__':
     # a reply without a limit asks for its whole context and 2 cells: it goes into a pool of just that size
     assert pool_ok(65536, [Stream(3000, 9000)], 2000, 65538, 360448) and pool_ok(65536, [Stream(3000, 65538)] * 4, 2000, 9000, 360448)
     assert pool_ok(10240, [Stream(4096, 8192)], 2048, 6144) and not pool_ok(10240, [Stream(4096, 10240)], 4096, 10240)
+    # a 100K read gave way after a turn of 15,000 tokens: four chats and an 8K prompt fit into that credit, a 32K one waits behind it
+    held, chats = Ask(plen=100000, anywhere=True, after=7, credit=15000, base=50), [Ask(plen=500) for _ in range(5)]
+    mid, big = Ask(plen=8000), Ask(plen=32000)
+    assert turns([held, big], 7, 50) == ([big], [held], [])                       # the first one goes in whatever it reads
+    assert turns([held, mid, big, *chats[1:]], 8, 550) == ([mid, *chats[1:]], [held], [big])
+    assert turns([held, big, *chats[1:]], 9, 14700) == ([], [held], [big, *chats[1:]])
+    assert turns([big, *chats], 9, 14700) == ([big, *chats], [], [])
     Q4 = ([65536] * 4 + [16384] * 4 + [8192] * 8, 859136); Q8 = ([65536] * 4 + [16384] * 4 + [8192] * 8, 72704)
     for name, (s, tot) in (('Q4', Q4), ('Q8 (small pool)', Q8), ('no pool, 4 seats', ([65536] * 4, 0))):
         for lab, kw in (('arrival order only', dict(fifo=True)), ('fit, no ageing', dict(max_passes=10**9, max_wait=1e9)), ('fit + ageing', {})):

@@ -433,7 +433,7 @@ static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for park
 static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return "";
-    std::string t = " slot_move=1 read_ahead=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
+    std::string t = " slot_move=1 read_ahead=1 read_yields=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
 }
@@ -17545,6 +17545,9 @@ int main(int argc, char** argv) {
             bool tainted = false;
             ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
 #if __has_include("strata/core/geometry_selected.hpp")
+            int64_t partial_tp_chunk = 0, partial_tp_end = -1;   ///< a read on both cards: its chunk and its segment's end
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
             // [claude ms-20261214] G4b: its DFlash2 drafter holds its conversation's rows (copy_to_slot), and its next drafts
             bool df2_ok = false;
             int nd = 0;                    ///< drafts ready for its next window (0: one row)
@@ -20410,10 +20413,19 @@ int main(int argc, char** argv) {
             // where it goes on; read_part reads the rest of that segment in its chunks
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
+#if __has_include("strata/core/geometry_selected.hpp")
+            int64_t resume_tp_chunk = 0, resume_tp_at = -1, resume_tp_end = -1;   // the same for a read on both cards (Prefill::run_tp)
+#endif
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+#if __has_include("strata/core/geometry_selected.hpp")
+            const bool own_part = admit_slot >= 0 && admit_slot < (int) bs.size() && bs[(size_t) admit_slot].partial;   // [claude 12-25] its own read, which gave way
+#else
+            const bool own_part = false;
+#endif
+            if ((o.prompt_cache > 0 || own_part) && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
+                    if (o.prompt_cache <= 0 && b != admit_slot) continue;
                     const bool idle_source = !sl.active && sl.cached;
                     // (an active slot only where the drafter's rows come along or are not drafted from: the copy
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
@@ -20599,6 +20611,12 @@ int main(int argc, char** argv) {
                         for (const ConvCheckpoint& c : bs[(size_t) slot_source].checks) checks.push_back(c);
                         bs[(size_t) slot_source].partial = false;
                         bs[(size_t) slot_source].partial_plan = {};
+#if __has_include("strata/core/geometry_selected.hpp")
+                        resume_tp_chunk = bs[(size_t) slot_source].partial_tp_chunk;
+                        resume_tp_at = slot_tokens;
+                        resume_tp_end = bs[(size_t) slot_source].partial_tp_end;
+                        bs[(size_t) slot_source].partial_tp_chunk = 0;
+#endif
                     }
                     if (slot_ck != nullptr) {
                         live = slot_ck->ids;
@@ -22084,6 +22102,13 @@ int main(int argc, char** argv) {
                     f.req_prompt_n = g_plan_forced ? 0 : req_prompt_n;   // [claude] B-fresh
                     if (!(seg_cur_set && seg_facts.a0 == a0 && seg_facts.b0 == b0)) seg_cur = spn::SegmentPlan{};
                     spn::read_side(seg_cur, f, legacy_thresholds());
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude 12-25] a read that gave way goes on in the chunk it began with: the rest's own would cut it elsewhere (other bits)
+                    if (resume_tp_chunk > 0 && a0 == resume_tp_at && b0 == resume_tp_end) {
+                        if (seg_cur.path == spn::Path::TP && seg_cur.head == 0) seg_cur.read_chunk = resume_tp_chunk;
+                        else std::fprintf(stderr, "strata batch: the read going on at %lld is not read as it began (%s)\n", (long long) a0, spn::path_name(seg_cur.path));
+                    }
+#endif
                     seg_facts = f;
                     seg_cur_set = true;
                     seg_ran = seg_cur.path;
@@ -22099,6 +22124,57 @@ int main(int argc, char** argv) {
                                  strata::program::segment_plan::path_name(seg_cur.path));
                 }
 #endif
+                // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
+                // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
+                // where the rest is read the same way after it (more than a chunk and more than a short read left),
+                // text only, and into a slot that is not decoding.
+#if __has_include("strata/core/geometry_selected.hpp")
+                const bool keeps_parts = o.prompt_cache > 0 || tp_on;   // [claude 12-25] a part read is not a cache: without the prompt cache too (slot_source below takes it)
+#else
+                const bool keeps_parts = o.prompt_cache > 0;
+#endif
+                auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
+                    const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
+                                     (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && keeps_parts &&
+                                     b0 - q > std::max<int64_t>(C_read, o.short_read);
+                    std::string ye;
+                    const auto ty = Clock::now();
+                    std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
+                    if (can && copy_to_slot(ys, pre, ye)) {
+                        BSlot& sl = bs[(size_t) ys];
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
+                        const bool df2_was = sl.df2_ok;   // [claude 12-15] copy_to_slot set it; the reset below must keep it
+                        sl = BSlot{};
+                        sl.df2_ok = df2_was;
+#else
+                        sl = BSlot{};
+#endif
+                        sl.ids = std::move(pre);
+                        sl.cached = true;
+                        sl.partial = true;
+                        sl.partial_from0 = read_from == 0 || resumed_from0;
+                        if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (seg_ran == strata::program::segment_plan::Path::TP) { sl.partial_tp_chunk = seg_cur.read_chunk; sl.partial_tp_end = b0; }
+#endif
+                        sl.cvec = cvec_cached;
+                        for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
+                            if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
+                                    [](int32_t x, int64_t y) { return (int64_t) x == y; }))
+                                sl.checks.push_back(c);
+                        yielded_at = q;
+                        yielded_slot = ys;
+                        std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
+                                             "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
+                        err = "yield";
+                        return true;
+                    }
+                    if (can) bs[(size_t) ys].cached = false;   // half written
+                    std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
+                                 (long long) n, ye.empty() ? "" : ": ", ye.c_str());
+                    return false;
+                };
                 if (seg_cur.path == strata::program::segment_plan::Path::TP) {
                     // [claude] TP prefill: both GPUs read every layer of the same chunks (Prefill::run_tp); a head to the
                     // next K/V block boundary first (the pipeline, as DP); a prompt it cannot take goes on below
@@ -22153,22 +22229,50 @@ int main(int argc, char** argv) {
                     bool tp_read_ok = false;
                     // whole read chunks a piece: the same chunk boundaries as one run (the reply is the solo read's, bitwise)
                     const int64_t rc = std::max<int64_t>(seg_cur.read_chunk, 1), tp_pc = (tp_piece + rc - 1) / rc * rc;
-                    if (tp_piece > 0 && o.batch > 0 && batch_on() && tn > tp_pc) {
+                    if (tp_piece > 0 && o.batch > 0 && tn > tp_pc) {
                         const int64_t p_end = a0 + head + tn;
                         int64_t q = a0 + head, n_pieces = 0;
                         double dec_ms = 0;
                         tp_read_ok = true;
+                        // [claude 12-25] BYIELD: a shorter request waits (the server).  With slots decoding it is looked for between two
+                        // pieces; with none the read is one run, which ends at the next chunk on both cards (Prefill::tp_stop)
+                        int want_yield = -1;
+                        auto look = [&](bool stops) {
+                            std::lock_guard<std::mutex> lk(in_mu);
+                            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                if (stops && it->rfind("BSTOP ", 0) == 0) {
+                                    const int b = std::atoi(it->c_str() + 6);
+                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                    it = in_lines.erase(it);
+                                } else if (it->rfind("BYIELD ", 0) == 0) {
+                                    want_yield = std::atoi(it->c_str() + 7);
+                                    it = in_lines.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                            return want_yield >= 0;
+                        };
+                        auto worth = [&](int64_t at) { return b0 - at > std::max<int64_t>(C_read, o.short_read); };   // (give_way's own rule)
                         while (q < p_end) {
-                            const int64_t r = std::min(p_end, q + strata::program::segment_plan::tp_read_step(p_end - q, tp_pc));
+                            const bool beside = batch_on();
+                            const int64_t r = beside ? std::min(p_end, q + strata::program::segment_plan::tp_read_step(p_end - q, tp_pc)) : p_end;
                             const auto tq = Clock::now();
-                            if (!strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + q, r - q, q, seg_cur.read_chunk, kDpMinLast, te)) {
+                            if (!beside) sp.tp_stop = [&, q](int64_t c0) { return worth(q + c0) && look(false); };
+                            const bool ran = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + q, r - q, q, seg_cur.read_chunk, kDpMinLast, te);
+                            sp.tp_stop = nullptr;
+                            if (!ran) {
                                 if (q == a0 + head) { tp_read_ok = false; break; }   // the first piece declined: the usual paths read it
                                 e = "TP read piece at " + std::to_string((long long) q) + ": " + te;
                                 return false;
                             }
                             ++n_pieces;
-                            q = r;
-                            if (q >= p_end || tp_share <= 0.0 || !batch_on()) continue;
+                            q = !beside && sp.stopped_at() >= 0 ? q + sp.stopped_at() : r;
+                            if (q >= p_end) break;
+                            seg_ran = strata::program::segment_plan::Path::TP;
+                            if (look(true) && worth(q) && give_way(want_yield, q, e)) return false;
+                            want_yield = -1;
+                            if (tp_share <= 0.0 || !batch_on()) continue;
                             const double budget = tp_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                             const auto td = Clock::now();
                             in_prompt_read = true;
@@ -22178,7 +22282,7 @@ int main(int argc, char** argv) {
                             in_prompt_read = false;
                             dec_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
                         }
-                        if (tp_read_ok)
+                        if (tp_read_ok && n_pieces > 1)
                             std::fprintf(stderr, "strata batch: the TP read went in %lld pieces of up to %lld tokens; the slots decoded %.0f ms between them\n",
                                          (long long) n_pieces, (long long) tp_pc, dec_ms);
                     } else
@@ -22395,49 +22499,6 @@ int main(int argc, char** argv) {
                     seg_ran = strata::program::segment_plan::Path::Pipe;
                     return sp.run(ids.data() + a0 + head, b0 - a0 - head, a0 + head, e);
                 }
-                // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
-                // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
-                // where the rest is read the same way after it (more than a chunk and more than a short read left),
-                // text only, and into a slot that is not decoding.
-                auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
-                    const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
-                                     (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
-                                     b0 - q > std::max<int64_t>(C_read, o.short_read);
-                    std::string ye;
-                    const auto ty = Clock::now();
-                    std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
-                    if (can && copy_to_slot(ys, pre, ye)) {
-                        BSlot& sl = bs[(size_t) ys];
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
-                        const bool df2_was = sl.df2_ok;   // [claude 12-15] copy_to_slot set it; the reset below must keep it
-                        sl = BSlot{};
-                        sl.df2_ok = df2_was;
-#else
-                        sl = BSlot{};
-#endif
-                        sl.ids = std::move(pre);
-                        sl.cached = true;
-                        sl.partial = true;
-                        sl.partial_from0 = read_from == 0 || resumed_from0;
-                        if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
-                        sl.cvec = cvec_cached;
-                        for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
-                            if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
-                                    [](int32_t x, int64_t y) { return (int64_t) x == y; }))
-                                sl.checks.push_back(c);
-                        yielded_at = q;
-                        yielded_slot = ys;
-                        std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
-                                             "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
-                                     std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
-                        err = "yield";
-                        return true;
-                    }
-                    if (can) bs[(size_t) ys].cached = false;   // half written
-                    std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
-                                 (long long) n, ye.empty() ? "" : ": ", ye.c_str());
-                    return false;
-                };
                 // Opt-in, experimental: STRATA_PIPED_CONCURRENT=1 reads the prompt on a thread of its own while
                 // this thread keeps the slot groups decoding through the pipeline (pump), so they never stop for it
                 // and the read has no drain inside it.  The prompt and the windows use their own streams and memory
@@ -23260,8 +23321,13 @@ int main(int argc, char** argv) {
 #endif
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
                 // another, and the loan decides which experts are read in place: bits)
+#if __has_include("strata/core/geometry_selected.hpp")
+                const int64_t tp_lend = resume_tp_chunk > 0 && at == resume_tp_at && to == resume_tp_end ? resume_tp_chunk : 0;
+#else
+                const int64_t tp_lend = 0;
+#endif
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
-                                              ? resume_plan.lend : 0;
+                                              ? resume_plan.lend : tp_lend;
                 if (!win && !lend(at, to - at, err, plan_lend)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;

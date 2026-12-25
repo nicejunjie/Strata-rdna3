@@ -265,6 +265,11 @@ public:
     /// 149-prefetch (STRATA_RAM_ADAPT2): a layer's routed expert ids (T x k, -1 = none) after the prompt path downloaded them
     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
     std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// run_tp only, on its first path: asked once before every chunk but the first (its offset in the run); true ends the read there on both
+    /// cards, as if the prompt ended there.  run_tp returns true and stopped_at() says how many tokens it read (-1: all of them).
+    std::function<bool(int64_t c0)> tp_stop;
+#endif
     int64_t stopped_at() const { return stopped_at_; }
     /// Grows this stage's (and the later stages') pinned upload slots to what a text chunk of `T` tokens uploads, so
     /// a run of such chunks allocates no pinned memory (STRATA_PIPED_CONCURRENT: an allocation or free on the read's
@@ -483,6 +488,9 @@ private:
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool tp_stop_here(int64_t c0);      ///< tp_stop's answer for this chunk, the same on both paths
+#endif
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)

@@ -32,6 +32,8 @@ class Ask:
     order: int = field(default_factory=lambda: next(_seq))
     anywhere: bool = False      # needs no seat now: it holds one already, or it goes on without one
     after: int | None = None    # its read gave way: when (the server's count of admissions)
+    credit: int = 0             # ... how many prompt tokens may be read before it goes on (what its last turn read)
+    base: int = 0               # ... and the server's count of tokens read then
     slot: int | None = None     # it filled this seat and asks for a longer one: what it holds there moves with it
     own: bool = False           # one of an engine start's own requests (self-test, warm-up)
     ids: list | None = field(default=None, repr=False)   # its tokens (the server announces the next prompt: BAHEAD)
@@ -98,6 +100,16 @@ def pick(asks: list[Ask], seats: list[int], busy: list[bool], streams: list[Stre
         if aged is None and not a.anywhere and (a.passes >= max_passes or now - a.since >= max_wait):
             aged = a
     return None
+
+
+def turns(asks: list[Ask], epoch: int, read: int) -> tuple[list[Ask], list[Ask], list[Ask]]:
+    """The waiting requests in the order they are looked at when a prompt read gave way (its Ask has `after`): the first request goes in
+    before it, then as many as together read no more than its last turn did (`credit`); then that read; then the rest.  So a long prompt
+    keeps at least half of the reading, and several short ones wait for one of its chunks, not for one each.  `epoch`, `read`: the server's
+    counts of admissions and of the prompt tokens they had."""
+    gave = [a for a in asks if a.after is not None]
+    now = [a for a in asks if a.after is None and all(epoch <= g.after or a.plen <= g.credit - (read - g.base) for g in gave)]
+    return now, gave, [a for a in asks if a.after is None and a not in now]
 
 
 def admitted(a: Ask, asks: list[Ask]) -> None:

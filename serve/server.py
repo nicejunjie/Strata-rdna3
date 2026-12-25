@@ -2068,7 +2068,7 @@ class StrataEngine:
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
-        quiet for half a second: between two PP lines of a read whose chunks take longer than that."""
+        quiet for a tenth of a second (a chat that comes just before a chunk ends is not one chunk late): between two PP lines of a read whose chunks take longer than that."""
         stopped = False
         beat = heard = time.monotonic()
         born, read_to = self.gen, 0
@@ -2077,7 +2077,7 @@ class StrataEngine:
             try:
                 # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
                 # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
-                line = lines.get(timeout=0.5)
+                line = lines.get(timeout=0.5 if on_quiet is None else 0.1)
             except queue.Empty:
                 if cancel.is_set() and not stopped:
                     self._send("STOP")
@@ -2310,6 +2310,11 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
+    def _yields_max(self) -> int:
+        """[claude 12-25] no limit when the engine goes on with a part read as if it had not stopped (INFO read_yields=1): every turn
+        reads at least one chunk, and what goes in between two turns is bounded by that chunk (_next_ask)."""
+        return 1 << 30 if int((self.info or {}).get("read_yields") or 0) == 1 else self.YIELDS_MAX
+
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, ask=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
@@ -2399,6 +2404,7 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         with self.slot_cv:
             self.ctl_epoch += 1
+            self.ctl_tokens = getattr(self, "ctl_tokens", 0) + int(plen)
             if ask is not None:
                 admission.admitted(ask, self.asks)
             self.slot_cv.notify_all()
@@ -2420,8 +2426,7 @@ class StrataEngine:
         asks = [a for a in self.asks if a.own] if getattr(self, "starting", False) else list(self.asks)
         if getattr(self, "solo_wanted", 0) > 0:         # a request that needs the slots empty waits: no new one goes in
             asks = [a for a in asks if a.anywhere]
-        gave = [a for a in asks if a.after is not None and self.ctl_epoch <= a.after]
-        for some in ([a for a in asks if a not in gave], gave):
+        for some in admission.turns(asks, self.ctl_epoch, getattr(self, "ctl_tokens", 0)):
             a = admission.pick(some, seats, self.slot_busy, streams, int((self.info or {}).get("kv_pool_cells") or 0),
                                time.monotonic(), max(4, self.batch), ADMIT_MAX_WAIT_S or 1e9,
                                host=int((self.info or {}).get("kv_host_cells", -1)))
@@ -2590,6 +2595,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused, failed, faults = 0, 0, 0, 0, 0
+        gave_at = 0                                     # tokens its prompt read had done when it last gave way
 
         def mine():
             """[claude 12-24] a slot number, a queue and a claim belong to ONE engine process.  A request that was sent to one ends with it: it
@@ -2676,7 +2682,7 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (fits and reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (fits and reserved is None and not out and not embeddings and yields < self._yields_max() and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt, seat_need())
@@ -2789,6 +2795,8 @@ class StrataEngine:
                                     return
                                 took()
                     if self._yielded is not None:           # it gave way: the others waiting then go first
+                        turn_read = max(1, self._yielded[1] - gave_at)     # what this turn read
+                        gave_at = self._yielded[1]
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
@@ -2796,7 +2804,10 @@ class StrataEngine:
                         side.holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, ask=place(True))
+                        waits = place(True)
+                        if waits is not None:
+                            waits.credit, waits.base = turn_read, getattr(self, "ctl_tokens", 0)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, ask=waits)
                         if not ok:
                             return
                         took()                          # (the engine it now has the control lines of)
@@ -2850,7 +2861,7 @@ class StrataEngine:
                             seen, pps = self.progress, pps + 1
                         # (a BGEN that waits for the K/V pool is read later than a BYIELD behind it, which is then for nothing: a read that
                         # was asked before its first progress line and is still going on two lines later is asked once more)
-                        if ((not asked or (asked == 1 and pps >= 2)) and not embeddings and yields < self.YIELDS_MAX and
+                        if ((not asked or (asked == 1 and pps >= 2)) and not embeddings and yields < self._yields_max() and
                                 self._shorter_waiting(len(prompt))):
                             self._send(f"BYIELD {slot}")
                             asked = pps + 1

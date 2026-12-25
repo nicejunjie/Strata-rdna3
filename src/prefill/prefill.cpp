@@ -1557,6 +1557,12 @@ struct Prefill::DpLink {
     static constexpr int kTpX = 12;   // [claude] q4tpidle P3 / P4: + the GDN out pieces kXGp0..2, the GDN input half kXGi0
     std::vector<cudaEvent_t> tev[2];
     std::vector<int64_t> tseq[2];
+#if __has_include("strata/core/geometry_selected.hpp")
+    // Prefill::tp_stop, for this read: the last chunk it was asked about, and where it said stop (-1: nowhere).  The first path that gets
+    // there asks, the other takes the answer: both read the same chunks
+    std::function<bool(int64_t)> stop;
+    int64_t stop_asked = 0, stop_at = -1;
+#endif
     ~DpLink() {
         for (int i = 0; i < 2; ++i) {
             const core::OnDevice on(dev[i]);
@@ -4217,6 +4223,12 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
             stopped_at_ = c0;
             break;
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (tp && c0 > 0 && tp_stop_here(c0)) {
+            stopped_at_ = c0;
+            break;
+        }
+#endif
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(step_at(c0), n - c0), p0 = pos0 + c0;
         // [claude] TP prefill: this path's rows of the chunk [o0, o0 + To) for the per-token work, the other's [po0, po0 + Tp)
@@ -8931,6 +8943,18 @@ bool Prefill::tp_warm(std::string& err) {   // [claude 12-21] see prefill.hpp
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Prefill::tp_stop_here(int64_t c0) {
+    DpLink& L = *dp_link_;
+    std::lock_guard<std::mutex> lk(L.mu);
+    if (L.stop && L.stop_at < 0 && c0 > L.stop_asked) {
+        L.stop_asked = c0;
+        if (L.stop(c0)) L.stop_at = c0;
+    }
+    return L.stop_at == c0;
+}
+#endif
+
 bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                      int64_t min_last, std::string& err) {
 #if STRATA_PF_POOL
@@ -9129,6 +9153,11 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         std::lock_guard<std::mutex> lk(a.dp_link_->mu);
         for (int i = 0; i < 2; ++i) std::fill(a.dp_link_->tseq[i].begin(), a.dp_link_->tseq[i].end(), (int64_t) -1);
         a.dp_link_->abort = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+        a.dp_link_->stop = a.tp_stop;
+        a.dp_link_->stop_asked = 0;
+        a.dp_link_->stop_at = -1;
+#endif
     }
     // the foreign sessions start from the owners' state at pos0 (as run_dp)
     for (int i = 0; i < 2; ++i) {
@@ -9302,7 +9331,13 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     }
     restore();
     int32_t last[2] = {prev0[0], prev0[1]};
-    for (int64_t t = 0; t < n; ++t) { last[0] = last[1]; last[1] = (int32_t) tokens[t]; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    a.dp_link_->stop = nullptr;
+    const int64_t n_read = a.stopped_at_ >= 0 ? a.stopped_at_ : n;
+#else
+    const int64_t n_read = n;
+#endif
+    for (int64_t t = 0; t < n_read; ++t) { last[0] = last[1]; last[1] = (int32_t) tokens[t]; }
     for (int i = 0; i < 2; ++i) {
         P[i]->impl_->ss->ple_prev[0] = last[0]; P[i]->impl_->ss->ple_prev[1] = last[1];
         P[i]->dp_foreign_->ple_prev[0] = last[0]; P[i]->dp_foreign_->ple_prev[1] = last[1];
