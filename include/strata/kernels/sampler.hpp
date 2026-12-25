@@ -45,6 +45,10 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                    const SamplerParams& p, int* out, void* stream);
 
 #if __has_include("strata/core/geometry_selected.hpp")
+#if __has_include("strata/core/geometry_selected.hpp")
+// The sampled path's working memory on `stream` for up to `rows` rows, taken now (at load): else its first sampled request takes it, while serving.
+bool sampler_reserve(int rows, int n_vocab, void* stream);
+#endif
 // [claude 12-23] rows that each sample with their own chain, seed, counter and penalty history (`hist[t]`: hist_len[t] tokens, null none; the same
 // top_k): one launch of each stage for all of them, the same picks as sample_tokens row by row.  False (nothing launched) where it cannot run.
 bool sample_tokens_rows(const float* logits, int n_tokens, int n_vocab, const SamplerParams* p, const int* const* hist, const int* hist_len,

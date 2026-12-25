@@ -16727,6 +16727,14 @@ int main(int argc, char** argv) {
         }
         strata_streams::report(stderr, "at READY");   // [claude 12-21] rel21b K1: queues shared by more than one stream
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        for (strata::core::Verifier* v : {tp_on ? &tpv[0] : &ver, tp_on ? &tpv[1] : nullptr}) {   // [claude 12-25] nothing is allocated for the first sampled request
+            if (v == nullptr) continue;
+            const strata::core::OnDevice on(v->device());
+            if (!strata::kernels::sampler_reserve(strata::kernels::kVerifyMaxT, (int) n_vocab, v->stream()))
+                std::fprintf(stderr, "strata serve: no VRAM for the sampler's working memory on CUDA%d: sampled requests take a slower kernel\n", v->device());
+        }
+#endif
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
 #if defined(STRATA_USE_HIP)
         // (d) exitfix-20261121 (council-20261121 "Final design, topic 2"): what the first save and the first restore made on

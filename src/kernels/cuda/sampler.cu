@@ -1188,6 +1188,14 @@ int2* split_scratch(void* stream, size_t entries) {
 
 }  // namespace
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool sampler_reserve(int rows, int n_vocab, void* stream) {
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (rows < 1 || rows > kSplitMaxRows || n_blocks < 1 || n_blocks > kSplitMaxBlocks || sampled_path() != SampledPath::Split) return true;   // never used
+    return split_scratch(stream, (size_t) rows * n_blocks * kSelMax) != nullptr;
+}
+#endif
+
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
 #if defined(__HIPCC__)
     (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream;
