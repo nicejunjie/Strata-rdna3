@@ -156,6 +156,12 @@ struct Df2PickSlots {
 };
 /// `before_select`: called when the candidates are queued, before the selector (which reads `first`) is
 void df2_pick_slots(const Df2PickSlots& z, int slots, void* stream, void (*before_select)(void*) = nullptr, void* arg = nullptr);
+/// [claude 12-25] the picks of a round whose head two cards share: each card's partial top-k over its blocks for all slots (slot i's logits at
+/// + i * slot_stride, its partials at + i * scratch_stride), then on the head card the merge of both and the selector.  The values of df2_pick_slots
+void df2_topk_part_range_slots(const float* logits, int64_t slot_stride, int64_t ld, int n, int blk0, int nblk, int rows, int slots, uint32_t* scratch,
+                               int64_t scratch_stride, void* stream);
+void df2_pick_slots_split(const Df2PickSlots& z, int slots, const uint32_t* own, int64_t own_stride, const uint32_t* peer, int64_t peer_stride, int split, void* stream,
+                          void (*before_select)(void*) = nullptr, void* arg = nullptr);
 /// [claude 12-23] the batched round's context rows of all slots together: a row's taps, its position and its slot; `rings`: [slot] keys, [kDf2BatchSlots + slot]
 /// values of one layer.  df2_quant_rows / df2_kv_ring, row by row the same values.
 struct Df2CtxRow { unsigned long long taps; int32_t pos, slot; };

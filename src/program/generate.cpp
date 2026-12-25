@@ -18682,6 +18682,10 @@ int main(int argc, char** argv) {
                     hy_wait();
                     for (int i = 0; hy_ok && i < n && i < nd; ++i) f[i] = hy_t[i];
                 };
+                // [claude 12-25] the first card is done with its drafts before the second reaches its head: half of that head there, behind them in its
+                // own queue.  STRATA_BATCH_DF2_HPEER=0: the head on the second card alone
+                static const bool head_peer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_HPEER"); return !(e && e[0] == '0'); }();
+                strata::core::Dflash2Drafter::peer_queue = hyb && head_peer ? tpv[0].own_stream() : nullptr;
                 if (nd > 0) {
                     std::string de;
                     WinEvt::get().rec(2, dl[0]->device(), dl[0]->stream());
@@ -18698,6 +18702,7 @@ int main(int argc, char** argv) {
 #else
                     const bool dm_ok = strata::core::Dflash2Drafter::draft_many(dl, nd, tl, nn, p0, an, dd, dp, de);
 #endif
+                    strata::core::Dflash2Drafter::peer_queue = nullptr;
                     if (hyb) {
                         strata::core::Dflash2Drafter::first_drafts = nullptr;
                         if (!hy_got) hy_wait();   // (a head path without the hook: its drafts are not used)

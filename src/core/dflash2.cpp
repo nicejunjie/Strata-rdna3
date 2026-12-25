@@ -1514,6 +1514,7 @@ struct Dflash2Drafter::Batch {
     uint8_t* hs_xq0 = nullptr;               ///< (other card) the same
     float* hs_lg0 = nullptr;                 ///< (other card) [group][kDrafts][R - row0]
     uint32_t* hs_scr0 = nullptr;             ///< (other card) [group] partials
+    uint32_t* hs_scr1 = nullptr;             ///< (this card) the same, by position
     uint32_t *hs_cnt0 = nullptr, *hs_cnt1 = nullptr;
     size_t xqb = 0, partw = 0;               ///< a group's q8_1 bytes (256-aligned) and partial words
 };
@@ -1828,6 +1829,7 @@ void Dflash2Drafter::ctx_many_wait() {
     g_cm_pending = false;
 }
 std::function<void(int, int32_t*)> Dflash2Drafter::first_drafts;
+void* Dflash2Drafter::peer_queue = nullptr;
 bool Dflash2Drafter::context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err) {
     if (n < 1) return true;
     const OnDevice on_device(ds[0]->device_);
@@ -1892,6 +1894,23 @@ bool Dflash2Drafter::batch_context(Batch& b, Dflash2Drafter* const* ds, int n, c
 // [claude 12-17] the batched round's head over two cards (Codex c4800 #4): this card the rows [0, row0) of every group's wide head, the
 // parent's other card (set_head_peer's rows [row0, R)) the rest; each side its partial top-k blocks, merged here per slot (df2_topk_merge2,
 // the same picks as df2_topk over the whole row), then each slot's selector.  Proposals only.  False + empty err: not applicable.
+#if __has_include("strata/core/geometry_selected.hpp")
+// the list another drafter's first drafts are put in while the round runs (first_drafts); given: null where there is none
+static bool first_list(int n, const int32_t*& dev, float& below, const int32_t*& given, std::string& err) {
+    given = nullptr;
+    if (!Dflash2Drafter::first_drafts) return true;
+    static int32_t *h_first = nullptr, *m_first = nullptr;
+    if (h_first == nullptr && (cudaHostAlloc((void**) &h_first, 64 * 4, cudaHostAllocMapped) != cudaSuccess ||
+                               cudaHostGetDevicePointer((void**) &m_first, h_first, 0) != cudaSuccess)) { err = "dflash2: the first drafts' list"; return false; }
+    for (int i = 0; i < n; ++i) h_first[i] = -1;
+    dev = m_first;
+    // where this drafter is sure of its own first draft it keeps it (0.8, replayed on 15 texts: 4 streams +0.8..1.5 %); 2: never
+    static const float own_from = [] { const char* e = std::getenv("STRATA_DF2_FIRST_OWN"); return e ? (float) std::atof(e) : 0.8f; }();
+    below = own_from;
+    given = h_first;
+    return true;
+}
+#endif
 bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err DF2_KD_PARAM) {
     using namespace kernels;
     const Dflash2Drafter* hp = w0->hparent_;
@@ -1971,6 +1990,61 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
     volatile uint32_t* hf = (volatile uint32_t*) b.hs_host;
     for (int i = 0; i < 4; ++i) hf[i] = 0u;   // both cards finished the last round (draft_many synchronizes)
     std::atomic_thread_fence(std::memory_order_seq_cst);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (cpt && peer_queue != nullptr) {   // [claude 12-25] the drafting slots by position, every pick step one launch for all of them
+        cudaStream_t ps = (cudaStream_t) peer_queue;
+        const int64_t gxs = (int64_t) ((size_t) b.rows * b.rowb), base = 64 + 8 * (int64_t) b.xqb;   // a slot's rows lie b.rows apart: sent as they are
+        if (gxs > (int64_t) b.xqb) return no("the rows' layout");
+        const int64_t send = (G - 1) * gxs + kd * (int64_t) b.rowb;
+        try {
+            {
+                const OnDevice on(b.hs_dev);
+                uint32_t* f0 = (uint32_t*) b.hs_h0;
+                if (hst) cudaEventRecord(he0[0], ps);
+                wait_handoff(f0 + 0, 1u, f0 + 3, 100000000ull, ps);
+                if (hst) cudaEventRecord(he0[1], ps);
+                copy_from_mapped((float*) b.hs_xq0, (const float*) (b.hs_h0 + 64), send / 4, ps);
+                DF2_HEAD_WIDE(hp->hs_type_, hp->hs_w_[0], b.hs_xq0, gxs, b.hs_lg0, (int64_t) kDrafts * rp * 4, rp, (int) rp, w0->N_, G, kd, ps);
+                if (hst) cudaEventRecord(he0[2], ps);
+                df2_topk_part_range_slots(b.hs_lg0, (int64_t) kDrafts * rp, rp, (int) R, split, kDf2TopBlocks - split, kd, G, b.hs_scr0, (int64_t) b.partw, ps);
+                handoff_publish((float*) (b.hs_h0 + base), (const float*) b.hs_scr0, (int64_t) (G * b.partw), nullptr, 0, nullptr, 0, b.hs_cnt0, f0 + 1, ps);
+                if (hst) cudaEventRecord(he0[3], ps);
+                (void) cudaStreamQuery(ps);
+            }
+            if (b.hs_scr1 == nullptr && cudaMalloc((void**) &b.hs_scr1, 8 * b.partw * 4) != cudaSuccess) { (void) cudaGetLastError(); b.hs_state = -1; return no("no memory for the partials"); }
+            const Dflash2Drafter* f = ds[0];
+            float* lg = (float*) ((uint8_t*) f->logits_ - (int64_t) f->wide_idx_ * (int64_t) f->wide_stride_);
+            uint32_t* f1 = (uint32_t*) b.hs_h1;
+            if (hst) cudaEventRecord(he1[0], cs);
+            handoff_publish((float*) (b.hs_h1 + 64), (const float*) b.gx_of(0), send / 4, nullptr, 0, nullptr, 0, b.hs_cnt1, f1 + 0, cs);
+            DF2_HEAD_WIDE(w0->head_type_, w0->head_w_, b.gx_of(0), gxs, lg, (int64_t) f->wide_stride_, R, (int) row0, w0->N_, G, kd, cs);
+            if (hst) cudaEventRecord(he1[1], cs);
+            df2_topk_part_range_slots(lg, (int64_t) f->wide_stride_ / 4, R, (int) R, 0, split, kd, G, b.hs_scr1, (int64_t) b.partw, cs);
+            if (hst) cudaEventRecord(he1[2], cs);
+            wait_handoff(f1 + 1, 1u, f1 + 2, 100000000ull, cs);
+            if (hst) cudaEventRecord(he1[3], cs);
+            Df2PickSlots z{};
+            for (int i = 0; i < n; ++i) {
+                Dflash2Drafter* d = ds[i];
+                z.val[i] = d->topval_; z.tok[i] = d->toptok_; z.hp[i] = b.hsel_of(i, d->rank_); z.anchor[i] = b.d_tab + 32 * i + 16;
+                z.out_tok[i] = d->out_tok_; z.out_prob[i] = d->out_prob_;
+            }
+            z.idx_map = f->dvocab_; z.rank = f->rank_; z.rows = kd;
+            z.pred_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.predecessor_codebook").off);
+            z.succ_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.successor_codebook").off);
+            const int32_t* given = nullptr;
+            if (!first_list(n, z.first, z.first_below, given, err)) return false;
+            struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
+            df2_pick_slots_split(z, n, b.hs_scr1, (int64_t) b.partw, (const uint32_t*) (b.hs_h1 + base), (int64_t) b.partw, split, cs,
+                                 given == nullptr ? nullptr : [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
+            if (hst) cudaEventRecord(he1[4], cs);
+        } catch (const std::exception& e) {
+            err = std::string("dflash2 batched head split: ") + e.what();
+            return false;
+        }
+        return true;
+    }
+#endif
     try {
         {   // the other card: wait for the rows, its rows of every group's head, its partials, publish
             const OnDevice on(b.hs_dev);
@@ -2308,16 +2382,10 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
             z.idx_map = f0->dvocab_; z.rank = f0->rank_; z.rows = kd;   // (the clones share the parent's vocabulary map and codebooks)
             z.pred_cb = reinterpret_cast<const uint16_t*>(f0->blob_ + f0->find("candidate_selector.predecessor_codebook").off);
             z.succ_cb = reinterpret_cast<const uint16_t*>(f0->blob_ + f0->find("candidate_selector.successor_codebook").off);
-            if (first_drafts) {
-                static int32_t *h_first = nullptr, *m_first = nullptr;
-                if (h_first == nullptr && (cudaHostAlloc((void**) &h_first, 64 * 4, cudaHostAllocMapped) != cudaSuccess ||
-                                           cudaHostGetDevicePointer((void**) &m_first, h_first, 0) != cudaSuccess)) { err = "dflash2: the first drafts' list"; return false; }
-                for (int i = 0; i < n; ++i) h_first[i] = -1;
-                z.first = m_first;
-                // where this drafter is sure of its own first draft it keeps it (0.8, replayed on 15 texts: 4 streams +0.8..1.5 %); 2: never
-                static const float own_from = [] { const char* e = std::getenv("STRATA_DF2_FIRST_OWN"); return e ? (float) std::atof(e) : 0.8f; }();
-                z.first_below = own_from;
-                struct Arg { int n; int32_t* f; } a{n, h_first};
+            const int32_t* given = nullptr;
+            if (!first_list(n, z.first, z.first_below, given, err)) return false;
+            if (given != nullptr) {
+                struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
                 kernels::df2_pick_slots(z, n, cs, [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
             } else kernels::df2_pick_slots(z, n, cs);
         } catch (const std::exception& e) { err = e.what(); return false; }
@@ -2336,7 +2404,8 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     };
     // [claude 12-23] few columns: the whole head on this card is one pass over its weights, as quick as its two halves on two cards with their
     // hand-over (8 slots, one draft: 0.67 + 0.35 ms with the picks a slot at a time, split 0.76; d870)
-    if (bt != nullptr && (any_full || n * kd <= 16)) {
+    // [claude 12-25] ... unless the other card is free behind its own drafts and its half costs no launch a slot (peer_queue)
+    if (bt != nullptr && (any_full || (n * kd <= 16 && (peer_queue == nullptr || bt->hs_state < 0)))) {
         if (mixed_on && compact_head()) { mixed_head = false; w0 = nullptr; }
         else {
             if (!err.empty() || !to_slots()) return false;

@@ -1583,7 +1583,7 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
 // blocks' logits read from a slice and the partials of the two cards read from two buffers: the same candidates, the same order, the
 // same tie-break, so the picks equal df2_topk's over the whole row.
 namespace {
-__global__ void topk_part_range_kernel(const float* __restrict__ logits, int64_t ld, int n, int blk0, float* __restrict__ cval,
+__device__ __forceinline__ void topk_part_range_body(const float* __restrict__ logits, int64_t ld, int n, int blk0, float* __restrict__ cval,
                                        int32_t* __restrict__ cidx) { STRATA_KACQ();
     __shared__ float vals[TK_CHUNK_MAX];
     __shared__ float wv[8];
@@ -1620,7 +1620,7 @@ __global__ void topk_part_range_kernel(const float* __restrict__ logits, int64_t
     }
 }
 
-__global__ void topk_merge2_kernel(const float* __restrict__ cval_a, const int32_t* __restrict__ cidx_a, const float* cval_b,
+__device__ __forceinline__ void topk_merge2_body(const float* __restrict__ cval_a, const int32_t* __restrict__ cidx_a, const float* cval_b,
                                    const int32_t* cidx_b, int split, const int32_t* __restrict__ idx_map, float* __restrict__ val,
                                    int32_t* __restrict__ tok) { STRATA_KACQ();
     constexpr int NC = kDf2TopBlocks * kDf2TopK;
@@ -1661,7 +1661,46 @@ __global__ void topk_merge2_kernel(const float* __restrict__ cval_a, const int32
         __syncthreads();
     }
 }
+__global__ void topk_part_range_kernel(const float* __restrict__ logits, int64_t ld, int n, int blk0, float* __restrict__ cval, int32_t* __restrict__ cidx) {
+    topk_part_range_body(logits, ld, n, blk0, cval, cidx);
+}
+__global__ void topk_merge2_kernel(const float* __restrict__ cval_a, const int32_t* __restrict__ cidx_a, const float* cval_b, const int32_t* cidx_b, int split,
+                                   const int32_t* __restrict__ idx_map, float* __restrict__ val, int32_t* __restrict__ tok) {
+    topk_merge2_body(cval_a, cidx_a, cval_b, cidx_b, split, idx_map, val, tok);
+}
+// [claude 12-25] the same two over a round's slots in one launch each
+__global__ void topk_part_range_slots_kernel(const float* __restrict__ logits, int64_t slot_stride, int64_t ld, int n, int blk0,
+                                             uint32_t* scratch0, int64_t scratch_stride, int rows) {
+    const int i = blockIdx.z;
+    uint32_t* sc = scratch0 + (size_t) i * (size_t) scratch_stride;
+    topk_part_range_body(logits + (size_t) i * (size_t) slot_stride, ld, n, blk0, reinterpret_cast<float*>(sc), reinterpret_cast<int32_t*>(sc + (size_t) rows * kDf2TopBlocks * kDf2TopK));
+}
+__global__ void topk_merge2_slots_kernel(const Df2PickSlots z, const uint32_t* own, int64_t own_stride, const uint32_t* peer, int64_t peer_stride, int split) {
+    const int i = blockIdx.y;
+    const size_t half = (size_t) z.rows * kDf2TopBlocks * kDf2TopK;
+    const uint32_t *a = own + (size_t) i * (size_t) own_stride, *b = peer + (size_t) i * (size_t) peer_stride;
+    topk_merge2_body(reinterpret_cast<const float*>(a), reinterpret_cast<const int32_t*>(a + half), reinterpret_cast<const float*>(b),
+                     reinterpret_cast<const int32_t*>(b + half), split, z.idx_map, z.val[i], z.tok[i]);
+}
 }  // namespace
+
+void df2_topk_part_range_slots(const float* logits, int64_t slot_stride, int64_t ld, int n, int blk0, int nblk, int rows, int slots, uint32_t* scratch,
+                               int64_t scratch_stride, void* stream) {
+    if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX || blk0 < 0 || nblk < 1 || blk0 + nblk > kDf2TopBlocks || slots < 1)
+        throw std::invalid_argument("df2_topk_part_range_slots: shape");
+    topk_part_range_slots_kernel<<<dim3(rows, nblk, slots), 256, 0, (cudaStream_t) stream>>>(logits, slot_stride, ld, n, blk0, scratch, scratch_stride, rows);
+    check("topk_part_range_slots");
+}
+
+void df2_pick_slots_split(const Df2PickSlots& z, int slots, const uint32_t* own, int64_t own_stride, const uint32_t* peer, int64_t peer_stride, int split, void* stream,
+                          void (*before_select)(void*), void* arg) {
+    if (slots < 1 || slots > kDf2BatchSlots || z.rank != 256 || z.rows < 1) throw std::invalid_argument("df2_pick_slots_split: shape");
+    cudaStream_t cs = (cudaStream_t) stream;
+    topk_merge2_slots_kernel<<<dim3(z.rows, slots), 256, 0, cs>>>(z, own, own_stride, peer, peer_stride, split);
+    if (before_select != nullptr) { (void) cudaStreamQuery(cs); before_select(arg); }
+    select_slots_kernel<<<slots, 256, 0, cs>>>(z);
+    check("pick_slots_split");
+}
 
 void df2_topk_part_range(const float* logits, int64_t ld, int n, int blk0, int nblk, int rows, uint32_t* scratch, void* stream) {
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk_part_range: too many logits per row");

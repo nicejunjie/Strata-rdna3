@@ -139,6 +139,9 @@ public:
     /// The first drafts of the next draft_many() by another drafter: called once its candidates are queued, with n and the list to fill in its
     /// drafters' order (-1: DFlash2's own).  Not called on a head path that cannot take them.  Empty: off.
     static std::function<void(int, int32_t*)> first_drafts;
+    /// [claude 12-25] the other card's own queue while it is free behind its part of the round: a short round's head is then shared (its rows [row0, R)
+    /// computed there, in that queue: nothing of a second queue runs beside a window's grid barriers).  null: such a head on one card
+    static void* peer_queue;
     static bool context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err);
 #endif
     static bool draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
