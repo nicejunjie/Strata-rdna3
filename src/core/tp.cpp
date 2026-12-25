@@ -964,7 +964,11 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 if (skip_pool && !host_only && (to_tp || r == 0)) {
                     const int rd = to_tp ? tp_dev[r] : d0;
                     const OnDevice on(rd);
-                    strata::kernels::kv_stream_reset(to_tp ? H.map : F.map, nullptr);
+                    cudaStream_t rs = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    rs = half_stream(rd);   // the stream finish() waits for
+#endif
+                    strata::kernels::kv_stream_reset(to_tp ? H.map : F.map, rs);
                     if (cudaPeekAtLastError() != cudaSuccess) { err = "tp: the K/V map reset failed"; return false; }
                     if (rd >= 0 && rd < 64) stg.used[rd] = true;
                 }

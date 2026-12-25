@@ -155,6 +155,28 @@ class UpdaterCase(unittest.TestCase):
         return [r for r in self.server.requests if r[1].endswith((".tar.gz", ".zip"))]
 
 
+class PruneEngines(UpdaterCase):
+    def test_only_older_builds_of_the_same_engine_go(self):
+        folder = self.components / "engine"
+        names = {}
+        for version, backend, variant in (("1.0", "cuda", "cuda13"), ("1.1", "cuda", "cuda13"), ("1.2", "cuda", "cuda13"),
+                                          ("1.0", "cuda", "cuda12"), ("1.0", "cpu", ""), ("0.9", "cuda", "broken")):
+            name = f"{version}-{PLATFORM}-{backend}" + (f"-{variant}" if variant else "")
+            (folder / name).mkdir(parents=True)
+            names[name] = mock.Mock(platform=PLATFORM, backend=backend, variant=variant)
+        broken = f"0.8-{PLATFORM}-cuda-cuda13"
+        (folder / broken).mkdir()
+
+        def manifest(entry):
+            if entry.name == broken:
+                raise ec.ComponentProblem("no manifest")
+            return names[entry.name]
+        like = names[f"1.2-{PLATFORM}-cuda-cuda13"]
+        with mock.patch.object(updater.ec, "read_manifest", manifest):
+            removed = updater.prune_engines(self.components, {f"1.2-{PLATFORM}-cuda-cuda13", f"1.1-{PLATFORM}-cuda-cuda13"}, like)
+        self.assertEqual(sorted(removed), [broken, f"1.0-{PLATFORM}-cuda-cuda13"])
+
+
 class EngineUpdate(UpdaterCase):
     def test_check_reads_only_the_feed(self):
         self.install_current()

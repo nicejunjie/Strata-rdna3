@@ -1,4 +1,5 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -105,7 +106,7 @@ __device__ float block_sum(float v, float* sh) {
 }
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "prefill %s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { strata::kernels::launch_failed("prefill %s: %s\n", what, cudaGetErrorString(e)); }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
 
@@ -2546,8 +2547,7 @@ void set_act_f16(bool on) {
 #else
     const int v = on ? 1 : 0;
     if (cudaMemcpyToSymbol(g_act_f16, &v, sizeof v) != cudaSuccess) {
-        std::fprintf(stderr, "prefill: setting the FP16 activation image failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        std::exit(1);
+        strata::kernels::launch_failed("prefill: setting the FP16 activation image failed: %s\n", cudaGetErrorString(cudaGetLastError()));
     }
 #endif
 }
@@ -2555,8 +2555,7 @@ void set_f16_range(bool on) {
 #if defined(__HIPCC__)
     const int v = on ? 1 : 0;
     if (cudaMemcpyToSymbol(g_f16_range_on, &v, sizeof v) != cudaSuccess) {
-        std::fprintf(stderr, "prefill: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        std::exit(1);
+        strata::kernels::launch_failed("prefill: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
     }
 #else
     (void) on;
@@ -4033,8 +4032,7 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     // The engine validates the resolved config at startup with the same rule (generate.cpp), so this only
     // fires for a caller that bypassed it; the prompt path has no error return here, so it stops the process.
     if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
-        std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
-        std::exit(1);
+        strata::kernels::launch_failed("prefill rope: invalid rope scaling: %s\n", why);
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants

@@ -5836,8 +5836,9 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // [gate rows | up rows | down rows] - the layout tools/iq_pack.py would have written to experts.bin.  Each role
 // is read from its own file (native_experts.txt v4: a shard boundary can fall inside a layer; per role as in
 // #255, gopinath87607).  The caller checks the spans first (check_experts_gguf).
-// `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
-// an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
+// `unbuffered` (experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING / O_DIRECT into
+// an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.  Linux: a file
+// system without O_DIRECT is read through the cache (LoadStats::direct says which it was).
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
@@ -5939,12 +5940,14 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             return st;
         }
         st.bytes = lay.total;
+        st.direct = true;
         st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return st;
     }
-#else
+#elif !defined(__linux__)
     (void) unbuffered;
 #endif
+    std::atomic<bool> direct{unbuffered};
     auto worker = [&]() {
         // #230: `fread` on a `FILE*`, as load_experts_ranges (#89): MSVC's `std::ifstream::read` splits a request
         // into 4095-byte freads, which took this path to 0.02 GiB/s on a Windows install without experts.bin.
@@ -5955,6 +5958,15 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         } file;
         std::string open_name;
         std::vector<uint8_t> buf;
+#if defined(__linux__)
+        constexpr uint64_t kPage = 4096;
+        struct Direct {
+            int fd = -1;
+            uint8_t* buf = nullptr;
+            size_t cap = 0;
+            ~Direct() { if (fd >= 0) ::close(fd); std::free(buf); }
+        } io;
+#endif
         for (;;) {
             const int64_t l = next.fetch_add(1);
             if (l >= lay.n_layers || bad) break;
@@ -5971,20 +5983,56 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     file.f = std::fopen(name.c_str(), "rb");
                     if (file.f == nullptr) { bad = true; return; }
                     open_name = name;
+#if defined(__linux__)
+                    if (io.fd >= 0) ::close(io.fd);
+                    io.fd = unbuffered ? ::open(name.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC) : -1;
+                    if (io.fd < 0) direct = false;
+#endif
                 }
                 FILE* const f = file.f;
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
                 const uint64_t chunk = per[r] * 16;           // 16 experts per read
-                buf.resize((size_t) chunk);
                 for (uint64_t done = 0; done < total; done += chunk) {
                     const uint64_t n = std::min<uint64_t>(chunk, total - done);
-                    // 64-bit seek: a shard is tens of GB
-                    if (STRATA_FSEEK64(f, src + done) != 0) { bad = true; return; }
-                    if (std::fread(buf.data(), 1, (size_t) n, f) != (size_t) n) { bad = true; return; }
+                    const uint8_t* got = nullptr;
+#if defined(__linux__)
+                    if (io.fd >= 0) {
+                        const uint64_t a0 = (src + done) / kPage * kPage, a1 = (src + done + n + kPage - 1) / kPage * kPage;
+                        if (io.cap < a1 - a0) {
+                            std::free(io.buf);
+                            io.cap = (size_t) (chunk + 2 * kPage) / kPage * kPage + kPage;
+                            io.buf = (uint8_t*) std::aligned_alloc(kPage, io.cap);
+                            if (io.buf == nullptr) { io.cap = 0; bad = true; return; }
+                        }
+                        const uint64_t need = src + done + n - a0;    // the window may run past the end of the file
+                        uint64_t have = 0;
+                        while (have < need) {
+                            const ssize_t k = ::pread(io.fd, io.buf + have, (size_t) (a1 - a0 - have), (off_t) (a0 + have));
+                            if (k < 0 && errno == EINTR) continue;
+                            if (k <= 0) break;
+                            have += (uint64_t) k;
+                            if (have % kPage != 0) break;             // the end of the file
+                        }
+                        if (have >= need) {
+                            got = io.buf + (src + done - a0);
+                        } else {                                      // this drive or file system does not serve them: the reads below
+                            ::close(io.fd);
+                            io.fd = -1;
+                            direct = false;
+                        }
+                    }
+#endif
+                    if (got == nullptr) {
+                        buf.resize((size_t) chunk);
+                        // 64-bit seek: a shard is tens of GB
+                        if (STRATA_FSEEK64(f, src + done) != 0) { bad = true; return; }
+                        if (std::fread(buf.data(), 1, (size_t) n, f) != (size_t) n) { bad = true; return; }
+                        got = buf.data();
+                    }
                     for (uint64_t k = 0; k < n / per[r]; ++k) {
                         const uint64_t e = done / per[r] + k;
-                        std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
+                        std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], got + k * per[r], (size_t) per[r]);
                     }
                 }
             }
@@ -6001,6 +6049,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         return st;
     }
     st.bytes = lay.total;
+    st.direct = direct;
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
 }
@@ -6289,6 +6338,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         why = "attached to the shared arena (STRATA_ARENA_SHM)";
     } else if (from_gguf) {
         st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
+        if (unbuffered && st.ok && !st.direct) {
+            unbuffered = false;
+            why += "; a file system without O_DIRECT";
+        }
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (unbuffered && !padded_ && !st.ok && st.error.empty()) {   // unaligned ranges or no O_DIRECT: the buffered reader

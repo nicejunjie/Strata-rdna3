@@ -35,7 +35,7 @@ def a_job(*, args: dict | None = None, state: str = "completed",
     if available:
         report["recommendation"] = {
             "candidate_index": 2,
-            "args": {"--kv": "int8"} if args is None else args,
+            "args": {"--ple-io": "mmap"} if args is None else args,
             "median": 24.0,
             "baseline_median": 20.0,
         }
@@ -57,7 +57,7 @@ class ApplyCase(unittest.TestCase):
         self.config = self.tmp / "strata-fixture.json"
         self.config.write_text(json.dumps({
             "model": "fixture", "gpu": 0,
-            "args": ["--max-context", "32768", "--kv", "fp16"],
+            "args": ["--max-context", "32768", "--ple-io", "direct"],
             "env": {"PATH": "/native/bin", "STRATA_TOKEN": "private"},
             "aliases": ["chat"],
         }, indent=1) + "\n", encoding="utf-8")
@@ -121,7 +121,7 @@ class TestReview(ApplyCase):
     """Every refusal, and each one leaves the file alone."""
 
     def test_a_recommendation_that_changes_nothing_is_refused(self):
-        plan = ta.review_apply(job=self.job_with_identity(args={"--kv": "fp16"}),
+        plan = ta.review_apply(job=self.job_with_identity(args={"--ple-io": "direct"}),
                                config_path=self.config, current_identity=self.identity())
         self.assertFalse(plan.applicable)
         self.assertTrue(any("already carries" in r for r in plan.reasons), plan.reasons)
@@ -192,11 +192,11 @@ class TestApply(ApplyCase):
         result = ta.apply_recommendation(job=self.job_with_identity(), config_path=self.config,
                                         current_identity=self.identity(), state_dir=self.state)
         after = json.loads(self.config.read_text(encoding="utf-8"))
-        self.assertEqual(after["args"], ["--max-context", "32768", "--kv", "int8"])
+        self.assertEqual(after["args"], ["--max-context", "32768", "--ple-io", "mmap"])
         self.assertEqual(after["env"]["STRATA_TOKEN"], "private")
         self.assertEqual(after["aliases"], ["chat"])
-        self.assertEqual(result["plan"]["added"], ["--kv int8"])
-        self.assertEqual(result["plan"]["removed"], ["--kv fp16"])
+        self.assertEqual(result["plan"]["added"], ["--ple-io mmap"])
+        self.assertEqual(result["plan"]["removed"], ["--ple-io direct"])
 
     def test_the_previous_bytes_are_retained(self):
         result = ta.apply_recommendation(job=self.job_with_identity(), config_path=self.config,
@@ -355,6 +355,86 @@ class TestConfigDiscovery(ApplyCase):
         self.assertNotIn("strata-notjson.json", found, "a damaged file is skipped, not guessed at")
         self.assertNotIn("strata-wrongshape.json", found)
         self.assertNotIn("other.json", found, "the project's own naming decides, not any JSON file")
+
+
+class TestTheRightConfig(ApplyCase):
+    """12-control-cli 1, 2 and 4: a sweep measures the person's run configuration, and an apply changes that one and no other."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        import os
+        env = mock.patch.dict(os.environ, {"STRATA_RUNTIME_DIR": str(self.tmp / "runtime"), "STRATA_PROFILE_DIR": str(self.tmp / "profiles")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.seen = self.tmp / "argv.txt"
+        stub = (Path(__file__).with_name("stub_engine.py")).read_text(encoding="utf-8")
+        stub = stub.replace('kv == "int8"', '"mmap" in argv').replace(
+            "def main(argv):\n", f"def main(argv):\n    open({str(self.seen)!r}, 'a').write(' '.join(argv) + '\\n')\n    sys.stderr.write('x' * 200000)\n")
+        self.engine = self.tmp / "engine.py"
+        self.engine.write_text(stub, encoding="utf-8")
+        self.other_engine = self.tmp / "other.py"
+        self.other_engine.write_text(stub + "\n# another build\n", encoding="utf-8")
+        self.models = {}
+        for name in ("q4", "q4-multi"):
+            (self.tmp / name).mkdir()
+            self.models[name] = self.tmp / name / "model.gguf"
+            self.models[name].write_bytes(name.encode() * 50)
+        self.a = self.run_config("strata-a-q4-multi.json", self.engine, "q4-multi")
+        self.b = self.run_config("strata-b-q4.json", self.engine, "q4")
+
+    def run_config(self, name, engine, model):
+        path = self.tmp / name
+        path.write_text(json.dumps({"exe": str(engine), "cwd": str(self.tmp), "drafting": "mtp", "args":
+                                    ["--native", str(self.models[model]), "--max-context", "4096"]}), encoding="utf-8")
+        return path
+
+    def cli(self, *argv):
+        import contextlib, io
+        from strata_cli.cli import main
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = main([*argv, "--state-dir", str(self.state), "--output", "json"])
+        text = out.getvalue()
+        return code, json.loads(text[text.index("{"):])
+
+    def test_a_sweep_and_an_apply_stay_with_their_config(self):
+        run = ("tune", "run", "--engine", str(self.engine), "--backend", "metal", "--model", "q4", "--model-path", str(self.models["q4"]),
+               "--trials", "3", "--repeats", "1", "--max-new", "4", "--prompt-tokens", "8", "--context", "4096", "--hold", "kv_grow", "--hold", "spec_min_p")
+        self.assertEqual(self.cli(*run)[0], 2, "no --config: nothing says which model to measure")
+        self.assertNotEqual(self.cli(*run, "--config", str(self.a))[0], 0, "the other model's configuration")
+        code, out = self.cli(*run, "--config", str(self.b))
+        self.assertEqual(code, 0, out)
+        job = out["job"]
+        self.assertTrue(job["report"]["recommendation_available"], job["report"])
+        served = [line for line in self.seen.read_text().splitlines() if "--serve" in line]
+        self.assertTrue(served and all(f"--native {self.models['q4']}" in line and "--max-context 4096" in line for line in served), served[:2])
+        before = self.a.read_bytes()
+        apply = ("tune", "apply", job["id"], "--model-path", str(self.models["q4"]))
+        self.assertNotEqual(self.cli(*apply, "--config", str(self.a))[0], 0)
+        other = self.run_config("strata-c-q4.json", self.other_engine, "q4")
+        self.assertNotEqual(self.cli(*apply, "--config", str(other))[0], 0)
+        self.assertEqual(self.a.read_bytes(), before)
+        code, out = self.cli(*apply)
+        self.assertEqual(code, 0, out)
+        self.assertIn("mmap", json.loads(self.b.read_text())["args"])
+        self.assertEqual(self.a.read_bytes(), before)
+        for path in [*(self.state / "applications").rglob("before.json"), *(self.state / "applications").rglob("candidate.json")]:
+            self.assertEqual(path.stat().st_mode & 0o077, 0, path)
+
+    def test_a_running_model_refuses_a_sweep(self):
+        from strata_control import runtime
+        lease = runtime.acquire_activity_lease(shared=True)
+        try:
+            code, _out = self.cli("tune", "run", "--engine", str(self.engine), "--backend", "metal", "--model", "q4", "--config", str(self.b))
+            self.assertEqual(code, 6)
+        finally:
+            runtime.release_activity_lease(lease)
+
+    def test_an_old_recommendation_with_a_lossy_format_is_refused(self):
+        plan = ta.review_apply(job=self.job_with_identity(args={"--kv": "q4_0"}), config_path=self.config, current_identity=self.identity())
+        self.assertFalse(plan.applicable)
+        self.assertIn("--kv", plan.reasons[0])
 
 
 if __name__ == "__main__":

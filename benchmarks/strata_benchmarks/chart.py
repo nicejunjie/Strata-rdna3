@@ -11,7 +11,7 @@ import json
 import statistics
 import textwrap
 from pathlib import Path
-from . import chart_style as st, prompts
+from . import chart_style as st, prompts, protocol
 from .chart_style import BG, FG, MUTED, GRID, BLUE, GREEN, plt, Line2D
 
 GPUS = (('1gpu', 1, BLUE, 'o'), ('tp', 2, GREEN, 's'))
@@ -36,6 +36,47 @@ def short_note(cells):
     """', 1 reply ended early (233 of 256 tokens)' when the model stopped before the output length (the sweep keeps and flags it)."""
     sh = [x for v in cells.values() for c in v.values() for x in c['short']]
     return f', {len(sh)} repl{"y" if len(sh) == 1 else "ies"} ended early ({", ".join(sh)})' if sh else ''
+
+
+def length_note(cells):
+    """'all exact-length', or how many requests were not read at the length they stand for."""
+    bad = sum(c['inexact'] for v in cells.values() for c in v.values())
+    return f'{bad} NOT read at the exact length' if bad else 'all exact-length'
+
+
+def acceptance_text(cells, key, lengths):
+    """One text type's draft acceptance: the range of its cells, and accepted / proposed of all their drafts together."""
+    cs = [cells[(key, gk)][n] for gk, *_ in GPUS for n in lengths]
+    off = sum(c['offered'] for c in cs)
+    acc = [c['acceptance'] for c in cs]
+    return f'draft acceptance {min(acc):.0f}–{max(acc):.0f}% (pooled {100 * sum(c["accepted"] for c in cs) / off if off else 0:.0f}%)'
+
+
+def drafter(folder):
+    """[claude 12-21] the drafter a sweep folder really ran: the engine's own start line in engine.log (the server rewrites the
+    config's args - a profile's drafting key replaced --mtp --spec 3 with DFlash2 spec 8), else meta.json's args."""
+    a = []
+    log = Path(folder) / 'engine.log'
+    if log.exists():
+        for line in log.read_text(errors='replace').splitlines():
+            if 'engine started:' in line:
+                a = line.split('engine started:', 1)[1].split(); break
+    if not a:
+        c = json.loads((Path(folder) / 'meta.json').read_text()).get('config') or {}
+        a = (c.get('args') or []) + (c.get('user_args') or [])
+    val = lambda k: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else None
+    spec, d = val('--spec'), val('--draft')
+    name = 'DFlash2' if d == 'dflash2' else 'MTP' if '--mtp' in a else (d or 'none')
+    return f'{name} ({spec} draft tokens)' if spec else name
+
+
+def drafter_text(meta):
+    """The drafter of one sweep folder, for each GPU count when they differ."""
+    root = meta.get('_root')
+    if not root:
+        return 'see release notes'
+    t = [drafter(Path(root) / f'{k}-english') for k, *_ in GPUS]
+    return t[0] if len(set(t)) == 1 else ', '.join(f'{n} GPU{"s" if n > 1 else ""} {d}' for (_, n, *_), d in zip(GPUS, t))
 
 
 def footer_retrieval(cells):
@@ -67,9 +108,10 @@ def load(root):
                               retrieval_ok=sum(x == 'pass' for x in st_), refusals=sum(x == 'refusal' for x in st_),
                               retrieval_errors=sum(x == 'retrieval_error' for x in st_),
                               short=[f"{r['usage']['completion_tokens']} of {r['meta']['output_tokens']} tokens at {klabel(n)}" for r in rs if not r['output_length_pass']],
+                              inexact=sum(not r['exact_input_pass'] for r in rs),
                               ok=all(x == 'pass' for x in st_) and all(r['exact_input_pass'] and r['output_length_pass'] for r in rs))
             cells[(text, key)] = out
-    return cells, meta
+    return cells, dict(meta, _root=str(root))
 
 
 def klabel(n):
@@ -138,8 +180,7 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
             ser = {g: [cells[(key, gk)][n]['decode'] for n in lengths] for gk, g, *_ in GPUS}
             for gk, g, color, _ in GPUS:
                 ax.fill_between(lengths, [cells[(key, gk)][n]['dmin'] for n in lengths], [cells[(key, gk)][n]['dmax'] for n in lengths], color=color, alpha=.18, lw=0)
-            acc = [cells[(key, gk)][n]['acceptance'] for gk, *_ in GPUS for n in lengths]
-            acc_text = f'draft acceptance {min(acc):.0f}–{max(acc):.0f}% (mean {sum(acc) / len(acc):.0f}%)'
+            acc_text = acceptance_text(cells, key, lengths)
             if panel_label:   # a long panel label fills the label row: the acceptance line goes into the panel's top right corner
                 ax.text(.98, .97, acc_text, transform=ax.transAxes, size=12, color=MUTED, weight='bold', ha='right', va='top',
                         bbox=dict(facecolor=BG, edgecolor='none', alpha=.8, pad=1), zorder=7)
@@ -155,8 +196,8 @@ def render(cells, meta, out, release, hardware, source_note, name, panel_label=N
     trials = f'medians of {tr[0]} trials' + (f' ({", ".join(klabel(n) for n in one)}: {"/".join(map(str, tr[1:]))} trial{"s" if tr[-1] > 1 else ""})' if one else '')
     thing = 'audit reference numbers' if meta.get('prompt_set') == 'v2' else 'codes'   # [claude 12-20] the footer names the prompt set's task
     notes = [f'Strata-rdna3 {release} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · {trials} · band: trial range · '
-             f'{meta["output_tokens"]} output tokens · speculative drafting (DFlash2)',
-             f'{n_req} requests: all exact-length{short_note(cells)}; {footer_retrieval(cells)}; a refusal is the model declining to repeat the {thing}, not an engine error',
+             f'{meta["output_tokens"]} output tokens · speculative drafting: {drafter_text(meta)}',
+             f'{n_req} requests: {length_note(cells)}{short_note(cells)}; {footer_retrieval(cells)}; a refusal is the model declining to repeat the {thing}, not an engine error',
              f'Prompts: N tokens of synthetic warehouse records + 3 hidden {thing}. Task: return the {thing}, then write an inventory-auditing guide (English prose) or a Python module (code).',
              'Prefill = mean of the two prompt types. Draft acceptance = accepted / proposed over 1 and 2 GPUs and all lengths; code is more predictable, so decode is faster · '
              + source_note]
@@ -204,12 +245,11 @@ def main(rest):
     ap.add_argument('--hardware', default='2× / 1× RX 7900 XTX · 24 GiB/card · Ryzen 9 9950X3D2 · 128 GB DDR5-6000 · PCIe 4.0 x8')
     ap.add_argument('--source-note', default='github.com/nicejunjie/Strata-rdna3')
     ap.add_argument('--panel-label', help='text above every panel (default: the quant name, else the model label), e.g. "Qwen4-35B-A3B UD-Q4_K_M"')
-    ap.add_argument('--date', default=__import__('datetime').date.today().isoformat(),
-                    help='measurement date stamped on the chart (default: today; pass the data date when re-rendering old data)')
+    ap.add_argument('--date', help='measurement date stamped on the chart (default: the one in the results; needed when they have none)')
     ap.add_argument('--note', help='one more footer line (e.g. the run configs of the long cells)')
     a = ap.parse_args(rest)
     cells, meta = load(a.dir)
-    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name, a.panel_label, a.note, a.date)
+    files, lengths = render(cells, meta, a.out, a.release, a.hardware, a.source_note, a.name, a.panel_label, a.note, protocol.measured([meta], a.date))
     write_tables(cells, meta, a.out, lengths)
     print('\n'.join(str(p) for p in files + [a.out / 'source-data.csv', a.out / 'summary.md']))
     return 0

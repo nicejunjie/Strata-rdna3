@@ -809,7 +809,13 @@ private:
         {   // (another producer raced in: its packets drain on their own)
             StallClock still(gpu_stall_s());
             for (uint64_t r; w + n > (r = h.load_read_index(q_)) + q_->size;)
-                if (still.stuck(r)) { err = stalled("a queue did not make room for packets already claimed"); return true; }
+                if (still.stuck(r)) {
+                    // the claimed slots can no longer be filled in order: nothing behind them ever runs, and every later wait (a destructor's
+                    // too) would hang.  The process ends here; the server starts a new engine.
+                    err = stalled("a queue did not make room for packets already claimed");
+                    std::fflush(nullptr);
+                    std::_Exit(1);
+                }
         }
         auto* ring = (hsa_kernel_dispatch_packet_t*) q_->base_address;
         const uint64_t mask = q_->size - 1;

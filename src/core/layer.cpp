@@ -37,6 +37,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <stdexcept>
 #include <exception>
 #include <filesystem>
 #include <cuda_runtime.h>
@@ -777,6 +778,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
 #if STRATA_ELASTIC_IDX
+        auto filled = [&] { if (kv_fixed()) p.live[a] = c1 - c0; };   // live only once their content is: a failed fill is done again by the next grow
         if (kv_fixed()) {   // the chunks past the live ones: mapped at load (the plan), only their content is new
             for (int64_t c = c0 + p.live[a]; c < c1; ++c) {
                 if (!p.range.mapped(c)) {   // past the plan (new VRAM): mapped once, here, and never unmapped
@@ -788,7 +790,6 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                 fresh.push_back(c);
             }
             if (fresh.empty()) continue;
-            p.live[a] = c1 - c0;
         } else
 #endif
         {
@@ -815,6 +816,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                 std::fprintf(stderr, "strata: the elastic K/V could not fill a RoPE chunk: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+            filled();
             continue;
         }
 #endif
@@ -825,6 +827,9 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+#if STRATA_ELASTIC_IDX
+        filled();
+#endif
     }
     return true;
 }
@@ -1387,6 +1392,7 @@ bool kv_shared_tail(KvSharedPool& pool, int64_t first_page) {
     return true;
 }
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages) {
+    if (table != nullptr && sink_pages < 1) throw std::invalid_argument("kv_shared_bind: a shared K/V pool needs a sink run of a page at least");   // (a page number is taken modulo it)
     g_kvs_pool = pool; g_kvs_table = table; g_kvs_sink = sink_pages; g_kvs_layer = 0;
 }
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1) {
@@ -1767,7 +1773,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (st.kv_pages != nullptr)
             for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) (i % g_kvs_sink);
 #endif
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+        if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            throw std::runtime_error(std::string("the K/V page table could not be written: ") + cudaGetErrorString(cudaGetLastError()));
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
     } else {
@@ -1936,9 +1943,12 @@ bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pag
     if (!p.alias) p.kv_cap = S;   // an alias follows its source pools' chunks
     return true;
 }
-void qsa_stream_end(QsaState& st) {
-    if (st.kv_elastic < 0 || st.kv_mode != 1) return;
+bool qsa_stream_end(QsaState& st) {
+    if (st.kv_elastic < 0 || st.kv_mode != 1) return true;
     ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    std::vector<int32_t> tab((size_t) st.n_pages);   // the table first: without it a resident session would read through the streamed one (-1: not resident)
+    for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) i;
+    if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return false;
     if (!p.alias) p.kv_cap = -1;
     st.kv_mode = 0;
     st.n_slots = p.n_slots;
@@ -1947,9 +1957,7 @@ void qsa_stream_end(QsaState& st) {
     st.map.page_table = st.page_table;
     st.map.n_blocks = st.n_pages;
     st.map.n_slots = p.n_slots;
-    std::vector<int32_t> tab((size_t) st.n_pages);
-    for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) i;
-    cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+    return true;
 }
 bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells) {
     if (st.kv_elastic < 0 || st.kv_mode != 0) return false;

@@ -912,7 +912,12 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then,
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude] q4aql: the window's packets written into the stream's own HSA queue, without the packets' acquire fences
     // (the kernels acquire themselves) - own_dispatch.hpp.  Inline launches only; STRATA_OWN_DISPATCH=0: hipGraphLaunch.
-    if (is_launch_token(graph)) {   // [claude 12-24] a tape: always from this thread
+    if (is_launch_token(graph) && force_worker && od_ != nullptr)   // (a tape makes HIP calls too: hipStreamWaitValue64, hipStreamQuery)
+        return launcher_->launch_fn([this, graph, then] {
+            const cudaError_t te = od_->launch_tape(graph);
+            return te == cudaSuccess && then != nullptr ? commit_exec(then) : te;
+        }, device_);
+    if (is_launch_token(graph)) {   // [claude 12-24] a tape: from this thread
         cudaError_t te = od_ != nullptr ? od_->launch_tape(graph) : hipErrorInvalidResourceHandle;
         if (te == cudaSuccess && then != nullptr) te = commit_exec(then);
         return te;
@@ -1602,7 +1607,19 @@ const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) 
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {   // a launch that is refused throws (kernels/launch_fail.hpp): the window is not recorded
+    try {
+        return record_window_body(T, cs, err);
+    } catch (const std::exception& e) {
+        err = std::string("verify window: ") + e.what();
+        return false;
+    }
+}
+bool Verifier::record_window_body(int T, cudaStream_t cs, std::string& err) {
+#else
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+#endif
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
@@ -1723,6 +1740,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     uint32_t tp_sendrun = 0;
     auto tp_slot = [&](int mode) -> int {
         tp_sendrun = mode == 1 ? tp_sendrun + 1 : 0;
+        if (tp_k >= 256) {   // the epoch moves on by 256 a window: a later exchange would meet the next window's numbers
+            std::fprintf(stderr, "strata verify: FATAL: more than 256 TP exchanges in a window\n");
+            std::fflush(stderr);
+            std::abort();
+        }
         if (tp_slots == (uint32_t) strata::core::kTpSlots && tp_sendrun + 1 >= tp_slots) {
             std::fprintf(stderr, "strata verify: FATAL: %u TP send-only exchanges in a row at exchange %u: the %d inbox slots "
                                  "cannot keep them apart (raise kTpSlots in core/tp.hpp)\n", tp_sendrun, tp_k, strata::core::kTpSlots);
@@ -3681,6 +3703,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (n > strata::kernels::kVerifyNarrowT) throw std::runtime_error("Q2_0 experts of the canonical pack take at most " + std::to_string(strata::kernels::kVerifyNarrowT) + " rows a window");   // (a group's further rows would be dropped)
+#endif
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs);
             }
@@ -6397,6 +6422,10 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     if (old->second) { graph_nodes_.erase(old->second); cudaGraphExecDestroy(old->second); }
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
+#if __has_include("strata/core/geometry_selected.hpp")
+    lazy_bm_.erase(old_key);
+    lazy_multi_bm_.erase(old_key);
+#endif
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
         if (commit_old->second) { graph_nodes_.erase(commit_old->second); cudaGraphExecDestroy(commit_old->second); }
@@ -6439,6 +6468,10 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     exec_bm_.clear();
     commit_bm_.clear();
     bm_used_.clear();
+#if __has_include("strata/core/geometry_selected.hpp")
+    lazy_bm_.clear();
+    lazy_multi_bm_.clear();
+#endif
     (void) cudaGetLastError();
     return true;
 }
@@ -6598,7 +6631,16 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     }
-    if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) { bf_ = BatchFail::layout; return false; }
+    if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) {
+        bf_ = BatchFail::layout;
+        if (const auto it = exec_bm_.find(key); it != exec_bm_.end() && it->second == nullptr) {   // nothing was made: no entry that counts as a held layout
+            exec_bm_.erase(it);
+            bm_used_.erase(key);
+            lazy_bm_.erase(key);
+            lazy_multi_bm_.erase(key);
+        }
+        return false;
+    }
     return true;
 }
 
@@ -7703,7 +7745,12 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
         cudaError_t q;
-        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) _mm_pause();
+        const Clock::time_point w0 = Clock::now();
+        for (uint32_t looks = 0; (q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady; _mm_pause())
+            if ((++looks & 1023u) == 0 && Clock::now() - w0 > std::chrono::seconds(20)) {
+                err = "verify: the commit before did not end within 20 s" + released_note(release_gpu_waits(2000));
+                return false;
+            }
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
     h_commit_[0] = n_keep;

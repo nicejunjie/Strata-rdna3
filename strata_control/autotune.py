@@ -619,7 +619,8 @@ class Tuner:
 
         # ---- result
         if end_base is not None and end_base.status == "PASS" and drift > 0.03 and winners:
-            gain_guess = statistics.median([metric(c, fu) / metric(b, fu) for b, c in final_pairs]) - 1.0 if final_pairs else 0.0
+            gains = [metric(c, fu) / metric(b, fu) for b, c in final_pairs if metric(c, fu) and metric(b, fu)]
+            gain_guess = statistics.median(gains) - 1.0 if gains else 0.0
             if gain_guess < 2 * drift:
                 chosen_args, chosen_env, winners, final_pairs = {}, {}, [], []
                 per_request_chosen = {}

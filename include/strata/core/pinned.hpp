@@ -127,6 +127,7 @@ struct LoadStats {
     // the caller's own check is on the REQUESTED byte count, which a refused read does not change).
     bool ok = true;                             // false: the load failed, see `error`
     std::string error;                          // why it failed, for the caller's message
+    bool direct = false;                        // load_experts_gguf: every read went past the file cache
     uint64_t bytes = 0;
     uint64_t layers = 0;
     std::vector<uint64_t> layer_checksums;      // one FNV-1a per layer

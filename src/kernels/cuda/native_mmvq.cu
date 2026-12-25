@@ -24,10 +24,12 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/launch_fail.hpp"
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
 #include <cstring>
 #include "strata/kernels/megakernel.hpp"   // [claude 12-15] MkMat (q80_wmma.cuh)
 #endif
+#include "strata/kernels/wave_wait.cuh"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -2669,6 +2671,16 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 } // namespace
 
 bool native_q8_0_packed_enabled() {
+#if defined(STRATA_Q80_SUM32)
+    // this build sums a Q8_0 row in 32-value blocks; the packed kernel sums 8, so its last bit would depend on how many rows share a launch
+    static const bool said = [] {
+        const char* v = std::getenv("STRATA_Q8_PACKED");
+        if (v && v[0] == '1') std::fprintf(stderr, "strata: STRATA_Q8_PACKED is not available in this build (it would round differently)\n");
+        return true;
+    }();
+    (void) said;
+    return q8_sm60_on();
+#endif
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q8_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
@@ -4049,9 +4061,7 @@ __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __res
         // [claude] q4split (SPLIT): the down tile's weights are loaded before it waits for the gate/up tiles
         SplitW<Q4sF, 16> wpre;
         if constexpr (SPLIT) split_load<Q4sF, 16>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * (j.n_ff / Q8K), tid & 31);
-        if (tid == 0)
-            while (__hip_atomic_load(&c->gu, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < unsigned(sgu))
-                __builtin_amdgcn_s_sleep(1);
+        wave_wait_ge<false>(&c->gu, unsigned(sgu));
         __syncthreads();
         __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
         q4s_down_body<NC, SPLIT>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0,
@@ -4178,8 +4188,7 @@ void q4_shared_flush(void* stream) {
 #endif
 #undef Q4SF
         default:
-            std::fprintf(stderr, "q4_shared_flush: %d columns\n", j.nc);   // never silently skip the shared expert again
-            std::exit(1);
+            strata::kernels::launch_failed("q4_shared_flush: %d columns\n", j.nc);   // never silently skip the shared expert again
     }
     launch_check();
 }

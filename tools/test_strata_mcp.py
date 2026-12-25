@@ -633,6 +633,18 @@ class Helpers(unittest.TestCase):
         self.assertEqual({x["on_this_pc"] for x in small["sizes"]}, {"does not fit"})
         self.assertEqual(s.sizes_of(s.tables()[0], "unsloth")[-1], "Q8_0")      # the Unsloth Flash-Next sizes are untouched
 
+    def test_qwen36_context_is_setups_own(self):
+        """11-setup-mcp 4: 64K on a 24 GB card, where the Flash-Next rule says 128K."""
+        s = M.Strata()
+        with mock.patch.object(type(s), "hardware", lambda self, *a, **k: {"ram_gb": 128, "engine_vendor": "amd", "gpus": [
+                {"index": 0, "name": "RX 7900 XTX", "vram_gb": 24.0, "vendor": "amd", "usable": True}]}):
+            plan, args = M.Tools(s).install_plan("qwen36", "UD-Q4_K_XL", None, "no", None, None, None, None, None, None, None)
+        self.assertEqual(args[args.index("--context") + 1], "65536")
+
+    def test_the_draft_count_is_not_a_folder(self):
+        s = M.Strata()
+        self.assertEqual([str(d) for d in s.model_paths({"args": ["--mtp", "2", "--pack", "/x/pack"]})[1]], ["/x/pack"])
+
     def test_qwen36_install_plan(self):
         s = M.Strata(HERE.parent)
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}],

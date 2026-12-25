@@ -19,6 +19,11 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 
 #include <algorithm>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
@@ -27,6 +32,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -206,6 +212,35 @@ void arena() {
     const strata::core::LoadStats st = strata::core::load_experts_gguf(A.string(), dst.data(), L, 3);
     check(st.ok && st.bytes == L.total && L.total == total, "load_experts_gguf reads the whole arena (" +
                                                                  std::to_string(L.total) + " B)");
+#if defined(__linux__)
+    {   // unbuffered: the same bytes, and (on a file system with O_DIRECT) nothing of the shards left in the file cache
+        std::vector<uint8_t> again((size_t) L.total, 0x11);
+        auto cached = [&](const fs::path& p) {
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            const size_t n = (size_t) fs::file_size(p), pages = (n + 4095) / 4096;
+            void* m = ::mmap(nullptr, n, PROT_READ, MAP_SHARED, fd, 0);
+            std::vector<unsigned char> v(pages);
+            ::mincore(m, n, v.data());
+            ::munmap(m, n);
+            ::close(fd);
+            size_t in = 0;
+            for (unsigned char c : v) in += c & 1;
+            return (double) in / (double) pages;
+        };
+        for (const fs::path& p : {A, B}) {
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            ::fsync(fd);
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+        const double before = cached(A) + cached(B);
+        const auto sd = strata::core::load_experts_gguf(A.string(), again.data(), L, 3, true);
+        const double after = cached(A) + cached(B);
+        check(sd.ok && again == dst, "load_experts_gguf unbuffered: the same arena");
+        std::printf("    (O_DIRECT %s; share of the shards in the file cache %.2f -> %.2f)\n", sd.direct ? "used" : "not offered here", before, after);
+        check(!sd.direct || before > 0.5 || after < 0.5, "load_experts_gguf unbuffered: the file cache is left alone");
+    }
+#endif
     // every byte: expert e's slice of role r comes from byte e * per[r] of that role's tensor
     bool exact = true;
     for (int64_t l = 0; l < 2 && exact; ++l) {

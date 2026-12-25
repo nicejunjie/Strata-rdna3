@@ -14,6 +14,7 @@
 // S2 row (`s2_gemv_q8`, code_bits 2, Q8_0 activations) or an S4/S8 row (`s_gemv_q8_*_split`, Q8_0 or Q8_K
 // activations).  The per-side kind is a run-time integer picked ONCE per row, outside the accumulation
 // loops.  Anything else (a non-32 `tpr`, an unknown width) falls back to the unfused sequence.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/s_rowdev.cuh"
 #include "strata/kernels/swiglu.cuh"
@@ -127,8 +128,7 @@ bool s_gemv_pair_silu(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& 
     pair_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(g, u, out, n_in, n_out, swilu_kind, threads_per_row);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "s_gemv_pair_silu launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("s_gemv_pair_silu launch: %s\n", cudaGetErrorString(e));
     }
     return true;
 }

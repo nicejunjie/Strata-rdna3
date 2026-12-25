@@ -34,6 +34,7 @@ import os
 import re
 import select
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -349,13 +350,24 @@ def _windows_tree_peak_mib(pid: int) -> float | None:
     return round(total / (1024.0 * 1024.0), 1) if total else None
 
 
+def _peak_kib(pid: int) -> int | None:
+    """Linux: the most this process ever held in RAM (VmHWM), in KiB."""
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def process_tree_peak_mib(pid: int) -> float | None:
     """Peak resident memory of a process and its children, in MiB.
 
     The engine is one process today, but a backend may spawn workers, so the tree is summed rather
-    than the root alone. `ps` is used because it reports each process's own peak (`rss` is current,
-    `vsz` is address space); when it is unavailable the memory is simply absent, which is the honest
-    answer and not a zero.
+    than the root alone. `ps` lists the tree with what each process holds now; Linux also keeps each one's own peak, which is
+    used instead (a Mac has no such figure for another process: there it is the memory held now). When `ps` is unavailable the
+    memory is simply absent, which is the honest answer and not a zero.
     """
     if os.name == "nt":
         return _windows_tree_peak_mib(pid)
@@ -381,7 +393,7 @@ def process_tree_peak_mib(pid: int) -> float | None:
             if parent in wanted and child not in wanted:
                 wanted.add(child)
                 changed = True
-    total = sum(rss for child, _, rss in rows if child in wanted)
+    total = sum(_peak_kib(child) or rss for child, _, rss in rows if child in wanted)
     return round(total / 1024.0, 1) if total else None
 
 
@@ -395,9 +407,12 @@ class EngineHarness:
 
     def __init__(self, engine: Path, args: dict[str, str], *, workload: dict[str, Any] | None = None,
                  cwd: Path | None = None, env: dict[str, str] | None = None,
-                 boot_timeout_s: float = 600.0, request_timeout_s: float = 600.0) -> None:
+                 boot_timeout_s: float = 600.0, request_timeout_s: float = 600.0,
+                 base_args: Sequence[str] | None = None) -> None:
         self.engine = Path(engine)
         self.args = dict(args)
+        #: The run configuration's whole engine argv with the candidate already in it; None: the candidate's flags alone.
+        self.base_args = None if base_args is None else [str(x) for x in base_args]
         self.workload = {**DEFAULT_WORKLOAD, **(workload or {})}
         self.cwd = Path(cwd) if cwd else Path.cwd()
         if env is None:
@@ -408,6 +423,7 @@ class EngineHarness:
         self.request_timeout_s = request_timeout_s
         self._proc: subprocess.Popen | None = None
         self._reader: LineReader | None = None
+        self._stderr = None
         self.last_measurement: EngineMeasurement | None = None
         self._ready_ms: float | None = None
         self._context: int | None = None
@@ -415,6 +431,8 @@ class EngineHarness:
     def _argv(self) -> list[str]:
         from strata_control.tuning import engine_command, flag_argv
         argv = [*engine_command(self.engine), "--serve"]
+        if self.base_args is not None:
+            return argv + self.base_args
         for flag, value in self.args.items():
             argv.extend(flag_argv(flag, value))
         return argv
@@ -430,11 +448,13 @@ class EngineHarness:
         if not self.engine.exists():
             raise MeasurementError(f"the engine binary is not at {self.engine}")
         started = time.monotonic()
+        # a file and not a pipe: nobody reads it while the engine runs, and an engine that has filled a pipe stops
+        self._stderr = tempfile.TemporaryFile()
         try:
             from serve import lifeline       # the engine ends with this process, however this process ends
             self._proc = lifeline.popen(
                 self._argv(), "engine", cwd=str(self.cwd), env=self.env,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr,
                 text=True, bufsize=1)
         except OSError as e:
             raise MeasurementError(f"the engine could not be started: {e}") from e
@@ -487,15 +507,17 @@ class EngineHarness:
         return self._proc.returncode
 
     def _stderr_tail(self, limit: int = 400) -> str:
-        if self._proc is None or self._proc.stderr is None:
+        if self._proc is None or self._stderr is None:
             return ""
         try:
             # Only meaningful once the process has ended; a running engine's stderr is still open.
             if self._proc.poll() is None:
                 return ""
-            text = self._proc.stderr.read() or ""
+            size = self._stderr.seek(0, os.SEEK_END)
+            self._stderr.seek(max(0, size - 4 * limit))
+            text = self._stderr.read().decode("utf-8", "replace")
             return f"; stderr: {text[-limit:].strip()}"
-        except OSError:
+        except (OSError, ValueError):
             return ""
 
     def measure(self) -> EngineMeasurement:
@@ -584,7 +606,7 @@ class EngineHarness:
             except OSError:
                 pass
         finally:
-            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+            for stream in (self._proc.stdin, self._proc.stdout, self._stderr):
                 try:
                     if stream is not None:
                         stream.close()
@@ -594,15 +616,25 @@ class EngineHarness:
 
 
 def make_measure(engine: Path, workload: dict[str, Any] | None = None,
-                 cwd: Path | None = None) -> "callable":
+                 cwd: Path | None = None, config_path: Path | None = None) -> "callable":
     """Build the `measure` callable the tuning job expects.
 
     The returned function boots the engine with the candidate's args, measures once, and returns the
     metrics. It raises on anything unusable, which the job records as that candidate's status.
+    With `config_path` the engine gets what a start of that run configuration gives it (the model, the context, the cards) with the
+    candidate's flags in it; without one it runs on the flags alone, which only a scripted engine can do.
     """
+    base = json.loads(Path(config_path).read_text(encoding="utf-8")) if config_path else None
+
     def measure(candidate) -> dict[str, float]:
-        harness = EngineHarness(engine, candidate.args if hasattr(candidate, "args") else candidate,
-                                workload=workload, cwd=cwd)
+        args = candidate.args if hasattr(candidate, "args") else candidate
+        extra: dict[str, Any] = {}
+        if base is not None:
+            from serve.server import child_env, engine_args, with_component_engine
+            from strata_control.tune_apply import apply_args_to_config, args_to_argv
+            cfg = apply_args_to_config(with_component_engine(base), args_to_argv(args))
+            extra = {"base_args": engine_args(cfg), "env": child_env(cfg), "cwd": cfg.get("cwd") or cwd}
+        harness = EngineHarness(engine, args, workload=workload, **{"cwd": cwd, **extra})
         try:
             harness.start()
             return harness.measure().to_metrics()

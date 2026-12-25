@@ -175,7 +175,38 @@ class Summaries(unittest.TestCase):
                 rr = [dict(x, timings=dict(x['timings'], predicted_ms=ms)) for x in rows]
                 (Path(d) / name).write_text(json.dumps({'meta': {'engine_sha256': name}, 'summary': ab_window.summarize(rr), 'replies': rr}))
             out = ab_window.compare(Path(d) / 'a', Path(d) / 'b', log=lambda *a: None)
+            short = {'meta': {'engine_sha256': 'c'}, 'summary': ab_window.summarize(rows[:1]), 'replies': rows[:1]}
+            (Path(d) / 'c').write_text(json.dumps(short))
+            with self.assertRaises(SystemExit):              # a --quick file against a full one
+                ab_window.compare(Path(d) / 'a', Path(d) / 'c', log=lambda *a: None)
         self.assertEqual(out['replies_identical'], '2/2'); self.assertLess(out['ms_per_window'][2], 0)
+
+    def test_a_drop_does_not_wait_for_a_line(self):
+        import http.server, threading, time
+        from strata_benchmarks import robustness
+
+        class Quiet(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+                if self.server.talk:
+                    self.wfile.write(b'data: {"choices": [{"delta": {"content": "a"}}]}\n\n'); self.wfile.flush()
+                self.server.gone.wait(5)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Quiet)
+        srv.gone = threading.Event(); srv.talk = False
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            for kind, talk in (('prefill', False), ('decode', True)):
+                srv.talk = talk; t = time.monotonic()
+                r = robustness.ask('http://127.0.0.1:%d' % srv.server_port, [], drop_after=(kind, 0.3))
+                self.assertLess(time.monotonic() - t, 2)
+                self.assertTrue(r['dropped']); self.assertIsNone(r['error'])
+                self.assertEqual(r['ttft_s'] is not None, talk)
+        finally:
+            srv.gone.set(); srv.shutdown(); srv.server_close()
 
     def test_ab_prompt_count(self):
         self.assertEqual(len(ab_window.prompts()), 46)
@@ -227,6 +258,34 @@ class Chart(unittest.TestCase):
             self.assertTrue(hit.endswith(',3,False,2,1,0'))
             self.assertTrue(rows[1].endswith(',3,True,3,0,0'))
             self.assertEqual(chart.footer_retrieval(cells), 'retrieval 35/36 (refusals 1, retrieval errors 0)')
+            svg = (Path(d) / 'o/c.svg').read_text()
+            self.assertIn('all exact-length', svg)
+            self.assertNotIn('DFlash2', svg)                                   # nothing says this sweep ran it
+            self.assertIn('(pooled 60%)', chart.acceptance_text(cells, 'code', ls))
+            # what the footer says comes from the results: the drafter that ran, a request read at another length, the day it was measured
+            for key in ('1gpu', 'tp'):
+                (Path(d) / f'{key}-english' / 'engine.log').write_text('engine started: --mtp x --spec 3\n')
+            f = Path(d) / 'tp-code' / 'n1024-r0.json'
+            f.write_text(json.dumps(dict(json.loads(f.read_text()), exact_input_pass=False)))
+            cells, meta = chart.load(d)
+            self.assertEqual(chart.drafter_text(meta), 'MTP (3 draft tokens)')
+            self.assertEqual(chart.length_note(cells), '1 NOT read at the exact length')
+            with self.assertRaises(SystemExit):
+                protocol.measured([meta])
+            self.assertEqual(protocol.measured([dict(measured='2026-12-01'), dict(measured='2026-12-03')]), '2026-12-03')
+
+    def test_a_failed_exactness_check_is_on_the_chart(self):
+        try:
+            from strata_benchmarks import chart_multistream
+        except ImportError:
+            self.skipTest('matplotlib missing')
+        with tempfile.TemporaryDirectory() as d:
+            ms = Path(d) / 'ms.json'
+            for same, word in (('4/4', 'identical to the same prompt'), ('3/4', 'NOT identical: only 3 of 4')):
+                ms.write_text(json.dumps(dict(max_tokens=256, summary=dict(solo_serial_tps=100.0, solo_n=4, C4=dict(agg_tps=250.0, x_solo=2.5, identical=same)))))
+                code = chart_multistream.main(['--run', f'{ms}=Q4', '--out', d, '--title', 't', '--date', '2026-12-01'])
+                self.assertEqual(code, 0 if same == '4/4' else 1)
+                self.assertIn(word, (Path(d) / 'multistream.svg').read_text())
 
 
 if __name__ == '__main__':

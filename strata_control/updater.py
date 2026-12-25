@@ -918,13 +918,23 @@ def _move_dir(source: Path, destination: Path) -> None:
     raise UpdateError(f"the new engine could not be moved into place ({last})", 6)
 
 
-def prune_engines(root: Path, keep: set[str]) -> list[str]:
+def prune_engines(root: Path, keep: set[str], like: ec.EngineComponent) -> list[str]:
+    """Remove the older builds of the engine `like` (the same platform, backend and variant). An engine of another kind (a CPU fallback,
+    one for a second make of card) stays."""
+    kind = (like.platform, like.backend, like.variant)
     removed = []
     folder = ec.engine_dir(root)
     if not folder.is_dir():
         return removed
     for entry in sorted(folder.iterdir()):
         if entry.is_dir() and not entry.name.startswith(".") and entry.name not in keep:
+            try:
+                found = ec.read_manifest(entry)
+                same = (found.platform, found.backend, found.variant) == kind
+            except (ec.ComponentProblem, OSError):       # a broken one: by its name (folder_name)
+                same = entry.name.endswith("-" + "-".join(x for x in kind if x))
+            if not same:
+                continue
             try:
                 shutil.rmtree(longpath.long_path(entry))
                 removed.append(entry.name)
@@ -1026,7 +1036,7 @@ def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         after_identity = preset_marks.identity_of(chosen, pkg.manifest_sha256)
         mark = preset_marks.mark_engine_changed(before_identity, after_identity, base=ctx.state_base)
         keep = {final.name} | ({previous} if previous else set())
-        removed = prune_engines(root, keep)
+        removed = prune_engines(root, keep, chosen)
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine",
                        "from": before_installed.version if before_installed else None, "to": pkg.version, "ok": True,
                        "detail": smoke.get("mode")})

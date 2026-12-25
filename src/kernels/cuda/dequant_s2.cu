@@ -8,6 +8,7 @@
 //
 // Naive on purpose: one thread per block, no vectors, no shared memory, no unrolling.  Phase 3 changes this
 // file and the parity test in src/kernels/dequant_s2_parity.cpp is what says whether a change is still right.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/dequant_s2.hpp"
 
 #include <cuda_runtime.h>
@@ -43,8 +44,7 @@ void dequant_s2(const uint8_t* codes, const float* scales, float* out, int64_t n
     dequant_s2_kernel<<<(unsigned) blocks, threads>>>(codes, scales, out, n_blocks);
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_s2: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("dequant_s2: %s\n", cudaGetErrorString(e));
     }
 }
 

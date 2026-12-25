@@ -125,6 +125,29 @@ class TestDimensionValidation(TuningCase):
             self.assertIn("does not accept", by_id[dim_id])
 
 
+class TestSweepRules(TuningCase):
+    def stub_plan(self, **kw):
+        return tuning.plan_tuning(Path(__file__).with_name("stub_engine.py"), "cuda", "m", "generation", {"prompt_tokens": 8}, **kw)
+
+    def test_a_setting_that_can_change_answers_is_never_searched(self):
+        plan = self.stub_plan()
+        self.assertNotIn("kv", {d["id"] for d in plan.dimensions})
+        self.assertIn("ple_io", {d["id"] for d in plan.dimensions})
+        self.assertIn("answers", {e["id"]: e["reason"] for e in plan.excluded}["kv"])
+
+    def test_a_held_setting_is_left_out_of_the_arguments(self):
+        plan = self.stub_plan(hold=("ple_io",))
+        seen = []
+        tuning.Tuner(self.tmp / "runs", plan, lambda c: seen.append(c.args) or {"tokens_per_s": 1.0}).run()
+        self.assertEqual(seen[0], {})
+
+    def test_a_gain_inside_the_drift_is_no_recommendation(self):
+        for gain, wanted in ((1.01, False), (1.05, True)):
+            _, result = self.run_job(self.plan(max_trials=1, dimensions=("ple_io",)),
+                                     lambda c: {"tokens_per_s": 50.0 * (gain if c.settings else 1)})
+            self.assertEqual(result["report"]["recommendation_available"], wanted, gain)
+
+
 class TestBaselineAndSelection(TuningCase):
     def test_a_clear_winner_is_recommended(self):
         calls = {"n": 0}
@@ -392,13 +415,27 @@ class TestExclusiveLease(TuningCase):
                          "a failed job must not leave the devices leased")
 
     def test_a_stale_lease_is_reported_rather_than_ignored(self):
-        stale = self.tmp / "runs" / "job1"
+        stale = self.tmp / "runs"
         stale.mkdir(parents=True)
         (stale / "tuning.lease").write_text(json.dumps({"id": "dead", "pid": 1}))
         tuner = tuning.Tuner(self.tmp / "runs", self.plan(), lambda c: {"tokens_per_s": 50.0})
         with self.assertRaises(RuntimeError) as ctx:
             tuner._acquire_lease()
         self.assertIn("dead", str(ctx.exception))
+
+    def test_two_jobs_share_one_lease_and_a_dead_owner_gives_it_up(self):
+        import dataclasses
+        first = tuning.Tuner(self.tmp / "runs", self.plan(), lambda c: {})
+        second = tuning.Tuner(self.tmp / "runs", dataclasses.replace(self.plan(), id="job2"), lambda c: {})
+        first._acquire_lease()
+        with self.assertRaises(RuntimeError):
+            second._acquire_lease()
+        lease = self.tmp / "runs" / "tuning.lease"
+        held = json.loads(lease.read_text())
+        lease.write_text(json.dumps({**held, "start": "l:1"}))         # its process is gone, the number is another's
+        second._acquire_lease()
+        self.assertEqual(json.loads(lease.read_text())["id"], "job2")
+        second._release_lease()
 
 
 class TestExportedRetest(TuningCase):
@@ -453,7 +490,7 @@ class TestPersistenceAndReporting(TuningCase):
         self.assertEqual(self.plan(objective="generation").__class__.__name__, "TuningPlan")
         tuner = tuning.Tuner(self.tmp / "runs", self.plan(objective="prefill"),
                              lambda c: {"tokens_per_s": 1.0})
-        self.assertEqual(tuner._objective_metric(), "prefill_tokens_per_s")
+        self.assertEqual(tuner._objective_metric(), "prompt_tokens_per_s")
         tuner2 = tuning.Tuner(self.tmp / "runs2", self.plan(objective="latency"),
                               lambda c: {"tokens_per_s": 1.0})
         self.assertEqual(tuner2._objective_metric(), "ttft_ms")

@@ -24,7 +24,9 @@ a configuration that answers faster and wrongly is not an improvement.
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -47,7 +49,7 @@ class ApiHarness:
     """
 
     def __init__(self, *, python: Path | str, serve_dir: Path, config_path: Path,
-                 port: int = 8123, host: str = "127.0.0.1", boot_timeout_s: float = 900.0,
+                 port: int = 0, host: str = "127.0.0.1", boot_timeout_s: float = 900.0,
                  request_timeout_s: float = 900.0, env: dict[str, str] | None = None,
                  engine: str = "strata") -> None:
         self.python = str(python)
@@ -79,6 +81,16 @@ class ApiHarness:
 
     def start(self) -> None:
         import tempfile
+        if self.port == 0:                   # a free one for this start: a server that is already there is never the one measured
+            with socket.socket() as probe:
+                probe.bind((self.host, 0))
+                self.port = probe.getsockname()[1]
+        else:
+            try:
+                with socket.create_connection((self.host, self.port), timeout=1):
+                    raise MeasurementError(f"port {self.port} already has a server; its speed is not this candidate's")
+            except OSError:
+                pass
         self._log = tempfile.NamedTemporaryFile(prefix="strata-api-harness-", suffix=".log",
                                                 delete=False)
         try:
@@ -96,7 +108,7 @@ class ApiHarness:
                     + self._log_tail())
             try:
                 with loopback.urlopen(f"{self.url}/health", timeout=2) as response:
-                    if response.status == 200:
+                    if response.status == 200 and self._proc.poll() is None:
                         return
             except (urllib.error.URLError, OSError):
                 time.sleep(0.2)
@@ -131,8 +143,10 @@ class ApiHarness:
         if self._log is not None:
             try:
                 self._log.close()
+                os.unlink(self._log.name)
             except OSError:
                 pass
+            self._log = None
 
     def __enter__(self) -> "ApiHarness":
         self.start()
@@ -257,7 +271,7 @@ class ApiHarness:
 
 
 def make_api_measure(*, python: Path | str, serve_dir: Path, config_path: Path, prompt: str,
-                     max_new: int, expect: str | None = None, port: int = 8123,
+                     max_new: int, expect: str | None = None, port: int = 0,
                      boot_timeout_s: float = 900.0,
                      request_timeout_s: float = 900.0):
     """Build a `measure` callable for the tuning job that uses the HTTP API.

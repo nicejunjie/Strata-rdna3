@@ -471,6 +471,7 @@ void down_rows_multi(const uint8_t* blob, const ActQ* const* a2, float* const* o
 
 void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* ff, int r0,
                              int r1) {
+    for (; n_tokens > 8; n_tokens -= 8, a1 += 8, ff += 8) gu_rows_multi<8>(blob, a1, ff, r0, r1);
     switch (n_tokens) {
         case 1: gu_rows_multi<1>(blob, a1, ff, r0, r1); break;
         case 2: gu_rows_multi<2>(blob, a1, ff, r0, r1); break;
@@ -485,6 +486,7 @@ void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_t
 
 void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n_tokens, float* const* out, int r0,
                                int r1) {
+    for (; n_tokens > 8; n_tokens -= 8, a2 += 8, out += 8) down_rows_multi<8>(blob, a2, out, r0, r1);
     switch (n_tokens) {
         case 1: down_rows_multi<1>(blob, a2, out, r0, r1); break;
         case 2: down_rows_multi<2>(blob, a2, out, r0, r1); break;
@@ -546,6 +548,7 @@ void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const
 
 void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                           float* const* out, int r0, int r1) {
+    for (; nt > 8; nt -= 8, a += 8, out += 8) q2g_rows<8>(w, row_bytes, nblocks, a, out, r0, r1);
     switch (nt) {
         case 1: q2g_rows<1>(w, row_bytes, nblocks, a, out, r0, r1); break;
         case 2: q2g_rows<2>(w, row_bytes, nblocks, a, out, r0, r1); break;
@@ -564,6 +567,7 @@ void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_toke
         for (int t = 0; t < n_tokens; ++t) s2_expert_vnni_q(blob, *a1[t], out[t], ws.single);
         return;
     }
+    for (; n_tokens > 8; n_tokens -= 8, a1 += 8, out += 8) expert_multi<8>(blob, a1, out, ws);
     switch (n_tokens) {
         case 1: expert_multi<1>(blob, a1, out, ws); break;
         case 2: expert_multi<2>(blob, a1, out, ws); break;

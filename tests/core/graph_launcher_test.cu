@@ -93,6 +93,15 @@ int main(int argc, char** argv) {
         unsigned count = 0;
         gpu(cudaMemcpy(&count, value, sizeof(unsigned), cudaMemcpyDeviceToHost));
         check(count == (unsigned) (kLaunches + 1) * kTicks, "a pending launch is released and drains on destruction");
+        // a function on the worker: the caller is back at once, the error comes from finish()
+        strata::core::GraphLauncher fn_l([] {});
+        int cur = 0;
+        gpu(cudaGetDevice(&cur));
+        std::atomic<bool> go{false};
+        gpu(fn_l.launch_fn([&] { while (!go) std::this_thread::yield(); return cudaErrorInvalidValue; }, cur));
+        check(fn_l.query() == cudaErrorNotReady, "a function on the worker is pending");
+        go = true;
+        check(fn_l.finish() == cudaErrorInvalidValue, "its error comes from finish()");
         // a launch error on the worker (an invalid device) comes back from finish()
         strata::core::GraphLauncher bad([] {});
         gpu(bad.launch(exec[0], nullptr, stream, -1, true));

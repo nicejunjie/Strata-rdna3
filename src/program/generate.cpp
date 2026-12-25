@@ -7458,7 +7458,7 @@ int main(int argc, char** argv) {
         const strata::core::OnDevice on_mtp(last_st && !mtp_first ? last_st->dev : -1);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
-        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyPolicyT : o.spec;
+        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : o.spec;
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
@@ -13266,6 +13266,10 @@ int main(int argc, char** argv) {
         // [claude ms-20261214] G4b: each batch slot's drafter (its ring after its session in the cache slots G2-lite lends), its taps
         // buffer, its round graphs; batch windows tap their rows
         if (batch_df2 && (!use_df2 || !ms.on || bslot_ss.empty())) batch_df2 = false;
+        if (batch_df2 && !tp_on && !o.draft_tap_block) {   // the batch windows tap in the block-input style only (the pair asks for it too)
+            std::fprintf(stderr, "strata serve: --batch: the slots do not draft with DFlash2 (it needs --draft-tap block-input)\n");
+            batch_df2 = false;
+        }
         if (batch_df2 && !tp_on) {   // [claude 12-15] (TP batch: the head card's slot drafters, after the pair's drafter binds)
             const size_t nt = df2.tap_layers().size();
             const uint64_t ring_at = (g_ms_slot_bytes + 65535) / 65536 * 65536;
@@ -16745,6 +16749,14 @@ int main(int argc, char** argv) {
         }
         strata_streams::report(stderr, "at READY");   // [claude 12-21] rel21b K1: queues shared by more than one stream
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        for (strata::core::Verifier* v : {tp_on ? &tpv[0] : &ver, tp_on ? &tpv[1] : nullptr}) {   // [claude 12-25] nothing is allocated for the first sampled request
+            if (v == nullptr) continue;
+            const strata::core::OnDevice on(v->device());
+            if (!strata::kernels::sampler_reserve(strata::kernels::kVerifyMaxT, (int) n_vocab, v->stream()))
+                std::fprintf(stderr, "strata serve: no VRAM for the sampler's working memory on CUDA%d: sampled requests take a slower kernel\n", v->device());
+        }
+#endif
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
 #if defined(STRATA_USE_HIP)
         // (d) exitfix-20261121 (council-20261121 "Final design, topic 2"): what the first save and the first restore made on
@@ -20045,7 +20057,7 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(x.dev);
                         for (int64_t q = x.s->qsa_ord0; q < x.s->qsa_ord0 + x.s->qsa_alloc && ok; ++q) {
                             strata::core::QsaState& st = x.s->qsa_states[q];
-                            if (streamed) { strata::core::qsa_stream_end(st); continue; }
+                            if (streamed) { if (!strata::core::qsa_stream_end(st)) { ok = false; se = "the page table"; } continue; }
                             const strata::kernels::KvHostPools* hf = x.owner != nullptr ? &x.owner->qsa_states[q].host : nullptr;
                             ok = strata::core::qsa_stream_begin(st, *x.g, rp, se, hf, false);
                         }
@@ -20171,7 +20183,7 @@ int main(int argc, char** argv) {
                     for (int64_t q = ss.qsa_ord0; q < ss.qsa_ord0 + ss.qsa_alloc; ++q) {
                         strata::core::QsaState& st = ss.qsa_states[q];
                         if (!streamed) ok = ok && strata::core::qsa_stream_begin(st, g, g_q4ctx_kv_floor / ps, se);
-                        else strata::core::qsa_stream_end(st);
+                        else if (!strata::core::qsa_stream_end(st)) { ok = false; se = "the page table"; }
                     }
                     if (!ok) {
                         std::printf("ERR the K/V could not switch to streaming: %s\n", se.c_str());

@@ -57,7 +57,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from strata_control import atomic
+from strata_control import atomic, procs
 
 SCHEMA_VERSION = 1
 
@@ -84,6 +84,8 @@ class Dimension:
     help: str
     #: Benchmark-only levers that must be stripped from the exported production args.
     benchmark_only: bool = False
+    #: False: another value can change the model's answers. Never searched and never applied: a sweep only sees that it is faster.
+    exact: bool = True
 
 
 #: The searchable dimensions. Only entries whose flags a backend actually accepts are offered, and
@@ -94,7 +96,7 @@ DIMENSIONS: tuple[Dimension, ...] = (
               "How the n-gram table is read: unbuffered SSD reads, mmap, or locked in RAM."),
     Dimension("kv", ("--kv",), ("fp16", "int8", "q4_0", "k8v4"),
               ("metal", "cuda", "hip", "sycl", "cpu"),
-              "KV storage format. Lower precision is cheaper and slightly less exact."),
+              "KV storage format. Lower precision is cheaper and slightly less exact.", exact=False),
     Dimension("kv_grow", ("--kv-grow",), (False, True),
               ("metal", "cuda", "hip", "sycl", "cpu"),
               "Allocate KV only for the cells actually reached, returning VRAM to the expert cache."),
@@ -119,6 +121,12 @@ DIMENSIONS: tuple[Dimension, ...] = (
               "Prompt-cache tail retention. BENCHMARK ONLY: measured, never exported.",
               benchmark_only=True),
 )
+
+#: The flags of the settings above that can change answers.
+LOSSY_FLAGS = frozenset(flag for _d in DIMENSIONS if not _d.exact for flag in _d.flags)
+
+#: A result smaller than this is not told from the machine's own drift: no recommendation, and the drift that blocks one.
+MIN_GAIN = 0.02
 
 #: Flags that take no value: on when present, off when absent. A candidate records them as "1" / "0".
 BOOLEAN_FLAGS = frozenset(flag for _d in DIMENSIONS if all(isinstance(v, bool) for v in _d.values) for flag in _d.flags)
@@ -296,6 +304,8 @@ class TuningPlan:
     #: match — see `tune_history.incomparable_reasons`.
     identity: dict[str, Any] = field(default_factory=dict)
     context: int | None = None
+    #: The run configuration the measurements were started from; `tune apply` changes this one and no other.
+    config: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -309,7 +319,7 @@ class Tuner:
     accidentally contain a hardcoded benchmark result.
 
     ``measure(candidate) -> dict`` must return a dict with at least ``tokens_per_s`` and may carry
-    ``ttft_ms``, ``prefill_tokens_per_s``, ``decode_tokens_per_s``, ``memory_mib``, ``power_w`` and
+    ``ttft_ms``, ``prompt_tokens_per_s``, ``decode_tokens_per_s``, ``memory_mib``, ``power_w`` and
     ``correct`` (a correctness check the caller performs). Raising means the candidate could not be
     measured; the exception's message becomes the candidate's status.
     """
@@ -396,7 +406,13 @@ class Tuner:
         """
         if not self.plan.needs_exclusive:
             return
-        lease = self.root / "tuning.lease"
+        lease = self.root.parent / "tuning.lease"           # one for every job of this computer
+        try:
+            held = json.loads(lease.read_text(encoding="utf-8"))
+            if held.get("start") and procs.start_token(int(held["pid"])) != held["start"]:
+                lease.unlink(missing_ok=True)               # that process is gone
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            pass
         try:
             fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
@@ -406,7 +422,7 @@ class Tuner:
                 f"({other.get('id', 'unknown')}, pid {other.get('pid', '?')}); "
                 "finish or cancel it, or remove the lease if that job is gone") from None
         with os.fdopen(fd, "w") as fh:
-            json.dump({"id": self.id, "pid": os.getpid(), "at": self.clock(),
+            json.dump({"id": self.id, "pid": os.getpid(), "start": procs.start_token(os.getpid()), "at": self.clock(),
                        "devices": self.plan.devices}, fh)
         self._lease = lease
 
@@ -565,7 +581,7 @@ class Tuner:
         args: dict[str, str] = {}
         for key, value in settings.items():
             dim = by_id.get(key)
-            if dim is None or dim.benchmark_only:
+            if dim is None or dim.benchmark_only or value is None:      # None: held at what the run configuration says
                 continue
             flag = dim.flags[0]
             if isinstance(value, bool):
@@ -583,7 +599,7 @@ class Tuner:
           1. the candidate must have passed at least ``repeats`` measurements;
           2. it must not be worse than the baseline's *worst* measurement — comparing a candidate's
              best run against the baseline's best run is how noise gets promoted to an improvement;
-          3. among those, the best median on the objective wins.
+          3. among those, the best median on the objective wins, when it is at least MIN_GAIN better than the baseline's.
 
         When nothing satisfies that, the report recommends **no change**. That is a real result, not
         a failed run.
@@ -617,8 +633,8 @@ class Tuner:
                 eligible.sort(key=lambda p: p[0], reverse=higher_is_better)
                 best_median, best = eligible[0]
                 if base_median is not None and (
-                        (higher_is_better and best_median > base_median) or
-                        (not higher_is_better and best_median < base_median)):
+                        (higher_is_better and best_median >= base_median * (1 + MIN_GAIN)) or
+                        (not higher_is_better and best_median <= base_median * (1 - MIN_GAIN))):
                     recommendation = {
                         "candidate_index": best.index,
                         "settings": best.settings,
@@ -662,7 +678,7 @@ class Tuner:
             "failures": [{"index": c.index, "status": c.status, "reason": c.reason}
                          for c in self.candidates if not c.ok],
             "drift": drift,
-            "drift_material": bool(drift and abs(drift["relative"]) >= 0.02),
+            "drift_material": bool(drift and abs(drift["relative"]) >= MIN_GAIN),
             "excluded_dimensions": self.plan.excluded,
             "identity": dict(self.plan.identity),
             "history": self.history,
@@ -714,7 +730,7 @@ class Tuner:
             self.history = {"note": f"the history store could not be used: {type(e).__name__}: {e}"}
 
     def _objective_metric(self) -> str:
-        return {"generation": "tokens_per_s", "prefill": "prefill_tokens_per_s",
+        return {"generation": "tokens_per_s", "prefill": "prompt_tokens_per_s",
                 "latency": "ttft_ms"}.get(self.plan.objective, "tokens_per_s")
 
 
@@ -725,7 +741,7 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
                 hold: Sequence[str] = (), max_trials: int = 16, total_time_s: float = 1800.0,
                 repeats: int = 3, devices: Sequence[str] = (),
                 model_path: Path | None = None, context: int | None = None,
-                full_digests: bool = False) -> TuningPlan:
+                full_digests: bool = False, config: Path | None = None) -> TuningPlan:
     """Build the reviewable plan. Nothing is measured here; the plan is what a user approves.
 
     The default ``max_trials`` is the specification's short sweep. ``total_time_s`` is a displayed
@@ -733,6 +749,9 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
     """
     flags = engine_flag_inventory(engine)
     offered, excluded = validate_dimensions(backend, flags)
+    excluded += [{"id": d.id, "reason": "it can change the model's answers, so it is a person's choice and never a tuner's"}
+                 for d in offered if not d.exact]
+    offered = [d for d in offered if d.exact]
     held = set(hold)
     dimensions = [{"id": d.id, "values": list(d.values), "flags": list(d.flags), "help": d.help,
                    "benchmark_only": d.benchmark_only} for d in offered if d.id not in held]
@@ -764,7 +783,7 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
         engine_flags_known=flags is not None, model=model, profile_revision=profile_revision,
         objective=objective, workload=dict(workload), dimensions=dimensions, excluded=excluded,
         fixed=fixed, max_trials=max(0, int(max_trials)), total_time_s=float(total_time_s),
-        repeats=max(1, int(repeats)), devices=list(devices),
+        repeats=max(1, int(repeats)), devices=list(devices), config=str(Path(config).resolve()) if config else None,
     )
 
 

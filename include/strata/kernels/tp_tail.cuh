@@ -10,6 +10,7 @@
 #pragma once
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/wave_wait.cuh"
 
 namespace strata::kernels {
 
@@ -43,19 +44,22 @@ __device__ __forceinline__ void tp_fused_tail(float* mine, int64_t n, const TpXA
             *(volatile uint32_t*) x.peer_flag = want;
             __threadfence_system();
             if (x.trace) x.trace[x.k * 4 + 1] = tp_now_ns();
+#if !defined(STRATA_WAVE_WAIT)
             if (x.mode == 0) {
-#if defined(__HIP_PLATFORM_AMD__)
-                if (x.vram) { while (__hip_atomic_load(x.my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
-                else
-#endif
                 while (*(const volatile uint32_t*) x.my_flag < want) strata_spin_pause();
                 __threadfence_system();
                 if (x.trace) x.trace[x.k * 4 + 2] = tp_now_ns();
             }
+#endif
         }
     }
     __syncthreads();
     if (!s_last || x.mode != 0) return;
+#if defined(STRATA_WAVE_WAIT)
+    wave_wait_ge<true>(x.my_flag, *x.epoch_d + x.k);   // (host pages too: coherent, not cached)
+    if (x.trace && threadIdx.x == 0) x.trace[x.k * 4 + 2] = tp_now_ns();
+    __syncthreads();
+#endif
     tp_race_delay(x.epoch_d, x.rank);
     __threadfence_system();   // every wave's acquire: the peer's inbox and the other blocks' outputs
     const int64_t n4 = n / 4;
@@ -104,16 +108,20 @@ __device__ __forceinline__ void tp_fused_wait_all(const TpXArgs& x) {
             __threadfence_system();
             if (x.trace) x.trace[x.k * 4 + 1] = tp_now_ns();
         }
+#if !defined(STRATA_WAVE_WAIT)
         if (x.mode == 0) {
-#if defined(__HIP_PLATFORM_AMD__)
-            if (x.vram) { while (__hip_atomic_load(x.my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
-            else
-#endif
             while (*(const volatile uint32_t*) x.my_flag < want) strata_spin_pause();
             __threadfence_system();
             if (x.trace && done == x.pub) x.trace[x.k * 4 + 2] = tp_now_ns();
         }
+#endif
     }
+#if defined(STRATA_WAVE_WAIT)
+    if (x.mode == 0) {   // (the block's own count and flag are out: thread 0 raised them above, and this wave waits after its lane 0)
+        wave_wait_ge<true>(x.my_flag, *x.epoch_d + x.k);
+        if (x.trace && threadIdx.x == 0) x.trace[x.k * 4 + 2] = tp_now_ns();
+    }
+#endif
     __syncthreads();
     __threadfence_system();   // every wave's acquire
 }

@@ -18,6 +18,7 @@
 // The legacy canonical projections use their explicit Q8_0/Q8_K activation images. The optional native
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/kacq.cuh"
 #include "strata/kernels/own_dispatch_mark.hpp"
 #include "strata/kernels/shared_expert.hpp"
@@ -472,9 +473,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         if (native_down) native_mmvq_weight_bytes(native->down_type, (int) n_ff, (int) n_embd);
     }
     if (scratch == nullptr) {
-        std::fprintf(stderr, "shared_expert: scratch is null; the caller owns it "
+        strata::kernels::launch_failed("shared_expert: scratch is null; the caller owns it "
                              "(see shared_expert_scratch_bytes)\n");
-        std::exit(1);
     }
     // CARVED FROM THE CALLER'S SCRATCH.  This used to be four `cudaMalloc`s and four `cudaFree`s per call, which
     // is illegal during stream capture AND a token-path allocation - P2.T10 forbids both.
@@ -544,9 +544,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
-                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                      "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-                std::exit(1);
             }
             quantize_q8_K(gate, h_q8k, n_ff, stream);
         } else {
@@ -558,9 +557,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
-                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                      "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-                std::exit(1);
             }
             quantize_q8_K(gate, h_q8k, n_ff, stream);
         } else {
@@ -572,9 +570,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
     } else if (down_form.act_kind == 1) {
         if (n_ff % 256 != 0) {
-            std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+            strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                  "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-            std::exit(1);
         }
         swilu_quantize_q8_K(gate, up, gate, n_ff, 0, h_q8k, stream);
     } else {
@@ -619,9 +616,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
-                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                      "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-                std::exit(1);
             }
             quantize_q8_K(gate, h_q8k, n_ff, stream);
             gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
@@ -651,8 +647,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "shared_expert: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            strata::kernels::launch_failed("shared_expert: %s\n", cudaGetErrorString(e));
         }
     }
 }
@@ -663,8 +658,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     // k > 64 is refused rather than truncated: silently summing the first 64 of a longer list would be a
     // wrong answer that looks like a right one, and no geometry in this artifact comes close to it.
     if (k > 64) {
-        std::fprintf(stderr, "moe_combine: k = %lld exceeds 64\n", (long long) k);
-        std::exit(1);
+        strata::kernels::launch_failed("moe_combine: k = %lld exceeds 64\n", (long long) k);
     }
     const unsigned grid = (unsigned) ((n_embd + THREADS - 1) / THREADS);
     moe_combine_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(parts, weights, shared, y, (int) n_embd,
@@ -672,8 +666,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "moe_combine: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            strata::kernels::launch_failed("moe_combine: %s\n", cudaGetErrorString(e));
         }
     }
 }
