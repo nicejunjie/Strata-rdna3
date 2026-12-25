@@ -537,7 +537,7 @@ void kq_launch(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, i
                const uint8_t* w2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
 #if defined(STRATA_USE_HIP)
     if constexpr (FMT == 12) {
-        if (rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0) && (ncols >= 2 || n_out >= 4096)) {
+        if (rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0)) {
             const unsigned blocks = (unsigned) ((n_out + 15) / 16 + (w2 ? (n_out2 + 15) / 16 : 0));
             rdna_q4k_wmma_kernel<2><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, ncols, w2, y2, n_out2);
             return;
@@ -549,7 +549,8 @@ void kq_launch(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, i
             return;
         }
     } else if constexpr (FMT == 23) {
-        if (rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0) && ncols >= 6) {
+        static const bool iq4xs_wmma = [] { const char* e = std::getenv("STRATA_RDNA_IQ4XS_WMMA"); return e != nullptr && e[0] == '1'; }();
+        if (iq4xs_wmma && rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0)) {
             const unsigned blocks = (unsigned) ((n_out + 15) / 16 + (w2 ? (n_out2 + 15) / 16 : 0));
             rdna_iq4xs_wmma_kernel<2><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, ncols, w2, y2, n_out2);
             return;
@@ -642,8 +643,9 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
     cudaStream_t s = (cudaStream_t) stream;
 #if defined(STRATA_USE_HIP)
     // Scalar rdna_q6k_kernel hits 665-802 GB/s across T=1..6 on gfx1100 vs 517-576 GB/s for WMMA;
-    // keep WMMA for ncols >= 8 (and q4_lite's multi-stream windows).
-    if (ncols == 8 && rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0)) {
+    // keep one consistent path across T=1..8 (never switch at ncols==8) to preserve strict T-invariance.
+    static const bool q6k_wmma = [] { const char* e = std::getenv("STRATA_RDNA_Q6K_WMMA"); return e != nullptr && e[0] == '1'; }();
+    if (q6k_wmma && rdna_kq_wmma_on() && (w2 == nullptr || n_out % 16 == 0)) {
         const unsigned wblocks = (unsigned) ((n_out + 15) / 16 + (w2 ? (n_out2 + 15) / 16 : 0));
         rdna_q6k_wmma_kernel<2><<<wblocks, 256, 0, s>>>(wb, x, y, n_in, n_out, ncols, w2, y2, n_out2);
         return true;

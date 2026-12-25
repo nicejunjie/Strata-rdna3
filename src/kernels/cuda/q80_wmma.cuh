@@ -234,7 +234,7 @@ __global__ void __launch_bounds__(256) kern_fast3(
 }
 
 inline int min_cols() {
-    static const int v = [] { const char* e = std::getenv("STRATA_Q80_WMMA_MIN"); return e ? std::atoi(e) : 5; }();
+    static const int v = [] { const char* e = std::getenv("STRATA_Q80_WMMA_MIN"); return e ? std::atoi(e) : 1; }();
     return v;
 }
 inline bool fast_on() {
@@ -282,7 +282,7 @@ inline bool launch(const void* w, const MM* mm, const void* xq, float* y, int n_
 }
 inline bool launch3(const void* w1, float* y1, int n1, const void* w2, float* y2, int n2,
                     const void* w3, float* y3, int n3, const void* xq, int n_in, int ncols, cudaStream_t s) {
-    if (!on() || !fast_on() || ncols < 2 || n_in <= 0 || n_in % 32 != 0 ||
+    if (!on() || !fast_on() || ncols < 1 || n_in <= 0 || n_in % 32 != 0 ||
         n1 <= 0 || n2 <= 0 || n3 <= 0 || (n1 | n2 | n3) % 16 != 0)
         return false;
     const unsigned grid = unsigned((n1 + n2 + n3) / 16);

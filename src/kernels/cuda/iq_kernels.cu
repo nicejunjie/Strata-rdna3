@@ -4401,7 +4401,14 @@ __device__ __forceinline__ void q4x_acc(const typename Q4xS<TY>::W (&w)[KP][RPW]
 #pragma unroll
         for (int q = 0; q < RPW; ++q)
 #pragma unroll
-            for (int c = 0; c < NC; ++c) s[q][c] += Q4xOp<TY, true>::apply(w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+            for (int c = 0; c < NC; ++c) {
+                float term = Q4xOp<TY, true>::apply(w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+#if defined(__HIPCC__)
+                // Prevent LLVM from contracting `s += (dws * d8) * sumi` into v_fma_f32 for c>=1 while leaving c==0 uncontracted.
+                asm("" : "+v"(term));
+#endif
+                s[q][c] += term;
+            }
     }
 }
 template<int TY, int RPW, int KP>
@@ -5141,7 +5148,13 @@ __device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[
         for (int j = 0; j < 8; ++j) u[j] = qp[j];
         const float d8 = __low2float(b8->ds);
 #pragma unroll
-        for (int q = 0; q < RG; ++q) s[q][cc] += Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+        for (int q = 0; q < RG; ++q) {
+            float term = Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+#if defined(__HIPCC__)
+            asm("" : "+v"(term));
+#endif
+            s[q][cc] += term;
+        }
     }
 }
 
@@ -5390,7 +5403,13 @@ __device__ __forceinline__ void q4fi_fn_gu_acc(const typename Q4fIqFmt<TG>::W (&
         for (int j = 0; j < 8; ++j) u[j] = qp[j];
         const float d8 = __low2float(b8->ds);
 #pragma unroll
-        for (int q = 0; q < RG; ++q) s[q][cc] += Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+        for (int q = 0; q < RG; ++q) {
+            float term = Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+#if defined(__HIPCC__)
+            asm("" : "+v"(term));
+#endif
+            s[q][cc] += term;
+        }
     }
 }
 
@@ -5406,7 +5425,13 @@ __device__ __forceinline__ void q4fi_fn_dn_acc(const typename Q4fIqFmt<TD>::W (&
         for (int j = 0; j < 8; ++j) u[j] = qp[j];
         const float d8 = __low2float(b8->ds);
 #pragma unroll
-        for (int q = 0; q < RD; ++q) s[q][cc] += Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+        for (int q = 0; q < RD; ++q) {
+            float term = Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+#if defined(__HIPCC__)
+            asm("" : "+v"(term));
+#endif
+            s[q][cc] += term;
+        }
     }
 }
 

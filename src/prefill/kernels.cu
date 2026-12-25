@@ -220,6 +220,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs4_kernel(float* __restric
                                                                 float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                                 int64_t ldx) {
     __shared__ float sh[32];
+    __shared__ __align__(16) float xs[N];
     constexpr int F = N / 4;
     constexpr int NJ = (F + 255) / 256;
     const int64_t row = blockIdx.x;                 // t * 4 + c
@@ -230,7 +231,6 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs4_kernel(float* __restric
     const int64_t xo = t * ldx + (int64_t) c * N;
     const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
     float4 v[NJ];
-    float ss = 0.0f;
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
         const int f = threadIdx.x + 256 * j;
@@ -240,8 +240,15 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs4_kernel(float* __restric
             x.x = fmaf(b.x, sc, a.x); x.y = fmaf(b.y, sc, a.y); x.z = fmaf(b.z, sc, a.z); x.w = fmaf(b.w, sc, a.w);
             r4[f] = x;
             v[j] = x;
-            ss = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, ss))));
+            *reinterpret_cast<float4*>(&xs[4 * f]) = x;
         }
+    }
+    __syncthreads();
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = threadIdx.x + 256 * k;
+        if (d < N) { const float x = xs[d]; ss += x * x; }
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;

@@ -627,6 +627,11 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     const int value_dim = S * h_v;
     const float oc = y[(size_t) t * value_dim + head * S + col];
     float sq_part = oc * oc;
+#if defined(__HIPCC__)
+    // Prevent LLVM from contracting `sq_part + shfl_xor(sq_part, 16)` into v_fmac_f32(oc, oc, ...),
+    // keeping the 128-thread norm kernel bit-exact with gdn_step_norm_multi_kernel.
+    asm("" : "+v"(sq_part));
+#endif
     for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
     if ((col & 31) == 0) wsum[col >> 5] = sq_part;
     __syncthreads();
@@ -1727,7 +1732,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }();
     static const int split_min = [] {
         const char* v = std::getenv("STRATA_GDN_SPLIT_MIN");
-        return v ? std::atoi(v) : 3;
+        return v ? std::atoi(v) : 1;
     }();
     // S26: split recurrence (128 blocks vs 32 on 96 CUs) when window width >= split_min (default 3); commit keeps batched gdn_commit_layers
     if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= split_min)) {
