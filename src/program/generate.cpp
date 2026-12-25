@@ -18792,9 +18792,9 @@ int main(int argc, char** argv) {
                     if (!hy_ok) std::fprintf(stderr, "strata batch: the batched MTP drafter: %s\n", he.c_str());
                     if (bmtp->stuck()) { std::printf("ERR %s\n", he.c_str()); leave_if_hung(); }
                 };
-                if (hyb) strata::core::Dflash2Drafter::first_drafts = [&](int n, int32_t* f) {
-                    hy_wait();
-                    for (int i = 0; hy_ok && i < n && i < nd; ++i) f[i] = hy_t[i];
+                if (hyb) strata::core::Dflash2Drafter::first_drafts = [&](int from, int n, int32_t* f) {
+                    if (!hy_got) hy_wait();   // (a round in chunks asks once a chunk)
+                    for (int i = 0; hy_ok && i < n && from + i < nd; ++i) f[i] = hy_t[from + i];
                 };
                 // [claude 12-25] the first card is done with its drafts before the second reaches its head: half of that head there, behind them in its
                 // own queue.  STRATA_BATCH_DF2_HPEER=0: the head on the second card alone

@@ -1830,7 +1830,8 @@ void Dflash2Drafter::ctx_many_wait() {
     cudaEventSynchronize(g_cm_ev);
     g_cm_pending = false;
 }
-std::function<void(int, int32_t*)> Dflash2Drafter::first_drafts;
+std::function<void(int, int, int32_t*)> Dflash2Drafter::first_drafts;
+static int first_base = 0;   // draft_many in chunks: the chunk's first drafter in the caller's list (it waits for the round, so one value will do)
 void* Dflash2Drafter::peer_queue = nullptr;
 bool Dflash2Drafter::context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err) {
     if (n < 1) return true;
@@ -2047,7 +2048,7 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
             z.succ_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.successor_codebook").off);
             struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
             df2_pick_slots_split(z, n, b.hs_scr1, (int64_t) b.partw, (const uint32_t*) (b.hs_h1 + base), (int64_t) b.partw, split, cs,
-                                 given == nullptr ? nullptr : [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
+                                 given == nullptr ? nullptr : [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(first_base, q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
             if (hst) cudaEventRecord(he1[4], cs);
         } catch (const std::exception& e) {
             err = std::string("dflash2 batched head split: ") + e.what();
@@ -2135,8 +2136,12 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     static const bool r16 = [] { const char* e = std::getenv("STRATA_DF2_ROUND16"); return !(e && e[0] == '0'); }();
     static const bool r16_short = [] { const char* e = std::getenv("STRATA_DF2_BLOCK_SHORT"); return !(e && e[0] == '0'); }();
     if (n > 8 && !(r16 && r16_short && kd == 1 && n <= Batch::kBS)) {
-        for (int i = 0; i < n; i += 8)
-            if (!draft_many(ds + i, std::min(8, n - i), taps + i, n_new + i, pos0 + i, anchor + i, drafts + i, probs + i, err, most)) return false;
+        for (int i = 0; i < n; i += 8) {
+            first_base = i;
+            const bool ok = draft_many(ds + i, std::min(8, n - i), taps + i, n_new + i, pos0 + i, anchor + i, drafts + i, probs + i, err, most);
+            first_base = 0;
+            if (!ok) return false;
+        }
         return true;
     }
 #else
@@ -2398,7 +2403,7 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
             if (!first_list(n, z.first, z.first_below, given, err)) return false;
             if (given != nullptr) {
                 struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
-                kernels::df2_pick_slots(z, n, cs, [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
+                kernels::df2_pick_slots(z, n, cs, [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(first_base, q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
             } else kernels::df2_pick_slots(z, n, cs);
         } catch (const std::exception& e) { err = e.what(); return false; }
         return true;

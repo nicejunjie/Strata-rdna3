@@ -136,9 +136,9 @@ public:
     /// rows only (the same first `most` drafts, the rest come back as -1); more than 8 drafters go in rounds of up to 8.
 #if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-24] the waiting rows of up to 16 slots (at most 64) into their rings in one pass on `cs`, no drafts, no host wait
-    /// The first drafts of the next draft_many() by another drafter: called once its candidates are queued, with n and the list to fill in its
-    /// drafters' order (-1: DFlash2's own).  Not called on a head path that cannot take them.  Empty: off.
-    static std::function<void(int, int32_t*)> first_drafts;
+    /// The first drafts of the next draft_many() by another drafter: called once its candidates are queued, with where its drafters
+    /// begin in the caller's list (0, or a chunk's first), their number and the list to fill in their order (-1: DFlash2's own).  Not called on a head path that cannot take them.  Empty: off.
+    static std::function<void(int, int, int32_t*)> first_drafts;
     /// [claude 12-25] the other card's own queue while it is free behind its part of the round: a short round's head is then shared (its rows [row0, R)
     /// computed there, in that queue: nothing of a second queue runs beside a window's grid barriers).  null: such a head on one card
     static void* peer_queue;
