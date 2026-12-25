@@ -4,6 +4,7 @@
 //         group 0, writes the slice's sum of squares;  w_down . xn = sum_c rs[c] * partial[c]  (rs is per stream).
 //   up:   every block folds the 8 partials into lo (and block 0 into inject_out / rs) in its prologue, then four lanes
 //         per w_up row, two xor steps per token.  No counters, no inter-block order: safe on any stream.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/fused_gr.hpp"
@@ -1926,8 +1927,7 @@ const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols
     cudaGetDevice(&dev);
     uint16_t* out = (dev >= 0 && dev < 64) ? g_r8_scratch[dev][role & 1] : nullptr;
     if (out == nullptr) {
-        std::fprintf(stderr, "rdna_r8_to_bf16: no scratch on device %d\n", dev);
-        std::exit(1);
+        strata::kernels::launch_failed("rdna_r8_to_bf16: no scratch on device %d\n", dev);
     }
     const long long n = rows * cols;
     const uint16_t* sc = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(r8) + r8_soff((size_t) n));
@@ -1983,8 +1983,7 @@ bool rdna_gr_wide_q8() { return g_wide_q8; }
 const void* rdna_gr_barrier_words(int dev) { return dev >= 0 && dev < 64 ? g_gr_bar[dev] : nullptr; }
 void gr_receive_attach(float* mine, long long n, const TpXArgs& tx) {
     if (t_recv_mine != nullptr) {   // the sum before was never taken in: the window's text would be wrong without a word
-        std::fprintf(stderr, "strata mixer: a sum over both cards is still to be received when the next one starts\n");
-        std::exit(1);
+        strata::kernels::launch_failed("strata mixer: a sum over both cards is still to be received when the next one starts\n");
     }
     t_recv = GrRecv{tx.my_inbox, tx.my_flag, tx.epoch_d, tx.k, tx.rank, tx.vram};
     t_recv_mine = mine; t_recv_n = n;

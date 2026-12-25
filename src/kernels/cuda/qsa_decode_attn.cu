@@ -1,4 +1,5 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/sm75_series.hpp"
@@ -1144,16 +1145,14 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || n_q > 65535) {
-        std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
     }
     cudaStream_t st = (cudaStream_t) stream;
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));
     }
 }
 
@@ -1240,8 +1239,7 @@ bool qsa_decode_attn_batch_gq(const float* q, const QsaAttnPools& pools, const i
         part_acc, part_m, part_l, n_chunks, steps, attn, stride, q_full, gated, static_cast<GqQ81*>(y_q81));
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_batch_gq: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_batch_gq: %s\n", cudaGetErrorString(e));
     }
     return true;
 }
@@ -1252,14 +1250,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     if (n_q <= 0) return true;
     if (n_q > kQsaAttnMaxSlots) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
-        std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
     }
     const int kv_mode = attn_kv_mode(pools.p[0]);
     for (int64_t z = 0; z < n_q; ++z) {
         if (!pools.p[z].page_table) {
-            std::fprintf(stderr, "qsa_decode_attn_slots: missing page table\n");
-            std::exit(1);
+            strata::kernels::launch_failed("qsa_decode_attn_slots: missing page table\n");
         }
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
     }
@@ -1299,8 +1295,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
                  (unsigned) n_q, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_slots: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_slots: %s\n", cudaGetErrorString(e));
     }
     return true;
 }
@@ -1324,8 +1319,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     const QsaAttnPools& pools = rows.p[0];
     if (rows.n != n_q || n_q > kAttnRowsMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 ||
         !scratch || !ids || !steps) {
-        std::fprintf(stderr, "qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
     }
     const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
                         : (pools.k_q != nullptr ? 1 : 0));
@@ -1388,8 +1382,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                  (unsigned) n_q, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_batch_rows: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_batch_rows: %s\n", cudaGetErrorString(e));
     }
     return STRATA_ROWS_RET;
 #undef STRATA_ROWS_RET
@@ -1404,16 +1397,14 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream) {
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !step ||
         !pools.page_table) {
-        std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn: unsupported geometry or missing buffers\n");
     }
     const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
                         : (pools.k_q != nullptr ? 1 : 0));
     if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : (kv_mode == 2 ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
                                                                      : (!pools.k_pool || !pools.v_pool)))) {
-        std::fprintf(stderr, "qsa_decode_attn: incomplete KV pools\n");
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn: incomplete KV pools\n");
     }
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     float* part_acc = scratch;
@@ -1443,8 +1434,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn: %s\n", cudaGetErrorString(e));
     }
 }
 
@@ -1456,14 +1446,12 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
         !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
-        std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
     }
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, (cudaStream_t) stream, daily_chunk);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_chunks_only: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_chunks_only: %s\n", cudaGetErrorString(e));
     }
 }
 
@@ -1471,14 +1459,12 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
                                 float* attn, int64_t n_q, int v2, void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
         (v2 != 0 && v2 != 1) || !steps || !attn) {
-        std::fprintf(stderr, "qsa_decode_attn_merge_only: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_merge_only: unsupported geometry or missing buffers\n");
     }
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, v2, (cudaStream_t) stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_merge_only: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_merge_only: %s\n", cudaGetErrorString(e));
     }
 }
 

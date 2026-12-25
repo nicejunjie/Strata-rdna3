@@ -21,6 +21,7 @@
 //      `rintf` differs from the reference wherever the f32 quotient rounds across a .5 boundary.
 //   3. The DEQUANTIZED value is `q * d16`, the fp16 scale, not `q * d32`.  The block stores fp16 and that is
 //      what a reader multiplies by.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/quantize_act_dev.cuh"
 #include "strata/kernels/swiglu.cuh"
@@ -235,8 +236,7 @@ void swilu_quantize_q8_0_launch(const float* gate, const float* up, float* gate_
             gate, up, gate_out, blocks, nullptr, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "swilu_quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("swilu_quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -270,8 +270,7 @@ void swilu_quantize_q8_0(const float* gate, const float* up, float* gate_out, in
                          uint8_t* blocks, void* stream) {
     if (n <= 0) return;
     if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "swilu_quantize_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
+        strata::kernels::launch_failed("swilu_quantize_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
     }
     switch (swilu_kind) {
         case 0: swilu_quantize_q8_0_launch<0>(gate, up, gate_out, n, blocks, nullptr, stream); break;
@@ -284,12 +283,10 @@ void swilu_quantize_q8_0_scaled(const float* gate, const float* up, float* gate_
                                 uint8_t* blocks, float* scales, void* stream) {
     if (n <= 0) return;
     if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "swilu_quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
+        strata::kernels::launch_failed("swilu_quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
     }
     if (scales == nullptr) {
-        std::fprintf(stderr, "swilu_quantize_q8_0_scaled: scales is null\n");
-        std::exit(1);
+        strata::kernels::launch_failed("swilu_quantize_q8_0_scaled: scales is null\n");
     }
     switch (swilu_kind) {
         case 0: swilu_quantize_q8_0_launch<0>(gate, up, gate_out, n, blocks, scales, stream); break;
@@ -302,8 +299,7 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
                          uint8_t* blocks, void* stream) {
     if (n <= 0) return;
     if (n % QK_K != 0) {
-        std::fprintf(stderr, "swilu_quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
-        std::exit(1);
+        strata::kernels::launch_failed("swilu_quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
     }
     const long long nb = n / QK_K;
     const int threads = 64;                                  // 2 warps = 2 blocks of 256 pairs
@@ -315,8 +311,7 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "swilu_quantize_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("swilu_quantize_q8_K launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -324,8 +319,7 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
 void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "quantize_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
     }
     const long long nb = n / QK8_0;
     const int threads = 128;
@@ -333,8 +327,7 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     quantize_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -345,12 +338,10 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
     }
     if (scales == nullptr) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: scales is null\n");
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_q8_0_scaled: scales is null\n");
     }
     const long long nb = n / QK8_0;
     const int threads = 128;
@@ -362,8 +353,7 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     quantize_q8_0_scaled_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_0_scaled launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_q8_0_scaled launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -376,8 +366,7 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     dequant_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("dequant_q8_0 launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -385,8 +374,7 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK_K != 0) {
-        std::fprintf(stderr, "quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
     }
     const long long nb = n / QK_K;
     const int threads = 64;                       // one block per thread, and a block is 256 elements
@@ -394,8 +382,7 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_q8_K launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -408,8 +395,7 @@ void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     dequant_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("dequant_q8_K launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -419,9 +405,8 @@ void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_
     if (n <= 0) return;
     if (q8_0_blocks == nullptr && q8_K_blocks == nullptr && bf16 == nullptr) return;
     if (n % Q8_0_BLOCK != 0 || (q8_K_blocks != nullptr && n % QK_K != 0)) {
-        std::fprintf(stderr, "quantize_act_images: n %lld must be a multiple of %d (and %d for Q8_K)\n",
+        strata::kernels::launch_failed("quantize_act_images: n %lld must be a multiple of %d (and %d for Q8_K)\n",
                      (long long) n, Q8_0_BLOCK, QK_K);
-        std::exit(1);
     }
     const long long nb = n / Q8_0_BLOCK;
     const int threads = 128;
@@ -429,8 +414,7 @@ void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_
     quantize_images_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, q8_0_blocks, q8_K_blocks, bf16, n);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_act_images launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("quantize_act_images launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }

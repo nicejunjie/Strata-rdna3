@@ -6,6 +6,7 @@
 // conv body's conditional __syncthreads made unconditional (four 128-thread virtual blocks share one 512-thread block,
 // and a block straddling the q/k heads and the v heads would otherwise diverge at the barrier; every element's
 // arithmetic is unchanged).  mk_gdn_parity checks every output against the library's kernels bit for bit.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -730,7 +731,7 @@ template <int BPR>
 static void q80_mapped_split_launch(const Q80Block* W, const MkMat& m, const Q81Block* X, float* y, int n_in, int n_out, int ncols,
                                     unsigned g, cudaStream_t s) {
     if constexpr (BPR == 128) {   // up to 4 columns only (q4_split_mapped_bpr)
-        if (ncols > 4) { std::fprintf(stderr, "q80 mapped split: %d columns at n_in 4096\n", ncols); std::exit(1); }
+        if (ncols > 4) { strata::kernels::launch_failed("q80 mapped split: %d columns at n_in 4096\n", ncols); }
     }
     switch (ncols) {
         case 1: q80_mapped_split_kernel<1, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
@@ -741,7 +742,7 @@ static void q80_mapped_split_launch(const Q80Block* W, const MkMat& m, const Q81
         case 6: q80_mapped_split_kernel<6, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
         case 7: q80_mapped_split_kernel<7, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
         case 8: q80_mapped_split_kernel<8, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        default: std::fprintf(stderr, "q80_mmvq_mapped: %d columns\n", ncols); std::exit(1);
+        default: strata::kernels::launch_failed("q80_mmvq_mapped: %d columns\n", ncols);
     }
 }
 #endif
@@ -782,7 +783,7 @@ void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, in
         case 6: q80_mapped_kernel<6><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
         case 7: q80_mapped_kernel<7><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
         case 8: q80_mapped_kernel<8><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        default: std::fprintf(stderr, "q80_mmvq_mapped: %d columns\n", ncols); std::exit(1);
+        default: strata::kernels::launch_failed("q80_mmvq_mapped: %d columns\n", ncols);
     }
 }
 
@@ -810,7 +811,7 @@ template <int BPR>
 static void q80_mapped_xchg_launch(const Q80Block* W, const MkMat& m, const Q81Block* X, float* y, int n_in, int n_out, int ncols,
                                    const TpXArgs& tx, unsigned g, cudaStream_t s) {
     if constexpr (BPR == 128) {   // up to 4 columns only (q4_split_mapped_bpr)
-        if (ncols > 4) { std::fprintf(stderr, "q80 mapped split: %d columns at n_in 4096\n", ncols); std::exit(1); }
+        if (ncols > 4) { strata::kernels::launch_failed("q80 mapped split: %d columns at n_in 4096\n", ncols); }
     }
     switch (ncols) {
         case 1: q80_mapped_xchg_kernel<1, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
@@ -821,13 +822,13 @@ static void q80_mapped_xchg_launch(const Q80Block* W, const MkMat& m, const Q81B
         case 6: q80_mapped_xchg_kernel<6, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
         case 7: q80_mapped_xchg_kernel<7, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
         case 8: q80_mapped_xchg_kernel<8, BPR><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
-        default: std::fprintf(stderr, "q80_mmvq_mapped_xchg: %d columns\n", ncols); std::exit(1);
+        default: strata::kernels::launch_failed("q80_mmvq_mapped_xchg: %d columns\n", ncols);
     }
 }
 
 void q80_mmvq_mapped_xchg(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, const TpXArgs& tx, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
-    if (n_out % 8 != 0) { std::fprintf(stderr, "q80_mmvq_mapped_xchg: n_out %d is not a multiple of 8\n", n_out); std::exit(1); }
+    if (n_out % 8 != 0) { strata::kernels::launch_failed("q80_mmvq_mapped_xchg: n_out %d is not a multiple of 8\n", n_out); }
     const unsigned g = (unsigned) q80_mmvq_mapped_xchg_blocks(n_out);
     const Q80Block* W = (const Q80Block*) w;
     const Q81Block* X = (const Q81Block*) xq;
@@ -846,7 +847,7 @@ void q80_mmvq_mapped_xchg(const void* w, const MkMat& m, const void* xq, float* 
         case 6: q80_mapped_xchg_kernel<6><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
         case 7: q80_mapped_xchg_kernel<7><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
         case 8: q80_mapped_xchg_kernel<8><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out, tx); break;
-        default: std::fprintf(stderr, "q80_mmvq_mapped_xchg: %d columns\n", ncols); std::exit(1);
+        default: strata::kernels::launch_failed("q80_mmvq_mapped_xchg: %d columns\n", ncols);
     }
 }
 #endif
@@ -860,7 +861,7 @@ unsigned* mk_counters_alloc() {
 int mk_gdn_grid(int n_tok) { return g_grid[0][n_tok < 1 ? 1 : n_tok > 8 ? 8 : n_tok]; }
 
 void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > 8 || a.counters == nullptr) { std::fprintf(stderr, "mk_gdn_dense: invalid arguments\n"); std::exit(1); }
+    if (n_tok < 1 || n_tok > 8 || a.counters == nullptr) { strata::kernels::launch_failed("mk_gdn_dense: invalid arguments\n"); }
     cudaStream_t s = (cudaStream_t) stream;
     switch (n_tok) {
         case 1: launch<1>(a, s); break;
@@ -873,7 +874,7 @@ void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
         default: launch<8>(a, s); break;
     }
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "mk_gdn_dense: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { strata::kernels::launch_failed("mk_gdn_dense: %s\n", cudaGetErrorString(e)); }
 }
 
 }  // namespace strata::kernels

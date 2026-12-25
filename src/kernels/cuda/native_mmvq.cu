@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/launch_fail.hpp"
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
 #include <cstring>
 #include "strata/kernels/megakernel.hpp"   // [claude 12-15] MkMat (q80_wmma.cuh)
@@ -4178,8 +4179,7 @@ void q4_shared_flush(void* stream) {
 #endif
 #undef Q4SF
         default:
-            std::fprintf(stderr, "q4_shared_flush: %d columns\n", j.nc);   // never silently skip the shared expert again
-            std::exit(1);
+            strata::kernels::launch_failed("q4_shared_flush: %d columns\n", j.nc);   // never silently skip the shared expert again
     }
     launch_check();
 }

@@ -51,6 +51,7 @@
 //     produced - computed in ONE parallel pass over the experts instead of k serial ones.  It is O(n^2)
 //     comparisons and that is the right trade here: n = 512, every comparison is independent, and the old
 //     version was O(k*n) with a serial `exp` inside.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -562,14 +563,12 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
             launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
-                std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
-                std::exit(1);
+                strata::kernels::launch_failed("router_top10 launch: %s\n", cudaGetErrorString(e));
             }
             if (stream == nullptr) {
                 const cudaError_t s = cudaDeviceSynchronize();
                 if (s != cudaSuccess) {
-                    std::fprintf(stderr, "router_top10: %s\n", cudaGetErrorString(s));
-                    std::exit(1);
+                    strata::kernels::launch_failed("router_top10: %s\n", cudaGetErrorString(s));
                 }
             }
             return;
@@ -578,13 +577,11 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
 #endif
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if (k > 64) {
-        std::fprintf(stderr, "router_top10: k %d exceeds the kernel's 64\n", k);
-        std::exit(1);
+        strata::kernels::launch_failed("router_top10: k %d exceeds the kernel's 64\n", k);
     }
     if (n_expert > RT_MAX_THREADS * 64) {
-        std::fprintf(stderr, "router_top10: n_expert %d is past the kernel's %d\n", n_expert,
+        strata::kernels::launch_failed("router_top10: n_expert %d is past the kernel's %d\n", n_expert,
                      RT_MAX_THREADS * 64);
-        std::exit(1);
     }
 #if defined(STRATA_HIP_GFX906)
     if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
@@ -592,10 +589,9 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
                                                                                        ids, weights);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            strata::kernels::launch_failed("router_top10 launch: %s\n", cudaGetErrorString(e));
         }
-        if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) std::exit(1);
+        if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) strata::kernels::launch_failed("router_top10: the card did not finish\n");
         return;
     }
 #endif
@@ -610,14 +606,12 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         logits, n_tokens, n_expert, k, ids, weights);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("router_top10 launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) {
         const cudaError_t s = cudaDeviceSynchronize();
         if (s != cudaSuccess) {
-            std::fprintf(stderr, "router_top10: %s\n", cudaGetErrorString(s));
-            std::exit(1);
+            strata::kernels::launch_failed("router_top10: %s\n", cudaGetErrorString(s));
         }
     }
 }
@@ -630,8 +624,7 @@ bool router_recv_plan(float* buf, long long n, const TpXArgs& xa, const RouterPl
     else q4_recv_plan_kernel<kQ4PlanMax><<<1, 256, 0, (cudaStream_t) stream>>>((float4*) buf, (int) (n / 4), xa, plan);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "router_recv_plan launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("router_recv_plan launch: %s\n", cudaGetErrorString(e));
     }
     return true;
 #else

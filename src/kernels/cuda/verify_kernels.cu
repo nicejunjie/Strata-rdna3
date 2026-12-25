@@ -2,6 +2,7 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -35,7 +36,7 @@ constexpr int RPG = S / RG;
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { strata::kernels::launch_failed("%s: %s\n", what, cudaGetErrorString(e)); }
 }
 
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
@@ -834,7 +835,7 @@ __global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     if (cap <= 0) return;
-    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+    if (blob_bytes % 16 != 0) { strata::kernels::launch_failed("fetch_blobs: blob size must be a multiple of 16\n"); }
     fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
     check("fetch_blobs");
 }
@@ -852,7 +853,7 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 #if __has_include("strata/core/geometry_selected.hpp")
 void fetch_blobs_cap(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     if (cap <= 0) return;
-    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+    if (blob_bytes % 16 != 0) { strata::kernels::launch_failed("fetch_blobs: blob size must be a multiple of 16\n"); }
     fetch_blobs_cap_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), cap);
     check("fetch_blobs_cap");
 }
@@ -869,7 +870,7 @@ void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_e
 }
 
 void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t* count, void* stream) {
-    if (n < 1 || n > 1024) { std::fprintf(stderr, "ident_hits: n out of range\n"); std::exit(1); }
+    if (n < 1 || n > 1024) { strata::kernels::launch_failed("ident_hits: n out of range\n"); }
     ident_hits_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(ids, n, slot, dst, count);
     check("ident_hits");
 }
@@ -1308,8 +1309,7 @@ uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * size
 uint64_t argmax_rows_scratch_bytes(int) { return 0; }
 #endif
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_rows: not built for this backend\n");
-    std::exit(1);
+    strata::kernels::launch_failed("argmax_rows: not built for this backend\n");
 }
 uint64_t row_top_prob_scratch_bytes(int) { return 0; }
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
@@ -1455,8 +1455,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT ||
         (commit && (n_tok != 1 || t_begin != 0))) {
-        std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("gdn_conv_l2_multi: invalid arguments\n");
     }
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
         const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
@@ -1469,8 +1468,7 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
                        int h_v, void* stream) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT || n_embd % 8 != 0 ||
         (commit && (n_tok != 1 || t_begin != 0))) {
-        std::fprintf(stderr, "gdn_conv_ab_multi: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("gdn_conv_ab_multi: invalid arguments\n");
     }
     const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 1) / 2;
     const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
@@ -1554,8 +1552,7 @@ void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const flo
                         const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream, int part) {
     if (!qkv || !conv_w || !h || channels % S != 0 || n_rows < 1 || n_rows > kVerifyMaxT || n_rows > 32 || n_embd % 8 != 0 ||
         groups.n < 1 || groups.n > kGdnSlotsMax) {
-        std::fprintf(stderr, "gdn_conv_ab_groups: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("gdn_conv_ab_groups: invalid arguments\n");
     }
     const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 1) / 2;
     const dim3 grid((unsigned) (part == 1 ? ab_blocks : conv_blocks + ab_blocks), (unsigned) n_rows);
@@ -1662,8 +1659,7 @@ bool gdn_commit_slots(const GdnCommitSlots& g, int64_t state_stride, const float
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
-        std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("gdn_ab_multi: invalid arguments\n");
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
@@ -1693,13 +1689,11 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
                           void* stream) {
 #endif
     if (groups.n < 1 || groups.n > kGdnSlotsMax || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
-        std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("gdn_step_norm_groups: invalid arguments\n");
     }
     for (int i = 0; i < groups.n; ++i)
         if (!groups.state[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT || (commit && !groups.keep[i])) {
-            std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
-            std::exit(1);
+            strata::kernels::launch_failed("gdn_step_norm_groups: invalid group %d\n", i);
         }
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
     // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
@@ -1734,8 +1728,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT) {
-        std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("gdn_step_norm_multi: invalid arguments\n");
     }
     static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
@@ -1878,8 +1871,7 @@ void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int
                      uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop) {
     const int64_t n = na + nb + nc;
     if (n <= 0 || dst == nullptr || counter == nullptr || flag == nullptr) {
-        std::fprintf(stderr, "handoff_publish: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("handoff_publish: invalid arguments\n");
     }
     const int64_t nb256 = (n + 255) / 256;
     const int blocks = (int) (nb256 < 64 ? nb256 : 64);
@@ -2260,9 +2252,8 @@ __global__ void copy_rows_strided_kernel(float4* __restrict__ dst, const float4*
 void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, int64_t src_w, void* stream) {
     if (rows <= 0 || w <= 0) return;
     if ((w & 3) || (src_w & 3) || src_w < w || ((uintptr_t) dst & 15) || ((uintptr_t) src & 15)) {
-        std::fprintf(stderr, "copy_rows_strided: widths must be multiples of 4 floats (src_w >= w), pointers 16-byte "
+        strata::kernels::launch_failed("copy_rows_strided: widths must be multiples of 4 floats (src_w >= w), pointers 16-byte "
                              "aligned\n");
-        std::exit(1);
     }
     const long long total = (long long) rows * (w / 4);
     const unsigned blocks = (unsigned) ((total + 255) / 256 < 256 ? (total + 255) / 256 : 256);
@@ -2447,8 +2438,7 @@ void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t
                  void* stream, bool vram) {
     if (mine == nullptr || epoch_d == nullptr || cnt == nullptr || n <= 0 || (n & 3) != 0 || ((uintptr_t) mine & 15) != 0 ||
         (mode < 2 && (peer_inbox == nullptr || peer_flag == nullptr)) || (mode != 1 && (my_inbox == nullptr || my_flag == nullptr))) {
-        std::fprintf(stderr, "tp_exchange: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("tp_exchange: invalid arguments\n");
     }
     const int n4 = (int) (n / 4);
     const int blocks = tp_exchange_blocks(n);
@@ -2513,7 +2503,7 @@ void gdn_step_norm_groups_lazy(const GdnGroups& groups, const GdnPendRef& pend, 
                                const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out) {
     bool ok = groups.n >= 1 && groups.n <= kGdnSlotsMax && h && gate && beta && z && gamma && y && h_k > 0 && h_v % h_k == 0;
     for (int i = 0; ok && i < groups.n; ++i) ok = groups.state[i] && pend.pend[i] && groups.ntok[i] == 1;
-    if (!ok) { std::fprintf(stderr, "gdn_step_norm_groups_lazy: invalid arguments\n"); std::exit(1); }
+    if (!ok) { strata::kernels::launch_failed("gdn_step_norm_groups_lazy: invalid arguments\n"); }
     const dim3 g((unsigned) h_v, (unsigned) groups.n), b(S, RG);
     if (xq_out) gdn_step_lazy_kernel<true><<<g, b, 0, (cudaStream_t) stream>>>(h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, static_cast<GdnQ81*>(xq_out), groups, pend);
     else gdn_step_lazy_kernel<false><<<g, b, 0, (cudaStream_t) stream>>>(h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, groups, pend);
@@ -2531,7 +2521,7 @@ bool gdn_step_norm_groups_lazy_multi(const GdnGroups& groups, const GdnPendRef& 
     return true;
 }
 void gdn_lazy_keep(const GdnCommitSlots& g, const GdnPendRef& pend, int64_t pend_stride, int h_v, int n_layers, void* stream) {
-    if (g.n < 1 || g.n > kGdnSlotsMax || h_v < 1 || h_v > 1024 || n_layers < 1) { std::fprintf(stderr, "gdn_lazy_keep: invalid arguments\n"); std::exit(1); }
+    if (g.n < 1 || g.n > kGdnSlotsMax || h_v < 1 || h_v > 1024 || n_layers < 1) { strata::kernels::launch_failed("gdn_lazy_keep: invalid arguments\n"); }
     gdn_lazy_keep_kernel<<<(unsigned) (n_layers * g.n), (unsigned) h_v, 0, (cudaStream_t) stream>>>(g, pend, (long long) pend_stride, h_v);
     check("gdn_lazy_keep");
 }

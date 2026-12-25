@@ -1602,7 +1602,19 @@ const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) 
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {   // a launch that is refused throws (kernels/launch_fail.hpp): the window is not recorded
+    try {
+        return record_window_body(T, cs, err);
+    } catch (const std::exception& e) {
+        err = std::string("verify window: ") + e.what();
+        return false;
+    }
+}
+bool Verifier::record_window_body(int T, cudaStream_t cs, std::string& err) {
+#else
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+#endif
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;

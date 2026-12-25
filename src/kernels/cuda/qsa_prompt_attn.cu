@@ -1,4 +1,6 @@
 // src/kernels/cuda/qsa_prompt_attn.cu - see include/strata/kernels/qsa_prompt_attn.hpp.
+#include "strata/kernels/launch_fail.hpp"
+#include "strata/kernels/scratch_owner.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -1073,8 +1075,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prompt_attn_batch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_prompt_attn_batch: %s\n", cudaGetErrorString(e));
     }
     return true;
 }
@@ -1421,8 +1422,7 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prompt_attn_batch (v3): %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_prompt_attn_batch (v3): %s\n", cudaGetErrorString(e));
     }
     return true;
 }
@@ -1452,8 +1452,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prompt_attn_batch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_prompt_attn_batch: %s\n", cudaGetErrorString(e));
     }
     return true;
 }
@@ -1866,8 +1865,7 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prompt_attn_batch (sm_70): %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_prompt_attn_batch (sm_70): %s\n", cudaGetErrorString(e));
     }
     return true;
 }
@@ -2691,8 +2689,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     decode_attn_merge_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head), HD, 0, st>>>(scratch, (int) s.n_head, (int) nsp, attn);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn_split: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("qsa_decode_attn_split: %s\n", cudaGetErrorString(e));
     }
     return true;
 #endif

@@ -19,6 +19,7 @@
 //     block per token, `top_k` block-argmax rounds, each over the logits after the previous pick;
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
 // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -1229,8 +1230,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens cluster launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("sample_tokens cluster launch: %s\n", cudaGetErrorString(e));
     }
     return true;
 #endif
@@ -1242,9 +1242,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     p.gumbel = p_in.gumbel || gumbel_env();            // the target's pick; greedy rows never read it
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
+        strata::kernels::launch_failed("sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
                      p.penalty_last_n, (const void*) history, history_len);
-        std::exit(1);
     }
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
@@ -1291,8 +1290,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("sample_tokens launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -1303,8 +1301,7 @@ int coupled_kpart(int nv) { return nv < kSelMax ? nv : kSelMax; }
 void coupled_check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s launch: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("%s launch: %s\n", what, cudaGetErrorString(e));
     }
 }
 }  // namespace
@@ -1327,8 +1324,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
-        std::fprintf(stderr, "coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
-        std::exit(1);
+        strata::kernels::launch_failed("coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
     }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
@@ -1489,8 +1485,7 @@ bool sample_tokens_rows(const float* logits, int n_tokens, int n_vocab, const Sa
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens_rows launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("sample_tokens_rows launch: %s\n", cudaGetErrorString(e));
     }
     return true;
 }
@@ -1514,8 +1509,7 @@ bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const in
                                                                                     n_tokens, dtok, qbuf, n_q, out);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
     return true;
@@ -1527,8 +1521,7 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
-        std::fprintf(stderr, "spec_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
-        std::exit(1);
+        strata::kernels::launch_failed("spec_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
     }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
