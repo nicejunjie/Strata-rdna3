@@ -5,6 +5,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 
+#include <functional>
 #include <string>
 
 namespace strata::core {
@@ -34,6 +35,9 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
                           int64_t upto, bool include_index, std::string& error, bool queued = false,
                           int64_t from_page = 0);
 #if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-25] what conversation_kv_save calls on this thread after every piece it copied (16 MiB at most); empty: nothing.  It may not touch the
+/// state being saved or the conversation cache, and leaves the current device as it was
+extern thread_local std::function<void()> g_kv_save_between;
 /// Test: how many of the pages [0, pages) differ between the two states (every pool, byte for byte); -1: could not compare
 int64_t conversation_kv_differ(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, int64_t pages);
 #endif

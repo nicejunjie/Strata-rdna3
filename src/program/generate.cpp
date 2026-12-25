@@ -14135,6 +14135,11 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         bool live_stub = false;   // the main session's conversation went on in a batch slot (SavedConversation::live_stub)
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-25] a park copies up to gigabytes while the replies stood still (90K tokens: 587 ms, a hundred parks in 90 s of mixed load): between
+        // two pieces of it the running slots get a window (set where they are known; STRATA_PARK_WINDOWS=0: as before)
+        std::function<bool()> park_window;
+#endif
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
@@ -14235,6 +14240,11 @@ int main(int argc, char** argv) {
                              estimate >> 20);
                 return true;
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            bool window_ok = true;
+            struct Between { ~Between() { strata::core::g_kv_save_between = nullptr; } } between;
+            if (park_window) strata::core::g_kv_save_between = [&] { if (window_ok) window_ok = park_window(); };
+#endif
             const auto t0 = Clock::now();
             try {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
@@ -14288,6 +14298,9 @@ int main(int argc, char** argv) {
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (!window_ok) { err = "a batch window failed"; return false; }
+#endif
                 const auto mem_after = strata::core::sample_host_memory();
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
@@ -19258,6 +19271,19 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+#if __has_include("strata/core/geometry_selected.hpp")
+        static const bool park_windows = [] { const char* v = std::getenv("STRATA_PARK_WINDOWS"); return v == nullptr || v[0] != '0'; }();
+        if (park_windows && tp_on) park_window = [&]() -> bool {
+            if (in_prompt_read || !batch_on() || since_win() < 30.0) return true;
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return false;
+            in_prompt_read = true;
+            std::string we;
+            const bool ok = batch_step() && tpv[0].wait_commit(we);
+            in_prompt_read = false;
+            return cudaSetDevice(dev) == cudaSuccess && ok;   // (false: the park fails and with it the engine, as a failed window between requests)
+        };
+#endif
         // ---- --batch-groups: the slot groups pipelined through the stages (--batch-groups G > 1 with a layer split)
         const int n_pipe = (int) stages.size() + 1;
         const bool piped = o.batch > 0 && o.batch_groups > 1 && n_pipe > 1;

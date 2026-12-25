@@ -153,6 +153,9 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
     return conversation_kv_capture_bytes({}, st, g, upto, index, bytes, error) ? bytes : 0;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+thread_local std::function<void()> g_kv_save_between;
+#endif
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
                           int64_t unchanged_tokens, size_t* reused_bytes) {
@@ -182,7 +185,13 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize_for_overwrite(sizes[i]);   // N: [keep, size) is written by the transfer below
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                const bool ok = transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error, HostSide::dst);
+                if (ok && g_kv_save_between) g_kv_save_between();
+                return ok;
+#else
                 return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error, HostSide::dst);
+#endif
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
