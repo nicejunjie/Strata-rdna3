@@ -22612,7 +22612,16 @@ int main(int argc, char** argv) {
                     double slice_dec = 0, slice_most = 0;
                     int64_t slice_n = 0;
                     if (read_slice_ms > 0.0 && o.batch > 0 && read_share_set != 0.0) {
-                        sp.tp_pause_due = [&] { return batch_on() && stop_due(std::chrono::duration<double, std::milli>(Clock::now() - slice_t0).count()); };
+                        // asked after every layer: the two layers handed out before are waited for, and with the next one that is three, 65 ms each in a 16K
+                        // chunk.  A stop that would come more than 50 ms late if it were left to the next question comes now (0.40 s became the longest stretch, not 0.25)
+                        sp.tp_pause_due = [&, asked = Clock::now()]() mutable {
+                            const auto now = Clock::now();
+                            const double layer = std::min(200.0, std::chrono::duration<double, std::milli>(now - std::max(asked, slice_t0)).count());
+                            asked = now;
+                            if (!batch_on()) return false;
+                            const double gap = std::chrono::duration<double, std::milli>(now - slice_t0).count();
+                            return stop_due(gap) || (gap >= read_slice_ms && stop_due(gap + std::max(0.0, 3.0 * layer - 50.0)));
+                        };
                         sp.tp_pause = [&](std::string& pe) -> bool {
                             {
                                 std::lock_guard<std::mutex> lk(in_mu);
