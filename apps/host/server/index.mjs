@@ -9,6 +9,7 @@ import { saveSnapshot } from './snapshot.mjs';
 import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
+import { guarded, keepRunning, streamFile } from './http-guard.mjs';
 import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
@@ -32,7 +33,7 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { cpSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -931,8 +932,7 @@ await cloudflare.inspect();
 
 /* --------------------------------------------------------------- routing --- */
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+const server = http.createServer(guarded(async (req, res, url) => {
   const path = url.pathname;
   const method = req.method ?? 'GET';
 
@@ -962,10 +962,11 @@ const server = http.createServer(async (req, res) => {
     }
     return await staticFile(req, res, path);
   } catch (err) {
+    if (res.headersSent) throw err;     // the answer has begun: guarded() logs it and cuts the connection
     console.error('[strata]', err);
     error(res, 500, err.message ?? 'Internal error');
   }
-});
+}));
 
 async function api(req, res, path, method, url) {
   if(path==='/api/fonts'&&method==='GET')return json(res,200,await systemFonts());
@@ -1162,7 +1163,7 @@ async function api(req, res, path, method, url) {
     const found = forkTs.has(iid) ? (() => { const p = forkTs.image(iid, url.searchParams.get('path'), url.searchParams.get('version')); return p ? { path: p, type: imageTypeOf(p) } : null; })() : timeskip.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
     if (!found) return error(res, 404, 'No such picture in this Time-skip run.');
     res.writeHead(200, { 'content-type': found.type, 'cache-control': 'private, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" });
-    createReadStream(found.path).pipe(res);
+    streamFile(res, found.path);
     return;
   }
   if (path === '/api/timeskip/stop' && method === 'POST') {
@@ -2189,11 +2190,11 @@ async function staticFile(req, res, path) {
     const end=match?.[1]&&match[2]?Math.min(size-1,Number(match[2])):size-1;
     if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>end||start<0||start>=size){res.writeHead(416,{'content-range':`bytes */${size}`});res.end();return;}
     res.writeHead(206,{...headers,'content-range':`bytes ${start}-${end}/${size}`,'content-length':end-start+1});
-    if(req.method==='HEAD')res.end();else createReadStream(file,{start,end}).pipe(res);
+    if(req.method==='HEAD')res.end();else streamFile(res,file,{start,end});
     return;
   }
   res.writeHead(200,{...headers,'content-length':size});
-  if(req.method==='HEAD')res.end();else createReadStream(file).pipe(res);
+  if(req.method==='HEAD')res.end();else streamFile(res,file);
 }
 
 /* ------------------------------------------------------------------ start --- */
@@ -2205,6 +2206,7 @@ server.on('error', error => {
   process.exit(1);
 });
 server.listen(PORT, HOST, () => {
+  keepRunning();     // from here on people's answers depend on this process; before, a failed start must still end it
   if (process.send) process.send({ type: 'strata-ready', port: PORT });
   // Engines a lost owner left behind (an earlier crash, an older version): ended after a PID + start time + command-line check.
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});

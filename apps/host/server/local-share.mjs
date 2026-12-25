@@ -2,6 +2,7 @@
 import http from 'node:http';
 import os from 'node:os';
 import { apiPath } from './api-paths.mjs';
+import { guarded } from './http-guard.mjs';
 import { listenProblem } from './ports.mjs';
 /** Sharing without a key is allowed (owner decision, 0.2.2): the person is told once, in plain words, and the app keeps offering to make a key. */
 export const NO_KEY_WARNING = 'No API key is set, so any device on this network can use your model. Create an API key to protect it.';
@@ -12,12 +13,11 @@ export function createLocalShare({ handle, hasKey, changed = () => {}, host = '0
   async function start() {
     if (active) return state();
     if (listener) throw new Error('Sharing is already starting.');
-    listener = http.createServer(async (req, res) => {
-      const path = apiPath(new URL(req.url ?? '/', 'http://localhost').pathname);
+    listener = http.createServer(guarded(async (req, res, url) => {
+      const path = apiPath(url.pathname);
       if (!['/v1/models','/v1/chat/completions','/v1/messages'].includes(path)) { res.writeHead(404); res.end('Not found'); return; }
-      try { await handle(req, res, path, req.method ?? 'GET'); }
-      catch { if (!res.headersSent) res.writeHead(500); res.end('Request failed'); }
-    });
+      await handle(req, res, path, req.method ?? 'GET');
+    }));
     try { await new Promise((resolve,reject) => { listener.once('error',reject); listener.listen(port,host,resolve); }); }
     catch(e) { listener.close(); listener=null; throw new Error(listenProblem(e, port, host)); }
     active=true; changed(); return state();
