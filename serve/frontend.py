@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -492,34 +493,37 @@ def _object_list(value, name: str) -> list[dict]:
     return value
 
 
-_TOOL_ORDERS: "OrderedDict[frozenset, tuple]" = OrderedDict()   # a set of tool names -> the order it first came in
+_TOOL_ORDERS: "OrderedDict[tuple, tuple]" = OrderedDict()   # (conversation, set of tool names) -> the order it first came in
 _TOOL_ORDERS_LOCK = threading.Lock()
-_TOOL_ORDERS_MAX = 64
+_TOOL_ORDERS_MAX = 512
 
 
-def _stable_tool_order(tools: list[dict], name_of) -> list[dict]:
-    """The same set of tools comes back in the order it was first seen.  Clients send their tools in the order their
+def _conversation(client: str, messages: list[dict]) -> str:
+    """What stays the same over the turns of one conversation, and differs from another's: who sent it, its system prompt, its first user
+    message.  A digest: no text is kept."""
+    first = [next((m.get("content") for m in messages if m.get("role") == role), None) for role in ("system", "user")]
+    return hashlib.sha256(json.dumps([client, *first], default=str).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _stable_tool_order(tools: list[dict] | None, client: str, messages: list[dict]) -> list[dict] | None:
+    """The same set of tools comes back in the order this conversation first sent it.  Clients send their tools in the order their
     MCP servers finished registering, which can differ from one request (or one client restart) to the next, and the
     template renders the tool list before the system prompt: one swap moves the shared prefix back thousands of
-    tokens and the whole conversation is read again (opencode issue 23571).  A request's first sight of a tool set
-    is untouched (so its prompt is byte for byte what the client sent); later requests with the same names in
-    another order are put back in that first order.  Duplicate names, or a single tool: left as sent."""
-    if len(tools) < 2:
+    tokens and the whole conversation is read again (opencode issue 23571).  A conversation's first sight of a tool set
+    is untouched (so its prompt is byte for byte what the client sent); later requests of it with the same names in
+    another order are put back in that first order.  Never across conversations: a request's prompt, and with it the reply,
+    must not depend on what somebody else sent before.  Duplicate names, or a single tool: left as sent."""
+    names = [t.get("name") for t in tools or []]
+    if len(names) < 2 or len(set(names)) != len(names):
         return tools
-    names = [name_of(t) for t in tools]
-    if len(set(names)) != len(names):
-        return tools
-    key = frozenset(names)
+    key = (_conversation(client, messages), frozenset(names))
     with _TOOL_ORDERS_LOCK:
-        order = _TOOL_ORDERS.get(key)
-        if order is None:
-            _TOOL_ORDERS[key] = tuple(names)
-            while len(_TOOL_ORDERS) > _TOOL_ORDERS_MAX:
-                _TOOL_ORDERS.popitem(last=False)
-            return tools
+        order = _TOOL_ORDERS.setdefault(key, tuple(names))
         _TOOL_ORDERS.move_to_end(key)
+        while len(_TOOL_ORDERS) > _TOOL_ORDERS_MAX:
+            _TOOL_ORDERS.popitem(last=False)
     pos = {n: k for k, n in enumerate(order)}
-    return sorted(tools, key=lambda t: pos[name_of(t)])
+    return sorted(tools, key=lambda t: pos[t["name"]])
 
 
 def _tool_list(value, wrapper: str | None) -> list[dict]:
@@ -549,7 +553,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
             # AttributeError in the request thread - after the 200 and whatever the model had said before the call
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
-    return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
+    return tools
 
 
 def tool_arguments(raw) -> dict:
@@ -569,7 +573,7 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, client: str = "") -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
@@ -594,6 +598,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         messages.append(out)
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
+    tools = _stable_tool_order(tools, f"{client} {req.get('user') or ''}", messages)
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -638,7 +643,7 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True, client: str = "") -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
@@ -683,6 +688,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             messages.append(out)
     tools = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
              for t in _tool_list(req.get("tools"), None)] or None
+    tools = _stable_tool_order(tools, client, messages)
     kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
     # "output_config": {"effort": "low" | "medium" | "high"}

@@ -6094,33 +6094,43 @@ class ClaudeCodeBillingStamp(unittest.TestCase):
 
 
 class ToolOrder(unittest.TestCase):
-    """A tool set that comes back in another order is put back in the order it was first seen (RealScaniX, #1624): the
+    """A conversation whose tool set comes back in another order gets the order it first sent (RealScaniX, #1624): the
     template renders the tool list before the system prompt, so a client whose MCP tools register in a varying order
     would move the shared prefix back thousands of tokens on every turn and have the conversation read again.  The
-    first request of a set is left exactly as sent."""
+    first request of a set is left exactly as sent, whatever other conversations sent before."""
 
-    def names(self, tools, wrapper="function"):
-        from serve.frontend import _tool_list
-        return [t.get(wrapper, t)["name"] for t in _tool_list(tools, wrapper)]
+    def names(self, order, api="openai", system="s1624", first="hello", client="10.0.0.1", more=(), **fields):
+        from serve.frontend import anthropic_to_messages, openai_to_messages
+        messages = [{"role": "user", "content": first}, *more]
+        if api == "openai":
+            tools = [{"type": "function", "function": {"name": n}} for n in order]
+            req = {"messages": [{"role": "system", "content": system}, *messages], "tools": tools, **fields}
+            return [t["name"] for t in openai_to_messages(req, client)[1]]
+        req = {"system": system, "messages": messages, "tools": [{"name": n, "input_schema": {}} for n in order]}
+        return [t["name"] for t in anthropic_to_messages(req, client=client)[1]]
 
-    def test_openai_shape_keeps_the_first_order(self):
-        a = [{"type": "function", "function": {"name": n}} for n in ("t1624_read", "t1624_rbash", "t1624_ctx7")]
-        self.assertEqual(self.names(a), ["t1624_read", "t1624_rbash", "t1624_ctx7"])      # the first sight: as sent
-        self.assertEqual(self.names(list(reversed(a))), ["t1624_read", "t1624_rbash", "t1624_ctx7"])
-        self.assertEqual(self.names(a[1:] + a[:1]), ["t1624_read", "t1624_rbash", "t1624_ctx7"])
+    def test_a_conversation_keeps_its_first_order(self):
+        turn = [{"role": "assistant", "content": "hi"}, {"role": "user", "content": "go on"}]
+        for api in ("openai", "anthropic"):
+            with self.subTest(api):
+                a = [f"{api}_read", f"{api}_bash", f"{api}_ctx7"]
+                self.assertEqual(self.names(a, api), a)                                    # the first sight: as sent
+                self.assertEqual(self.names(a[::-1], api, more=turn), a)
+                self.assertEqual(self.names(a[1:] + a[:1], api, more=turn), a)
+                more = [a[1], a[0], "new"]                                                 # another set: as sent, then remembered
+                self.assertEqual(self.names(more, api, more=turn), more)
 
-    def test_anthropic_shape_and_a_different_set(self):
-        a = [{"name": "t1624_read", "input_schema": {}}, {"name": "t1624_edit", "input_schema": {}}]
-        self.assertEqual(self.names(a, None), ["t1624_read", "t1624_edit"])
-        self.assertEqual(self.names(a[::-1], None), ["t1624_read", "t1624_edit"])
-        more = a[::-1] + [{"name": "t1624_new", "input_schema": {}}]       # another set: as sent, then remembered
-        self.assertEqual(self.names(more, None), ["t1624_edit", "t1624_read", "t1624_new"])
+    def test_another_conversation_is_left_as_sent(self):
+        a = ["order_read", "order_edit"]
+        self.assertEqual(self.names(a), a)
+        for other in ({"first": "another question"}, {"system": "another prompt"}, {"client": "10.0.0.2"}, {"user": "b"}):
+            with self.subTest(other):
+                self.assertEqual(self.names(a[::-1], **other), a[::-1])
+        self.assertEqual(self.names(a[::-1]), a)
 
     def test_duplicate_names_and_one_tool_are_left_alone(self):
-        d = [{"name": "t1624_x", "input_schema": {}}, {"name": "t1624_x", "input_schema": {"a": 1}}]
-        self.assertEqual(self.names(d, None), ["t1624_x", "t1624_x"])
-        one = [{"name": "t1624_only", "input_schema": {}}]
-        self.assertEqual(self.names(one, None), ["t1624_only"])
+        self.assertEqual(self.names(["t1624_x", "t1624_x"], "anthropic"), ["t1624_x", "t1624_x"])
+        self.assertEqual(self.names(["t1624_only"], "anthropic"), ["t1624_only"])
 
 
 class UntimedReads(unittest.TestCase):

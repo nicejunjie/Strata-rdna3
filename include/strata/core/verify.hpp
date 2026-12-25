@@ -710,6 +710,9 @@ private:
     cudaError_t window_query();
     cudaError_t window_launched();
     cudaError_t window_sync();                       ///< window_launched, then cudaStreamSynchronize(cs_)
+    /// The end of a window whose layers are all served: window_sync, but one that does not end within gpu_stall_s() is given up (its waits, and the
+    /// other card's, are let go).  False: `err` says what happened, after `who`.
+    bool window_end(const char* who, std::string& err, Verifier* other = nullptr);
     cudaError_t stream_op(std::function<cudaError_t()> fn);   ///< a cs_ operation behind a pending launch (its thread)
     cudaError_t commit_launch(cudaGraphExec_t graph);         ///< stream_op(the commit graph)
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)

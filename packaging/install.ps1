@@ -53,6 +53,8 @@ try {
     if (-not $line) { Die "this release has no Terminal for $platform." }
     $f = -split $line
     $version, $rel, $want, $size = $f[1], $f[2], $f[3].ToLower(), $f[4]
+    # the version names a folder that is replaced below, and the manifest is not signed: nothing but a plain name gets there
+    if ($version -notmatch '^[0-9A-Za-z_+-][0-9A-Za-z._+-]*$') { Die "the release's manifest is damaged (version `"$version`"). Nothing was installed." }
     Write-Host "  Terminal $version ($([math]::Round([double]$size / 1MB)) MB)"
     Write-Host 'Downloading...'
     $zip = Join-Path $work 'terminal.zip'

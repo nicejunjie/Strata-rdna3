@@ -218,10 +218,12 @@ def ms_meta(repo: str, path: str):
 
 HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
 LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
+LLAMA_CPP_TREE = "87b1443f593e9b9159a61fa933e0fd4a2bc29e95f5ad6da422789d1c7cc515ae"   # verify_source
 LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMIT}.zip"
 # [rdna3 fork] rocWMMA headers (tag rocm-7.1.1) for the gfx1100 matrix-core paths (STRATA_ROCWMMA_INCLUDE_DIR):
 # header-only, the commit the README numbers were built with
 ROCWMMA_COMMIT = "1ab208f49945c38626b79e3f0c284d65ac44a781"
+ROCWMMA_TREE = "2428d441de02f7c7c16b1e8adf57f83b905e55efa9cc9a57c5354c470aafd16d"   # verify_source
 ROCWMMA_ZIP = f"https://github.com/ROCm/rocWMMA/archive/{ROCWMMA_COMMIT}.zip"
 
 # The ready-made engine: <PREBUILT_URL><asset>, a zip with strata(.exe), strata-vision(.exe) and BUILD.json, built
@@ -3212,6 +3214,28 @@ def check_shards(shards):
                  f"delete {s.name} and its .done mark and run setup again")
 
 
+def verify_source(z: Path, want: str, what: str) -> None:
+    """A source archive holds exactly the files of its pinned commit: one SHA-256 over every file's path and content, as this file pins it.
+    Not the zip's own hash: GitHub makes these archives on request and may pack the same files differently.  A mismatch ends setup (the
+    files are compiled into the engine); a damaged zip raises BadZipFile as before."""
+    with zipfile.ZipFile(z) as f:
+        total = hashlib.sha256()
+        for name in sorted(m for m in f.namelist() if not m.endswith("/")):
+            h = hashlib.sha256()
+            with f.open(name) as member:
+                while block := member.read(1 << 20):
+                    h.update(block)
+            total.update(f"{name.partition('/')[2]}\0{h.hexdigest()}\n".encode())
+    if total.hexdigest() == want:
+        return
+    if os.environ.get("STRATA_SKIP_SHA256") == "1":
+        warn(f"STRATA_SKIP_SHA256=1: the {what} is not the pinned one, and it is used anyway")
+        return
+    drop_archive(z)
+    fail(f"the {what} that was downloaded is not the one this version of Strata is built with, so it was deleted and nothing was "
+         f"compiled. Run setup again; if it repeats, something between this PC and GitHub changes the files.")
+
+
 def get_llama_cpp():
     """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
     llama = home() / "third_party" / "llama.cpp"
@@ -3222,6 +3246,7 @@ def get_llama_cpp():
     tmp = home() / "third_party" / "_unpack"
     shutil.rmtree(tmp, ignore_errors=True)
     try:
+        verify_source(z, LLAMA_CPP_TREE, "llama.cpp source")
         with zipfile.ZipFile(z) as f:
             # llama.cpp's own web UI (tools/ui) is not used, and its deep paths passed Windows' 260-character limit in a
             # folder like Downloads\Strata-main\Strata-main (#206)
@@ -3260,6 +3285,7 @@ def get_rocwmma() -> Path:
         return rw
     z = ROOT / "third_party" / f"rocwmma-{ROCWMMA_COMMIT[:7]}.zip"
     download(ROCWMMA_ZIP, z, "rocWMMA headers")
+    verify_source(z, ROCWMMA_TREE, "rocWMMA source")
     tmp = ROOT / "third_party" / "_unpack_rocwmma"
     shutil.rmtree(tmp, ignore_errors=True)
     with zipfile.ZipFile(z) as f:

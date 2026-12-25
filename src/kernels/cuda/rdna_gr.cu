@@ -382,6 +382,21 @@ __device__ __forceinline__ void quant4(float4 x, uint32_t* q, float* d, bool fir
 __device__ __forceinline__ int dot8i(uint2 w, uint2 a) {
     return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y, __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, 0, false), false);
 }
+// [claude 12-24] the int8 dots' order (every row count, so batched == alone): the 32 products under one scale pair are summed as integers,
+// a group's value is gr_leaf, the groups are summed in the plain binary tree (g with g ^ 1, ^ 2, ^ 4, ...).  Fewer roundings than the
+// 8-value chains before it, and the order rdna_gr_once reaches on the matrix cores with every weight read once.
+__device__ __forceinline__ int dot8i(uint2 w, uint2 a, int acc) {
+    return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y, __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, acc, false), false);
+}
+__device__ __forceinline__ float gr_leaf(float scale, int sum) { return fmaf(scale, (float) sum, 0.0f); }   // + 0.0f: never contracted into the tree's adds
+// The forms without fused2's ticket barrier (a card without room for its grid, GR_ROOM) take that order too, or a window of one row count
+// would round differently from the same row alone.  Only the geometry build has fused2; the other keeps its 8-value chains.
+#if __has_include("strata/core/geometry_selected.hpp")
+constexpr bool GR_LEAF_ORDER = true;
+static_assert(HQ == 4 && H == 1024 && UQ == 8, "gr_leaf: a lane is one 32-value group of the slice, two of an up row");
+#else
+constexpr bool GR_LEAF_ORDER = false;
+#endif
 
 // STRATA_GR_INJ_UP=1 (!INJ): the inject rows' slice dots in their own blocks (row group LR / 16, one per slice) with
 // no LDS - wave w takes (row, token) items w, w + 8, ...; each is the INJ kernel's lane chunks and dot8 order over
@@ -426,6 +441,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
     __shared__ float xd[T][H / 32];
     __shared__ float sq[WV][T];
+    constexpr bool LEAF = GR_LEAF_ORDER && !INJ;
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
     if constexpr (!INJ) {
@@ -449,7 +465,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) { wq[r][q] = ntload2(w2 + lane + 32 * q); wd[r][q] = h2f(s2[(lane + 32 * q) >> 2]); }
+            for (int q = 0; q < HQ; ++q) { const int ch = LEAF ? 4 * lane + q : lane + 32 * q; wq[r][q] = ntload2(w2 + ch); wd[r][q] = h2f(s2[ch >> 2]); }
         } else {
             const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) (row - LR) * D + c * N + h * H);
 #pragma unroll
@@ -500,16 +516,18 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
         float acc[RW];
+        int isum[RW];   // LEAF: the lane's group of 32 products
 #pragma unroll
-        for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+        for (int r = 0; r < RW; ++r) { acc[r] = 0.0f; isum[r] = 0; }
 #pragma unroll
         for (int q = 0; q < HQ; ++q) {
-            const int ch = lane + 32 * q;                  // chunk of 8 values
+            const int ch = LEAF ? 4 * lane + q : lane + 32 * q;   // chunk of 8 values
             const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
             const float ad = xd[k][ch >> 2];
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
-                if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+                if (LEAF) isum[r] = dot8i(wq[r][q], av, isum[r]);
+                else if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
                 else if (INJ && any_inj) {
                     if constexpr (INJ) {
                     const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
@@ -522,7 +540,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = (rg * WV + wv) * RW + r;
-            const float v = wsum(acc[r]);
+            const float v = wsum(LEAF ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
             if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
         }
     }
@@ -538,6 +556,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
     __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
     __shared__ float xd[T][H / 32];
     __shared__ float sq[WV][T];
+    constexpr bool LEAF = GR_LEAF_ORDER && !INJ;
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
     if constexpr (!INJ) {
@@ -561,7 +580,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) { wq[r][q] = ntload2(w2 + lane + 32 * q); wd[r][q] = h2f(s2[(lane + 32 * q) >> 2]); }
+            for (int q = 0; q < HQ; ++q) { const int ch = LEAF ? 4 * lane + q : lane + 32 * q; wq[r][q] = ntload2(w2 + ch); wd[r][q] = h2f(s2[ch >> 2]); }
         } else {
             const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) (row - LR) * D + c * N + h * H);
 #pragma unroll
@@ -616,16 +635,18 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
         float acc[RW];
+        int isum[RW];   // LEAF: the lane's group of 32 products
 #pragma unroll
-        for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+        for (int r = 0; r < RW; ++r) { acc[r] = 0.0f; isum[r] = 0; }
 #pragma unroll
         for (int q = 0; q < HQ; ++q) {
-            const int ch = lane + 32 * q;                  // chunk of 8 values
+            const int ch = LEAF ? 4 * lane + q : lane + 32 * q;   // chunk of 8 values
             const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
             const float ad = xd[k][ch >> 2];
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
-                if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+                if (LEAF) isum[r] = dot8i(wq[r][q], av, isum[r]);
+                else if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
                 else if (INJ && any_inj) {
                     if constexpr (INJ) {
                     const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
@@ -638,7 +659,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = (rg * WV + wv) * RW + r;
-            const float v = wsum(acc[r]);
+            const float v = wsum(LEAF ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
             if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
         }
     }
@@ -702,6 +723,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rs[T][HC];
     __shared__ float g[T][HC][UC];
+    constexpr bool LEAF = GR_LEAF_ORDER && Q8 && A8;
     const int t = threadIdx.x;
     // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued first, so the DRAM
     // latency overlaps the partial folding below
@@ -715,7 +737,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); d8[u] = h2f(su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]); }
+        for (int u = 0; u < UQ; ++u) { const int ch = LEAF ? UQ * q + u : q + 4 * u; w8[u] = ntload2(w2 + ch); d8[u] = h2f(su[(size_t) i * (LR / 32) + (ch >> 2)]); }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
@@ -758,13 +780,16 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
+        int isum[2] = {0, 0};   // LEAF: the groups 2 q and 2 q + 1
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+            const int j = (LEAF ? UQ * q + u : q + 4 * u) * 8;
+            if constexpr (LEAF) isum[u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[u >> 2]);
+            else if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
+        if constexpr (LEAF) a = gr_leaf(d8[0] * lod[k][2 * q], isum[0]) + gr_leaf(d8[4] * lod[k][2 * q + 1], isum[1]);
         a += __shfl_xor(a, 1);
         a += __shfl_xor(a, 2);
         acc[k] = a;
@@ -804,6 +829,7 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
     __shared__ float rs[T][HC];
     __shared__ float injv[T][HC];
     __shared__ float g[T][HC][UC];
+    constexpr bool LEAF = GR_LEAF_ORDER && Q8 && A8;
     const int t = threadIdx.x;
     // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued before the fold, so
     // the DRAM latency overlaps it
@@ -844,7 +870,7 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); s8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]; }
+        for (int u = 0; u < UQ; ++u) { const int ch = LEAF ? UQ * q + u : q + 4 * u; w8[u] = ntload2(w2 + ch); s8[u] = su[(size_t) i * (LR / 32) + (ch >> 2)]; }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
@@ -896,13 +922,16 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
+        int isum[2] = {0, 0};   // LEAF: the groups 2 q and 2 q + 1
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+            const int j = (LEAF ? UQ * q + u : q + 4 * u) * 8;
+            if constexpr (LEAF) isum[u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[u >> 2]);
+            else if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
+        if constexpr (LEAF) a = gr_leaf(d8[0] * lod[k][2 * q], isum[0]) + gr_leaf(d8[4] * lod[k][2 * q + 1], isum[1]);
         a += __shfl_xor(a, 1);
         a += __shfl_xor(a, 2);
         acc[k] = a;
@@ -971,7 +1000,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4gr2-20261206: STRATA_Q4_GR2 (default on; q4 shape only - Flash-Next keeps rdna_gr_fused): the same arithmetic
-// per element as rdna_gr_fused (down_a8_body<T, 2, false> + up_body<T, true, true>, bitwise), rescheduled:
+// per element as rdna_gr_fused (down_a8_body<T, 2, false> + up_body<T, true, true>, bitwise: gr_leaf's order in both), rescheduled:
 //  - the up pass's int8 rows (and R, w_norm, bo_prev at its columns) are issued before the down pass's dot, so their
 //    DRAM time overlaps the down pass and the grid barrier instead of following them;
 //  - the stream sums of squares come from the staging loop's own R' values (H / 4 == TH: one float4 a thread a token),
@@ -993,13 +1022,6 @@ constexpr int UC2 = 2 * UC, UB2 = N / UC2;   // the up pass: 32 columns (one q8_
 #define GR2_ST(i)   // nothing: "GR2_ST(i);" is an empty statement in every normal build
 #define GR2_STH(i)
 #endif
-// [claude 12-24] the int8 dots' order (every row count, so batched == alone): the 32 products under one scale pair are summed as integers,
-// a group's value is gr_leaf, the groups are summed in the plain binary tree (g with g ^ 1, ^ 2, ^ 4, ...).  Fewer roundings than the
-// 8-value chains before it, and the order rdna_gr_once reaches on the matrix cores with every weight read once.
-__device__ __forceinline__ int dot8i(uint2 w, uint2 a, int acc) {
-    return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y, __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, acc, false), false);
-}
-__device__ __forceinline__ float gr_leaf(float scale, int sum) { return fmaf(scale, (float) sum, 0.0f); }   // + 0.0f: never contracted into the tree's adds
 template <int T> constexpr int gr2_rw() { return 4; }
 template <int T> constexpr int gr2_nbx() { return LR / (gr2_rw<T>() * WV) + 1; }   // + the inject group
 static_assert(LR % (4 * WV) == 0, "rdna_gr_fused2: whole row groups at 4 rows a wave");

@@ -42,6 +42,7 @@ if LINUX:
         _libc = None
 
 PR_SET_PDEATHSIG = 1
+START_S = 60.0          # a child that has not even begun its program by then hangs between fork and exec: that start failed, the next one may work
 
 
 class _Anchor:
@@ -55,6 +56,8 @@ class _Anchor:
     def _run(self) -> None:
         while True:
             fn, future = self._jobs.get()
+            if not future.set_running_or_notify_cancel():
+                continue                                # its caller has given up while it waited here
             try:
                 future.set_result(fn())
             except BaseException as exc:  # noqa: BLE001 - handed to the caller
@@ -65,11 +68,50 @@ class _Anchor:
             return fn()
         future: concurrent.futures.Future = concurrent.futures.Future()
         self._jobs.put((fn, future))
-        return future.result()
+        try:
+            return future.result(START_S)
+        except concurrent.futures.TimeoutError:
+            if future.done():                           # it ended at the last moment (or the start itself raised this error)
+                return future.result()
+        # This thread hangs in its start: later starts get another one.  It must not end - the children it started live as long as it does.
+        _replace_anchor(self)
+        if not future.cancel():
+            future.add_done_callback(_end_late)
+            self._end_hung_child()
+        raise TimeoutError(f"a program did not start within {START_S:g} s")
+
+    def _end_hung_child(self) -> None:
+        """The copy of this process that never became the program: it holds our sockets and pipes open."""
+        try:
+            mine = open("/proc/self/cmdline", "rb").read()
+            with open(f"/proc/self/task/{self._thread.native_id}/children", encoding="ascii") as f:
+                for pid in map(int, f.read().split()):
+                    if open(f"/proc/{pid}/cmdline", "rb").read() == mine:
+                        os.kill(pid, signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+
+def _end_late(future) -> None:
+    """A start whose caller has given up did return a child after all."""
+    if future.exception() is None and hasattr(future.result(), "kill"):
+        child = future.result()
+        try:
+            child.kill()
+        except OSError:
+            pass
+        threading.Thread(target=child.wait, daemon=True).start()
 
 
 _anchor: _Anchor | None = None
 _anchor_lock = threading.Lock()
+
+
+def _replace_anchor(hung: _Anchor) -> None:
+    global _anchor
+    with _anchor_lock:
+        if _anchor is hung:
+            _anchor = None
 
 
 def _the_anchor() -> _Anchor:
@@ -247,7 +289,10 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
     if isolate and os.name == "nt":
         kw["creationflags"] = kw.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
     if isolate and os.name != "nt" and "start_new_session" not in kw:
-        kw["preexec_fn"] = _own_group(kw.pop("preexec_fn", None))
+        if sys.version_info >= (3, 11):
+            kw.setdefault("process_group", 0)          # by the C code of the start: less Python between fork and exec
+        else:
+            kw["preexec_fn"] = _own_group(kw.pop("preexec_fn", None))
     if how == "pdeathsig":
         parent, then = os.getpid(), kw.pop("preexec_fn", None)
         kw["preexec_fn"] = _die_with_parent(parent, then)

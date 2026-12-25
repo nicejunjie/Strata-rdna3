@@ -14,40 +14,21 @@ or an Apple Silicon Mac. Version 0.2.3, engine 0.1.48. It has three parts:
 
 ## Installing Strata for a user
 
-Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**. For an agent that has a shell, the short version is:
+This repository is **Strata-rdna3**, a fork tuned for AMD RX 7900 XTX cards (gfx1100). Its engine is compiled on the user's PC, so do
+**not** use the `install.sh` / `install.ps1` one-liners, `strata launch` or `strata update` here: they fetch the original Strata's
+ready-made engine, which has none of this fork's kernels.
 
-1. Install the Terminal. It needs no administrator rights.
+1. Follow **[rdna3/README.md](rdna3/README.md)** from the top: system packages, `./setup.sh --setup --build --backend hip ...`, and
+   the ready configs, started with `rdna3/run.py`. The Qwen4 build and its configs are in
+   [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md).
+2. Recommend the OS settings of [docs/SYSTEM_SETUP.md](docs/SYSTEM_SETUP.md) (they need root: ask first).
+3. Measure with `rdna3/bench.py` against `rdna3/reference.json`; `rdna3/doctor.py --config <config> --log <engine log>` names the
+   likely cause when it is slower.
 
-   ```sh
-   curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh                  # Linux, Mac
-   irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex                         # Windows PowerShell
-   ```
+Keep the server on `127.0.0.1` unless the user asks for more; beyond it recommend an API key.
 
-   On Windows, open a new terminal afterwards so that `strata` is on the PATH.
-2. Check what would happen. Nothing is changed:
-
-   ```sh
-   strata launch --plan --model q2_0
-   ```
-
-3. Set up and serve without questions. It downloads the engine for the card and the model (tens of GB), starts the
-   server, prints the addresses and returns. The server keeps running.
-
-   ```sh
-   strata launch --model q2_0 --yes --no-tui
-   ```
-
-   Useful flags (all of them: `strata launch --help`): `--family`, `--model-path` (files the user already has),
-   `--data-dir`, `--context 32k|64k|128k`, `--vision off|on|gpu|cpu`, `--parallel N`, `--gpu 0,1`,
-   `--access local|lan|cloudflare|tailscale`, `--port`, `--api-key-env NAME`, `--new-key`, `--save-preset NAME`,
-   `--output json`. `strata launch --status` shows what is serving, `strata launch --stop` stops it, and
-   `strata launch --show-key` prints the API key.
-4. Connect the user's apps: `strata connect` lists them, `strata connect <app> --check` sends one prompt and one tool
-   call the way that app does.
-
-Keep the server on `127.0.0.1` unless the user asks for more. Beyond it an API key is recommended: `--access lan` makes one for you, and `--no-api-key` serves without one (a warning, never a refusal; on a public tunnel the warning is stronger). The old route (clone
-the repository and run `START-HERE.bat --yes` or `./setup.sh --yes`) still works and is the fallback when the
-Terminal cannot run. Strata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools.
+For any other card use the original Strata, as [UPSTREAM_README.md](UPSTREAM_README.md) and [docs/AI_SETUP.md](docs/AI_SETUP.md)
+describe.
 
 ## Working on the code
 

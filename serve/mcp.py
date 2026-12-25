@@ -72,7 +72,10 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
     if "error" in msg:
         err = msg["error"] if isinstance(msg["error"], dict) else {"message": str(msg["error"])}
         raise McpError(f"{err.get('message') or 'error'} (code {err.get('code')})")
-    return msg.get("result") or {}
+    result = msg.get("result")
+    if result is not None and not isinstance(result, dict):
+        raise McpError(f"{what}: the server's answer is not an object")
+    return result or {}
 
 
 # ------------------------------------------------------------------------------------------------ transports
@@ -131,18 +134,26 @@ class StdioTransport:
                     print(f"[mcp {self.name}] {line}", flush=True)
 
     def _read(self):
+        try:
+            self._read_messages()
+        finally:                                         # whatever ended it: nobody waits for a reader that is gone
+            self._ended()
+
+    def _read_messages(self):
         for raw in self._lines(self.proc.stdout):
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError:                           # a server that prints to stdout; the spec forbids it
+            except (ValueError, RecursionError):         # a server that prints to stdout; the spec forbids it
                 self.stderr.append(line)
                 continue
             for m in msg if isinstance(msg, list) else [msg]:
                 if isinstance(m, dict):
                     self._dispatch(m)
+
+    def _ended(self):
         self.ended = True
         # the server's last log line says why it stopped: let the stderr reader take it first (the pipe closes with
         # the process), or the error raced it and said only "the server stopped"
@@ -170,8 +181,9 @@ class StdioTransport:
                 except McpError:
                     pass
             return                                       # notifications (log messages, list changes): not used
+        rid = m.get("id")
         with self.lock:
-            slot = self.pending.pop(m.get("id"), None)
+            slot = self.pending.pop(rid, None) if isinstance(rid, int) else None      # we number them: anything else is not ours
         if slot is not None:                             # an answer to a call that timed out is simply dropped
             slot.msg = m
             slot.done.set()
@@ -287,7 +299,7 @@ class HttpTransport:
                     return
                 ctype = r.headers.get("Content-Type", "")
                 if "text/event-stream" in ctype:
-                    found = self._from_events(r, rid)
+                    found = self._from_events(r, rid, time.monotonic() + timeout)
                 else:
                     body = r.read()
                     found = None
@@ -320,10 +332,12 @@ class HttpTransport:
                 slot.done.set()
 
     @staticmethod
-    def _from_events(r, rid):
+    def _from_events(r, rid, deadline: float):
         """Read the event stream until the event that answers `rid` (it may carry notifications first)."""
         data = []
         for raw in r:
+            if time.monotonic() > deadline:              # a stream that never ends: the caller has given up by now
+                return None
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("data:"):
                 data.append(line[5:].lstrip(" "))
@@ -387,77 +401,132 @@ class McpServer:
         self.tools: list[dict] = []
         self.info: dict = {}
         self.transport = None
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()     # the fields; never held while the server is waited for
+        self.starting: threading.Event | None = None     # set when the start that is running has ended
+        self.closed = False
         self.last_start = 0.0
 
     def start(self) -> bool:
         with self.lock:
-            return self._start()
+            done = self._begin()
+        done.wait()
+        return self.status == "ready"
 
-    def _start(self) -> bool:
-        if self.transport is not None:
-            self.transport.close()
-        self.status, self.error, self.last_start = "starting", None, time.monotonic()
-        t = HttpTransport(self.name, self.cfg) if self.kind == "http" else StdioTransport(self.name, self.cfg)
-        self.transport = t
-        timeout = float(self.settings["start_timeout_s"])
+    def _begin(self) -> threading.Event:
+        """Start it on a thread of its own, or join the start that is running (under the lock) -> set when that has ended.  Everybody
+        who needs the server waits on this one start, each with their own stop button."""
+        if self.starting is None:
+            done = self.starting = threading.Event()
+            self.last_start = time.monotonic()
+            threading.Thread(target=self._start, args=(done,), daemon=True, name=f"mcp-start-{self.name}").start()
+        return self.starting
+
+    def _start(self, done: threading.Event) -> None:
+        t, tools, info, error = None, [], {}, None
         try:
-            t.start()
-            res = t.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                           "clientInfo": {"name": "strata", "title": "Strata", "version": "1"}},
-                            timeout)
-            t.protocol = str(res.get("protocolVersion") or PROTOCOL)
-            self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
-            self.info["protocol"] = t.protocol
-            t.notify("notifications/initialized")
-            tools, cursor = [], None
-            for _ in range(100):                         # pages; a server that never stops paging is cut off
-                try:
-                    page = t.request("tools/list", {"cursor": cursor} if cursor else {}, timeout)
-                except McpError as e:
-                    if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
-                        break
-                    raise
-                tools += [x for x in page.get("tools") or [] if isinstance(x, dict) and x.get("name")]
-                cursor = page.get("nextCursor")
-                if not cursor:
-                    break
-            self.tools, self.status = tools, "ready"
+            with self.lock:
+                old, self.transport = self.transport, None
+                self.status, self.error = "starting", None
+            if old is not None:
+                old.close()
+            t = HttpTransport(self.name, self.cfg) if self.kind == "http" else StdioTransport(self.name, self.cfg)
+            tools, info = self._handshake(t)
+        except Exception as e:  # noqa: BLE001 - a server may answer anything at all; it is then one that did not start
+            error = str(e) if isinstance(e, McpError) else f"its answer could not be read ({type(e).__name__})"
+            if t is not None:
+                t.close()
+        with self.lock:
+            closed = self.closed
+            if error is None and not closed:
+                self.transport, self.tools, self.info, self.status = t, tools, info, "ready"
+            else:
+                self.status, self.error = ("stopped", None) if closed else ("failed", error)
+            self.starting = None
+        if closed and t is not None:
+            t.close()
+        elif error is not None:
+            print(f"[strata] MCP server {self.name!r} did not start: {error}. The chat works without its "
+                  "tools.", flush=True)
+        else:
             names = ", ".join(x["name"] for x in tools[:8]) + (", ..." if len(tools) > 8 else "")
             print(f"[strata] MCP server {self.name!r}: {len(tools)} tool{'s' * (len(tools) != 1)}"
                   f"{' (' + names + ')' if tools else ''}", flush=True)
-            return True
-        except McpError as e:
-            self.status, self.error, self.tools = "failed", str(e), []
-            t.close()
-            print(f"[strata] MCP server {self.name!r} did not start: {e}. Its tools are left out; the chat works "
-                  "without them.", flush=True)
-            return False
+        done.set()
 
-    def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
+    def _handshake(self, t) -> tuple[list[dict], dict]:
+        """start_timeout_s is for all of it, however many pages of tools there are."""
+        limit = float(self.settings["start_timeout_s"])
+        deadline = time.monotonic() + limit
+
+        def ask(method, params):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise McpTimeout(f"the start timed out after {limit:g} s")
+            return t.request(method, params, left)
+        t.start()
         with self.lock:
-            if self.transport is None or not self.transport.alive():
-                # it stopped since its last call (a crash, an expired session): start it again; one that failed to
-                # start is tried again at most every 10 s, so a broken command does not run on every call
+            self.transport = t                           # close() can end it from here on
+            if self.closed:
+                raise McpError("the server is closing")
+        res = ask("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                 "clientInfo": {"name": "strata", "title": "Strata", "version": "1"}})
+        t.protocol = str(res.get("protocolVersion") or PROTOCOL)
+        info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
+        info["protocol"] = t.protocol
+        t.notify("notifications/initialized")
+        tools, cursor = [], None
+        for _ in range(100):                             # pages; a server that never stops paging is cut off
+            try:
+                page = ask("tools/list", {"cursor": cursor} if cursor else {})
+            except McpError as e:
+                if "code -32601" in str(e) and not tools:       # a server without tools (prompts/resources only)
+                    break
+                raise
+            tools += [x for x in page.get("tools") or [] if isinstance(x, dict) and x.get("name") and isinstance(x["name"], str)]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        return tools, info
+
+    def _running(self, cancel):
+        """The transport of a server that runs.  One that stopped since its last call (a crash, an expired session) is started
+        again; one that failed to start is tried again at most every 10 s, so a broken command does not run on every call."""
+        with self.lock:
+            if self.starting is None and self.transport is not None and self.transport.alive():
+                return self.transport
+            if self.closed:
+                raise McpError("the server is closing")
+            if self.starting is None:
                 if self.status == "failed" and time.monotonic() - self.last_start < 10:
                     raise McpError(f"the server is not running ({self.error or 'it stopped'})")
                 print(f"[strata] MCP server {self.name!r} had stopped; starting it again", flush=True)
-                if not self._start():
-                    raise McpError(f"the server could not be started again: {self.error}")
-            t = self.transport
+            done = self._begin()
+        while not done.wait(0.05):
+            if cancel is not None and cancel.is_set():
+                raise McpCancelled("stopped")            # the start goes on: others may wait for it, and the next call will need it
+        with self.lock:
+            if self.transport is None or self.status != "ready":
+                raise McpError(f"the server could not be started again: {self.error}")
+            return self.transport
+
+    def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
+        t = self._running(cancel)
         try:
             return t.request("tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
         except McpError as e:
-            if not t.alive():
-                self.status, self.error = "stopped", str(e)
+            with self.lock:
+                if self.transport is t and not t.alive() and self.status == "ready":
+                    self.status, self.error = "stopped", str(e)
             raise
 
     def close(self):
         with self.lock:
-            if self.transport is not None:
-                self.transport.close()
+            self.closed = True
+            t = self.transport
             if self.status in ("ready", "starting"):
                 self.status = "stopped"
+        if t is not None:                                # a start that is waiting for its answer ends with it
+            t.close()
 
 
 # ------------------------------------------------------------------------------------------------ the hub
@@ -516,11 +585,9 @@ class McpHub:
 
     def routes(self) -> dict[str, tuple[McpServer, str]]:
         """tool name the model sees -> (server, the tool's own name).  A server that stopped after it was ready keeps
-        its tools here: a call starts it again."""
+        its tools here: a call starts it again.  One that never started has none."""
         out = {}
         for s in self.servers.values():
-            if s.status not in ("ready", "stopped"):
-                continue
             for t in s.tools:
                 name = f"{_clean(s.name)}__{_clean(t['name'])}"[:64]
                 n = 2
@@ -566,6 +633,8 @@ class McpHub:
                 raise
             except McpError as e:
                 text, ok = f"error: {e}", False
+            except (AttributeError, KeyError, TypeError, ValueError) as e:       # content that is not what MCP says it is
+                text, ok = f"error: the tool's answer could not be read ({type(e).__name__})", False
         cap = int(self.settings["max_result_chars"])
         full = len(text)
         if cap > 0 and full > cap:

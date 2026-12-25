@@ -168,6 +168,85 @@ class Client(unittest.TestCase):
         self.assertTrue(any("cancelled" in e for e in seen), seen)   # notifications/cancelled reached the server
 
 
+class Restart(unittest.TestCase):
+    """A server that crashed and then never answers its next start: nobody is held up by it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.silent = Path(tmp.name) / "silent"
+        self.hub = McpHub({"fake": stdio(env={"FAKE_MCP_SILENT_IF": str(self.silent)})}, {"timeout_s": 5, "start_timeout_s": 4})
+        self.addCleanup(self.hub.close)
+        self.hub.start(wait=True)
+        self.assertEqual(self.hub.servers["fake"].status, "ready")
+        self.silent.write_text("")
+        self.assertIn("stopped", self.hub.call("fake__die", {})["text"])
+
+    def test_stop_ends_the_wait_and_another_chat_has_its_own(self):
+        stop, ended = threading.Event(), {}
+
+        def chat(name, cancel):
+            t0 = time.monotonic()
+            try:
+                self.hub.call("fake__echo", {"text": "x"}, cancel)
+            except McpCancelled:
+                ended[name] = time.monotonic() - t0
+        second = threading.Event()
+        threads = [threading.Thread(target=chat, args=a) for a in (("a", stop), ("b", second))]
+        for t in threads:
+            t.start()
+        time.sleep(0.5)
+        stop.set()
+        threads[0].join(2)
+        self.assertIn("a", ended)
+        self.assertNotIn("b", ended)
+        second.set()
+        threads[1].join(2)
+        self.assertIn("b", ended)
+
+    def test_one_deadline_for_the_start_and_a_way_back(self):
+        t0 = time.monotonic()
+        self.assertIn("could not be started again", self.hub.call("fake__echo", {"text": "x"})["text"])
+        self.assertLess(time.monotonic() - t0, 10)
+        self.silent.unlink()
+        self.hub.servers["fake"].last_start -= 20               # past the pause between two tries
+        self.assertIn("fake__echo", self.hub.routes())          # a new chat still sees its tools
+        self.assertEqual(self.hub.call("fake__echo", {"text": "again"})["text"], "again")
+
+    def test_closing_does_not_wait_for_a_start(self):
+        t = threading.Thread(target=self.hub.call, args=("fake__echo", {"text": "x"}))
+        t.start()
+        time.sleep(0.5)
+        t0 = time.monotonic()
+        self.hub.close()
+        self.assertLess(time.monotonic() - t0, 3.5)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(self.hub.servers["fake"].transport.alive())
+
+
+class OddAnswers(unittest.TestCase):
+    def test_an_answer_of_the_wrong_shape_is_an_error_and_the_server_goes_on(self):
+        fake_tools = {"name": "odd", "description": "", "inputSchema": {}}
+        hub = McpHub({"fake": stdio("--page", "20")}, {"timeout_s": 5})
+        self.addCleanup(hub.close)
+        hub.start(wait=True)
+        hub.servers["fake"].tools.append(fake_tools)
+        self.assertIn("is not an object", hub.call("fake__odd", {})["text"])
+        self.assertEqual(hub.call("fake__echo", {"text": "still here"})["text"], "still here")
+
+    def test_an_event_stream_without_an_end_is_left(self):
+        from serve.mcp import HttpTransport
+
+        def endless():
+            while True:
+                time.sleep(0.01)
+                yield b": keep-alive\n"
+        t0 = time.monotonic()
+        self.assertIsNone(HttpTransport._from_events(endless(), 1, time.monotonic() + 0.3))
+        self.assertLess(time.monotonic() - t0, 3)
+
+
 class HttpClient(unittest.TestCase):
     """Streamable HTTP: JSON answers, an event-stream answer, the session id."""
 

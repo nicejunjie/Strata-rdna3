@@ -18396,7 +18396,11 @@ int main(int argc, char** argv) {
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 bs[(size_t) active[a]].d_took += keep[active[a]] - 1;   // (this reply's: BDONE names them)
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
                 bs[(size_t) active[a]].d_gave += nrow[a] - 1;
+#else
+                bs[(size_t) active[a]].d_gave += batch_mtp ? 1 : 0;
+#endif
             }
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];

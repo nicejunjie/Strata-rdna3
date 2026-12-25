@@ -49,6 +49,37 @@ def alive(pid: int) -> bool:
     return procs.start_token(pid) is not None
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the start thread is Linux's")
+class HungStart(unittest.TestCase):
+    def test_a_start_that_hangs_fails_and_the_next_one_works(self):
+        from unittest import mock
+        from serve import lifeline
+        if lifeline.mechanism() != "pdeathsig":
+            self.skipTest("another mechanism")
+        started = []
+
+        def start(**kw):
+            child = lifeline.popen([sys.executable, "-c", "import os; print(os.getpgrp() == os.getpid())"], "engine",
+                                   stdout=subprocess.PIPE, text=True, **kw)
+            started.append(child)
+            return child.communicate(timeout=30)[0].strip()
+        self.assertEqual(start(), "True")                       # in a process group of its own
+        first = lifeline._the_anchor()
+        with mock.patch.object(lifeline, "START_S", 1.0):
+            t0 = time.monotonic()
+            with self.assertRaises(OSError):
+                start(preexec_fn=lambda: time.sleep(20))        # hangs between fork and exec
+            self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(start(), "True")
+        self.assertIsNot(lifeline._the_anchor(), first)
+        for _ in range(50):                                     # the copy that never became the program is gone
+            kids = Path(f"/proc/self/task/{first._thread.native_id}/children").read_text().split()
+            if not kids:
+                break
+            time.sleep(0.1)
+        self.assertEqual(kids, [])
+
+
 class Lifeline(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="strata-lifeline-")
