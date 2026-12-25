@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include "strata/core/batch_fail.hpp"
 #include "strata/kernels/verify_kernels.hpp"   // [claude 12-15] W16: kVerifyMaxT sizes the per-row arrays
 #include <cstdio>
 
@@ -281,6 +282,12 @@ public:
 #endif
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err, bool concurrent_read = false);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] of the last run_slot_rows / run_slot_rows_tp that returned false (batch_fail.hpp), and with BatchFail::slot whose row it was
+    BatchFail batch_fail() const { return bf_; }
+    int batch_fail_slot() const { return bf_slot_; }
+    bool gpu_released() const { return released_.load(); }   ///< the waits of a window that hung were let go: this verifier runs no more
+#endif
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -661,6 +668,14 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] stage_batch's first half: the checks and the layout's graphs.  Changes nothing a later window reads, so a pair does it on both
+    /// cards before either stages (b_prepared_: stage_batch need not again)
+    bool prepare_batch(const int* rows, int S, int hbase, const int64_t* pos, std::string& err);
+    bool b_prepared_ = false;
+    BatchFail bf_ = BatchFail::none;
+    int bf_slot_ = -1;
+#endif
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;

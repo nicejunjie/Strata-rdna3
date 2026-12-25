@@ -1902,7 +1902,7 @@ class StrataEngine:
                     except (IndexError, ValueError):
                         tail = []
                 if line.startswith("BDONE "):
-                    if line.split()[3:4] == ["nonfinite"]:   # #879: the engine dropped the slot's state
+                    if line.split()[3:4] in (["nonfinite"], ["fault"]):   # #879: the engine dropped the slot's state
                         tail = []
                     break
             held[slot] = tail[:-1] if stream and tail else []
@@ -2119,7 +2119,7 @@ class StrataEngine:
         slot, gen0, reserved = None, None, None
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
-        yields, solo_again, refused = 0, 0, 0
+        yields, solo_again, refused, faults = 0, 0, 0, 0
         full = None               # [claude 12-22] the slot this request filled: kept for it until the solo path has its state
 
         def drop_full():
@@ -2413,6 +2413,32 @@ class StrataEngine:
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        if f[3:4] == ["fault"]:
+                            # [claude 12-24] the engine ended this slot for a reason of its own (no room for a window, a copy that failed): it goes
+                            # on, and nothing of the slot is kept.  Sent again once, from its tokens (the slot's prefix is read, not
+                            # copied: after that read a reply may differ in its last bits, as after an eviction)
+                            self.slot_held[slot] = []
+                            if cancel.is_set() or stop_sent:
+                                return
+                            if len(out) >= int(max_new) or (out and out[-1] in EOS_IDS):
+                                return
+                            faults += 1
+                            if faults > 1 or embeddings:
+                                raise EngineFault("the engine could not go on with this request; try again")
+                            print(f"[strata] parallel: the engine ended slot {slot} after {len(out)} tokens for a reason of its own; "
+                                  "its request is sent once more", flush=True)
+                            carry_leg(carry, self.last)
+                            self.slot_live[slot] = None
+                            self.slot_used[slot] = time.time()
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot, gen0, stop_sent = None, None, False
+                            if reused0 is None:
+                                reused0 = (self.last or {}).get("reused")
+                            prompt, left = list(ids) + out, int(max_new) - len(out)
+                            break
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in EOS_IDS)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the

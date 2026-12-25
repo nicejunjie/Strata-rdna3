@@ -6455,8 +6455,13 @@ struct WinPhases {
 }  // namespace
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Verifier::prepare_batch(const int* rows, int S, int hbase, const int64_t* pos, std::string& err) {
+    bf_ = BatchFail::fatal;   // (until a failure is known to be less)
+#else
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err) {
+#endif
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyMaxT rows, or set_handoff_rows' (a stage that hands rows on or takes them)
@@ -6470,6 +6475,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     for (int t = 0; t < S; ++t)
         if (pos[t] < 0 || pos[t] + 1 > slots_[(size_t) rows[t]]->max_cells) {
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
+#if __has_include("strata/core/geometry_selected.hpp")
+            bf_ = BatchFail::slot;
+            bf_slot_ = rows[t];
+#endif
             return false;
         }
     refresh_ar();
@@ -6496,7 +6505,40 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         !evict_batch_graph(key, evicted, err))
         return false;
     bm_used_[key] = ++bm_tick_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // TEST: STRATA_TEST_LAYOUT_FAIL=<n>[,<m>]: the captures n .. m of new layouts on a pair's second card (one card: the card) find no VRAM
+    static const std::pair<int, int> no_room = [] {
+        const char* e = std::getenv("STRATA_TEST_LAYOUT_FAIL");
+        const int a = e ? std::atoi(e) : 0;
+        const char* c = e ? std::strchr(e, ',') : nullptr;
+        return std::pair<int, int>{a, c ? std::atoi(c + 1) : a};
+    }();
+    if (no_room.first > 0 && (!tp_ || tpl_.rank == 1)) {
+        static int fresh = 0;
+        const auto had = exec_bm_.find(key);
+        if ((had == exec_bm_.end() || had->second == nullptr) && ++fresh >= no_room.first && fresh <= no_room.second) {
+            void* p = nullptr;
+            (void) cudaMalloc(&p, (size_t) 1 << 45);   // (leaves the runtime's error set, as a real one does)
+            err = "verify: batch instantiate: out of memory (STRATA_TEST_LAYOUT_FAIL)";
+            bf_ = BatchFail::layout;
+            return false;
+        }
+    }
+    if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) { bf_ = BatchFail::layout; return false; }
+    return true;
+}
+
+bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
+                           std::string& err) {
+    using namespace strata::kernels;
+    if (!b_prepared_ && !prepare_batch(rows, S, hbase, pos, err)) return false;
+    b_prepared_ = false;
+    bf_ = BatchFail::fatal;
+    const ModelGeometry& g = *g_;
+    const auto key = bkey(rows, S, hbase);
+#else
     if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) return false;
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     {   // [claude 12-24] gdn_lazy: this window leaves its slots' updates pending, or needs none pending from the windows before it
         const auto lz = lazy_bm_.find(key);
@@ -6554,7 +6596,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         if (ple_later_) pl_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);   // read once the window runs (run_slot_rows_tp)
         else
 #endif
-        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            bf_ = BatchFail::window;   // (nothing launched; whose row could not be read is not known)
+#endif
+            return false;
+        }
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
@@ -6597,15 +6644,27 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
-    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
 #if __has_include("strata/core/geometry_selected.hpp")
+    bf_ = BatchFail::fatal;
+#endif
+    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+    if (!stage_batch(rows, S, 0, tokens, pos, err)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (lb_ > 0) bf_ = BatchFail::fatal;   // a later stage of a layer split: the stages before it have run this window
+#endif
+        return false;
+    }
+#if __has_include("strata/core/geometry_selected.hpp")
+    bf_ = BatchFail::fatal;
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;   // [claude 12-19] #871 as run_slot_rows_tp
 #endif
     // A prompt upload can hold the driver lock while waiting for this graph.
     // Keep the thread serving host waits out of HIP until the last flag is up.
     const bool serve_only = concurrent_read && !ar_on();
     const cudaError_t le = launch_window(exec_bm_[bkey(rows, S, 0)], nullptr, serve_only);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (le == cudaErrorLaunchTimeout) (void) release_gpu_waits(2000);   // [claude 12-24] a queue that stands still (own_dispatch.hpp): the engine leaves
+#endif
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     if (!serve_only) (void) window_query();
     volatile uint32_t* const seq = h_seq_;
@@ -6631,6 +6690,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // [claude 12-19] #871: never a silent wrong window
             *(volatile uint32_t*) h_plan_err_ = 0;
             err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+            if (next_ == nullptr && lb_ == 0) bf_ = BatchFail::window;
             return false;
         }
 #endif
@@ -6638,7 +6698,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!sample_rows(S, err)) { bf_ = lb_ == 0 ? BatchFail::window : BatchFail::fatal; return false; }
+        bf_ = BatchFail::none;
+#else
         if (!sample_rows(S, err)) return false;
+#endif
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
         progress_at("decode");
@@ -6702,7 +6767,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!sample_rows(S, err)) { bf_ = lb_ == 0 ? BatchFail::window : BatchFail::fatal; return false; }
+    bf_ = BatchFail::none;
+#else
     if (!sample_rows(S, err)) return false;
+#endif
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
     progress_at("decode");
@@ -6718,6 +6788,7 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
                                 void* user, int32_t* out, std::string& err) {
     using namespace strata::kernels;
     Verifier* v[2] = {this, tp_peer_};
+    bf_ = BatchFail::fatal;
     if (!tp_ || tp_peer_ == nullptr) { err = "verify: run_slot_rows_tp without a tensor-parallel pair"; return false; }
     if (tp_head_ == tp_peer_->tp_head_) { err = "verify: exactly one tensor-parallel card runs the head"; return false; }
     {   // [claude 12-15] the split head (each card half the vocabulary, the picks merged - run_tp's greedy form) when every row of
@@ -6740,13 +6811,21 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
     static const bool late_on = [] { const char* e = std::getenv("STRATA_PLE_LATE"); return !(e && e[0] == '0'); }();
     const auto has_ple = [](const Verifier* x) { return x->ss_->ple.ready() && x->ple_stage(); };
     const bool ple_later = late_on && has_ple(v[0]) && has_ple(v[1]);
+    // [claude 12-24] both cards' checks and graphs before either stages: a layout the second card has no room for leaves the first as it was
+    for (Verifier* x : v) {
+        const OnDevice on(x->device_);
+        x->b_prepared_ = false;
+        if (!x->prepare_batch(rows, S, 0, pos, err)) { bf_ = x->bf_; bf_slot_ = x->bf_slot_; return false; }
+    }
+    for (Verifier* x : v) x->b_prepared_ = true;
+    std::string lost;   // why this window's rows cannot be used, once it has run to its end on both cards
     for (Verifier* x : v) {
         const OnDevice on(x->device_);
         (void) tp_xtrace_buf(x->device_);
         x->ple_later_ = ple_later;
         const bool staged = x->stage_batch(rows, S, 0, tokens, pos, err);
         x->ple_later_ = false;
-        if (!staged) return false;
+        if (!staged) { bf_ = x->bf_; for (Verifier* y : v) y->b_prepared_ = false; return false; }
         g_wph.at(x == v[0] ? WinPhases::STAGE_A : WinPhases::STAGE_B);
     }
     if (tp_epoch_ > 0xF0000000u) {
@@ -6781,7 +6860,7 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
             const cudaError_t le = x->launch_window(x->exec_bm_[x->bkey(rows, S, 0)]);
             if (le != cudaSuccess) {
                 err = std::string("verify: TP batch launch: ") + cudaGetErrorString(le);
-                for (Verifier* y : v) if (y != x) (void) y->release_gpu_waits(5000);
+                for (Verifier* y : v) (void) y->release_gpu_waits(5000);   // (both: a queue that stands still is this card's own)
                 return false;
             }
             (void) x->window_query();
@@ -6791,9 +6870,14 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
     }
     if (ple_later) {
         const Clock::time_point tg = Clock::now();
-        if (!v[0]->ss_->ple.table->gather_batch(v[0]->pl_ple_rows_.data(), (size_t) S, v[0]->h_ple_, err)) {
-            for (Verifier* x : v) (void) x->release_gpu_waits(5000);
-            return false;
+        static int no_ple = [] { const char* e = std::getenv("STRATA_TEST_PLE_FAIL"); return e ? std::atoi(e) : 0; }();   // TEST: the n-th window's read fails
+        const bool fail_ple = no_ple > 0 && --no_ple == 0;
+        if (fail_ple) lost = "the n-gram table could not be read (STRATA_TEST_PLE_FAIL)";
+        if (fail_ple || !v[0]->ss_->ple.table->gather_batch(v[0]->pl_ple_rows_.data(), (size_t) S, v[0]->h_ple_, lost)) {
+            // [claude 12-24] both cards wait for the rows: zeros let the window run to its end, and it is not used (letting the waits go for good
+            // ended the engine)
+            if (lost.empty()) lost = "the n-gram table could not be read";
+            std::memset(v[0]->h_ple_, 0, (size_t) S * PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
         }
         std::memcpy(v[1]->h_ple_, v[0]->h_ple_, (size_t) S * PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6821,8 +6905,11 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         if (se != cudaSuccess) { err = std::string("verify TP batch: ") + cudaGetErrorString(se); return false; }
         if (x->ar_on() && x->h_plan_err_ != nullptr && *(volatile uint32_t*) x->h_plan_err_ != 0) {
             *(volatile uint32_t*) x->h_plan_err_ = 0;
-            err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
-            return false;
+            lost = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+        }
+        {   // TEST: STRATA_TEST_WINDOW_LOST=<n>: the n-th window meets such an expert
+            static int lose = [] { const char* e = std::getenv("STRATA_TEST_WINDOW_LOST"); return e ? std::atoi(e) : 0; }();
+            if (x == v[1] && lose > 0 && --lose == 0) lost = "verify: an expert is not in VRAM (STRATA_TEST_WINDOW_LOST)";
         }
         cudaStreamSynchronize(x->copy_);
         x->copy_used_ = false;
@@ -6830,9 +6917,11 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         tp_xtrace_dump(x->device_, S);   // [claude 12-19] STRATA_TP_XTRACE for batch windows too (nothing when unset)
         ++x->windows;
     }
+    if (!lost.empty()) { err = lost; bf_ = BatchFail::window; return false; }   // (after both cards' ends: it returned before the second one's)
     Verifier* h = tp_head_ ? this : tp_peer_;
     const OnDevice on_h(h->device_);
-    if (!h->sample_rows(S, err)) return false;
+    if (!h->sample_rows(S, err)) { bf_ = BatchFail::window; return false; }
+    bf_ = BatchFail::none;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h->h_out_)[t];
     h->note_nonfinite(S, h->last_pos_b_);
     g_wph.at(WinPhases::PICK);
@@ -6873,6 +6962,9 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
         const cudaError_t le = commit_launch(commit_bm_[bkey(last_rows_, S, row_base_)]);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (le == cudaErrorLaunchTimeout) (void) release_gpu_waits(2000);
+#endif
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude 12-15] the batch commit runs on behind the host's emit and the slots' drafts (they read the window's

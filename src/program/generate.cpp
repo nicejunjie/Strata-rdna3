@@ -17434,6 +17434,32 @@ int main(int argc, char** argv) {
         };
 #if __has_include("strata/core/geometry_selected.hpp")
         // ---- [claude 12-22] the shared K/V pool at run time (kv_runs.hpp) ----
+        // [claude 12-24] one stream ends because of a failure that is not the engine's (batch_fail.hpp): nothing of it is kept, its cells go back at the
+        // next turn (kvp_sync), and the server may send it once more, from its tokens
+        auto slot_fault = [&](size_t b, const std::string& why) {
+            BSlot& sl = bs[b];
+            sl.cached = false; sl.partial = false;
+            sl.checks.clear();
+            sl.draft_ready = false;
+            sl.nd = sl.pend = 0;
+            if (!sl.active) { sl.ids.clear(); return; }
+            std::fprintf(stderr, "strata batch: slot %zu ends at position %lld, the others go on: %s\n", b, (long long) sl.p, why.c_str());
+            std::printf("BDONE %zu %lld fault %.1f\n", b, (long long) sl.produced, std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count());
+            std::fflush(stdout);
+            sl.active = false;
+            sl.ids.clear();
+        };
+        // an error a call left behind is cleared; false: a card has one that stays, or does not finish cleanly what it has
+        auto cards_ok = [&]() -> bool {
+            (void) cudaGetLastError();
+            std::vector<int> dev;
+            if (tp_on) dev = {tp_dev[0], tp_dev[1]};
+            else { dev.push_back(ver.device()); for (auto& st : stages) dev.push_back(st->dev); }
+            bool ok = true;
+            for (const int d : dev) { const strata::core::OnDevice on(d); ok = cudaDeviceSynchronize() == cudaSuccess && ok; }
+            return ok && cudaPeekAtLastError() == cudaSuccess;
+        };
+        strata::core::BatchFailRule fail_rule;
         int64_t kvp_waits = 0, kvp_peak = 0;
         std::vector<char> kvp_wait((size_t) std::max(o.batch, 0), 0);   // live slots without their next run: not in the windows
         auto kvp_map = [&](size_t b, int64_t r0) -> bool {   // slot b's runs [r0, ..) into its tables, every layer of both cards; no window reads them yet
@@ -17476,26 +17502,39 @@ int main(int argc, char** argv) {
                 return ok;
             };
             if (mv.empty()) return true;
-            if (kvp_host[0] == nullptr || kvp_host[1] == nullptr) { err = "K/V pool: a stream was to be parked without host room"; return false; }
+            strata::core::progress_at("K/V pool: moving streams");
             if (!sync_all()) { err = "K/V pool: device sync failed"; return false; }
+            // [claude 12-24] a move that cannot be made costs its own stream, no other: the ledger has given its cells away (or its new ones hold
+            // nothing), every other move stands on its own runs.  TEST: STRATA_TEST_KVP_FAIL=<n>: the n-th move's copy fails
+            static int test_fail = [] { const char* e = std::getenv("STRATA_TEST_KVP_FAIL"); return e ? std::atoi(e) : 0; }();
+            std::vector<const char*> lost(bs.size(), nullptr);
+            const bool host = kvp_host[0] != nullptr && kvp_host[1] != nullptr;
             for (const auto& m : mv) {
+                if (lost[m.s] != nullptr) continue;
+                if (!host) { lost[m.s] = "K/V pool: a stream was to be parked without host room"; continue; }
                 const auto t0 = Clock::now();
                 std::vector<int32_t>& at = kvp_at[m.s];
                 const size_t n = m.park ? m.runs.size() : at.size();   // (a resumed stream may have got one run more than it left with)
                 if (m.park) {
-                    if (!at.empty() || kvp_host_free.size() < n) { err = "K/V pool: no host room for a parked stream"; return false; }
+                    if (!at.empty() || kvp_host_free.size() < n) { lost[m.s] = "K/V pool: no host room for a parked stream"; continue; }
                     at.assign(kvp_host_free.end() - (std::ptrdiff_t) n, kvp_host_free.end());
                     kvp_host_free.resize(kvp_host_free.size() - n);
-                } else if (m.runs.size() < n) { err = "K/V pool: a stream came back to fewer cells than it left"; return false; }
-                for (size_t i = 0; i < n; i += kKvpStage) {
+                } else if (m.runs.size() < n) { lost[m.s] = "K/V pool: a stream came back to fewer cells than it left"; continue; }
+                bool copied = !(test_fail > 0 && --test_fail == 0);
+                for (size_t i = 0; copied && i < n; i += kKvpStage) {
                     const int c = (int) std::min<size_t>(kKvpStage, n - i);
-                    for (int r = 0; r < 2; ++r) {
+                    for (int r = 0; copied && r < 2; ++r) {
                         const strata::core::OnDevice on_r(tp_dev[r]);
                         uint8_t* h[kKvpStage];
                         for (int k = 0; k < c; ++k) h[k] = kvp_host[r] + (uint64_t) at[i + (size_t) k] * kvp_run_bytes[r];
-                        if (!strata::core::kv_shared_move(kvp_mem[r], kvp_rp, m.runs.data() + i, h, c, kvp_stage[r], m.park)) { (void) sync_all(); err = "K/V pool: a stream's copy failed"; return false; }
+                        if (!strata::core::kv_shared_move(kvp_mem[r], kvp_rp, m.runs.data() + i, h, c, kvp_stage[r], m.park)) copied = false;
                     }
-                    if (!sync_all()) { err = "K/V pool: a stream's copy failed"; return false; }
+                    if (!sync_all()) { err = "K/V pool: a stream's copy failed, and a card with it"; return false; }
+                }
+                if (!copied) {
+                    if (!cards_ok()) { err = "K/V pool: a stream's copy failed, and a card with it"; return false; }
+                    lost[m.s] = "K/V pool: a stream's copy failed";
+                    continue;
                 }
                 if (!m.park) { kvp_host_free.insert(kvp_host_free.end(), at.begin(), at.end()); at.clear(); }
                 const double s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -17505,6 +17544,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch: K/V pool: slot %zu %s at %lld cells (%zu runs, %.1f ms)\n", m.s, m.park ? "parked" : "back",
                              (long long) bs[m.s].p, n, s * 1e3);
             }
+            for (size_t b = 0; b < bs.size(); ++b)
+                if (lost[b] != nullptr) {
+                    kvp_host_free.insert(kvp_host_free.end(), kvp_at[b].begin(), kvp_at[b].end());
+                    kvp_at[b].clear();
+                    slot_fault(b, lost[b]);
+                }
             return true;
         };
         // after a decision: the bytes, then every table that names other runs than before
@@ -17908,12 +17953,31 @@ int main(int argc, char** argv) {
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-24] a card that hangs keeps its kernels until the process is gone, and every destructor on the way out would wait for them
+        auto leave_if_hung = [&] {
+            bool hung = ver.gpu_released() || (tp_on && (tpv[0].gpu_released() || tpv[1].gpu_released()));
+#if defined(STRATA_HAVE_DFLASH2)
+            hung = hung || (bmtp != nullptr && bmtp->stuck());
+#endif
+            if (!hung) return;
+            std::fflush(stdout);
+            stall_report(stderr, 0);
+            strata::core::release_gpu_waits(stderr);
+            std::fprintf(stderr, "strata serve: a card hangs: the engine ends here so that the server starts it again\n");
+            std::fflush(stderr);
+            std::_Exit(1);
+        };
+#endif
+        // [claude 12-24] true: the batch goes on (a stream that failed has ended by itself: BDONE fault); false: the engine cannot, ERR is printed
         auto batch_step = [&](bool concurrent_read = false) -> bool {
 #if __has_include("strata/core/geometry_selected.hpp")
+            const bool busy_before = strata::core::progress().busy.load();
+            strata::core::progress().busy.store(true);   // (the waits before the window are watched too; an error leaves it on: so is the way out)
             {   // [claude 12-15] the last window's async commit has landed before this step stages or reads anything
                 WinEvt::get().host(1);
                 std::string we;
-                if (!(tp_on ? tpv[0] : ver).wait_commit(we)) { std::printf("ERR %s\n", we.c_str()); return false; }
+                if (!(tp_on ? tpv[0] : ver).wait_commit(we)) { std::printf("ERR %s\n", we.c_str()); leave_if_hung(); return false; }
                 WinEvt::get().host(2);
             }
 #endif
@@ -17946,6 +18010,9 @@ int main(int argc, char** argv) {
                 const int b = (int) ((next_slot + offset) % bs.size());
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (g_kvp_cells > 0 && kvp_wait[(size_t) b]) continue;
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (batch_mtp && bs[(size_t) b].active && !bs[(size_t) b].draft_ready) { slot_fault((size_t) b, "batch MTP: a live slot has no draft"); continue; }
 #endif
                 if (bs[(size_t) b].active) {
                     first[A] = S;
@@ -18068,9 +18135,14 @@ int main(int argc, char** argv) {
                 next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            const bool was_busy = busy_before;
+            if (S == 0) { strata::core::progress().busy.store(was_busy); return true; }
+#else
             if (S == 0) return true;
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
+#endif
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
@@ -18112,14 +18184,35 @@ int main(int argc, char** argv) {
                 std::printf("ERR the slots' penalty histories did not reach the card\n");
                 return false;
             }
-            if (!(tp_on ? tpv[0].run_slot_rows_tp(rows, S, tok, pos, win_pool_fn, dv_pool_user, outb, err)
-                        : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, concurrent_read)) || drive.d.failed) {
+            const bool ran = tp_on ? tpv[0].run_slot_rows_tp(rows, S, tok, pos, win_pool_fn, dv_pool_user, outb, err)
+                                   : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, concurrent_read);
+            if (!ran || drive.d.failed) {   // [claude 12-24] batch_fail.hpp: who ends, if not the engine
+                strata::core::Verifier& wv = tp_on ? tpv[0] : ver;
+                const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
+                const strata::core::BatchFail bf = ran ? strata::core::BatchFail::window : wv.batch_fail();
+                std::vector<int> in(active, active + A);
+                std::vector<double> since;
+                for (const int b : in) since.push_back(std::chrono::duration<double>(bs[(size_t) b].t0.time_since_epoch()).count());
+                const strata::core::BatchEnd end = fail_rule.decide(bf, in, since, wv.batch_fail_slot(), bf != strata::core::BatchFail::fatal && cards_ok());
+                if (end.fatal) {
+                    std::printf("ERR %s\n", why.c_str());
+                    leave_if_hung();
+                    return false;
+                }
+                drive.d.failed = false;
+                err.clear();
+                for (const int b : end.slots) slot_fault((size_t) b, why);
+                strata::core::progress_beat();
+                strata::core::progress().busy.store(was_busy);
+                return true;
+            }
+            fail_rule.good();
 #else
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, concurrent_read) || drive.d.failed) {
-#endif
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
+#endif
             const Clock::time_point w1 = Clock::now();
 #if __has_include("strata/core/geometry_selected.hpp")
             WinEvt::get().rec(1, (tp_on ? tpv[1] : ver).device(), (tp_on ? tpv[1] : ver).stream());
@@ -18175,6 +18268,9 @@ int main(int argc, char** argv) {
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
 #endif
                 std::printf("ERR %s\n", err.c_str());
+#if __has_include("strata/core/geometry_selected.hpp")
+                leave_if_hung();
+#endif
                 return false;
             }
             const Clock::time_point w2 = Clock::now();
@@ -18268,6 +18364,9 @@ int main(int argc, char** argv) {
                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
                         !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
                                                     sl.draft.data(), err)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (cards_ok()) { slot_fault((size_t) b, "batch MTP: " + err); err.clear(); continue; }
+#endif
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
                     }
@@ -18506,6 +18605,7 @@ int main(int argc, char** argv) {
                         commit_now();
                         if (!begun || !bmtp->finish(od, op, de)) {
                             std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", de.c_str());
+                            if (bmtp->stuck()) { std::printf("ERR %s\n", de.c_str()); leave_if_hung(); }
                             (void) cudaGetLastError();
                             bmtp.reset();
                         } else
@@ -18546,6 +18646,7 @@ int main(int argc, char** argv) {
                     hyb = bmtp->run_on(tpv[0].own_stream()) && bmtp->begin(tpv[0].own_R_all(), rows, m, nd, he);
                     if (!hyb) {
                         std::fprintf(stderr, "strata batch: the batched MTP drafter stops: %s\n", he.c_str());
+                        if (bmtp->stuck()) { std::printf("ERR %s\n", he.c_str()); leave_if_hung(); }
                         (void) cudaGetLastError();
                         bmtp.reset();
                     }
@@ -18553,6 +18654,7 @@ int main(int argc, char** argv) {
                 commit_now();   // (behind the round where there is one)
                 if (commit_failed) {
                     std::printf("ERR %s\n", err.c_str());
+                    leave_if_hung();
                     return false;
                 }
                 int32_t hy_t[strata::core::MtpBatch::kSlots];
@@ -18564,6 +18666,7 @@ int main(int argc, char** argv) {
                     hy_got = true;
                     hy_ok = bmtp->finish(hy_t, hy_p, he);
                     if (!hy_ok) std::fprintf(stderr, "strata batch: the batched MTP drafter: %s\n", he.c_str());
+                    if (bmtp->stuck()) { std::printf("ERR %s\n", he.c_str()); leave_if_hung(); }
                 };
                 if (hyb) strata::core::Dflash2Drafter::first_drafts = [&](int n, int32_t* f) {
                     hy_wait();

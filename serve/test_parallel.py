@@ -61,7 +61,8 @@ active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
 # #879: a prompt with NFSOLO / NFADMIT ends its first GEN / BGEN with DONE ... nonfinite (nothing emitted); one with
 # NFSLOT ends its slot with BDONE ... nonfinite after its second token
-fired, nf_slots = set(), set()
+# SLFAULT: its slot ends BDONE ... fault after its second token, the first time; SLFAULTS: every time
+fired, nf_slots, fault_slots = set(), set(), set()
 def window():        # one batch window: every active slot one token
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
@@ -72,6 +73,11 @@ def window():        # one batch window: every active slot one token
         if b in nf_slots and produced >= 2:
             nf_slots.discard(b)
             print(f"BDONE {b} {produced} nonfinite 1.0", flush=True)
+            del active[b]
+            continue
+        if b in fault_slots and produced >= 2:
+            fault_slots.discard(b)
+            print(f"BDONE {b} {produced} fault 1.0", flush=True)
             del active[b]
             continue
         t = left.pop(0) if left else 257
@@ -137,6 +143,9 @@ while True:
             continue
         if slot is not None and b"NFSLOT" in pb:
             nf_slots.add(slot)
+        if slot is not None and b"SLFAULT" in pb and (b"SLFAULTS" in pb or "slfault" not in fired):
+            fired.add("slfault")
+            fault_slots.add(slot)
         toks = reply(ids)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary

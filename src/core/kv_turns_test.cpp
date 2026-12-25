@@ -23,7 +23,7 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
     std::vector<Req> q, on(n);
     const double dt = 0.02;
     double t = 0, small_wait = 0, small_frozen = 0, big_frozen = 0;
-    int64_t done = 0, asked = 0;
+    int64_t done = 0, asked = 0, lost = 0;
     std::vector<double> moved(n, -1);
     for (; t < secs || !q.empty() || k.admitted() > 0; t += dt) {
         if (t > secs + 40000) { CHECK(false, "seed %u: stuck, %zu queued, %lld in", seed, q.size(), (long long) k.admitted()); break; }
@@ -67,6 +67,11 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
         for (const auto& m : mv) if (m.park) out += need[m.s];
         peak = out;
         CHECK(peak <= std::max(host, (int64_t) 0), "seed %u: host pool over while moving: %lld of %lld", seed, (long long) peak, (long long) host);
+        // [claude 12-24] a move whose copy failed: its stream ends (the engine's kvp_moves, then kvp_sync), parked or back, and every other one
+        // goes on: the checks below are the same with and without
+        if (seed % 3 == 0)
+            for (const auto& m : mv)
+                if (k.in(m.s) && u() < 0.05) { k.idle(m.s, t); k.release(m.s); need[m.s] = 0; ++done; ++lost; }
         std::set<int32_t> seen(k.free_runs.begin(), k.free_runs.end());
         seen.insert(k.lent.begin(), k.lent.end());
         size_t cnt = k.free_runs.size() + k.lent.size();
@@ -91,8 +96,8 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
     // a small stream stands still for one turn of each stream that starved, at most; a big one until all the others above their share had theirs
     CHECK(small_frozen <= k.starve + 2.0 * (double) n / (double) lanes * (k.quantum + 0.1), "seed %u: a small stream stood still %.1f s", seed, small_frozen);
     CHECK(big_frozen <= k.starve + 2.0 * (double) n * (k.quantum + 0.1), "seed %u: a big stream stood still %.1f s", seed, big_frozen);
-    if (print) std::printf("seed %u total %lld n %zu: %lld done, frozen small %.2f s big %.2f s, small waited %.1f s for a seat, parks %lld, evictions %lld, %.0f s\n", seed,
-                           (long long) total, n, (long long) done, small_frozen, big_frozen, small_wait, (long long) k.parks, (long long) k.evictions, t);
+    if (print) std::printf("seed %u total %lld n %zu: %lld done, %lld lost to a failed copy, frozen small %.2f s big %.2f s, small waited %.1f s for a seat, parks %lld, evictions %lld, %.0f s\n", seed,
+                           (long long) total, n, (long long) done, (long long) lost, small_frozen, big_frozen, small_wait, (long long) k.parks, (long long) k.evictions, t);
 }
 
 static void fixed_cases() {
@@ -153,7 +158,7 @@ int main(int argc, char** argv) {
     fixed_cases();
     const int seeds = argc > 1 ? std::atoi(argv[1]) : 40;
     for (int i = 1; i <= seeds; ++i) {
-        sim((uint32_t) i, 71, 64 * 65, 64, 16, 120, 0.05, 1.5, i <= 2);         // the pool of the round that froze
+        sim((uint32_t) i, 71, 64 * 65, 64, 16, 120, 0.05, 1.5, i <= 3);         // the pool of the round that froze
         sim((uint32_t) i + 1000, 256, 64 * 65, 64, 16, 120, 0.2, 1.5, i <= 3);  // a large pool, many without a limit
         sim((uint32_t) i + 2000, 66, 130, 8, 8, 60, 0.3, 1.0, i <= 3);         // little host RAM: requests queue, nothing else
         sim((uint32_t) i + 3000, 71, 0, 16, 16, 60, 0.0, 0.5, i <= 1);          // no host pool: nothing may be parked
