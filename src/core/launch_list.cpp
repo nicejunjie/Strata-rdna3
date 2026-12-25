@@ -70,6 +70,112 @@ cudaGraphExec_t launch_token() {
 }
 }  // namespace strata::core
 
+// ---- copies of the elastic memory between the cards (vmm.hpp): a chunk is open to its own card only
+extern "C" {
+hipError_t __real_hipMemcpyPeerAsync(void* d, int dd, const void* s, int sd, size_t n, hipStream_t q);
+hipError_t __real_hipMemcpyAsync(void* d, const void* s, size_t n, hipMemcpyKind k, hipStream_t q);
+hipError_t __real_hipMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, hipMemcpyKind k, hipStream_t q);
+hipError_t __real_hipEventRecord(hipEvent_t e, hipStream_t q);
+hipError_t __real_hipStreamWaitEvent(hipStream_t q, hipEvent_t e, unsigned int f);
+hipError_t __real_hipStreamIsCapturing(hipStream_t, hipStreamCaptureStatus*);
+}
+namespace strata::core {
+namespace {
+constexpr size_t kWirePiece = 16u << 20;
+constexpr int kWireSlots = 8;
+struct Wire {   // a card's buffer that every card reaches, and a stream of its own for the half of a copy the asking stream's card cannot do
+    std::mutex mu;
+    uint8_t* buf = nullptr;
+    hipStream_t q = nullptr;
+    struct Slot { std::mutex mu; hipEvent_t in = nullptr, out = nullptr; bool used = false; } slot[kWireSlots];
+    std::atomic<unsigned> next{0};
+};
+Wire* wire_of(int c) { static Wire* const w = new Wire[8]; return c >= 0 && c < 8 ? &w[c] : nullptr; }
+struct Block { void* d; size_t dp; const void* s; size_t sp; size_t w, h; };   // h rows of w bytes (h = 1: a plain copy)
+hipError_t put(const Block& b, hipStream_t q) {
+    return b.h == 1 ? __real_hipMemcpyAsync(b.d, b.s, b.w, hipMemcpyDeviceToDevice, q)
+                    : __real_hipMemcpy2DAsync(b.d, b.dp, b.s, b.sp, b.w, b.h, hipMemcpyDeviceToDevice, q);
+}
+// One piece through card `c`'s buffer, in the order of `q`: `pull` - c holds the source: its stream packs, q unpacks; else c holds the
+// destination: q packs, its stream unpacks and q waits.  A failure leaves nothing half done that a second try would not write again.
+hipError_t wire_piece(Wire& w, const Block& b, hipStream_t q, bool pull) {
+    const unsigned k = w.next.fetch_add(1) % kWireSlots;
+    Wire::Slot& s = w.slot[k];
+    std::lock_guard<std::mutex> own(s.mu);
+    hipError_t e;
+    if (s.used && (e = hipEventSynchronize(s.out)) != hipSuccess) return e;
+    uint8_t* const at = w.buf + (size_t) k * kWirePiece;
+    const Block pack{at, b.w, b.s, b.sp, b.w, b.h}, unpack{b.d, b.dp, at, b.w, b.w, b.h};
+    s.used = true;
+    std::lock_guard<std::mutex> lk(w.mu);   // the card's stream takes one piece's calls together
+    if (pull) {
+        if ((e = __real_hipEventRecord(s.out, q)) != hipSuccess || (e = __real_hipStreamWaitEvent(w.q, s.out, 0)) != hipSuccess || (e = put(pack, w.q)) != hipSuccess ||
+            (e = __real_hipEventRecord(s.in, w.q)) != hipSuccess || (e = __real_hipStreamWaitEvent(q, s.in, 0)) != hipSuccess || (e = put(unpack, q)) != hipSuccess) {
+            (void) __real_hipEventRecord(s.out, w.q);
+            return e;
+        }
+        return __real_hipEventRecord(s.out, q);
+    }
+    if ((e = put(pack, q)) != hipSuccess || (e = __real_hipEventRecord(s.in, q)) != hipSuccess || (e = __real_hipStreamWaitEvent(w.q, s.in, 0)) != hipSuccess) {
+        (void) __real_hipEventRecord(s.out, q);
+        return e;
+    }
+    e = put(unpack, w.q);
+    const hipError_t r = __real_hipEventRecord(s.out, w.q);
+    if (e != hipSuccess || (e = r) != hipSuccess) return e;
+    return __real_hipStreamWaitEvent(q, s.out, 0);
+}
+enum { DIRECT, WIRED, FAILED };
+/// Before a copy on `q`: DIRECT - every card it needs reaches both sides (chunks are opened for it where that is cheap); WIRED - done here.
+int cross(const Block& b, hipStream_t q, int dd, int sd, hipError_t& err) {
+    const int od = vmm_owner(b.d), os = vmm_owner(b.s);
+    if (od < 0 && os < 0) return DIRECT;
+    const size_t dn = b.dp * (b.h - 1) + b.w, sn = b.sp * (b.h - 1) + b.w;
+    hipDevice_t on = -1;
+    if ((q != nullptr ? hipStreamGetDevice(q, &on) : hipGetDevice(&on)) != hipSuccess) { (void) hipGetLastError(); on = -1; }
+    if (vmm_peers_slow() && on >= 0) {
+        const bool d_far = od >= 0 && od != (int) on && !vmm_open_to(b.d, dn, on), s_far = os >= 0 && os != (int) on && !vmm_open_to(b.s, sn, on);
+        if (!d_far && !s_far) return DIRECT;
+        Wire* const w = wire_of(d_far ? od : os);
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        if (d_far != s_far && w != nullptr && w->buf != nullptr && (b.h == 1 || b.w <= kWirePiece) &&
+            (q == nullptr || __real_hipStreamIsCapturing(q, &cap) == hipSuccess) && cap == hipStreamCaptureStatusNone) {
+            const size_t rows = b.h == 1 ? 1 : kWirePiece / b.w;
+            for (size_t r = 0; r < b.h; r += rows)
+                for (size_t x = 0; x < b.w; x += b.h == 1 ? kWirePiece : b.w) {
+                    const size_t bytes = b.h == 1 ? std::min(kWirePiece, b.w - x) : b.w, n = std::min(rows, b.h - r);
+                    const Block p{(uint8_t*) b.d + r * b.dp + x, b.dp, (const uint8_t*) b.s + r * b.sp + x, b.sp, bytes, n};
+                    if ((err = wire_piece(*w, p, q, s_far)) != hipSuccess) return FAILED;
+                }
+            return WIRED;
+        }
+        (void) hipGetLastError();
+    }
+    for (const int c : {(int) on, dd, sd, od, os}) {
+        if (c < 0) continue;
+        if ((od >= 0 && c != od && !vmm_peer_ready(b.d, dn, c, true)) || (os >= 0 && c != os && !vmm_peer_ready(b.s, sn, c, true))) { err = hipErrorInvalidValue; return FAILED; }
+    }
+    return DIRECT;
+}
+}
+void peer_wire_ready(const int* cards, int n) {
+    int was = 0;
+    (void) hipGetDevice(&was);
+    for (int i = 0; i < n; ++i) {
+        Wire* const w = wire_of(cards[i]);
+        if (w == nullptr || w->buf != nullptr || hipSetDevice(cards[i]) != hipSuccess) continue;
+        void* p = nullptr;
+        bool ok = hipStreamCreateWithFlags(&w->q, hipStreamNonBlocking) == hipSuccess;
+        for (auto& s : w->slot)
+            ok = ok && hipEventCreateWithFlags(&s.in, hipEventDisableTiming) == hipSuccess && hipEventCreateWithFlags(&s.out, hipEventDisableTiming) == hipSuccess;
+        ok = ok && hipMalloc(&p, kWirePiece * kWireSlots) == hipSuccess;
+        if (ok) w->buf = (uint8_t*) p;
+        else (void) hipGetLastError();   // no buffer: the chunks are opened as elsewhere
+    }
+    (void) hipSetDevice(was);
+}
+}  // namespace strata::core
+
 using strata::core::g_list;
 using strata::core::g_mode;
 using strata::core::LaunchList;
@@ -91,35 +197,23 @@ hipError_t __wrap_hipStreamIsCapturing(hipStream_t s, hipStreamCaptureStatus* st
 #define STRATA_LL_CALL(name, decl, args) \
     hipError_t __real_##name decl;       \
     hipError_t __wrap_##name decl { return swallowed(#name) ? hipSuccess : __real_##name args; }
-// (a chunk of the elastic memory is open to its own card only: to the copy's cards before it is queued, vmm.hpp)
-bool copy_reaches(const void* d, uint64_t dn, const void* s, uint64_t sn, hipStream_t q, int dd, int sd) {
-    const int od = strata::core::vmm_owner(d), os = strata::core::vmm_owner(s);
-    if (od < 0 && os < 0) return true;
-    hipDevice_t on = -1;
-    if ((q != nullptr ? hipStreamGetDevice(q, &on) : hipGetDevice(&on)) != hipSuccess) { (void) hipGetLastError(); on = -1; }
-    for (const int c : {(int) on, dd, sd, od, os}) {
-        if (c < 0) continue;
-        if (od >= 0 && c != od && !strata::core::vmm_peer_ready(d, dn, c, true)) return false;
-        if (os >= 0 && c != os && !strata::core::vmm_peer_ready(s, sn, c, true)) return false;
-    }
-    return true;
-}
-hipError_t __real_hipMemcpyPeerAsync(void* d, int dd, const void* s, int sd, size_t n, hipStream_t q);
 hipError_t __wrap_hipMemcpyPeerAsync(void* d, int dd, const void* s, int sd, size_t n, hipStream_t q) {
     if (swallowed("hipMemcpyPeerAsync")) return hipSuccess;
-    return copy_reaches(d, n, s, n, q, dd, sd) ? __real_hipMemcpyPeerAsync(d, dd, s, sd, n, q) : hipErrorInvalidValue;
+    hipError_t e = hipSuccess;
+    const int how = n == 0 ? strata::core::DIRECT : strata::core::cross({d, n, s, n, n, 1}, q, dd, sd, e);
+    return how == strata::core::DIRECT ? __real_hipMemcpyPeerAsync(d, dd, s, sd, n, q) : e;
 }
-hipError_t __real_hipMemcpyAsync(void* d, const void* s, size_t n, hipMemcpyKind k, hipStream_t q);
 hipError_t __wrap_hipMemcpyAsync(void* d, const void* s, size_t n, hipMemcpyKind k, hipStream_t q) {
     if (swallowed("hipMemcpyAsync")) return hipSuccess;
-    if (k != hipMemcpyHostToDevice && k != hipMemcpyDeviceToHost && !copy_reaches(d, n, s, n, q, -1, -1)) return hipErrorInvalidValue;
-    return __real_hipMemcpyAsync(d, s, n, k, q);
+    hipError_t e = hipSuccess;
+    const int how = n == 0 || k == hipMemcpyHostToDevice || k == hipMemcpyDeviceToHost ? strata::core::DIRECT : strata::core::cross({d, n, s, n, n, 1}, q, -1, -1, e);
+    return how == strata::core::DIRECT ? __real_hipMemcpyAsync(d, s, n, k, q) : e;
 }
-hipError_t __real_hipMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, hipMemcpyKind k, hipStream_t q);
 hipError_t __wrap_hipMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, hipMemcpyKind k, hipStream_t q) {
     if (swallowed("hipMemcpy2DAsync")) return hipSuccess;
-    if (h > 0 && k != hipMemcpyHostToDevice && k != hipMemcpyDeviceToHost && !copy_reaches(d, dp * (h - 1) + w, s, sp * (h - 1) + w, q, -1, -1)) return hipErrorInvalidValue;
-    return __real_hipMemcpy2DAsync(d, dp, s, sp, w, h, k, q);
+    hipError_t e = hipSuccess;
+    const int how = w == 0 || h == 0 || k == hipMemcpyHostToDevice || k == hipMemcpyDeviceToHost ? strata::core::DIRECT : strata::core::cross({d, dp, s, sp, w, h}, q, -1, -1, e);
+    return how == strata::core::DIRECT ? __real_hipMemcpy2DAsync(d, dp, s, sp, w, h, k, q) : e;
 }
 STRATA_LL_CALL(hipMemsetAsync, (void* d, int v, size_t n, hipStream_t q), (d, v, n, q))
 STRATA_LL_CALL(hipMemsetD32Async, (hipDeviceptr_t d, int v, size_t n, hipStream_t q), (d, v, n, q))

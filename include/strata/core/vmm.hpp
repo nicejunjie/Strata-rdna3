@@ -32,6 +32,13 @@ bool vmm_reserve_arena(uint64_t bytes);
 /// Addresses outside every range: true, nothing to do.
 bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying = false);
 int vmm_owner(const void* p);   ///< the card a range's chunk at `p` is on (-1: not in a range)
+bool vmm_open_to(const void* p, uint64_t bytes, int dev);   ///< `dev` reaches all of [p, p + bytes) already
+/// Where opening a chunk is slow (one custom kernel: 0.3 or 200 ms, no telling which) nothing is opened while requests run: the copies between
+/// the cards go through a small buffer on the receiving or the sending card that both reach since the start (launch_list.cpp).  `vmm_peer_probe`
+/// measures it, before anything else is allocated.  STRATA_PEER_WIRE=1 / 0: always / never.
+void vmm_peer_probe(const int* cards, int n);
+bool vmm_peers_slow();
+void peer_wire_ready(const int* cards, int n);   ///< launch_list.cpp: allocates those buffers
 #endif
 
 class VmmRange {
@@ -68,6 +75,7 @@ private:
 #if __has_include("strata/core/geometry_selected.hpp")
     friend bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying);
     friend int vmm_owner(const void* p);
+    friend bool vmm_open_to(const void* p, uint64_t bytes, int dev);
     std::vector<uint8_t> on_;   // per chunk: the cards it is mapped on (bit = card)
     int dev_ = -1;              // the card its chunks are on
 #endif

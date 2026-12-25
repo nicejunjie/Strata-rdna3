@@ -4143,6 +4143,7 @@ int main(int argc, char** argv) {
                 (void) cudaDeviceEnablePeerAccess(b, 0);   // (a failure shows where it is needed: the same call again)
             }
         (void) cudaGetLastError();
+        strata::core::vmm_peer_probe(cards.data(), (int) cards.size());
     }
 #endif
     // STRATA_PRIMARY_DEVICE: a later stage's list (`--split-device` values must be > 0) still assumes the

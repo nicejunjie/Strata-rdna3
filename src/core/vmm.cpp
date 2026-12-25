@@ -343,9 +343,55 @@ int vmm_owner(const void* p) {
         if (at >= r->base_ && at < r->base_ + r->h_.size() * a.gran) return r->dev_;
     return -1;
 }
+bool vmm_open_to(const void* p, uint64_t bytes, int dev) {
+    const Api& a = api();
+    if (!a.ok || bytes == 0 || dev < 0 || dev >= 8) return true;
+    const uint64_t at = (uint64_t) (uintptr_t) p;
+    Ranges& rs = ranges();
+    std::lock_guard<std::mutex> lk(rs.m);
+    for (const VmmRange* r : rs.all) {
+        if (at < r->base_ || at >= r->base_ + r->h_.size() * a.gran) continue;
+        const size_t lo = (size_t) ((at - r->base_) / a.gran), hi = std::min<size_t>(r->h_.size(), (size_t) ((at + bytes - r->base_ + a.gran - 1) / a.gran));
+        for (size_t c = lo; c < hi; ++c)
+            if (r->h_[c] != 0 && !(r->on_[c] >> dev & 1)) return false;
+        return true;
+    }
+    return true;
+}
+namespace {
+std::atomic<bool> g_peers_slow{false};
+}
+bool vmm_peers_slow() { return g_peers_slow.load(std::memory_order_relaxed); }
+void vmm_peer_probe(const int* cards, int n) {
+    const char* const e = std::getenv("STRATA_PEER_WIRE");
+    const Api& a = api();
+    if (!a.ok || n < 2 || (e != nullptr && e[0] == '0')) return;
+    double worst = 0;
+    int was = 0;
+    if (hipGetDevice(&was) != hipSuccess) { (void) hipGetLastError(); return; }
+    if (e == nullptr)
+        for (int i = 0; i < n; ++i) {
+            if (hipSetDevice(cards[i]) != hipSuccess) { (void) hipGetLastError(); continue; }
+            VmmRange r;
+            constexpr int64_t kTry = 96;
+            if (!r.reserve((uint64_t) kTry * a.gran) || !r.map_range(0, kTry, [] { return (VmmChunk) 0; })) continue;
+            for (int64_t c = 0; c < kTry; ++c) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!vmm_peer_ready(r.base() + (uint64_t) c * a.gran, a.gran, cards[(i + 1) % n], true)) break;
+                worst = std::max(worst, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+        }
+    (void) hipSetDevice(was);
+    if (e == nullptr && worst < 10.0) return;
+    g_peers_slow = true;
+    peer_wire_ready(cards, n);
+    std::fprintf(stderr, "strata vmm: opening memory to the other card takes up to %.0f ms here: copies between the cards go through a buffer both reach "
+                         "(STRATA_PEER_WIRE=0: they do not)\n", worst);
+}
 bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying) {
     const Api& a = api();
     if (!a.ok || bytes == 0 || dev < 0 || dev >= 8) return true;
+    if (!copying && vmm_peers_slow()) return true;   // the copy itself sees to it
     const uint64_t at = (uint64_t) (uintptr_t) p;
     Ranges& rs = ranges();
     std::lock_guard<std::mutex> lk(rs.m);
