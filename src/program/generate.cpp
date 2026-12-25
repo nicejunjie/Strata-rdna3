@@ -20035,7 +20035,7 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(c.dev);
                         ok = (i == 0 ? sp : stages[0]->sp).kv_stage_reserve(0, se) && ok;
                         if (c.stage) {   // [claude] q4ctx safety: its chunks go, its addresses stay (the next switch maps them again:
-                            // the start-up address arena never takes a range back, so a new range per switch used it up)
+                            // a new range per switch would only cost time)
                             for (int64_t k = 0; k < c.stage->chunks(); ++k)
                                 if (const strata::core::VmmChunk h = c.stage->unmap(k)) c.spare.push_back(h);
                         }
