@@ -330,6 +330,20 @@ class EngineUpdate(UpdaterCase):
                 self.assertEqual(self.resolved(), "0.1.45")
                 self.assertFalse((self.root / "ran.txt").exists())
 
+    def test_a_signed_package_with_a_file_its_manifest_does_not_list_is_refused(self):
+        self.install_current()
+        folder = fx.build_package(self.root / "extra", "0.1.46", key=self.key)
+        (folder / "libextra.so").write_bytes(b"loaded with the engine, covered by no signature")
+        from feed_tool import build_feed, pack_engine
+        (self.release / "engine").mkdir(parents=True)
+        pack_engine(folder, self.release / "engine")
+        build_feed(self.release, key=self.key, sequence=self.sequence + 1, engine_dir=self.release / "engine")
+        out = updater.run_update(self.ctx(), control=False)
+        self.assertEqual(out["exit_code"], 5, out)
+        self.assertIn("does not list (libextra.so)", out["results"][0]["error"])
+        self.assertEqual(self.resolved(), "0.1.45")
+        self.assertFalse((self.root / "ran.txt").exists())
+
     def test_a_downgrade_is_never_installed(self):
         self.install_current("0.1.45")
         self.publish(("0.1.44", fx.GOOD_ENGINE))

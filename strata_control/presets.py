@@ -136,6 +136,25 @@ def slot_key(choices: dict[str, Any], identity: dict[str, Any]) -> str:
     return tune_machine.stable_hash(key)
 
 
+def _slot_before_cards(choices: dict[str, Any], identity: dict[str, Any]) -> str | None:
+    """The place of a preset saved before the cards were part of it (None in a PC with one card: its place is the same)."""
+    hard = (identity.get("hardware") or {}).get("hard") or {}
+    if not hard.get("run_on"):
+        return None
+    without = {**identity, "hardware": {"hard": {k: v for k, v in hard.items() if k != "run_on"}}}
+    return slot_key(choices, without)
+
+
+def slot_in_use(choices: dict[str, Any], identity: dict[str, Any]) -> str:
+    """The place these choices have on these cards; while nothing was ever saved there, the one an older saved tuning is in, so that it is
+    shown with the reason it is not applied and can be switched off."""
+    idx = _index()
+    slot = slot_key(choices, identity)
+    old = _slot_before_cards(choices, identity)
+    entry = idx.get(old) if old and slot not in idx else None
+    return old if old and isinstance(entry, dict) and (entry.get("active") or entry.get("history")) else slot
+
+
 # --------------------------------------------------------------------------- identity and staleness
 
 def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str | None = None) -> dict[str, Any]:
@@ -170,6 +189,8 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     if oh and nh:
         if oh.get("gpus") != nh.get("gpus"):
             hard.append("the graphics card changed")
+        elif nh.get("run_on") and not oh.get("run_on"):
+            hard.append("it was saved before Strata noted which graphics cards a tuning is for")
         elif oh.get("run_on") != nh.get("run_on"):
             hard.append("the model runs on other graphics cards")
         if oh.get("cpu") != nh.get("cpu") or oh.get("logical") != nh.get("logical"):
@@ -325,6 +346,10 @@ def activate_preset(ref: str) -> dict[str, Any]:
     p["previous"] = entry.get("active")
     entry["active"] = p["id"]
     idx[p["slot"]] = entry
+    old = idx.get(_slot_before_cards(p.get("choices") or {}, p.get("identity") or {}) or "")
+    if isinstance(old, dict) and old.get("active"):       # one for the same choices from before the cards counted: this one takes its place
+        old.setdefault("history", []).append(old["active"])
+        old["active"] = None
     _write_json(_path(p["id"]), {k: v for k, v in p.items() if k != "active"})
     _save_index(idx)
     p["active"] = True
@@ -455,7 +480,7 @@ def overlay(cfg: dict[str, Any], *, now: dict[str, Any] | None = None, use: str 
             return cfg, info
         choices = choices_from_config(cfg, use=use)
         now = now or current_identity(cfg)
-        entry = _index().get(slot_key(choices, now))
+        entry = _index().get(slot_in_use(choices, now))
         if not isinstance(entry, dict) or not entry.get("active"):
             return cfg, info
         preset = load(entry["active"])

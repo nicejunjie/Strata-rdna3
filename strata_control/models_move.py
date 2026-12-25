@@ -412,6 +412,7 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
     before = _read_state(old)
     if not (_same_path(before.get("from", ""), old) and _same_path(before.get("to", ""), new)):
         before = {}
+    unfinished = bool(before)          # an earlier run moved files between these folders: whatever becomes of this one, that is not forgotten
     try:
         from strata_control import procs
         token = procs.start_token(os.getpid())
@@ -428,6 +429,7 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
     last_emit = [0.0]
     started = now()
     seen_inodes: dict[tuple, Path] = {}
+    set_aside: list[tuple] = []        # (the other file, its name, our source) of the file being moved
     base_event = lambda **kw: {"event": "progress", "total": total, "same_drive": same, **kw}
 
     def progress(current: str, group: str, index: int, force: bool = False):
@@ -462,6 +464,7 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                     if not already:                        # another file with this name: it stays, beside ours
                         try:
                             os.replace(dst, _set_aside(dst))
+                            set_aside[:] = [(_set_aside(dst), dst, src)]
                         except OSError as err:
                             raise MoveError("io", f"Strata could not keep the {dst.name} that is in the new folder.", f"{type(err).__name__}: {err}") from err
                 if already:
@@ -534,7 +537,7 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
     except Stopped:
         repoint()
         state.update(state="stopped")
-        if files_moved:
+        if files_moved or unfinished:
             _save_state(old, new, **state)
         else:
             _clear_state(old, new)
@@ -544,13 +547,21 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
     except MoveError as err:
         repoint()
         state.update(state="failed", error=err.code)
-        if files_moved:
+        if files_moved or unfinished:
             _save_state(old, new, **state)
         else:
             _clear_state(old, new)
         err.summary = {"moved": moved_groups, "remaining": [g for g, n in left.items() if n > 0], "bytes_moved": done_bytes, "total_bytes": total,
                        "files_moved": files_moved}
         raise
+    finally:
+        # it ended before ours was in place: the file that was there gets its name back
+        for aside, dst, src in set_aside:
+            if src.exists() and aside.exists() and not dst.exists():
+                try:
+                    os.replace(aside, dst)
+                except OSError:
+                    pass
 
 
 def _put_back(aside: Path, dst: Path, theirs: bool) -> None:

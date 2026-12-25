@@ -88,6 +88,7 @@ from serve import lifeline  # noqa: E402
 from serve import admission  # noqa: E402
 from serve import schedule  # noqa: E402
 from serve import ds4_pics  # noqa: E402
+from serve import image_url  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -3603,6 +3604,7 @@ class StrataEngine:
 
 IMAGE_URL_S = 120.0             # ... within this time in all
 IMAGE_URL_HOPS = 5              # ... after at most this many redirects
+IMAGE_URL_PRIVATE = False      # ... and only from public addresses (the config's image_url_private: also this computer and its network)
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -3888,14 +3890,21 @@ class Vision:
     @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
-        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
+        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection.
+        Only public addresses are connected to, at each redirect again, and what failed is not said (serve/image_url.py)."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
         # [claude 12-25] IMAGE_URL_S in all, IMAGE_URL_HOPS redirects: urlopen's timeout is for one read, so a server that sends a byte now
         # and then held the request for ever.  At the end the connection is shut down under the read.
         socks, late = [], threading.Event()
 
-        def opened(kind):
+        def opened(kind, req):
+            proxied = req.has_proxy() or bool(getattr(req, "_tunnel_host", None))
+            if proxied:
+                image_url.check_behind_proxy(urlsplit(req.full_url).hostname or "", IMAGE_URL_PRIVATE)
+
             def connect(self):
+                if not proxied:            # (http.client opens its socket through this, then does TLS with the name)
+                    self._create_connection = lambda where, timeout, source=None: image_url.connect(*where, timeout, IMAGE_URL_PRIVATE)
                 kind.connect(self)
                 socks.append(self.sock)
                 if late.is_set():
@@ -3904,18 +3913,18 @@ class Vision:
 
         class Http(urllib.request.HTTPHandler):
             def http_open(self, req):
-                return self.do_open(opened(HTTPConnection), req)
+                return self.do_open(opened(HTTPConnection, req), req)
 
         class Https(urllib.request.HTTPSHandler):
             def https_open(self, req):
-                return self.do_open(opened(HTTPSConnection), req, context=self._context)
+                return self.do_open(opened(HTTPSConnection, req), req, context=self._context)
 
         class Redirects(urllib.request.HTTPRedirectHandler):
             max_redirections = IMAGE_URL_HOPS
 
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 if not newurl.lower().startswith(("http://", "https://")):
-                    raise ValueError("the image URL leads to an address that is not http(s)")
+                    raise ValueError(image_url.UNREADABLE)
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
         def end():
@@ -3936,10 +3945,14 @@ class Vision:
                     raise ValueError(too_big)
                 data = r.read(IMAGE_URL_MAX + 1)
                 if size.isdigit() and len(data) < int(size):     # (a read with a size does not say so itself)
-                    raise ValueError("the image URL could not be read: it ended early")
-        except (OSError, HTTPException) as e:
-            why = f"it took more than {IMAGE_URL_S:g} s" if late.is_set() else e
-            raise ValueError(f"the image URL could not be read: {why}") from None
+                    raise ValueError(image_url.UNREADABLE)
+        except (OSError, HTTPException, UnicodeError) as e:      # (UnicodeError: a host name that is none)
+            if not late.is_set():
+                print(f"[strata] an image URL could not be read: {type(e).__name__}"
+                      + (" (its address is not public; the config's \"image_url_private\": true allows it)"
+                         if isinstance(getattr(e, "reason", e), image_url.PrivateAddress) else ""), flush=True)
+                raise ValueError(image_url.UNREADABLE) from None
+            raise ValueError(f"the image URL could not be read: it took more than {IMAGE_URL_S:g} s") from None
         finally:
             timer.cancel()
         if late.is_set():
@@ -9922,6 +9935,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         # missing shard or a plugin would break the promise the flag makes.
         env = child_env(cfg, offline=a.offline)
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+        global IMAGE_URL_PRIVATE
+        IMAGE_URL_PRIVATE = image_url.allowed_private(cfg)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())

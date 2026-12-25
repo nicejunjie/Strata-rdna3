@@ -226,6 +226,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
                 if (staging / exe_name).is_file():
                     (staging / exe_name).chmod(0o755)
         ec.verify(ec.read_manifest(staging), full=True)
+        ec.refuse_unlisted(ec.read_manifest(staging))
         staging.rename(folder)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -319,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             component = ec.read_manifest(a.verify)
             ec.verify(component, full=True)
+            ec.refuse_unlisted(component)
         except ec.ComponentProblem as exc:
             print(f"{a.verify}: REFUSED: {exc}")
             return 1

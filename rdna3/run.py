@@ -80,9 +80,9 @@ def config(setup, data, gpus=None, vision=True):
         need |= {"vision encoder": Path(cfg["vision"]["exe"]), "mmproj": Path(cfg["vision"]["mmproj"])}
     missing = [f"{what}: {path}" for what, path in need.items() if not path.is_file()]
     if missing:
-        sys.exit("missing (rdna3/README.md, step 4):\n  " + "\n  ".join(missing))
+        sys.exit("missing (rdna3/README.md, step 3):\n  " + "\n  ".join(missing))
     if not (pack / "experts.bin").is_file():
-        # the measured setups read the experts from one prepacked file (rdna3/README.md, step 5)
+        # the measured setups read the experts from one prepacked file (rdna3/README.md, step 4)
         sys.exit(f"{pack / 'experts.bin'} is missing; write it once with\n"
                  f"  STRATA_GGUF_PY={ROOT / 'third_party/llama.cpp/gguf-py'} .venv/bin/python tools/iq_pack.py "
                  f"--gguf {shard} --out {pack}" + (" --compat-bf16" if "unsloth" in pack.name else "") + " --experts-bin")

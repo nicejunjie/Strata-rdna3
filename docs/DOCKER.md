@@ -34,7 +34,8 @@ A wrong pick does no harm: the container starts, says in plain words that the en
 
 **Ready-made images are published from version 0.2.1 on**, to the GitHub Container Registry: `ghcr.io/niko1221/strata:<version>-<flavor>`
 (for example `0.2.3-cuda13`), and `ghcr.io/niko1221/strata:latest-<flavor>` for the newest release of that flavor. Pin the version
-tag if you want updates only when you decide. The examples below use these images. If you built an image yourself
+tag if you want updates only when you decide. They are the original project's builds and do not have this repository's changes; for
+those, [build the image yourself](#build-it-yourself). The examples below use these images. If you built an image yourself
 ([Build it yourself](#build-it-yourself)), use the tag you gave it (for example `strata:0.2.3-cuda13`) in their place.
 
 ## One command per card
@@ -100,6 +101,8 @@ cp .env.example .env              # set MODEL=..., API_KEY=...
 docker compose -f docker-compose.nvidia.yml up -d
 docker compose -f docker-compose.nvidia.yml logs -f
 ```
+
+For an AMD card also set `STRATA_IMAGE=` in `.env`: there is one image per card family (the top of `docker-compose.amd.yml` lists them).
 
 They set what the commands above set: the GPU (`deploy.resources.reservations.devices` for NVIDIA, `/dev/kfd` and
 `/dev/dri` plus the `video` and `render` groups for AMD, `/dev/dri` for Intel), `ulimits.memlock`, `shm_size`, a two-minute

@@ -163,6 +163,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <hip/hip_version.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -401,7 +402,9 @@ bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying) {
         int64_t given = 0;
         const auto t0 = std::chrono::steady_clock::now();
         for (int64_t c = lo; c < hi; ++c) {
-            if (r->h_[(size_t) c] == 0 || (r->on_[(size_t) c] >> dev & 1)) continue;
+            // on_ 0 with a chunk in it: its own thread has mapped it and not yet opened it to its card (set_access), and what is given
+            // here would be taken away by that call; nothing copies to a chunk before it is there
+            if (r->h_[(size_t) c] == 0 || r->on_[(size_t) c] == 0 || (r->on_[(size_t) c] >> dev & 1)) continue;
             hipMemAccessDesc dl[8];
             int nd = 0;
             const uint8_t on = (uint8_t) (r->on_[(size_t) c] | 1u << dev);
@@ -532,6 +535,9 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
         fail("hipMemMap", e);
         return false;
     }
+#if STRATA_VMM_PER_DEVICE
+    std::lock_guard<std::mutex> lk(ranges().m);   // read by the other card's copies (vmm_peer_ready, vmm_open_to)
+#endif
     h_[(size_t) i] = h;
     return true;
 }
@@ -595,10 +601,28 @@ VmmChunk VmmRange::unmap(int64_t i) {
     vmm_check_idle("unmap");
 #endif
     const VmmChunk h = h_[(size_t) i];
-    if (const hipError_t e = hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran); e != hipSuccess) { fail("hipMemUnmap", e); return 0; }
-    h_[(size_t) i] = 0;
 #if STRATA_VMM_PER_DEVICE
-    on_[(size_t) i] = 0;
+    // gone from the book before it is gone from the addresses: vmm_peer_ready opens a chunk to its card under this lock, and must not
+    // find one that is being unmapped
+    uint8_t on;
+    {
+        std::lock_guard<std::mutex> lk(ranges().m);
+        on = on_[(size_t) i];
+        h_[(size_t) i] = 0;
+        on_[(size_t) i] = 0;
+    }
+#endif
+    if (const hipError_t e = hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran); e != hipSuccess) {
+        fail("hipMemUnmap", e);
+#if STRATA_VMM_PER_DEVICE
+        std::lock_guard<std::mutex> lk(ranges().m);
+        h_[(size_t) i] = h;
+        on_[(size_t) i] = on;
+#endif
+        return 0;
+    }
+#if !STRATA_VMM_PER_DEVICE
+    h_[(size_t) i] = 0;
 #endif
     return h;
 }

@@ -53,6 +53,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -871,10 +872,27 @@ def ask(question, choices, default, yes):
         say(f"  please answer one of: {', '.join(choices)}")
 
 
+class _HeadStaysHead(urllib.request.HTTPRedirectHandler):
+    """Python up to 3.12 asks for a redirected HEAD with a GET: the server then starts to send the whole model file."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and req.get_method() == "HEAD":
+            new.method = "HEAD"
+        return new
+
+
+_opener_set = False
+
+
 def _urlopen(req, timeout=None):
     """Every network request of this file goes through here: starting and serving never reach the network
     (strata_control/acquisition.py), only an explicit setup, update or install does."""
     acquisition.require("a download")
+    global _opener_set
+    if not _opener_set:
+        urllib.request.install_opener(urllib.request.build_opener(_HeadStaysHead))
+        _opener_set = True
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.URLError as e:
@@ -4374,7 +4392,7 @@ def engine_from_feed(eng: Path, updating: bool = False) -> Path | None:
         # a first engine may be upstream's, and is said to be; an update never takes it by itself (no_engine_source)
         upstream = not updating and not release_source.feed() and not env.get("STRATA_UPDATE_FEED")
         if upstream:
-            say(f"  ({release_source.SOURCE['project']} publishes no ready-made engine: this is {REPO}'s, without this project's work)")
+            say_whose_engine(release_source.UPSTREAM_FEED)
         run = subprocess.run([sys.executable, str(ROOT / "strata.py"), "update", "--no-control", "--output", "json",
                               *(["--feed", release_source.UPSTREAM_FEED] if upstream else [])],
                              env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=3600)
@@ -4448,6 +4466,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
                 continue
             warn(f"no ready-made AMD engine at {base} ({e})")
             return engine_from_feed(eng, updating)
+    say_whose_engine(base)
     say("  Downloading the ready-made Strata engine for AMD GPUs (with the ROCm libraries it uses) ...")
     download(base + WIN_HIP_ASSET, z, "Strata AMD engine")
     try:
@@ -5249,6 +5268,7 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
                     return got
             warn(f"no ready-made engine at {base} ({e})" + ("" if updating else ": compiling instead"))
             return None
+    say_whose_engine(base)
     say("  Downloading the ready-made Strata engine" + (" (CUDA 12, experimental)" if int(toolkit) == 12 else "") + " ...")
     download(base + asset, z, "Strata engine")
     try:
@@ -5351,6 +5371,14 @@ def engine_update_note() -> None:
             warn(f"the installed engine ({meta.get('version') or 'unknown version'}) is older than this Strata expects: "
                  "starting it as it is. Starting never updates anything; run "
                  + ("UPDATE.bat" if WIN else "./update.sh") + " (or `strata install --update`) to update it")
+
+
+def say_whose_engine(base) -> None:
+    """[rdna3 fork] Before a ready-made engine is fetched from the original project: say whose build it is."""
+    if f"github.com/{REPO}/" in str(base):
+        from strata_control import release_source
+        warn(f"this ready-made engine is the original project's build ({REPO}): it does not have the changes of "
+             f"{release_source.SOURCE['project']}, which publishes none of its own")
 
 
 def no_engine_source(url_base) -> bool:
@@ -5570,10 +5598,12 @@ def install_build_tools(gpu, yes):
             if repo is None:
                 fail("the CUDA Toolkit can be installed automatically on Ubuntu 22.04 / 24.04 and Debian 12 / 13 only",
                      "install it from https://developer.nvidia.com/cuda-downloads and run it again")
-            deb = Path("/tmp/cuda-keyring.deb")
-            download(f"https://developer.download.nvidia.com/compute/cuda/repos/{repo}/x86_64/cuda-keyring_1.1-1_all.deb",
-                     deb, "CUDA repository key")
-            run(["sudo", "dpkg", "-i", str(deb)])
+            # installed as root: a new folder of this account's own, not a name in /tmp anyone can put a file (and its .done mark) at first
+            with tempfile.TemporaryDirectory(prefix="strata-cuda-key-") as private:
+                deb = Path(private) / "cuda-keyring.deb"
+                download(f"https://developer.download.nvidia.com/compute/cuda/repos/{repo}/x86_64/cuda-keyring_1.1-1_all.deb",
+                         deb, "CUDA repository key")
+                run(["sudo", "dpkg", "-i", str(deb)])
             run(["sudo", "apt-get", "update"])
             if repo.startswith("ubuntu"):                  # as before: 13.0, and a failed install stops setup here
                 run(["sudo", "apt-get", "install", "-y", "cuda-toolkit-13-0"])

@@ -2,12 +2,13 @@ import '../scripts/host-session.mjs';      // the host's cookie, as a browser wo
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { createControl } from '../server/control-runtime.mjs';
+import { REAL_VARIANTS } from '../server/real-model-catalog.mjs';
 
 /**
  * The host's side of "closing always ends what this app started":
@@ -63,6 +64,32 @@ test('SIGTERM and SIGHUP end the host through the clean shutdown (exit 0)', { sk
     assert.notEqual(result, 'timeout', `${signal}: the host did not end`);
     assert.deepEqual(result, { code: 0, sig: null }, signal);
   }
+});
+
+test('Quitting ends the llama-server too, and its key is neither on its command line nor in the open status routes', { skip: process.platform === 'win32' && 'the stand-in engine is a script' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'strata-host-engine-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const model = join(home, 'models', 'qwen2.5-0.5b-q4km'), engine = join(home, 'llama-server'), note = join(home, 'note.json'), key = 'sk-test-key-0123';
+  await mkdir(model, { recursive: true }); await mkdir(join(home, 'data'));
+  const row = REAL_VARIANTS.find(v => v.id === 'qwen2.5-0.5b-q4km'), file = join(model, row.source.file);
+  await writeFile(file, 'GGUF'); await truncate(file, row.source.bytes);       // the right size, no content (a sparse file)
+  await writeFile(engine, `#!${process.execPath}
+const http = require('node:http'), args = process.argv.slice(2);
+require('node:fs').writeFileSync(${JSON.stringify(note)}, JSON.stringify({ pid: process.pid, args, key: process.env.LLAMA_API_KEY }));
+http.createServer((q, r) => r.end('{"status":"ok"}')).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');
+`, { mode: 0o755 });
+  await writeFile(join(home, 'data', 'state.json'), JSON.stringify({ loaded: 'qwen2.5-0.5b-q4km', current: 'qwen2.5-0.5b-q4km', expert: { 'server.port': await freePort() }, serving: { apiKey: key } }), { mode: 0o644 });
+  const h = await startHost({ STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_LLAMA_SERVER: engine });
+  t.after(h.done); t.after(() => h.host.kill('SIGKILL'));
+  assert.equal((await stat(join(home, 'data', 'state.json'))).mode & 0o077, 0, 'an older state file is closed to other users');
+  const health = async () => (await fetch(`http://127.0.0.1:${h.port}/api/health`)).text();
+  assert.ok(await until(async () => /"running":true/.test(await health())), 'the host starts the model that was loaded');
+  const started = JSON.parse(await readFile(note, 'utf8'));
+  t.after(() => { try { process.kill(started.pid, 'SIGKILL'); } catch { /* gone */ } });
+  assert.equal(started.key, key); assert.ok(!started.args.join(' ').includes(key));
+  assert.ok(!(await health()).includes(key));
+  h.host.kill('SIGTERM');
+  assert.ok(await until(() => !alive(started.pid), 15000), 'the engine outlived the app');
 });
 
 test('Started by the shell (STRATA_EXIT_WITH_PARENT=1), the host leaves when its parent is killed', async t => {

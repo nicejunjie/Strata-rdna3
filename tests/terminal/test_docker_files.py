@@ -140,9 +140,14 @@ class Document(unittest.TestCase):
         doc = (ROOT / "docs" / "DOCKER.md").read_text(encoding="utf-8")
         for tag in ("0.2.3-cuda13", "0.2.3-cuda12", "0.2.3-rocm-gfx120x", "0.2.3-rocm-gfx110x", "0.2.3-rocm-gfx1151", "0.2.3-sycl"):
             self.assertIn(tag, doc)
-        for name, tag in (("docker-compose.nvidia.yml", "ghcr.io/niko1221/strata:0.2.3-cuda13"), ("docker-compose.amd.yml", "ghcr.io/niko1221/strata:0.2.3-rocm-gfx120x"),
-                          ("docker-compose.intel.yml", "ghcr.io/niko1221/strata:0.2.3-sycl")):
+        for name, tag in (("docker-compose.nvidia.yml", "ghcr.io/niko1221/strata:0.2.3-cuda13"), ("docker-compose.intel.yml", "ghcr.io/niko1221/strata:0.2.3-sycl")):
             self.assertIn(tag, (DOCKER / "compose" / name).read_text(encoding="utf-8"))
+
+    def test_the_amd_file_asks_for_the_image_of_the_card(self):
+        text = (DOCKER / "compose" / "docker-compose.amd.yml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"image: \$\{STRATA_IMAGE:\?[^}]+\}")       # no default: one family's image cannot run on another's card
+        for tag in ("0.2.3-rocm-gfx110x", "0.2.3-rocm-gfx120x", "0.2.3-rocm-gfx1151"):
+            self.assertIn(tag, text)
 
     def test_the_user_doc_says_images_are_published_from_0_2_1(self):
         doc = (ROOT / "docs" / "DOCKER.md").read_text(encoding="utf-8")

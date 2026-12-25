@@ -1,7 +1,10 @@
 """The terminal archive's pins: the interpreter digests, the hash-pinned wheel locks, and the launchers that prefer the
 bundled runtime. Offline: nothing is downloaded (the build and the smoke test do that)."""
 
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -113,11 +116,51 @@ class Launchers(unittest.TestCase):
     def test_start_here_setup_and_update_use_it(self):
         bat = (ROOT / "START-HERE.bat").read_text(encoding="utf-8")
         self.assertLess(bat.index('if exist "python\\python.exe" goto bundled'), bat.index("call :findpy"))
+        # the Python installer from python.org runs only once its signature has been looked at
+        fetch = next(line for line in bat.splitlines() if "python.org/ftp" in line)
+        self.assertLess(fetch.index("Invoke-WebRequest"), fetch.index("Get-AuthenticodeSignature"))
+        self.assertLess(fetch.index("Get-AuthenticodeSignature"), fetch.index("Start-Process"))
+        self.assertLess(len(fetch), 8000)                             # cmd's longest line is 8191 characters
+        self.assertNotIn("%TEMP%", bat)
         self.assertIn("START-HERE.bat", (ROOT / "SETUP.bat").read_text(encoding="utf-8"))
         self.assertIn("START-HERE.bat", (ROOT / "UPDATE.bat").read_text(encoding="utf-8"))
         sh = (ROOT / "setup.sh").read_text(encoding="utf-8")
         self.assertLess(sh.index("exec python/bin/python3"), sh.index("if [ ! -x .venv/bin/python ]"))
         self.assertIn("setup.sh", (ROOT / "update.sh").read_text(encoding="utf-8"))
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs bash")
+class HipLinuxBuild(unittest.TestCase):
+    """build_hip_linux.sh with stand-in tools: a failed step ends it, and what an earlier run built is not packed."""
+
+    def run_it(self, work: Path, fail: str):
+        bin_dir = work / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        # `cmake --build DIR` makes nothing and fails for the target named in `fail`; for the others it makes the program
+        (bin_dir / "cmake").write_text(f'''#!/bin/bash
+[ "$1" = --build ] || exit 0
+case "$2" in */b) p=$2/strata;; */bv) p=$2/bin/strata-vision;; */bh) p=$2/bin/strata-vision-hip;; esac
+[ "$(basename "$2")" = "{fail}" ] && {{ echo "the compiler said no"; exit 1; }}
+mkdir -p "$(dirname "$p")"; printf '#!/bin/sh\\n' > "$p"; chmod +x "$p"
+''')
+        (bin_dir / "cmake").chmod(0o755)
+        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "VARIANT": "rx7900", "LLAMA": str(work), "HP": str(work), "OUT": str(work / "out"),
+               "VISION_ONLY": ""}
+        return subprocess.run(["bash", str(ROOT / "packaging" / "build_hip_linux.sh")], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_a_failed_step_ends_it_and_an_old_program_is_not_used(self):
+        for step, program in (("b", "b/strata"), ("bv", "bv/bin/strata-vision"), ("bh", "bh/bin/strata-vision-hip")):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp) / "out" / program
+                old.parent.mkdir(parents=True)
+                old.write_text("an earlier run's")
+                old.chmod(0o755)
+                r = self.run_it(Path(tmp), step)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("the compiler said no", r.stderr)
+                self.assertFalse(old.exists())
+                self.assertFalse((Path(tmp) / "out" / "stage").exists())
+                self.assertIn("ABORT", (Path(tmp) / "out" / "build.status").read_text())
 
 
 if __name__ == "__main__":

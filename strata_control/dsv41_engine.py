@@ -86,6 +86,7 @@ def install_package(dest: Path, package: str | os.PathLike, *, emit: Callable[[s
         try:
             ec.verify_signature(component, {**os.environ, ec.ENV_REQUIRE_SIGNED: "1"})
             ec.verify(component, full=True)
+            ec.refuse_unlisted(component)
         except ec.ComponentProblem as exc:
             emit(f"{src.name} did not pass its check ({exc}). It may be damaged or not from the Strata release: download it again from the release page.")
             return None

@@ -1,6 +1,6 @@
 import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { accessSync, chmodSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
 import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './model-folder.mjs';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -30,6 +30,11 @@ function resolveHome() {
 export const HOME = resolveHome();
 export const DATA_DIR = join(HOME, 'data');
 const STATE_FILE = join(DATA_DIR, 'state.json');
+
+/** It holds the API key of Serving: for this user only. (Windows: the folder is in the user's profile, which other users cannot read.) */
+const OWNER_ONLY = 0o600;
+try { if (process.platform !== 'win32') chmodSync(STATE_FILE, OWNER_ONLY); } catch { /* not there yet, or a file system without modes */ }
+const writeState = value => writeFileSync(STATE_FILE, JSON.stringify(value, null, 2), { mode: OWNER_ONLY });
 
 const DEFAULTS = {
   version: 1,
@@ -134,7 +139,7 @@ export function changeModelsDirectory(directory) {
   const installedByDirectory = { ...state.installedByDirectory, [MODELS_DIR]: state.installed ?? {} };
   const updated = { ...state, modelsDir: next, installedByDirectory, installed: installedByDirectory[next] ?? {}, current: null, loaded: null };
   // Commit the preference before exposing it; a persistence error leaves the old library active.
-  writeFileSync(STATE_FILE, JSON.stringify(updated, null, 2));
+  writeState(updated);
   state = updated; MODELS_DIR = next;
   return true;
 }
@@ -145,7 +150,7 @@ export function get() {
 
 export function save() {
   try {
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+    writeState(state);
   } catch (err) {
     console.error('[strata] could not persist state:', err.message);
   }

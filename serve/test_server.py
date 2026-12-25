@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -5477,13 +5478,13 @@ class ImageSources(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            with mock.patch.object(server, "IMAGE_URL_MAX", 1000):
+            with mock.patch.object(server, "IMAGE_URL_MAX", 1000), mock.patch.object(server, "IMAGE_URL_PRIVATE", True):
                 for q in ("", "?length"):
                     with self.subTest(q=q):
                         self.assertEqual(server.Vision.load(base + "/small" + q), b"x" * 100)
                         with self.assertRaisesRegex(ValueError, "is over"):
                             server.Vision.load(base + "/big" + q)
-                with self.assertRaisesRegex(ValueError, "could not be read: HTTP Error 404"):
+                with self.assertRaisesRegex(ValueError, "^" + re.escape(server.image_url.UNREADABLE) + "$"):
                     server.Vision.load(base + "/missing")
         finally:
             httpd.shutdown()

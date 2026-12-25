@@ -7,8 +7,9 @@
 #   1. finds out which computer this is (system, processor, graphics card) so it can fetch the right archive;
 #   2. downloads the Terminal archive named in the release folder's install-manifest.txt and checks its SHA-256 against it;
 #   3. unpacks it into  ${XDG_DATA_HOME:-~/.local/share}/strata/terminal/<version>  (no administrator rights, nothing outside your home);
-#   4. checks the release's signed feed with the Terminal it just unpacked (`strata update --check`); if that check fails, it removes
-#      what it unpacked and stops;
+#   4. has the Terminal it just unpacked check the folder's signed update feed (`strata update --check`); if that fails, it removes what it
+#      unpacked and stops. This says that later engines and updates from the folder can be verified. It does NOT verify the Terminal: that is
+#      the program doing the check, and step 2's manifest is not signed. Whoever controls the folder controls what is installed here;
 #   5. puts a `strata` link in ~/.local/bin and prints:  Installed. Run: strata launch
 #
 # The engine (the part that talks to your graphics card) and the model are NOT part of this: `strata launch` fetches the engine for
@@ -89,7 +90,7 @@ say "Downloading…"
 fetch "$FEED/$rel" "$work/terminal.tar.gz" || die "the download failed. Check your internet connection and run this again; nothing was installed."
 got=$(sha "$work/terminal.tar.gz")
 [ "$got" = "$want" ] || die "the download does not match the release's checksum (got $got, wanted $want). It was not installed; try again, and if it repeats the release folder is damaged."
-say "  Checksum ok."
+say "  Checksum ok: the download is the one this folder names."
 
 # ---- 3. unpack
 dest="$DATA_DIR/terminal/$version"
@@ -110,13 +111,14 @@ if [ "${STRATA_INSTALL_TEST_TRUST:-}" = 1 ]; then
   fetch "$FEED/test-trust.json" "$work/test-trust.json" || { rm -rf "$dest.incoming"; die "the test feed has no test-trust.json"; }
   STRATA_UPDATE_TRUSTED_KEYS="$work/test-trust.json"; export STRATA_UPDATE_TRUSTED_KEYS
 fi
-say "Checking the release's signature…"
+say "Checking the folder's signed update feed with the Terminal just unpacked…"
 if ! "$dest.incoming/bin/strata" update --check --no-engine --feed "$FEED" >"$work/check.txt" 2>&1; then
   sed -e 's/^/    /' "$work/check.txt" >&2
   rm -rf "$dest.incoming"
   die "the release folder's signed feed could not be verified, so nothing was installed. The reason is printed above; if it names a newer feed already accepted here, use the newest release folder, or follow the step it gives. If you trust this source and see no such reason, ask its owner to publish a signed feed."
 fi
-say "  Signature ok."
+say "  Update feed ok: signed with a key this Terminal knows, so it can verify the engine and later updates."
+say "  The Terminal itself was checked only against this folder's own checksum, which is not signed: trust it as far as you trust $FEED"
 
 # ---- 5. in place
 rm -rf "$dest"

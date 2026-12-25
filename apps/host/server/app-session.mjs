@@ -54,7 +54,22 @@ export function createAppSession({ port, bind = '127.0.0.1', env = process.env, 
     const site = req.headers['sec-fetch-site'];       // a browser says where a request without an Origin (a picture, a link) comes from
     return site === undefined || site === 'same-origin' || site === 'none';
   }
+  /**
+   * The inference API (/v1/*, also through sharing and the tunnel): may the page that sent this request use the model? With an API key any
+   * page may ask, the key decides. Without one only this computer's own pages, a name in STRATA_ALLOWED_HOSTS, and browser extensions and
+   * desktop apps (no web site can send their origins); the engine's own server has the same rule. A program sends no Origin and is not affected.
+   */
+  function inferenceOrigin(req, hasKey) {
+    const origin = req.headers.origin;
+    if (origin === undefined) return { allowed: true, cors: hasKey ? '*' : null };
+    if (hasKey) return { allowed: true, cors: '*' };
+    const given = String(origin).toLowerCase(), found = /^https?:\/\/(.+)$/.exec(given), name = found ? hostName(found[1]) : null;
+    const allowed = pages.has(given) || /^(chrome-extension|moz-extension|safari-web-extension|app|tauri):\/\//.test(given)
+      || local(name) || (name !== null && found[1] === String(req.headers.host).toLowerCase() && (IPV4.test(name) || name.startsWith('[')));
+    return { allowed, cors: allowed ? origin : null };
+  }
   return {
+    inferenceOrigin,
     token, cookieName,
     cookie: `${cookieName}=${token}; Path=/api; HttpOnly; SameSite=Strict`,
     hostAllowed,

@@ -294,6 +294,7 @@ private:
     bool capture_all(int T, int max_steps, bool coupled, std::string& err);
     bool record_round_graph(int T, bool coupled, std::string& err);
     bool record_step_graph(int j, bool coupled, std::string& err);
+    void record_over();
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;

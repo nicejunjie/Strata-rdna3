@@ -5,6 +5,7 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/record.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -734,7 +735,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
 #endif
     if (DF2_EXEC[n]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+    bool ok = recorded("dflash2", err, [&] { kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_); return true; });
     // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
     // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
 #if defined(STRATA_USE_HIP)
@@ -748,7 +749,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         cudaEventRecord(ev_fork_, cs_);
         cudaStreamWaitEvent(cs2_, ev_fork_, 0);
     }
-    bool ok = record_context(taps, n, fork_ ? cs2_ : cs_, err);
+    if (ok) ok = record_context(taps, n, fork_ ? cs2_ : cs_, err);
     if (fork_) cudaEventRecord(ev_join_, cs2_);
     if (ok) ok = record_block(cs_, err);
     if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
@@ -1704,8 +1705,10 @@ bool Dflash2Drafter::capture_ctx(int n, std::string& err) {
 bool Dflash2Drafter::capture_ctx_once(int n, std::string& err) {
 #endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (ctx)"; return false; }
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
-    const bool ok = record_context(graph_taps_, n, cs_, err);
+    const bool ok = recorded("dflash2 (ctx)", err, [&] {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        return record_context(graph_taps_, n, cs_, err);
+    });
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok || ce != cudaSuccess || cudaGraphInstantiate(&ctx_exec_[n], graph, 0) != cudaSuccess) {

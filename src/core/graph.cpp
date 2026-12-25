@@ -1,5 +1,6 @@
 // src/core/graph.cpp - P2.S5: the GraphRegistry implementation.
 #include "strata/core/graph.hpp"
+#include "strata/core/record.hpp"
 
 #include <immintrin.h>
 
@@ -107,7 +108,12 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
 
     CapturedGraph g;
     if (!g.begin(stream_, err)) return false;
-    body();                                        // the caller launches into the captured stream
+    if (!recorded("the capture body", err, [&] { body(); return true; })) {   // the caller launches into the captured stream
+        cudaGraph_t junk = nullptr;
+        cudaStreamEndCapture((cudaStream_t) stream_, &junk);
+        if (junk) cudaGraphDestroy(junk);
+        return false;
+    }
     // The body must not have failed silently.  An error state left on the stream would make EndCapture
     // succeed with a broken graph, so it is checked and cleared first.
     const cudaError_t body_err = cudaGetLastError();

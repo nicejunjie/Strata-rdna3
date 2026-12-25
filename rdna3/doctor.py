@@ -4,6 +4,7 @@ this host and (optionally) an engine log.
 
     python3 rdna3/doctor.py --config docs/qwen4/strata-qwen4-best-1gpu.json
     python3 rdna3/doctor.py --config my-config.json --log engine.log      # the engine's stderr of one start + a request
+    python3 rdna3/doctor.py --config rdna3/configs/iq4-2gpu.json --data ../Strata-data      # a shipped setup, with setup.py's data folder
     python3 rdna3/doctor.py --report --config my-config.json --log engine.log      # one text file to attach to a bug report
 
 --report writes strata-report-<date>.txt: the system's facts, this check and the log without names, keys, addresses, home
@@ -12,7 +13,7 @@ paths or text.  It also works afterwards, on the log of an earlier run or on a f
 It starts nothing and touches no GPU: it reads the config, /proc, the PCI tree in /sys and the log.  Each check prints
 OK / NOTE / WARN, and the end names the most likely cause.  The README's numbers were measured with: every Qwen4 expert
 in VRAM (the engine prints "expert cache 10240 slots" on one card), the model files in RAM's file cache, a hipBLASLt
-tuning table that matches the runtime, both cards at PCIe 4.0 x16, no display on the measured card.
+tuning table that matches the runtime, both cards at PCIe 4.0 x8, no display on the measured card.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1 << 30
+REFERENCE_LINK = (16.0, 8)   # GT/s, lanes: the cards of the README ran at PCIe 4.0 x8 (the probe reads 14.2 GB/s there)
 findings: list[tuple[int, str]] = []   # (severity 0 OK / 1 NOTE / 2 WARN, text)
 
 
@@ -68,21 +70,47 @@ def model_files(args: list[str], cwd: Path) -> list[Path]:
     return out
 
 
-def amd_gpus() -> list[dict]:
+def slowest_link(device: Path) -> tuple[float, int] | None:
+    """(GT/s, lanes) of the slowest link between the card and the processor.  A Radeon card has a PCIe switch of its own: the chip's own
+    entry shows the link inside the card (always x16), and the slot's link is some bridges further up."""
+    links = []
+    p = device.resolve()
+    while re.fullmatch(r"[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", p.name):
+        try:
+            speed = float((p / "current_link_speed").read_text().split()[0])
+            width = int((p / "current_link_width").read_text())
+            if speed > 0 and width > 0:
+                links.append((speed, width))
+        except (OSError, ValueError, IndexError):   # a bridge without a link of its own
+            pass
+        p = p.parent
+    return min(links, key=lambda x: x[0] * x[1]) if links else None
+
+
+def amd_gpus(devices: Path = Path("/sys/bus/pci/devices")) -> list[dict]:
     gpus = []
-    for d in sorted(Path("/sys/bus/pci/devices").glob("*")):
+    for d in sorted(devices.glob("*")):
         try:
             if (d / "vendor").read_text().strip() != "0x1002" or not (d / "class").read_text().startswith("0x03"):
                 continue
-            rd = lambda n: (d / n).read_text().strip() if (d / n).exists() else "?"
-            gpus.append(dict(bdf=d.name, speed=rd("current_link_speed"), width=rd("current_link_width"),
-                             max_speed=rd("max_link_speed"), max_width=rd("max_link_width")))
+            gpus.append(dict(bdf=d.name, link=slowest_link(d)))
         except OSError:
             continue
     return gpus
 
 
-def check_config(cfg: dict, cfg_path: Path) -> None:
+def filled(value, subst: dict):
+    if isinstance(value, str):
+        for k, v in subst.items():
+            value = value.replace(k, v)
+        return value
+    if isinstance(value, list):
+        return [filled(v, subst) for v in value]
+    return {k: filled(v, subst) for k, v in value.items()} if isinstance(value, dict) else value
+
+
+def check_config(cfg: dict, cfg_path: Path, data: Path | None = None) -> None:
+    cfg = filled(cfg, {"@STRATA@": str(ROOT), **({"@DATA@": str(data.resolve())} if data else {})})
     args = [str(a) for a in cfg.get("args", [])]
     env = {**{k: v for k, v in os.environ.items() if k.startswith(("STRATA_", "GPU_", "HSA_"))}, **cfg.get("env", {})}
     cwd = Path(cfg.get("cwd") or ROOT)
@@ -94,6 +122,9 @@ def check_config(cfg: dict, cfg_path: Path) -> None:
         sev = 0 if mi["MemTotal"] > total * 1.15 else 2
         say(sev, f"RAM {mi['MemTotal'] / GIB:.0f} GiB vs model files {total / GIB:.1f} GiB ({len(files)} files): "
                  + ("they fit in the file cache" if sev == 0 else "they do NOT fit: experts are read from the SSD while decoding"))
+    elif any("@DATA@" in a for a in args):
+        say(1, "this is a shipped setup without your paths, so the model files were not checked: add --data <setup.py's data folder>, "
+               "or give the file run.py wrote (rdna3/state/<setup>-<port>.json)")
     else:
         say(1, "no model files found from --native / --pack / --ple-gguf (paths relative to the config's cwd?)")
     ple = arg(args, "--ple-io", "direct")
@@ -105,7 +136,8 @@ def check_config(cfg: dict, cfg_path: Path) -> None:
         say(0 if res <= 1024 else 2, f"--vram-reserve-mib {res}" + ("" if res <= 1024 else
             ": every MiB reserved is taken from the expert cache; the Qwen4 numbers used 512"))
     q = env.get("GPU_MAX_HW_QUEUES")
-    multi = len(cfg.get("gpu", [])) > 1 or "--tensor-parallel" in args
+    gpu = cfg.get("gpu")   # a list, or "@GPUS@" in a shipped setup
+    multi = (isinstance(gpu, list) and len(gpu) > 1) or "--tensor-parallel" in args or cfg.get("layer_split", "auto") != "auto"
     say(0 if (q == "8") == multi or q is None else 1,
         f"GPU_MAX_HW_QUEUES {q or 'unset (ROCm default 4)'}" + (" (the 2-GPU configs set 8)" if multi else ""))
     t = env.get("STRATA_HIPBLASLT_TUNING")
@@ -124,14 +156,19 @@ def check_host() -> None:
             break
     say(0 if cpus >= 16 else 1, f"{cpus} CPU threads, " + ("AVX-512" if " avx512f" in flags else "AVX2" if " avx2" in flags else "no AVX2"))
     if " hypervisor" in flags:
-        say(2, "running in a virtual machine: tensor parallel over VFIO passthrough is unproven (issue #30)")
+        # a NOTE: it is a fact about the host, not a measured fault, and must not hide one (the end names the first WARN)
+        say(1, "running in a virtual machine: tensor parallel over VFIO passthrough is unproven (issue #30)")
     gpus = amd_gpus()
     if not gpus:
         say(1, "no AMD GPU found in /sys/bus/pci")
     for g in gpus:
-        full = g["speed"] == g["max_speed"] and g["width"] == g["max_width"]
-        say(0 if full else 1, f"GPU {g['bdf']}: PCIe {g['speed']} x{g['width']} (max {g['max_speed']} x{g['max_width']})"
-            + ("" if full else " - an idle card may train down; check again under load"))
+        if g["link"] is None:
+            say(1, f"GPU {g['bdf']}: the PCIe link could not be read")
+            continue
+        speed, width = g["link"]
+        full = speed * width >= REFERENCE_LINK[0] * REFERENCE_LINK[1]
+        say(0 if full else 1, f"GPU {g['bdf']}: PCIe {speed:g} GT/s x{width}, the slowest link on the way to the processor"
+            + ("" if full else f" (measured with {REFERENCE_LINK[0]:g} GT/s x{REFERENCE_LINK[1]}; an idle card may train down: check again under load)"))
 
 
 def check_log(path: Path) -> None:
@@ -149,13 +186,13 @@ def check_log(path: Path) -> None:
     for pm in re.finditer(r"PCIe probe[^\n]*", text):
         gb = re.search(r"([\d.]+) GB/s", pm.group(0))
         if gb:
-            v = float(gb.group(1))   # the maintainer's 4.0 x16 cards probe 14-22 GB/s (kernel and IOMMU mode move it); a card far below is suspect
-            say(0 if v >= 12 else 2 if v < 8 else 1, pm.group(0) + ("" if v >= 12 else " (a PCIe 4.0 x16 card probes 14-22)"))
+            v = float(gb.group(1))   # the maintainer's cards, 4.0 x8, probe 14.2 GB/s; a card far below is suspect
+            say(0 if v >= 12 else 2 if v < 8 else 1, pm.group(0) + ("" if v >= 12 else " (the measured cards, PCIe 4.0 x8, probe 14.2)"))
     for w in sorted(set(re.findall(r"WARNING: [^\n]{0,160}", text)))[:8]:
         say(1, w)
 
 
-def write_report(out: Path | None, cfg: dict, cfg_path: Path | None, log: Path | None) -> int:
+def write_report(out: Path | None, cfg: dict, cfg_path: Path | None, log: Path | None, data: Path | None = None) -> int:
     """One text file for a bug report, from what is there now and (after the fact) from an old log."""
     sys.path.insert(0, str(ROOT))
     from serve import debugreport as dr
@@ -163,7 +200,7 @@ def write_report(out: Path | None, cfg: dict, cfg_path: Path | None, log: Path |
     clean.secret(*dr.secrets_of(cfg, {k: v for k, v in os.environ.items() if dr.SECRET_NAME.search(k)}))
     check = io.StringIO()
     with contextlib.redirect_stdout(check):
-        for step in ([lambda: check_config(cfg, cfg_path)] if cfg else []) + [check_host] + ([lambda: check_log(log)] if log else []):
+        for step in ([lambda: check_config(cfg, cfg_path, data)] if cfg else []) + [check_host] + ([lambda: check_log(log)] if log else []):
             try:
                 step()
             except Exception as e:   # noqa: BLE001 - a file that cannot be read must not cost the rest of the report
@@ -224,6 +261,7 @@ def write_report(out: Path | None, cfg: dict, cfg_path: Path | None, log: Path |
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--config", type=Path)
+    ap.add_argument("--data", type=Path, help="setup.py's data folder, for the shipped setups of rdna3/configs")
     ap.add_argument("--log", type=Path)
     ap.add_argument("--report", nargs="?", const="", metavar="FILE", help="write one text file to attach to a bug report")
     a = ap.parse_args()
@@ -233,8 +271,8 @@ def main() -> int:
     if a.report is not None:
         if a.log is None and isinstance(cfg.get("log"), str) and (p := Path(cfg.get("cwd") or ROOT) / cfg["log"]).is_file():
             a.log = p
-        return write_report(Path(a.report) if a.report else None, cfg, a.config, a.log)
-    check_config(cfg, a.config)
+        return write_report(Path(a.report) if a.report else None, cfg, a.config, a.log, a.data)
+    check_config(cfg, a.config, a.data)
     check_host()
     if a.log:
         check_log(a.log)

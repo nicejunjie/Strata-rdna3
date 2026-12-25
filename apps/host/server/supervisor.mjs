@@ -168,9 +168,13 @@ export function buildArgs({ modelPath, config, hardware, port = state.port }) {
   const seed = Number(params.get('sample.seed') ?? -1);
   if (seed >= 0) args.push('--seed', String(seed));
 
-  if (config.serving?.apiKey) args.push('--api-key', config.serving.apiKey);
-
   return args;
+}
+
+/** The key goes in the environment: a command line is shown by the status routes, by the log and to every user of this computer (ps). */
+export function engineEnv({ config, env = process.env }) {
+  const key = config?.serving?.apiKey;
+  return { ...env, LLAMA_CACHE: join(MODELS_DIR, '..', 'cache'), ...(key ? { LLAMA_API_KEY: key } : {}) };
 }
 
 export function describeCommand() {
@@ -214,6 +218,7 @@ export async function start({ modelId, modelPath, port = 8080, config, hardware,
     return status();
   }
   if (child) await stop();
+  if (closing) throw new Error('Strata is closing.');
 
   const binary = await resolveBinary();
   if (!binary) {
@@ -227,6 +232,7 @@ export async function start({ modelId, modelPath, port = 8080, config, hardware,
     throw new Error(state.error);
   }
 
+  if (closing) throw new Error('Strata is closing.');
   state.status = 'starting';
   state.port = port;
   state.modelId = modelId;
@@ -241,7 +247,7 @@ export async function start({ modelId, modelPath, port = 8080, config, hardware,
 
   child = spawn(binary.path, state.args, {
     cwd: join(MODELS_DIR, '..'),
-    env: { ...process.env, LLAMA_CACHE: join(MODELS_DIR, '..', 'cache') },
+    env: engineEnv({ config }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -315,6 +321,13 @@ export async function stop() {
   stopPolling();
   hubRef?.send('engine-status', status());
   return status();
+}
+
+let closing = false;
+/** The host is leaving: stop the engine and start no other (a restart in progress would leave one behind). */
+export async function close() {
+  closing = true;
+  return stop();
 }
 
 export async function restart(opts) {

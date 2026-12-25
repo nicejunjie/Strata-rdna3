@@ -2,6 +2,8 @@ import '../scripts/host-session.mjs';      // the host's cookie, as a browser wo
 import test from 'node:test';
 import { ROOMY_HOST } from './helpers/hardware.mjs';
 import assert from 'node:assert/strict';
+import { releaseSource } from '../server/release-source.mjs';
+import { checkUpdates } from '../server/updates.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -65,8 +67,11 @@ test('the update check reaches out only when it is asked for, and offline it ans
   assert.equal(h.calls().length, 0, 'opening the screens does not check');
   const checked = await h.get('/api/updates/check');
   assert.equal(checked.status, 200);
-  assert.equal(h.calls().length, 1, 'one check, from the click');
-  assert.equal(checked.data.strata.status, 'error');
-  assert.equal(checked.data.strata.message, "No internet connection. Try again when you're online.");
+  const { releases_api: source } = releaseSource(fileURLToPath(new URL('../../..', import.meta.url)));
+  assert.equal(h.calls().length, source ? 1 : 0, 'at most one check, from the click; none when this project names no releases');
+  assert.equal(checked.data.strata.status, source ? 'error' : 'unavailable');
   assert.doesNotMatch(JSON.stringify(checked.data), /fetch failed/);
+  const offline = await checkUpdates({ appVersion: '1.0.0', releases: 'https://releases.example/api' }, async () => { throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } }); });
+  assert.equal(offline.strata.status, 'error');
+  assert.equal(offline.strata.message, "No internet connection. Try again when you're online.");
 });
