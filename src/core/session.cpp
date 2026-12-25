@@ -5,6 +5,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #endif
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/record.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 
@@ -282,24 +283,27 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 return false;
             }
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);
                 return false;
             }
             err.clear();
             // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
             // stages so the mixer and the FFN-front-plus-router can be timed separately.
-            const bool ok = post
-                                ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
-                                : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
-                                                  s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
-                                                  half, stage_prefix);
+            const bool ok = recorded(what, err, [&] {
+                return post ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
+                            : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
+                                              s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
+                                              half, stage_prefix);
+            });
+            cudaGraph_t graph = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(cs, &graph);   // also when the layer was refused
+            cudaStreamDestroy(cs);
             if (!ok) {
+                if (graph) cudaGraphDestroy(graph);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
                 return false;
             }
-            cudaGraph_t graph = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
-            cudaStreamDestroy(cs);
             if (ce != cudaSuccess) {
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " +
                       cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
@@ -928,25 +932,32 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
         err.clear();
-        ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
-                             s.ple.ready() ? &s.ple : nullptr);
-        if (!ok) { err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err; break; }
-        if (hits != nullptr) {
-            // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
-            strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
-                                            (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
-            strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
-            strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
-                                                    hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
-                                                    hits->x_scale);
-        }
-        strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
-        // A kernel, not a memcpy node: a copy-engine node splits the WDDM submission (measured 67 flushes/token).
-        strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
-        if (hits != nullptr)
-            strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
-        ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
-        if (!ok) { err = "session_capture_token: post layer " + std::to_string(l) + ": " + err; break; }
+        ok = recorded("session_capture_token", err, [&] {
+            if (!block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
+                                 s.ple.ready() ? &s.ple : nullptr)) {
+                err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err;
+                return false;
+            }
+            if (hits != nullptr) {
+                // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
+                strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
+                                                (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
+                strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
+                strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
+                                                        hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
+                                                        hits->x_scale);
+            }
+            strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
+            // A kernel, not a memcpy node: a copy-engine node splits the WDDM submission (measured 67 flushes/token).
+            strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
+            if (hits != nullptr)
+                strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
+            if (!block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err)) {
+                err = "session_capture_token: post layer " + std::to_string(l) + ": " + err;
+                return false;
+            }
+            return true;
+        });
         if (qsa) ++qsa_index;
     }
     cudaGraph_t graph = nullptr;

@@ -11,6 +11,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/record.hpp"
 #include "strata/core/progress.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -1634,17 +1635,19 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+    const bool ok = recorded("mtp", err, [&] {
+        copy_i32_from_mapped(tok_, m_tok_, T, cs_);
+        copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
+        copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+        return record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+    });
     return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
+    const bool ok = recorded("mtp", err, [&] { return record_forward(T, -1, cs_, err); });   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
@@ -1667,12 +1670,19 @@ bool MtpDrafter::precapture_steps(std::string& err) {
     return true;
 }
 
+// what a recording sets for the launches it makes, also after one that threw
+void MtpDrafter::record_over() {
+    coupled_rec_ = false;
+    g_mp.base = -1;
+}
+
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_round_graph(T, coupled, err);
+    const bool ok = recorded("mtp", err, [&] { return record_round_graph(T, coupled, err); });
+    record_over();
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 
@@ -1683,8 +1693,12 @@ bool MtpDrafter::capture_all(int T, int max_steps, bool coupled, std::string& er
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    bool ok = record_round_graph(T, coupled, err);
-    for (int j = 1; ok && j < max_steps; ++j) ok = record_step_graph(j, coupled, err);
+    const bool ok = recorded("mtp", err, [&] {
+        bool good = record_round_graph(T, coupled, err);
+        for (int j = 1; good && j < max_steps; ++j) good = record_step_graph(j, coupled, err);
+        return good;
+    });
+    record_over();
     return finish_capture(cs_, ok, exec, coupled ? "round+steps (coupled)" : "round+steps", err);
 }
 
@@ -1742,7 +1756,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_step_graph(j, coupled, err);
+    const bool ok = recorded("mtp", err, [&] { return record_step_graph(j, coupled, err); });
+    record_over();
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 
