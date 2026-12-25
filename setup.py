@@ -3999,6 +3999,27 @@ def amd_gpus_win() -> list[dict]:
     return hip
 
 
+def amd_choose_together(a, usable) -> list:
+    """Two or more AMD cards can share the model (Linux): asked, as with NVIDIA cards (choose_gpus) and as `strata launch` recommends.
+    [] keeps the one card; --yes and --check keep it too and say how to use all of them."""
+    from strata_control import gpu_roles
+    if WIN or len(usable) < 2:
+        return []
+    cards = [{**g, "usable": True, "vendor": "amd"} for g in usable]
+    roles = gpu_roles.recommend(cards, "amd")["roles"]
+    on = gpu_roles.order(roles, cards)[::-1]           # Main first, as --gpus takes them
+    if len(on) < 2:
+        return []
+    names = " + ".join(f"GPU {i} ({next(g['name'] for g in usable if g['index'] == i)})" for i in on)
+    text = ",".join(str(i) for i in on)
+    if a.yes or a.check:
+        say(f"  One card is used. {names} can hold the model together: --gpus {text}")
+        return []
+    if ask(f"Use {names} together? (the model's layers are split across them)", ["y", "n"], "y", False) != "y":
+        return []
+    return amd_parse_gpus(text, usable)
+
+
 def amd_parse_gpus(text, amd) -> list:
     """--gpus with AMD cards, numbered as HIP numbers them (setup's list): "1,0", or "all" (every supported card, the
     most VRAM first).  Every chosen card must be one Strata supports (AMD_ARCHS; they may be of different
@@ -8811,7 +8832,8 @@ def main() -> int:
             chosen = [gpu]
         else:
             gpu = min(usable, key=amd_rank)            # a discrete card before an APU, then the most memory
-            chosen = [gpu]
+            chosen = amd_choose_together(a, usable) or [gpu]
+            gpu = chosen[0]
             if len(usable) > 1 and any(g.get("uma") for g in usable) != all(g.get("uma") for g in usable):
                 others = [g for g in usable if g is not gpu]
                 say(f"  Using GPU {gpu['index']} ({gpu['name']}); setup recommends the card with its own memory over "
@@ -9100,7 +9122,8 @@ def main() -> int:
         say(f"  Its license: {MODELS[model]['license']}")
     tag = fam["tag"] + model                           # names of the pack, config and start script
     small = min(x["vram_gb"] for x in chosen)         # each card keeps its layers' KV of the whole context
-    rec_ctx = 32768 if small < 14 else 65536 if small < 20 else 131072
+    from strata_control import gpu_fit
+    rec_ctx = gpu_fit.context_for(small)
     if budget is not None:                             # UD-Q4_K_XL: every GB of KV is a GB fewer of cached experts
         rec_ctx = 8192 if small < 14 else 32768
     # #406: the RAM rule is part of the recommendation (the smaller of the two), no longer a cap over the user's choice

@@ -394,7 +394,8 @@ class Catalog:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
         usable = [g for g in hw.get("gpus") or [] if g.get("usable", True)]
         vram = max((float(g.get("vram_gb") or 0) for g in usable), default=12.0)
-        rec = 32768 if vram < 14 else 65536 if vram < 20 else 131072
+        from strata_control import gpu_fit
+        rec = gpu_fit.context_for(gpu_fit.context_card_gb(usable) or vram)
         if usable and all(g.get("vendor") == "intel" for g in usable):
             rec = 8192 if vram < 10 else 16384 if vram < 20 else 32768       # an Arc keeps the session and the experts in the same memory
         mod = self.strata.setup_module()

@@ -40,7 +40,8 @@ class SettingsRules(unittest.TestCase):
         notes = S.check_parallel(S.LaunchSettings(parallel=4), vram_gb=12)
         self.assertEqual([n.level for n in notes], ["warn"])
         self.assertIn("still start", notes[0].line())
-        self.assertEqual(S.check_parallel(S.LaunchSettings(parallel=9), vram_gb=12)[0].level, "error")
+        self.assertEqual(S.check_parallel(S.LaunchSettings(parallel=33), vram_gb=12)[0].level, "error")
+        self.assertEqual(S.check_parallel(S.LaunchSettings(parallel=16), vram_gb=24)[0].level, "warn")   # the largest engine build runs 32
         self.assertEqual(S.check_parallel(S.LaunchSettings(parallel=2), vram_gb=24), [])
 
     def test_no_key_warnings_are_plain_and_stronger_in_public(self):
@@ -915,7 +916,7 @@ class FlagsCommand(unittest.TestCase):
 
     def test_bad_values_are_plain_sentences(self):
         for argv, word in ((["--tune", "quik"], "quick"), (["--access", "lann"], "lan"), (["--context", "huge"], "context"),
-                           (["--port", "99999"], "1 to 65535"), (["--parallel", "12"], "1 to 8"), (["--vision", "maybe"], "off")):
+                           (["--port", "99999"], "1 to 65535"), (["--parallel", "33"], "1 to 32"), (["--vision", "maybe"], "off")):
             code, out, err = run_cli(["launch", "--plan", *argv])
             self.assertEqual(code, 2, argv)
             self.assertIn(word, err, argv)
@@ -1293,6 +1294,27 @@ class GpuRolesFlag(unittest.TestCase):
         saved = {"gpu": [0, 1], "gpu_order": "as_given", "gpu_roles": {"0": "helper", "1": "main"}}
         self.assertEqual(installed_cards(saved), [0, 1])
         self.assertIsNone(cards_for_launch(S.LaunchSettings(family="qwen", model="IQ3_XXS"), catalog(HW_2X16), base=saved))
+
+
+class OneContextRule(unittest.TestCase):
+    """10-control 6: setup, launch and the MCP server name the same context for the same cards."""
+
+    def test_a_card_a_hair_under_20_gb_and_a_pair(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+        import strata_mcp
+        from strata_control import gpu_fit
+        xtx, xt, gre = ({"index": i, "name": n, "vram_gb": gb, "vendor": "amd", "usable": True}
+                        for i, (n, gb) in enumerate((("RX 7900 XTX", 23.98), ("RX 7900 XT", 19.98), ("RX 7900 GRE", 15.98))))
+        self.assertEqual(gpu_fit.context_for(19.98), 131072)
+        for cards, tokens in (([xt], 131072), ([xtx, xt], 131072), ([xtx, gre], 65536), ([gre], 65536)):
+            self.assertEqual(gpu_fit.context_for(gpu_fit.context_card_gb(cards)), tokens)
+            self.assertEqual(self.mcp(strata_mcp, cards), tokens)
+
+    @staticmethod
+    def mcp(strata_mcp, cards):
+        import types
+        owner = next(c for c in vars(strata_mcp).values() if isinstance(c, type) and "context_for_cards" in vars(c))
+        return owner.context_for_cards(types.SimpleNamespace(src=Path(__file__).resolve().parents[2]), cards)
 
 
 if __name__ == "__main__":

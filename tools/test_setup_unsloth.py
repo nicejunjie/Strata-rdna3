@@ -286,6 +286,23 @@ class Main(Base):
         self.assertNotIn("has not been run on AMD cards yet", out)
         self.assertIn("RAM budget: 40 GiB of UD-Q4_K_XL's experts", out)
 
+    def test_two_amd_cards_are_offered_together(self):
+        two = [{"index": i, "name": "AMD Radeon RX 7900 XT", "vram_gb": 19.98, "arch": "gfx1100", "driver": "amdgpu", "vendor": "amd"} for i in (0, 1)]
+        engines = (mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"),
+                   mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"),
+                   mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "is_mac", lambda: False, create=True))
+        argv = ["--context", "8192", "--backend", "hip", "--vision", "no"]
+        with contextlib.ExitStack() as st:
+            for e in engines:
+                st.enter_context(e)
+            for answers, gpu in (({}, [0, 1]), ({"together?": "n"}, 0), (None, 0)):
+                code, out, cfg = self.main(argv, amd=two, ram=251.0, answers=answers)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(sorted(cfg["gpu"]) if isinstance(gpu, list) else cfg.get("gpu"), gpu, answers)
+                self.assertEqual(sum("together?" in q for q in self.asked), 0 if answers is None else 1)
+                if answers is None:
+                    self.assertRegex(out, "--gpus (0,1|1,0)")
+
     def test_the_hipblaslt_table_keeps_the_models_own_switches(self):
         xtx = [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100", "driver": "amdgpu"}]
         with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"), \
