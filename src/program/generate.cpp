@@ -16487,28 +16487,48 @@ int main(int argc, char** argv) {
                 static const size_t keep = [] { const char* e = std::getenv("STRATA_BATCH_GRAPHS"); return e && std::atoi(e) > 0 ? (size_t) std::atoi(e) : (size_t) strata::core::Verifier::kBatchGraphs; }();
                 for (auto& v : tpv) v.set_batch_graph_limit(keep);
             }
+            // [claude 12-25] what the system counts as used on the card and hipMemGetInfo does not see: the runtime's own memory (queues, scratch, page tables)
+            // and other programs.  417 MiB on the head card with Q4_K_M: 1,466 MiB "free" were 1,049, and the card ran with 12 MiB left.  0 where it cannot be read
+            uint64_t unseen[2] = {0, 0};
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+            for (int r = 0; r < 2; ++r) {
+                const strata::core::OnDevice on_r(tp_dev[r]);
+                char id[32] = {0};
+                if (hipDeviceGetPCIBusId(id, (int) sizeof id, tp_dev[r]) != hipSuccess) continue;
+                for (char* c = id; *c != 0; ++c) *c = (char) std::tolower((unsigned char) *c);
+                auto rd = [&](const char* n) {
+                    unsigned long long v = 0;
+                    std::ifstream in(std::string("/sys/bus/pci/devices/") + id + "/" + n);
+                    return in >> v ? (uint64_t) v : 0ull;
+                };
+                const uint64_t total = rd("mem_info_vram_total"), used = rd("mem_info_vram_used"), seen = strata::core::device_free_bytes();
+                if (total > used && used > 0 && seen > total - used) unseen[r] = seen - (total - used);
+            }
+#endif
             // the cells both cards can hold with `back[r]` bytes given back first
             auto reach = [&](const uint64_t* back) {
                 int64_t c = g_kvp_most;
                 for (int r = 0; r < 2; ++r) {
                     const strata::core::OnDevice on_r(tp_dev[r]);
-                    const uint64_t f = strata::core::device_free_bytes() + back[r];
+                    const uint64_t avail = strata::core::device_free_bytes() + back[r], f = avail > unseen[r] ? avail - unseen[r] : 0;
                     c = std::min<int64_t>(c, strata::core::kv_shared_pages_in(kvp_mem[r], f > leave ? f - leave : 0, kvp_rp) * page - RC - g_kvp_lane);
                 }
                 return c;
             };
-            // [claude 12-25] three quarters of the longest contexts are enough of a pool (STRATA_KV_POOL_ENOUGH: percent).  What goes before its last quarter:
+            // [claude 12-25] two thirds of the longest contexts are enough of a pool (STRATA_KV_POOL_ENOUGH: percent).  What goes before its last third:
             // the buffers a short prompt is read into (own_short below: taken at the first request, `after` is its rule), without which prompts are read into
             // the pool's free end and the next prompt cannot be read ahead; a pool that left nothing also had the driver page the drafter out (Q4_K_M:
             // 4 MiB free, drafts 0.95 -> 1.3 ms a window).  448 MiB: what the first requests take besides (d1094: 590 MiB after the buffers on the head
             // card, with 128 to stay free).  STRATA_KV_POOL_READ_BUFFERS=0: the pool takes them, as before
-            static const int64_t enough = [] { const char* e = std::getenv("STRATA_KV_POOL_ENOUGH"); const int v = e ? std::atoi(e) : 0; return (int64_t) (v > 0 && v <= 100 ? v : 75); }();
+            static const int64_t enough = [] { const char* e = std::getenv("STRATA_KV_POOL_ENOUGH"); const int v = e ? std::atoi(e) : 0; return (int64_t) (v > 0 && v <= 100 ? v : 66); }();
             const int64_t kvp_want = std::min<int64_t>(g_kvp_most, (int64_t) std::min<size_t>(bslot_ss[0].size(), (size_t) std::max<int64_t>(g_kvp_longs, 1)) * g_ms_slot_ctx);
             if (const char* v = std::getenv("STRATA_KV_POOL_READ_BUFFERS"); !(v && v[0] == '0')) {
                 const uint64_t none[2] = {0, 0}, need = strata::prefill::Prefill::bytes_needed(g, ss, 2048, true);
                 leave = leave0 + need + need / 4 + (448ull << 20);
                 const int64_t with = reach(none);
                 if (need == 0 || with < kvp_want / 100 * enough) leave = leave0;
+                std::fprintf(stderr, "strata serve: shared K/V pool: %.0f / %.0f MiB of the cards' memory are used outside the engine's own count\n",
+                             (double) unseen[0] / 1048576.0, (double) unseen[1] / 1048576.0);
                 std::fprintf(stderr, "strata serve: shared K/V pool: %.0f MiB a card %s for the buffers short prompts are read into (%lld cells would be left)\n",
                              (double) (need + need / 4 + (448ull << 20)) / 1048576.0, leave == leave0 ? "are not kept" : "stay free", (long long) with);
             }
@@ -16531,7 +16551,7 @@ int main(int argc, char** argv) {
                         seat_b[r].push_back(strata::core::session_bytes(tp_g[r], slot_ctx_of((int) b), K, 0, g.n_layers, stage_rope(tp_dev[r])));
                         strata::core::kv_shared_bind(nullptr, nullptr, 0);
                     }
-                // [claude 12-25] not for the pool's last quarter: a seat is worth 1 stream of 16 and gives back less than 1 % of the pool (Q4_K_M ended at 10
+                // [claude 12-25] not for the pool's last third: a seat is worth 1 stream of 16 and gives back less than 1 % of the pool (Q4_K_M ended at 10
                 // seats for the last 4 %); streams whose contexts do not fit together change places through host RAM
                 while (n > std::max<size_t>(longs, 2) && reach(back) < want / 100 * enough) {
                     --n;
@@ -16589,7 +16609,7 @@ int main(int argc, char** argv) {
             }
             for (int r = 0; r < 2; ++r) {
                 const strata::core::OnDevice on_r(tp_dev[r]);
-                const uint64_t f = strata::core::device_free_bytes();
+                const uint64_t fr = strata::core::device_free_bytes(), f = fr > unseen[r] ? fr - unseen[r] : 0;
                 to = std::min<int64_t>(to, strata::core::kv_shared_pages_in(kvp_mem[r], f > leave ? f - leave : 0, kvp_rp) * page - RC - g_kvp_lane);
             }
             const char* const ps = std::getenv("STRATA_KV_POOL_SCRAMBLE");

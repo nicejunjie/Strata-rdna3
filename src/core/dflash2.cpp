@@ -2049,7 +2049,7 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
             z.succ_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.successor_codebook").off);
             struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
             df2_pick_slots_split(z, n, b.hs_scr1, (int64_t) b.partw, (const uint32_t*) (b.hs_h1 + base), (int64_t) b.partw, split, cs,
-                                 given == nullptr ? nullptr : [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(first_base, q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
+                                 given == nullptr ? nullptr : +[](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(first_base, q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
             if (hst) cudaEventRecord(he1[4], cs);
         } catch (const std::exception& e) {
             err = std::string("dflash2 batched head split: ") + e.what();
