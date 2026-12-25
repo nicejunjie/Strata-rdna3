@@ -43,7 +43,7 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
         }
         const abort = new AbortController();
         setLoading(true);
-        fetch(url, { signal: abort.signal, credentials: 'omit' }).then(r => {
+        fetch(url, { signal: abort.signal, credentials: 'same-origin' }).then(r => {
             if (!r.ok)
                 throw new Error(`File returned ${r.status}`);
             return r.text();

@@ -1,3 +1,4 @@
+import '../scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import http from 'node:http';

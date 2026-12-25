@@ -10,6 +10,7 @@
  *
  * The picture has a red circle, a blue square, a green triangle and the text "STRATA 42". The run exits 1 if any step fails.
  */
+import '../../host/scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';

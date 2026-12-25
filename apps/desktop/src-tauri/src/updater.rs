@@ -57,12 +57,21 @@ fn endpoint_override() -> Option<String> {
     }
 }
 
+/// This project publishes no app releases (strata_control/release_source.json), so `tauri.conf.json` names no endpoint.
+const NO_RELEASES: &str = "This version of the Strata app has no release files to update from. Nothing was changed.";
+
+/// True when `tauri.conf.json` names at least one endpoint for the updater.
+fn has_endpoint(updater: Option<&serde_json::Value>) -> bool {
+    updater.and_then(|u| u.get("endpoints")).and_then(|e| e.as_array()).is_some_and(|e| !e.is_empty())
+}
+
 fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     match endpoint_override() {
         Some(url) => {
             let url: tauri::Url = url.parse().map_err(|e| format!("bad update endpoint: {e}"))?;
             app.updater_builder().endpoints(vec![url]).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())
         }
+        None if !has_endpoint(app.config().plugins.0.get("updater")) => Err(NO_RELEASES.into()),
         None => app.updater().map_err(|e| e.to_string()),
     }
 }

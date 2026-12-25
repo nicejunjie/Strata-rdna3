@@ -1,3 +1,4 @@
+import '../scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import { ROOMY_HOST } from './helpers/hardware.mjs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';

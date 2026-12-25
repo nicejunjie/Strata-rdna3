@@ -6,6 +6,7 @@
  * For each command the scripted model asks to run in Manual mode it checks that the card asks in plain words, says nothing of
  * tool names or JSON in its headline, and keeps the exact command under Details; then it approves and checks the row that remains.
  */
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';

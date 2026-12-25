@@ -13,6 +13,7 @@
  *   theme     the app follows the system light/dark setting
  * Per-user folders are all under a scratch folder. Exit 1 if a check fails.
  */
+import '../../host/scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';

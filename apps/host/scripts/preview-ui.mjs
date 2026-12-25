@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Portable UI review: isolated demo host + native-model fixture. No real inference or weights. */
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 import {spawn} from 'node:child_process';
 import {mkdtempSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';

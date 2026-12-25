@@ -60,6 +60,9 @@ If the PC does not meet them, say which part is missing and stop.
 
 ## 2. Install the Terminal
 
+> **This fork publishes no release files.** The installers and the app below are upstream's (Niko1221/Strata), without this fork's work. For this
+> fork, clone the repository and run `./setup.sh` ([README](../README.md)).
+
 One line. It needs no administrator rights. It checks what kind of PC this is, downloads the Terminal archive, checks
 its SHA-256, unpacks it into the user's home folder, checks the release's signed update feed, and puts `strata` on the
 PATH.

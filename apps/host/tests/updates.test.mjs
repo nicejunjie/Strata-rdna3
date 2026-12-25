@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkUpdates } from '../server/updates.mjs';
-const installed = { appVersion: '0.1.0', engineVersion: 'strata-engine 0.1.0' };
+import { fileURLToPath } from 'node:url';
+import { checkComponentUpdates, checkUpdates } from '../server/updates.mjs';
+import { releaseSource } from '../server/release-source.mjs';
+const installed = { appVersion: '0.1.0', engineVersion: 'strata-engine 0.1.0', releases: 'https://api.github.com/repos/Niko1221/Strata/releases?per_page=30' };
 const response = releases => async () => ({ ok: true, json: async () => releases });
 const release = (tag, extra = {}) => ({ tag_name: tag, html_url: `https://github.com/Niko1221/Strata/releases/tag/${tag}`, ...extra });
 
@@ -13,6 +15,16 @@ test('release checks compare stable versions and preserve installer capability t
   assert.equal(result.engine.status, 'unavailable');
   assert.equal(result.engine.canInstall, false);
   assert.equal((await checkUpdates(installed, response([release('v0.1.0')]))).strata.status, 'current');
+});
+test('a project without releases asks nobody and says how to update', async () => {
+  let asked = 0;
+  const source = releaseSource(fileURLToPath(new URL('../../..', import.meta.url)));
+  assert.equal(source.releases_api, null);
+  assert.equal(releaseSource('/nowhere').releases_api, null);
+  const result = await checkUpdates({ ...installed, releases: source.releases_api }, async () => { asked++; return { ok: true, json: async () => [release('v9.0.0')] }; });
+  assert.equal(asked, 0); assert.equal(result.strata.status, 'unavailable'); assert.match(result.strata.message, /update\.sh/);
+  const packaged = await checkComponentUpdates({ control: { version: '0.2.3', updateCheck: async () => { throw Object.assign(new Error('Strata-rdna3 publishes no release files, so there is nothing to update from.'), { exitCode: 5 }); } } });
+  for (const part of [packaged.strata, packaged.engine]) { assert.equal(part.status, 'unavailable'); assert.equal(part.canInstall, false); assert.match(part.message, /update\.sh/); }
 });
 test('empty, failed and unknown release checks never claim up to date', async () => {
   assert.equal((await checkUpdates(installed, response([]))).strata.status, 'no-releases');

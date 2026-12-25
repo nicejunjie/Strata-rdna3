@@ -1,8 +1,9 @@
 import { OFFLINE_MESSAGE, looksOffline, plainUpdateError } from './update-messages.mjs';
+import { NO_RELEASES_MESSAGE } from './release-source.mjs';
 
 /** Read-only release checks. Installing/rolling back needs a managed installer. */
-const RELEASES = 'https://api.github.com/repos/Niko1221/Strata/releases?per_page=30';
-const RELEASE_PREFIX = 'https://github.com/Niko1221/Strata/releases/';
+/** The repository's own release pages, from its API address (https://api.github.com/repos/<owner>/<name>/releases). */
+const releasePages = api => api.replace(/^https:\/\/api\.github\.com\/repos\//, 'https://github.com/').replace(/\?.*$/, '') + '/';
 
 function versionParts(value) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\+[\w.-]+)?$/.exec(value ?? '');
@@ -13,10 +14,12 @@ function compare(a, b) {
   return 0;
 }
 
-export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetch) {
+/** `releases`: the API address of this project's releases (release-source.mjs), or null when it publishes none. */
+export async function checkUpdates({ appVersion, engineVersion, releases: api = null }, fetcher = fetch) {
   let strata;
-  try {
-    const response = await fetcher(RELEASES, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
+  if (!api) strata = { status: 'unavailable', message: NO_RELEASES_MESSAGE };
+  else try {
+    const response = await fetcher(api, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error(response.status === 403 || response.status === 429 ? 'The release service is busy. Try again later.' : 'Could not reach the Strata release feed. Try again.');
     const releases = await response.json();
     if (!Array.isArray(releases)) throw new Error('The release service returned an invalid response.');
@@ -29,7 +32,7 @@ export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetc
     else {
       const newer = compare(versionParts(latest.tag_name), installed) > 0;
       // Release content is untrusted. Only link back to the known repository.
-      const releaseUrl = typeof latest.html_url === 'string' && latest.html_url.startsWith(RELEASE_PREFIX) ? latest.html_url : undefined;
+      const releaseUrl = typeof latest.html_url === 'string' && latest.html_url.startsWith(releasePages(api)) ? latest.html_url : undefined;
       strata = { status: newer ? 'available' : 'current', latestVersion: latest.tag_name, releaseUrl, message: newer ? `Strata ${latest.tag_name} is available.` : 'Strata is up to date.' };
     }
   } catch (error) {
@@ -56,6 +59,10 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
     report = await control.updateCheck({ appVersion });
   } catch (error) {
     const plain = plainUpdateError(error, 'Strata');
+    if (error?.message?.includes('publishes no release files')) {
+      const none = { status: 'unavailable', message: plain.message, details: plain.details, canInstall: false };
+      return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, ...none }, engine: { installedVersion: null, ...none } };
+    }
     const message = /update server|aren't available|No internet/.test(plain.headline) ? plain.message : `Couldn't check for updates. Try again in a moment.`;
     return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, status: 'error', message, details: plain.details, canInstall: false }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
   }

@@ -22,6 +22,7 @@
  * real model: load, a real answer, ownership, unload, the missing-engine notice, load again, clean shutdown. The stub-only
  * steps (the marker file, the hard-kill report) are left out.
  */
+import '../../host/scripts/host-session.mjs';      // the host's cookie, as a browser would hold it
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';

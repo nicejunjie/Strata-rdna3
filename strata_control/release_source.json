@@ -1,0 +1,13 @@
+{
+ "schema_version": 1,
+ "about": "Where this Strata gets its own releases from. Everything that updates reads this file (strata_control/release_source.py, apps/host/server/release-source.mjs); the install scripts and tauri.conf.json carry the same value and a test compares them. null: this project publishes no release files, so nothing updates by itself.",
+ "project": "Strata-rdna3",
+ "source_zip": "https://github.com/nicejunjie/Strata-rdna3/archive/refs/heads/main.zip",
+ "release_folder": null,
+ "releases_api": null,
+ "upstream": {
+  "project": "Niko1221/Strata",
+  "release_folder": "https://github.com/Niko1221/Strata/releases/latest/download",
+  "packages_page": "https://github.com/Niko1221/Strata/releases"
+ }
+}

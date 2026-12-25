@@ -281,7 +281,8 @@ class EngineIsFreshEnough(unittest.TestCase):
             proc.stdout = iter([])
             proc.wait.return_value = 0
             from strata_control import engine_component as ec
-            with mock.patch.object(ec, "status", return_value=before), mock.patch.object(Runner, "_spawn", return_value=proc):
+            with mock.patch.object(ec, "status", return_value=before), mock.patch.object(Runner, "_spawn", return_value=proc), \
+                    mock.patch.dict(os.environ, {"STRATA_UPDATE_FEED": "http://127.0.0.1:9/feed"}):
                 r.ensure_engine()
             self.assertTrue(any(level == "warn" and "older than this model needs" in text for level, text in events), events)
             self.assertTrue(any("strata update" in n for n in r.notices), r.notices)

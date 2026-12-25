@@ -406,10 +406,16 @@ class ReplicaEngine:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
             else:
                 gen = e.generate(ids, max_new, sampling, cancel)
-            for t in gen:
-                if t is not None:
-                    produced.append(t)
-                yield t
+            try:
+                for t in gen:
+                    if t is not None:
+                        produced.append(t)
+                    yield t
+            finally:
+                # A consumer that leaves early: the engine is stopped and read to the end of this request HERE, while the
+                # replica is still held.  Left to the garbage collector it ran after the lock below was free, and the next
+                # request read this one's tokens; an engine that never answered the stop was not reported either.
+                gen.close()
         except EngineNonFinite:
             nonfinite = True
             raise

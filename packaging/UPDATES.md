@@ -172,15 +172,18 @@ was made (a second `sign-and-notarize.sh` run) makes a new archive: sign and add
 `build-feed` leaves a pack in the wrong format out of the manifest and says so. Pack Control for every platform you want the one-line install to cover (`install.sh` knows `linux-x86_64` and `macos-arm64`, `install.ps1` `windows-x86_64`);
 a platform with no line gets "this release has no Terminal for <platform>". Upload `install.sh` and `install.ps1` from `packaging/` unchanged: their built-in address is the release folder.
 
-The feed is hosted as the files of a GitHub release of `Niko1221/Strata`. The built-in address is
-`https://github.com/Niko1221/Strata/releases/latest/download` (`strata_cli/update_cmd.py` `DEFAULT_FEED` adds `/strata-feed.json`; `install.sh`
-and `install.ps1` use the folder). GitHub assets are flat, so build the packages with `--url-prefix ""` and upload every file of the release folder
+**One file names the release source: `strata_control/release_source.json`.** `release_folder` is `null` in this fork: it publishes no release files,
+so `strata update`, `strata launch`, the installers and the app update nothing by themselves and say so; upstream's releases are never a default. A
+project that does publish fills in `release_folder` and `releases_api`, the same folder in `install.sh` (`RELEASE_FOLDER`), `install.ps1`
+(`$releaseFolder`) and `<folder>/latest.json` in `tauri.conf.json`; `tests/terminal/test_release_config.py` and `test_launch_install.py` compare them.
+
+The feed is hosted as the files of a GitHub release (upstream: `Niko1221/Strata`). GitHub assets are flat, so build the packages with `--url-prefix ""` and upload every file of the release folder
 as an asset: `strata-feed.json`, `strata-feed.json.sig`, `install-manifest.txt`, `install.sh`, `install.ps1`, the engine and Control archives and the
 app installer with `latest.json` (the Tauri updater endpoint). `STRATA_FEED` (installers) and `--feed` / `STRATA_UPDATE_FEED` (`strata update`) override the
 address. Nothing in this tree uploads anything.
 
 Publish as a normal release (latest): a pre-release is not found by `latest/download`, so the installers, `strata update` and the app updater would get a 404. The `latest` release must carry every file listed above, so a later hotfix release repeats them all. The app updater reads
-`https://github.com/Niko1221/Strata/releases/latest/download/latest.json`.
+`<release_folder>/latest.json`.
 
 ## Testing locally
 

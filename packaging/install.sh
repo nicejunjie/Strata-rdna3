@@ -1,7 +1,7 @@
 #!/bin/sh
 # Strata Terminal: one-line installer for Linux and macOS.
 #
-#     curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh
+#     curl -fsSL <feed>/install.sh | sh
 #
 # What it does, in order (and nothing else):
 #   1. finds out which computer this is (system, processor, graphics card) so it can fetch the right archive;
@@ -14,14 +14,16 @@
 # The engine (the part that talks to your graphics card) and the model are NOT part of this: `strata launch` fetches the engine for
 # your card the first time you choose a model, from the same release folder, signed.
 #
-# <feed> is where the release folder is hosted: GitHub Releases of Niko1221/Strata (the "latest" release's files), built in as the default.
-# Set STRATA_FEED to another folder (a URL) to use that instead, for example a local test feed:  STRATA_FEED=http://127.0.0.1:8099 sh install.sh
+# <feed> is where the release folder is hosted. This project publishes no release files (strata_control/release_source.json), so none is built
+# in; a release or a local test feed (make_local_feed.py) writes its own address into RELEASE_FOLDER below.
+# Set STRATA_FEED to a folder (a URL) to use that, for example a local test feed:  STRATA_FEED=http://127.0.0.1:8099 sh install.sh
 #
 # Settings (all optional): STRATA_FEED, STRATA_DATA_DIR (default ~/.local/share/strata), STRATA_BIN_DIR (default ~/.local/bin),
 # STRATA_INSTALL_TEST_TRUST=1 (a test feed: also fetch <feed>/test-trust.json and trust only that key for the check in step 4).
 set -eu
 
-FEED="${STRATA_FEED:-https://github.com/Niko1221/Strata/releases/latest/download}"
+RELEASE_FOLDER=''
+FEED="${STRATA_FEED:-$RELEASE_FOLDER}"
 FEED="${FEED%/}"
 DATA_DIR="${STRATA_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/strata}"
 BIN_DIR="${STRATA_BIN_DIR:-$HOME/.local/bin}"
@@ -29,7 +31,7 @@ BIN_DIR="${STRATA_BIN_DIR:-$HOME/.local/bin}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'strata installer: %s\n' "$*" >&2; exit 1; }
 
-[ -n "$FEED" ] || die "this installer does not know where the Strata release folder is. Set STRATA_FEED to its address and run it again, for example: STRATA_FEED=https://example.org/strata sh install.sh"
+[ -n "$FEED" ] || die "this project publishes no release files, so there is nothing to install from here. Get the source instead: https://github.com/nicejunjie/Strata-rdna3 (git clone, then ./setup.sh). To install from another release folder, set STRATA_FEED to its address, for example: STRATA_FEED=https://example.org/strata sh install.sh"
 
 # ---- tools
 if command -v curl >/dev/null 2>&1; then

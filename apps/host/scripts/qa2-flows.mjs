@@ -3,6 +3,7 @@
  *   node scripts/qa2-flows.mjs [shots-dir]     (needs a built dist: npm run build; Chrome via STRATA_CHROME or the default path)
  * Starts its own host on a temporary home with the demo engine, so nothing of the person's is touched.
  */
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';

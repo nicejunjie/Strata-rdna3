@@ -2,6 +2,7 @@
  * Real-clock check of a scheduled task through the real app: creates a task due two minutes from now (the host's real scheduler runs it),
  * keeps the Tasks page open to capture the toast, then shows Last result. node scripts/task-flow-s4b.mjs  (STRATA_URL, SHOTS, MODE, PROMPT)
  */
+import './host-session.mjs';      // the host's cookie, as a browser would hold it
 import { chromium } from 'playwright-core';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';

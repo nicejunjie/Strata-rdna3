@@ -7,7 +7,7 @@
     strata components rollback    return to the previous engine version the last update kept
 
 Starting and serving never come here. A process that has forbidden acquiring (STRATA_NO_ACQUIRE) is refused with exit 5.
-Exit codes: 0 done or nothing to do, 2 usage, 5 refused (signature, hash, downgrade, no key, acquiring forbidden),
+Exit codes: 0 done or nothing to do, 2 usage, 5 refused (no source, signature, hash, downgrade, no key, acquiring forbidden),
 6 failed and the old version is still in use (network, test start), 7 an engine is serving, 130 stopped.
 """
 
@@ -20,15 +20,14 @@ import sys
 import threading
 from pathlib import Path
 
-#: Where the feed is read when nothing else is set: the files of the latest GitHub release of Niko1221/Strata (the same folder the
-#: one-line installers use). Only a feed signed with a key in update_keys.json (or STRATA_UPDATE_TRUSTED_KEYS) is accepted.
-DEFAULT_FEED = "https://github.com/Niko1221/Strata/releases/latest/download/strata-feed.json"
+#: Where the feed is read when nothing else is set is the project's own release folder (strata_control/release_source.json); without one an
+#: update has to be told its source. Only a feed signed with a key in update_keys.json (or STRATA_UPDATE_TRUSTED_KEYS) is accepted.
 ENV_FEED = "STRATA_UPDATE_FEED"
 ENV_APP_VERSION = "STRATA_APP_VERSION"
 
 
 def _common(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--feed", default=None, help=f"where the signed update feed is (URL or folder). Default: ${ENV_FEED}, the feed used last, or the project's")
+    p.add_argument("--feed", default=None, help=f"where the signed update feed is (URL or folder). Default: ${ENV_FEED}, the feed used last, or the project's (if it has one)")
     p.add_argument("--components-dir", default=None, help="the component folder (default: the per-user one, or STRATA_COMPONENTS_DIR)")
     p.add_argument("--backend", default=None, help="choose an engine family instead of detecting this PC's GPU")
     p.add_argument("--wait", type=float, default=None, metavar="SECONDS",
@@ -85,13 +84,15 @@ def _emit_factory(a, lines: list):
 
 
 def _feed_source(a, root: Path) -> str:
-    from strata_control import updater
+    from strata_control import release_source, updater
     if a.feed:
         return a.feed
     if os.environ.get(ENV_FEED):
         return os.environ[ENV_FEED]
-    remembered = (updater.State(root).data.get("feed") or {}).get("source")
-    return remembered or DEFAULT_FEED
+    source = release_source.usable_memory((updater.State(root).data.get("feed") or {}).get("source")) or release_source.feed()
+    if not source:
+        raise release_source.NoReleases()
+    return source
 
 
 def _mib(n: int | None) -> str:
@@ -161,7 +162,7 @@ def _print_check(report: dict) -> None:
 
 
 def run(a) -> int:
-    from strata_control import acquisition, engine_component as ec, feed as feedmod, signing, updater
+    from strata_control import acquisition, engine_component as ec, feed as feedmod, release_source, signing, updater
     machine = a.output in ("json", "jsonl")
 
     def fail(message: str, code: int) -> int:
@@ -222,6 +223,8 @@ def run(a) -> int:
             if any(r.get("status") == "updated" and r["component"] == "engine" for r in out["results"]):
                 print("The previous engine version is kept; `strata components rollback` returns to it.")
         return out["exit_code"]
+    except release_source.NoReleases as exc:
+        return fail(str(exc), 5)
     except updater.UpdateError as exc:
         return fail(str(exc), exc.exit_code)
     except feedmod.FeedError as exc:
