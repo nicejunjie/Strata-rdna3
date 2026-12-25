@@ -2671,6 +2671,16 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 } // namespace
 
 bool native_q8_0_packed_enabled() {
+#if defined(STRATA_Q80_SUM32)
+    // this build sums a Q8_0 row in 32-value blocks; the packed kernel sums 8, so its last bit would depend on how many rows share a launch
+    static const bool said = [] {
+        const char* v = std::getenv("STRATA_Q8_PACKED");
+        if (v && v[0] == '1') std::fprintf(stderr, "strata: STRATA_Q8_PACKED is not available in this build (it would round differently)\n");
+        return true;
+    }();
+    (void) said;
+    return q8_sm60_on();
+#endif
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q8_PACKED");
         return v && v[0] == '1' && v[1] == '\0';

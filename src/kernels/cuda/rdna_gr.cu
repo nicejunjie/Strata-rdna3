@@ -1734,7 +1734,6 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 }
 #include "rdna_gr_once.cuh"
 #include "rdna_gr_once32.cuh"
-#include "rdna_gr_wmma.cuh"
 #endif
 #endif
 
@@ -1972,12 +1971,7 @@ void gr2_trace_go(int us, void* s) { gr2_go_kernel<<<1, 1, 0, (cudaStream_t) s>>
 void gr2_trace_read(unsigned long long* h) { cudaMemcpyFromSymbol(h, g_gr2_tr, sizeof(g_gr2_tr)); }   // harness only
 #endif
 template <int T>
-static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) { 
-    static const bool mma = [] { const char* v = std::getenv("STRATA_GR_WMMA"); return v && v[0] == '1'; }();   // the same bits; OFF: slower (harness hcw)
-    static const bool dn = [] { const char* v = std::getenv("STRATA_GR_WMMA"); return v && v[0] == '2'; }();
-    if (dn) { rdna_gr_fused2d<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); return; }
-    if (mma) { rdna_gr_fused2w<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); return; }
-    rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); }
+static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); }
 static thread_local bool g_wide_q8 = false;
 bool rdna_gr_wide_q8() { return g_wide_q8; }
 const void* rdna_gr_barrier_words(int dev) { return dev >= 0 && dev < 64 ? g_gr_bar[dev] : nullptr; }

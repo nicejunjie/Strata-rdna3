@@ -3693,6 +3693,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (n > strata::kernels::kVerifyNarrowT) throw std::runtime_error("Q2_0 experts of the canonical pack take at most " + std::to_string(strata::kernels::kVerifyNarrowT) + " rows a window");   // (a group's further rows would be dropped)
+#endif
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs);
             }
