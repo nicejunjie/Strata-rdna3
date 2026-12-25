@@ -11237,7 +11237,10 @@ int main(int argc, char** argv) {
         bool on = false, claimed = false;
         int64_t n = 0;                                       // cache slots [0, n) hold the sessions while claimed
         uint64_t bytes = 0;                                  // n_batch * stride
-        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> image;   // the carved sessions' non-zero blocks
+        struct Run { uint64_t off, at, n; };                 // [off, off + n) of the slots is [at, at + n) of the host copy
+        std::vector<Run> image;                              // the carved sessions' non-zero blocks, neighbours in one run
+        std::vector<uint8_t> image_host;
+        uint8_t* image_pin = nullptr;                        // the same page-locked, kept for good (null: could not be pinned)
         std::vector<int32_t> home;                           // the residency before the first claim (every expert's slot)
         int64_t claims = 0, releases = 0;
     } ms;
@@ -11351,9 +11354,10 @@ int main(int argc, char** argv) {
     auto ms_put_image = [&]() -> bool {   // the sessions as carved
         uint8_t* base = xcache.device_slot(0);
         if (cudaMemset(base, 0, (size_t) ms.bytes) != cudaSuccess) return false;
-        for (const auto& [off, blk] : ms.image)
-            if (cudaMemcpy(base + off, blk.data(), blk.size(), cudaMemcpyHostToDevice) != cudaSuccess) return false;
-        return cudaDeviceSynchronize() == cudaSuccess;
+        const uint8_t* h = ms.image_pin != nullptr ? ms.image_pin : ms.image_host.data();
+        bool ok = true;
+        for (const auto& r : ms.image) ok = ok && cudaMemcpyAsync(base + r.off, h + r.at, (size_t) r.n, cudaMemcpyHostToDevice, nullptr) == cudaSuccess;
+        return cudaDeviceSynchronize() == cudaSuccess && ok;
     };
     // load: carve the sessions; returns false only when the engine cannot go on (then the caller says so and exits)
     auto ms_plan = [&]() {   // before kvg_start: the K/V's plan never lends the slots the sessions take
@@ -11435,7 +11439,6 @@ int main(int argc, char** argv) {
         // the image: the non-zero 64 KiB blocks
         const uint64_t B = 65536, piece = 64ull << 20;
         std::vector<uint8_t> h((size_t) piece);
-        uint64_t kept = 0;
         for (uint64_t at = 0; at < ms.bytes; at += piece) {
             const uint64_t n = std::min<uint64_t>(piece, ms.bytes - at);
             if (cudaMemcpy(h.data(), base + at, (size_t) n, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
@@ -11445,15 +11448,24 @@ int main(int argc, char** argv) {
                 bool nz = false;
                 for (uint64_t k = 0; k < m && !nz; ++k) nz = p[k] != 0;
                 if (!nz) continue;
-                ms.image.emplace_back(at + o, std::vector<uint8_t>(p, p + m));
-                kept += m;
+                if (!ms.image.empty() && ms.image.back().off + ms.image.back().n == at + o) ms.image.back().n += m;
+                else ms.image.push_back({at + o, ms.image_host.size(), m});
+                ms.image_host.insert(ms.image_host.end(), p, p + m);
             }
+        }
+        const uint64_t kept = ms.image_host.size();
+        if (kept > 0 && cudaMallocHost((void**) &ms.image_pin, (size_t) kept) == cudaSuccess) {
+            std::memcpy(ms.image_pin, ms.image_host.data(), (size_t) kept);
+            std::vector<uint8_t>().swap(ms.image_host);
+        } else {
+            ms.image_pin = nullptr;
+            (void) cudaGetLastError();
         }
         ms.on = true;
         ms.claimed = true;
         std::fprintf(stderr, "strata generate: --batch %zu: the slot sessions are carved on the expert cache's slots [0, %lld) "
-                             "(%.2f GiB; %.1f MiB of carved state kept on the host)\n", bslot_ss[0].size(), (long long) ms.n,
-                     (double) ms.bytes / 1073741824.0, (double) kept / 1048576.0);
+                             "(%.2f GiB; %.1f MiB of carved state in %zu runs kept on the host)\n", bslot_ss[0].size(), (long long) ms.n,
+                     (double) ms.bytes / 1073741824.0, (double) kept / 1048576.0, ms.image.size());
         return true;
     };
     auto ms_claim = [&]() -> bool {   // the device quiet, no loan out
