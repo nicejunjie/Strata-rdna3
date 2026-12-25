@@ -1409,6 +1409,7 @@ void usage() {
                  "  --dump-prompt-counts PATH  (developer) append each staged prompt chunk's per-expert routed-token counts per layer\n"
                  "  --planner-shadow PACK.txt  (developer, needs --calibration-plans) derive option C's one-card staged limit and LOG it;\n"
                  "                    the plan is never changed\n"
+                 "  --debug[=2]  write a report file to attach to a bug report (docs/TROUBLESHOOTING.md); 2 is slower\n"
                  "  --planner PACK.txt  one card: read the pack's canned start prompts before READY (no trace in the caches) and APPLY\n"
                  "                    the derived staged limit (key present: max(configured, X); absent: X; no X: the pack's value)\n"
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
