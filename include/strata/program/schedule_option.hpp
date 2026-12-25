@@ -47,7 +47,7 @@ inline std::string parse_schedule(const std::string& text, Schedule& out) {
             if (kind != "fifo" && kind != "radiance" && kind != "strata" && kind != "random") return "--schedule order=" + value + ": one of fifo, radiance, strata, random";
             if (value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.:") != std::string::npos) return "--schedule order=" + value + ": a name, or name:number";
             if (const size_t c = value.find(':'); c != std::string::npos && (c + 1 == value.size() || value.find_first_not_of("0123456789.", c + 1) != std::string::npos ||
-                value.find_first_of("0123456789", c + 1) == std::string::npos || value.find('.', c + 1) != value.rfind('.')))
+                value.find_first_of("0123456789", c + 1) == std::string::npos || value.find('.', c + 1) != value.rfind('.') || value.size() - c > 16))
                 return "--schedule order=" + value + ": a number after the colon";
             s.order = value;
             continue;

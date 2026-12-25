@@ -1825,7 +1825,7 @@ void Prefill::release() {
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->hist_dev) { cudaFree(impl_->hist_dev); impl_->hist_dev = nullptr; }   // [claude] route_hist
     if (impl_->tp_cs) { cudaStreamSynchronize(impl_->tp_cs); cudaStreamDestroy(impl_->tp_cs); impl_->tp_cs = nullptr; }   // [claude] TP prefill
-    for (cudaEvent_t* e : {&impl_->tp_rdy, &impl_->tp_done}) if (*e) { cudaEventDestroy(*e); *e = nullptr; }
+    for (cudaEvent_t* e : {&impl_->tp_rdy, &impl_->tp_done, &impl_->pause_ev[0], &impl_->pause_ev[1]}) if (*e) { cudaEventDestroy(*e); *e = nullptr; }
     if (impl_->tp_keep) { cudaFree(impl_->tp_keep); impl_->tp_keep = nullptr; impl_->tp_keep_n = 0; }
 
     for (int i = 0; i < RING_MAX; ++i) {

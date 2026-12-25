@@ -2609,6 +2609,11 @@ class StrataEngine:
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
                 return keys + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
             return keys
+
+        def read_before() -> str:
+            """[claude 12-25] a request that began on its own path and goes on in a slot: what it had read there.  The slot's own read is one
+            token, and the engine took the reply for a small chat beside the long prompts of its size.  (An engine that knows no such key skips it)"""
+            return f" read_before={max(0, len(ids) - reused0)}" if out and isinstance(reused0, int) else ""
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         since = time.monotonic()
@@ -2857,7 +2862,7 @@ class StrataEngine:
                     while not lines.empty():
                         lines.get_nowait()
                     room = self._room_in(slot, len(prompt), left, embeddings)   # (0: the engine's own check answers)
-                    head = f"BGENI {slot} {room}{leg_keys()} {embeddings}" if embeddings else f"BGEN {slot} {room}{leg_keys()}"
+                    head = f"BGENI {slot} {room}{leg_keys()} {embeddings}" if embeddings else f"BGEN {slot} {room}{read_before()}{leg_keys()}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": time.time(), "first_token": None}
@@ -3169,7 +3174,7 @@ class StrataEngine:
     def _left_to_read(self, a) -> int:
         """[claude 12-25] what the engine will read of a waiting prompt: all but the start an idle slot holds (the next turn of a chat or an agent is
         20,000 tokens long and reads 86).  Each held conversation is compared once with each waiting prompt.  The caller holds slot_cv."""
-        if not a.ids or a.anywhere:
+        if not a.ids or a.anywhere or (self.info or {}).get("slot_cache") == 0:     # (--prompt-cache 0: a finished slot keeps nothing)
             return a.plen
         best = 0
         for b, h in enumerate(self.slot_held):

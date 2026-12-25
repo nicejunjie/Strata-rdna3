@@ -462,7 +462,7 @@ static uint64_t g_kvp_cell_bytes = 0;
 static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for parked streams
 static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
 static std::string kvp_info() {
-    if (g_kvp_cells <= 0) return "";
+    if (g_kvp_cells <= 0) return " queue_len=2";   // (the queue is told without a shared pool too)
     std::string t = " slot_move=1 read_ahead=1 read_yields=1 queue_len=2 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
@@ -18234,6 +18234,7 @@ int main(int argc, char** argv) {
         static const double read_weight = o.schedule.weight;
         Clock::time_point last_win = Clock::now();   // the last window's end, and whether replies went on after it
         bool last_win_live = false;
+        int64_t read_before = 0;                     // what the request on the line now had read before it came to its slot (read_before=N)
         int64_t reading = 0;                         // the prompt tokens this request (or the last one) has to have read, all its parts
         auto since_win = [&] { return last_win_live ? std::chrono::duration<double, std::milli>(Clock::now() - last_win).count() : 0.0; };
         auto reply_share = [&]() -> double {
@@ -18327,7 +18328,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            if (A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
             int nrow[strata::kernels::kVerifyMaxT] = {};   // [claude ms-20261214] G4b: rows per active slot
             bool plain_win = false;   // [claude 12-15] step 4: one row a stream, no draft round
@@ -19889,6 +19890,9 @@ int main(int argc, char** argv) {
             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
             unsigned long long req_seed = 0;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
+#if __has_include("strata/core/geometry_selected.hpp")
+            read_before = 0;
+#endif
             int req_penalty_last_n = 0;
             std::string req_bias_text;
             bool req_bias_present = false;
@@ -19956,6 +19960,9 @@ int main(int argc, char** argv) {
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "min_p") req_min_p = fv;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    else if (key == "read_before") read_before = (int64_t) fv;   // [claude 12-25] what this request read on the solo path before
+#endif
                     else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "penalty_repeat") req_penalty_repeat = fv;
                     else if (key == "penalty_freq") req_penalty_freq = fv;
@@ -20564,6 +20571,9 @@ int main(int argc, char** argv) {
                     const bool idle_source = !sl.active && sl.cached;
                     // (an active slot only where the drafter's rows come along or are not drafted from: the copy
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (g_kvp_cells > 0 && kvp.s[(size_t) (&sl - bs.data())].at == KvAt::parked) continue;   // its K/V is in host memory: the card's pages show nothing of it
+#endif
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
@@ -21047,6 +21057,7 @@ int main(int argc, char** argv) {
             const int64_t read_from = reread_to > 0 ? 0 : resume;
 #if __has_include("strata/core/geometry_selected.hpp")
             reading = std::max<int64_t>(0, (int64_t) ids.size() - (part_asked > 0 && resume > 0 ? resume - part_asked : read_from));
+            reading = std::max(reading, read_before);
 #endif
             conversations.limit_reuse(read_from);
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -25444,6 +25455,9 @@ int main(int argc, char** argv) {
 #endif
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (!last_win_live) { last_win = Clock::now(); last_win_live = true; }   // the first reply's wait for its first window counts too
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
                     sl.asked = reading;
 #endif
