@@ -5,6 +5,8 @@ CPU under 24 GB of VRAM and on the GPU from 24 GB, on every make of card.  Check
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import sys
 import unittest
 from pathlib import Path

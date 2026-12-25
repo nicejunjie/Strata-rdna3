@@ -5,9 +5,10 @@
  "source_zip": "https://github.com/nicejunjie/Strata-rdna3/archive/refs/heads/main.zip",
  "release_folder": null,
  "releases_api": null,
+ "issues": "https://github.com/nicejunjie/Strata-rdna3/issues",
+ "no_nvidia": "Strata-rdna3 is for AMD Radeon cards (made and tested for RDNA3). NVIDIA cards are not supported; the original Strata project supports them: https://github.com/Niko1221/Strata",
  "upstream": {
   "project": "Niko1221/Strata",
-  "release_folder": "https://github.com/Niko1221/Strata/releases/latest/download",
-  "packages_page": "https://github.com/Niko1221/Strata/releases"
+  "release_folder": "https://github.com/Niko1221/Strata/releases/latest/download"
  }
 }

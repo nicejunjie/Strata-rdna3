@@ -129,9 +129,9 @@ if ! printf '%s' "$engine_json" | grep -q '"usable": *true'; then
   "$STRATA" components engine 2>&1 | sed 's/^/    /' >&2 || true
   cat >&2 <<'MSG'
     Check, in this order:
-      NVIDIA  docker run --gpus all ... (needs nvidia-container-toolkit on the host; driver 580+ for the cuda13 image, 575+ for cuda12)
       AMD     docker run --device /dev/kfd --device /dev/dri --group-add video --group-add render ...
       Intel   docker run --device /dev/dri ... (add --group-add for the host's render group)
+    NVIDIA cards are not supported by Strata-rdna3; the original Strata project supports them: https://github.com/Niko1221/Strata
     Then pick the image for your card: docs/DOCKER.md.
 MSG
   exit 3

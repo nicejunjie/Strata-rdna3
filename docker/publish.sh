@@ -2,9 +2,9 @@
 # Build the Strata images of one release from its engine packages and, only with --push, push them to the registry.
 # The GitHub Actions workflow (.github/workflows/docker-images.yml) runs this script once per flavor; you can run it by hand too.
 #
-#   docker/publish.sh --release-tag v0.2.3                        # builds every flavor the release has a package for; pushes nothing
-#   docker/publish.sh --release-tag v0.2.3 --flavors cuda13,cuda12 --push
-#   docker/publish.sh --source ~/release-folder --version 0.2.3-test --flavors cuda13 --no-latest
+#   docker/publish.sh --repo OWNER/NAME --image NAME --release-tag v0.2.3                        # builds every flavor the release has a package for; pushes nothing
+#   docker/publish.sh --repo OWNER/NAME --image NAME --release-tag v0.2.3 --flavors rocm-gfx110x --push
+#   docker/publish.sh --source ~/release-folder --version 0.2.3-test --image strata --flavors rocm-gfx110x --no-latest
 #
 # For every flavor:
 #   1. docker/fetch-engines.py downloads the engine package from the release (a GitHub release URL, or --source) and checks it
@@ -16,10 +16,11 @@
 #      to the registry already (`docker login ghcr.io`; the workflow logs in with GITHUB_TOKEN).
 #
 #   --release-tag TAG    the release, for example v0.2.3; the image version is the tag without the leading v
+#   --repo OWNER/NAME    the GitHub repository that has the release (needed with --release-tag)
 #   --source DIR|URL     use this folder or URL (with strata-feed.json, its .sig and the archives) instead of the GitHub release
 #   --version V          image version (default: the tag without v)
 #   --flavors LIST       comma separated (default: all that the release has: cuda13 cuda12 rocm-gfx120x rocm-gfx110x rocm-gfx1151 sycl)
-#   --image NAME         image repository (default ghcr.io/niko1221/strata)
+#   --image NAME         image repository (needed)
 #   --work DIR           where packages are unpacked (default a temporary folder, removed at the end)
 #   --push               push the images (default: build only)
 #   --no-latest          do not tag / push latest-<flavor>
@@ -29,10 +30,11 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 repo=$(CDPATH= cd -- "$here/.." && pwd -P)
-tag=""; source=""; version=""; flavors=""; image="ghcr.io/niko1221/strata"; work=""; push=""; latest=1; keepimg=""
+tag=""; source=""; version=""; flavors=""; image=""; ghrepo=""; work=""; push=""; latest=1; keepimg=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --release-tag) tag=$2; shift 2 ;;
+    --repo) ghrepo=$2; shift 2 ;;
     --source) source=$2; shift 2 ;;
     --version) version=$2; shift 2 ;;
     --flavors) flavors=$2; shift 2 ;;
@@ -41,11 +43,13 @@ while [ $# -gt 0 ]; do
     --push) push=1; shift ;;
     --no-latest) latest=""; shift ;;
     --keep-images) keepimg=1; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "publish.sh: unknown option $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$tag" ] || [ -n "$source" ] || { echo "publish.sh: give --release-tag or --source" >&2; exit 2; }
+[ -n "$source" ] || [ -n "$ghrepo" ] || { echo "publish.sh: --release-tag needs --repo OWNER/NAME" >&2; exit 2; }
+[ -n "$image" ] || { echo "publish.sh: give --image NAME" >&2; exit 2; }
 if [ -z "$version" ]; then
   [ -n "$tag" ] || { echo "publish.sh: --version is required with --source" >&2; exit 2; }
   version=${tag#v}
@@ -65,7 +69,7 @@ built=""
 flavor_list=${flavors:-cuda13,cuda12,rocm-gfx120x,rocm-gfx110x,rocm-gfx1151,sycl}
 for flavor in $(echo "$flavor_list" | tr ',' ' '); do
   echo "=== $flavor"
-  src_arg="--release-tag $tag"; [ -n "$source" ] && src_arg="--source $source"
+  src_arg="--repo $ghrepo --release-tag $tag"; [ -n "$source" ] && src_arg="--source $source"
   # a failed fetch (bad signature, bad hash) must stop the run: it is not a skipped flavor
   $PY "$here/fetch-engines.py" --out "$work" --skip-missing --flavors "$flavor" $src_arg > "$work/.fetch.out"
   line=$(tail -1 "$work/.fetch.out")

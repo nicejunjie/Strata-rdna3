@@ -107,7 +107,7 @@ class EngineBeforeModel(unittest.TestCase):
         self.assertIsNone(err)
         self.assertTrue(r.engine_problem.startswith("no graphics card that Strata can use was found"))
         text = r.events[-1].text
-        self.assertIn("Strata needs an NVIDIA or AMD graphics card", text)
+        self.assertIn("Strata needs an AMD Radeon graphics card", text)
         self.assertNotIn("--feed", text)
         self.assertNotIn("<address>", text)
         self.assertNotIn("--feed", no_engine_final(r.engine_problem))

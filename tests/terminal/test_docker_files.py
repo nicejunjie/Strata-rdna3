@@ -6,6 +6,7 @@ import ast
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -138,10 +139,21 @@ class Document(unittest.TestCase):
 
     def test_tags_in_the_document_match_the_compose_defaults(self):
         doc = (ROOT / "docs" / "DOCKER.md").read_text(encoding="utf-8")
-        for tag in ("0.2.3-cuda13", "0.2.3-cuda12", "0.2.3-rocm-gfx120x", "0.2.3-rocm-gfx110x", "0.2.3-rocm-gfx1151", "0.2.3-sycl"):
+        for tag in ("0.2.3-rocm-gfx120x", "0.2.3-rocm-gfx110x", "0.2.3-rocm-gfx1151", "0.2.3-sycl"):
             self.assertIn(tag, doc)
-        for name, tag in (("docker-compose.nvidia.yml", "ghcr.io/niko1221/strata:0.2.3-cuda13"), ("docker-compose.intel.yml", "ghcr.io/niko1221/strata:0.2.3-sycl")):
-            self.assertIn(tag, (DOCKER / "compose" / name).read_text(encoding="utf-8"))
+
+    def test_no_compose_file_has_an_image_of_its_own(self):
+        """This project publishes no images: each file asks for the one the person built, and none names the original project's."""
+        for path in (DOCKER / "compose").glob("docker-compose.*.yml"):
+            text = path.read_text(encoding="utf-8")
+            self.assertRegex(text, r"image: \$\{STRATA_IMAGE:\?[^}]+\}", path.name)
+            self.assertNotIn("niko1221/strata", text.replace("github.com/Niko1221", ""), path.name)
+        self.assertIn("NVIDIA cards are not supported", (DOCKER / "compose" / "docker-compose.nvidia.yml").read_text(encoding="utf-8"))
+
+    def test_an_engine_is_fetched_only_from_a_named_repository(self):
+        r = subprocess.run([sys.executable, str(DOCKER / "fetch-engines.py"), "--release-tag", "v0.2.3", "--list"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--repo", r.stderr)
 
     def test_the_amd_file_asks_for_the_image_of_the_card(self):
         text = (DOCKER / "compose" / "docker-compose.amd.yml").read_text(encoding="utf-8")
@@ -149,11 +161,11 @@ class Document(unittest.TestCase):
         for tag in ("0.2.3-rocm-gfx110x", "0.2.3-rocm-gfx120x", "0.2.3-rocm-gfx1151"):
             self.assertIn(tag, text)
 
-    def test_the_user_doc_says_images_are_published_from_0_2_1(self):
+    def test_the_user_doc_says_there_are_no_ready_made_images(self):
         doc = (ROOT / "docs" / "DOCKER.md").read_text(encoding="utf-8")
         self.assertNotIn("TODO(owner)", doc)
         self.assertNotIn("not available yet", doc)
-        self.assertIn("published from version 0.2.1 on", doc)
+        self.assertIn("publishes no ready-made images", doc)
         self.assertIn("Publishing the images (for maintainers)", doc)
 
 
@@ -177,7 +189,8 @@ class Publishing(unittest.TestCase):
         doc = (ROOT / "docs" / "DOCKER.md").read_text(encoding="utf-8")
         self.assertTrue({"cuda13", "cuda12", "rocm-gfx120x", "rocm-gfx110x", "rocm-gfx1151", "sycl"} <= set(flavors), flavors)
         for flavor in flavors:
-            self.assertIn(f"0.2.3-{flavor}", doc)
+            if not flavor.startswith("cuda"):              # NVIDIA cards are not supported here: the page does not offer their images
+                self.assertIn(f"0.2.3-{flavor}", doc)
 
     def test_build_script_copies_everything_the_terminal_package_needs(self):
         """docker/build.sh lists the Terminal's files by hand; the list must cover package_terminal.py's payload (it once missed docs/TERMINAL_LAUNCH.md)."""
@@ -202,7 +215,7 @@ class Publishing(unittest.TestCase):
         self.assertEqual(data["permissions"], {"contents": "read"})
         self.assertEqual(data["jobs"]["image"]["permissions"], {"contents": "read", "packages": "write"})
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("ghcr.io/niko1221/strata", text)
+        self.assertIn("ghcr.io/nicejunjie/strata-rdna3", text)
         self.assertIn("docker/publish.sh", text)
         self.assertNotIn("${{ secrets.GITHUB_TOKEN }}\" |", text)   # the token goes through an env variable, not into the command line
 

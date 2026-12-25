@@ -100,7 +100,7 @@ class Resolution(unittest.TestCase):
                 ec.resolve(self.root, backend="cuda")
         text = str(caught.exception)
         self.assertIn("never downloads an engine", text)
-        self.assertIn("strata install", text)
+        self.assertIn("publishes no ready-made engines", text)
         self.assertIsInstance(caught.exception, acquisition.AcquisitionRefused)
         self.assertEqual(caught.exception.exit_code, 5)
         self.assertFalse((self.root / "engine").exists(), "looking must not create the folder")
@@ -244,8 +244,18 @@ class Where(unittest.TestCase):
         with mock.patch.object(ec.shutil, "which", lambda name: name), \
                 mock.patch.object(ec.subprocess, "run", fake_run), \
                 mock.patch.object(ec, "host_platform", return_value="linux-x86_64"):
-            self.assertEqual(ec.detect_backend({}), ("cuda", "nvidia-smi"))
-        self.assertEqual(calls, ["nvidia-smi"])
+            with mock.patch.object(ec, "hip_archs_present", return_value=["gfx1036"]):       # a processor's own graphics is not a card
+                self.assertEqual(ec.detect_backend({}), ("cuda", "nvidia-smi"))
+            with mock.patch.object(ec, "hip_archs_present", return_value=["gfx1100"]):
+                self.assertEqual(ec.detect_backend({})[0], "hip")
+        self.assertEqual(set(calls), {"nvidia-smi"})
+
+    def test_a_persons_own_nvidia_engine_stays_beside_an_amd_card(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ec, "_detect_backend", return_value=("cuda", "nvidia-smi")), \
+                mock.patch.object(ec, "hip_archs_present", return_value=["gfx1100"]), mock.patch.object(ec, "cuda_archs_present", return_value=[]), \
+                mock.patch.object(ec, "nvidia_driver_version", return_value=None):
+            make_package(Path(tmp), backend="cuda")
+            self.assertEqual(ec.resolve(Path(tmp), runtime="1").backend, "cuda")
 
 
 class WindowsAmd(unittest.TestCase):
@@ -312,11 +322,10 @@ class WrongCardFamily(unittest.TestCase):
         self.assertIn("(gfx1100)", note)
         self.assertNotIn("component", note)
 
-    def test_an_amd_build_on_an_nvidia_pc_names_the_nvidia_download(self):
+    def test_an_nvidia_pc_is_told_it_is_not_supported(self):
         with mock.patch.object(ec, "hip_archs_present", return_value=[]):
             note = ec.status(self.root, backend="cuda")["notice"]
-        self.assertTrue(note.startswith("This Strata is for AMD RX 9000 cards. Your PC has an NVIDIA card: download the NVIDIA version from "), note)
-        self.assertIn("https://github.com/Niko1221/Strata/releases", note)
+        self.assertEqual(note, ec.release_source.NO_NVIDIA)
 
     def test_the_matching_family_is_not_blocked(self):
         with mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]):
@@ -391,7 +400,7 @@ class NeverAcquires(unittest.TestCase):
     def test_cli_missing_engine_is_exit_5_with_the_notice(self):
         with NoNetwork():
             code, out, _ = self.run_cli("components", "engine", "--components-dir", str(self.root),
-                                        "--backend", "cuda", "--output", "json")
+                                        "--backend", "hip", "--output", "json")
         self.assertEqual(code, 5)
         data = json.loads(out)
         self.assertFalse(data["ok"])

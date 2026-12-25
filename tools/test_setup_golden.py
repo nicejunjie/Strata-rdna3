@@ -8,6 +8,8 @@ setup).  Every outside effect is mocked: no GPU, no downloads, nothing written o
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import contextlib
 import io
 import json

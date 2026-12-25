@@ -22,6 +22,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -77,7 +79,7 @@ class WhereTheHashComesFrom(unittest.TestCase):
         for base in (LOCAL_BASE, r"C:\\mirror", "/mnt/mirror", "file:///srv/engine",
                      r"\\\\share\\engine"):
             self.assertTrue(setup.is_local(base), base)
-        for base in (setup.PREBUILT_URL, TAG_BASE, FORK_BASE, "https://mirror.invalid/dl/",
+        for base in (LATEST_BASE, TAG_BASE, FORK_BASE, "https://mirror.invalid/dl/",
                      "http://example.invalid/engine/"):
             self.assertFalse(setup.is_local(base), base)
 
@@ -331,7 +333,7 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
     def get_prebuilt(self, updating, digest):
         out = io.StringIO()
         with contextlib_redirect(out),                 mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=digest):
-            return setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu", updating=updating), out
+            return setup.get_prebuilt(LATEST_BASE, {"arch": 89}, "gpu", updating=updating), out
 
     def test_updating_keeps_the_installed_engine_instead_of_stopping(self):
         # The call site's own words: "a failed download must not stop the model from starting".
@@ -352,7 +354,7 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
     def test_a_first_install_stops_because_there_is_nothing_to_fall_back_to(self):
         with mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=(999, "f" * 64)):
             with self.assertRaises(SystemExit):
-                setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu")
+                setup.get_prebuilt(LATEST_BASE, {"arch": 89}, "gpu")
 
     def test_a_refused_first_choice_leaves_the_older_engine_known(self):
         """An engine older than this setup wants was moved aside (its BUILD.json) before the download: a refusal puts it back."""
@@ -361,7 +363,7 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
         (eng / "BUILD.json").write_text('{"version": "0.0.1", "archs": [89]}')
         with mock.patch.object(setup, "download", self.fake_download), mock.patch.object(setup, "engine_digest", return_value=None):
             with self.assertRaises(SystemExit):
-                setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu")
+                setup.get_prebuilt(LATEST_BASE, {"arch": 89}, "gpu")
         self.assertIn("0.0.1", (eng / "BUILD.json").read_text())
 
     def test_the_cuda_and_amd_paths_both_verify(self):

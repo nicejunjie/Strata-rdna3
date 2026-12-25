@@ -6,7 +6,7 @@ name: Docker images
 # For each flavor the job downloads the engine package from the release and checks it against the signed update feed
 # (docker/fetch-engines.py: the feed's Ed25519 signature, the archive's SHA-256, the manifest hash, the package signature,
 # every file's hash), builds the image with docker/build.sh and, only when "push" is on, pushes
-#   ghcr.io/niko1221/strata:<version>-<flavor>   and   ghcr.io/niko1221/strata:latest-<flavor>
+#   ghcr.io/nicejunjie/strata-rdna3:<version>-<flavor>   and   ghcr.io/nicejunjie/strata-rdna3:latest-<flavor>
 # The first run with "push" off builds everything without publishing it (a dry run).
 
 on:
@@ -41,7 +41,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/niko1221/strata
+  IMAGE: ghcr.io/nicejunjie/strata-rdna3
 
 jobs:
   plan:
@@ -59,7 +59,7 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           set -eu
-          args="--release-tag $TAG --list --skip-missing"
+          args="--repo $GITHUB_REPOSITORY --release-tag $TAG --list --skip-missing"
           [ -n "$WANT" ] && args="$args --flavors $WANT"
           python3 docker/fetch-engines.py $args > list.tsv
           cat list.tsv
@@ -101,7 +101,7 @@ jobs:
           PUSH: ${{ inputs.push && '--push' || '' }}
           LATEST: ${{ !inputs.latest && '--no-latest' || '' }}
         run: |
-          docker/publish.sh --release-tag "$TAG" --flavors "$FLAVOR" --image "$IMAGE" $PUSH $LATEST
+          docker/publish.sh --repo "$GITHUB_REPOSITORY" --release-tag "$TAG" --flavors "$FLAVOR" --image "$IMAGE" $PUSH $LATEST
       - name: Summary
         if: ${{ always() }}
         run: |

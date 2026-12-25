@@ -559,8 +559,8 @@ def make_guard(ctx: Context) -> str | None:
         return None
     mine = " and ".join(ec.MAKE_NAMES[m] for m in GPU_MAKES if m in have)
     return (f"The engine installed here is for {mine} cards, but this update would give your PC {ec.MAKE_NAMES[want]} one. "
-            f"Nothing was changed. If you really changed your graphics card, download the {ec.MAKE_NAMES[want]} version "
-            f"from {ec.RELEASES_URL}.")
+            f"Nothing was changed. If you really changed your graphics card, ask for that engine by name: "
+            f"strata update --backend {want} --feed <where it is>.")
 
 
 def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict, feedmod.EnginePackage | None]:

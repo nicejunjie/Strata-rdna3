@@ -400,8 +400,8 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
                 omake = gpu_fit.VENDOR_NAME.get(str(other.get("vendor")), str(other.get("vendor")))
                 out.append(S.Notice("error", f"Card {idx} is an {omake} card ({other.get('name')}), and this build of Strata drives {make} cards only. "
                                     f"A model cannot be split across {make} and {omake} cards. {gpu_fit.SECOND_MODEL_SENTENCE}",
-                                    f"Name a {make} card (" + ", ".join(str(g.get("index")) for g in comp.usable_gpus) + f"), or install the {omake} "
-                                    "build of Strata to use that card."))
+                                    f"Name a {make} card (" + ", ".join(str(g.get("index")) for g in comp.usable_gpus) + ")" + ("." if omake == "NVIDIA" else
+                                                                                                            f", or install the {omake} build of Strata to use that card.")))
     if s.gpu_roles and vendor:
         from strata_control import gpu_roles
         have = {int(c.get("index", -1)): c for c in gpu_roles.rows(comp.gpus, vendor)}

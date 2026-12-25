@@ -5,6 +5,8 @@ image-token flag (#625).  Every outside effect is mocked (tools/test_setup_golde
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import contextlib
 import io
 import json

@@ -14,6 +14,7 @@ import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
+import { NO_NVIDIA_MESSAGE } from './release-source.mjs';
 
 const MANIFEST = 'engine-component.json';
 
@@ -64,9 +65,6 @@ export function nvidiaDriverVersion() {
   return null;
 }
 
-/** Where the builds are published; the wrong-make sentence points here. */
-export const RELEASES_URL = 'https://github.com/Niko1221/Strata/releases';
-
 /** The PCI vendor ids (`10de`, `1002`, `8086`) of the Windows display adapters; empty off Windows or when the registry cannot be read. */
 export function windowsDisplayVendors({ platform = process.platform, run = execFileSync } = {}) {
   const found = new Set();
@@ -103,15 +101,22 @@ export function gpuBackendHere(env = process.env, { vendors = windowsDisplayVend
   return null;
 }
 
+/** Is there an AMD display adapter in this PC? */
+export function amdCardHere({ vendors = windowsDisplayVendors(), base = '/sys/class/drm' } = {}) {
+  if (vendors.has('1002')) return true;
+  try { return readdirSync(base).some(card => /^card\d+$/.test(card) && readFileSync(`${base}/${card}/device/vendor`, 'utf8').trim().toLowerCase() === '0x1002'); } catch { return false; }
+}
+
 const HIP_FAMILIES = [['RX 9000', ['gfx1200', 'gfx1201']], ['RX 7000', ['gfx1100', 'gfx1101', 'gfx1102']], ['RX 6000', ['gfx1030', 'gfx1031']], ['Ryzen AI Max', ['gfx1151']]];
 const MAKE_NAME = { cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel' };
 
 /** The plain sentence for a build made for another make of graphics card than this PC has. */
 export function wrongMakeNotice(manifest, here) {
+  if (here === 'cuda') return NO_NVIDIA_MESSAGE;
   const built = manifest.backend;
   const families = [...new Set((manifest.archs ?? []).map(a => HIP_FAMILIES.find(([, list]) => list.includes(a))?.[0]).filter(Boolean))];
   const builtFor = built === 'hip' && families.length ? `AMD ${families.join(' and ')}` : MAKE_NAME[built] ?? built;
-  return `This Strata is for ${builtFor} cards. Your PC has an ${MAKE_NAME[here] ?? here} card: download the ${MAKE_NAME[here] ?? here} version from ${RELEASES_URL}`;
+  return `This Strata is for ${builtFor} cards. Your PC has an ${MAKE_NAME[here] ?? here} card, and Strata-rdna3 publishes no ready-made engine for it.`;
 }
 
 /** One engine can ship as several builds of the same backend (CUDA 13 and CUDA 12 differ in the oldest driver they run on). */
@@ -147,7 +152,9 @@ export async function installBundledEngine({ bundleDir, components, platform = n
     if (platform) packages = packages.filter(p => p.manifest.platform === platform);
     if (!packages.length) return { action: 'none' };
     // A build for another make of graphics card than this PC has can never run here: it is not unpacked, and the caller says so in plain words.
-    const wanted = backend === undefined ? gpuBackendHere() : backend;
+    let wanted = backend === undefined ? gpuBackendHere() : backend;
+    // This project is for AMD cards: beside an NVIDIA card, an AMD one is the card its engine runs on.
+    if (backend === undefined && wanted === 'cuda' && !process.env.STRATA_ENGINE_BACKEND && amdCardHere() && packages.some(p => p.manifest.backend === 'hip')) wanted = 'hip';
     if (wanted && ['cuda', 'hip', 'sycl'].includes(wanted)) {
       const gpu = packages.filter(p => ['cuda', 'hip', 'sycl'].includes(p.manifest.backend));
       const fits = packages.filter(p => !gpu.includes(p) || p.manifest.backend === wanted);

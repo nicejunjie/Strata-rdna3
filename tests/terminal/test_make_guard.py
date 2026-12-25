@@ -54,8 +54,8 @@ class Detection(unittest.TestCase):
     def test_an_nvidia_pc_is_still_cuda(self):
         self.assertEqual(self.detect(NVIDIA_ONLY), ("cuda", "display adapters"))
 
-    def test_both_makes_keep_the_usual_order(self):
-        self.assertEqual(self.detect(R9700_AND_NVIDIA)[0], "cuda")
+    def test_with_both_makes_the_amd_card_is_used(self):
+        self.assertEqual(self.detect(R9700_AND_NVIDIA)[0], "hip")
         self.assertEqual(ec.adapter_makes(R9700_AND_NVIDIA), {"cuda", "hip"})
 
     def test_adapters_that_cannot_be_read_leave_the_tools_in_charge(self):

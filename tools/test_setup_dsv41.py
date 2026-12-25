@@ -18,6 +18,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
@@ -227,7 +229,7 @@ class Install(unittest.TestCase):
         rc, out = self.install(engine=False)
         self.assertEqual(rc, 1, out)
         self.assertIn("DeepSeek's engine is not available for this computer yet", out)
-        self.assertIn("RTX 30", out)
+        self.assertIn("has no ready-made one", out)
         self.assertNotIn("cmake", out)
         self.assertNotIn("STRATA_DSV41_EXE", out)
         self.assertIn("Nothing has been downloaded", out)

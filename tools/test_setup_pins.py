@@ -6,6 +6,8 @@ requirements file, and an existing install left as it is.  Mocked network - noth
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import contextlib
 import hashlib
 import io
@@ -253,7 +255,7 @@ class Engine(unittest.TestCase):
             return len(data), hashlib.sha256(data).hexdigest()
         return digest
 
-    def run_get(self, published):
+    def run_get(self, published, named):
         heads, got, wrote = [], [], []
 
         def urlopen(req, timeout=None):
@@ -265,26 +267,26 @@ class Engine(unittest.TestCase):
         with mock.patch.object(setup.urllib.request, "urlopen", urlopen), \
                 mock.patch.object(setup, "download", self.fake_download(got, wrote)), \
                 mock.patch.object(setup, "engine_digest", self.fake_digest(wrote)):
-            eng, out = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
+            eng, out = quiet(setup.get_prebuilt, named, {"arch": 89}, "gpu")
         return eng, out, heads, got
 
     def test_bases(self):
-        self.assertEqual(setup.prebuilt_bases(setup.PREBUILT_URL),
-                         ["https://github.com/Niko1221/Strata/releases/download/v0.1.31/", setup.PREBUILT_URL])
-        self.assertEqual(setup.prebuilt_bases("https://mirror.example/x"), ["https://mirror.example/x/"])
+        self.assertIsNone(setup.PREBUILT_URL)                       # no address of its own: nothing is fetched unless the person names one
+        self.assertEqual(setup.prebuilt_base("https://mirror.example/x"), "https://mirror.example/x/")
 
-    def test_the_checkout_s_release_first(self):
-        tag = "https://github.com/Niko1221/Strata/releases/download/v0.1.31/"
-        eng, out, heads, got = self.run_get([tag, setup.PREBUILT_URL])
+    def test_the_named_address_and_no_other(self):
+        named = "https://github.com/Niko1221/Strata/releases/download/v0.1.31/"
+        eng, out, heads, got = self.run_get([named], named)
         self.assertEqual(eng, self.root / "engine")
-        self.assertEqual(got, [tag + setup.PREBUILT_ASSET])
+        self.assertEqual(got, [named + setup.PREBUILT_ASSET])
         self.assertEqual(len(heads), 1)
 
-    def test_latest_when_it_is_not_published(self):
-        eng, out, heads, got = self.run_get([setup.PREBUILT_URL])
-        self.assertEqual(eng, self.root / "engine")
-        self.assertEqual(got, [setup.PREBUILT_URL + setup.PREBUILT_ASSET])
-        self.assertIn("No ready-made engine for v0.1.31", out)
+    def test_not_there_is_not_looked_for_elsewhere(self):
+        named = "https://mirror.example/x/"
+        eng, out, heads, got = self.run_get(["https://github.com/"], named)
+        self.assertIsNone(eng)
+        self.assertEqual(got, [])
+        self.assertEqual([h for h in heads if not h.startswith(named)], [])
 
     def test_a_refused_archive_is_not_kept(self):
         """PR #324: a refused archive (too old, or no code for the GPU) kept its zip and .done mark, and every later
@@ -304,7 +306,7 @@ class Engine(unittest.TestCase):
                 with mock.patch.object(setup.urllib.request, "urlopen", lambda req, timeout=None: Response()), \
                         mock.patch.object(setup, "download", download), \
                         mock.patch.object(setup, "engine_digest", self.fake_digest(wrote)):
-                    eng, _ = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
+                    eng, _ = quiet(setup.get_prebuilt, "https://mirror.example/x/", {"arch": 89}, "gpu")
                 self.assertIsNone(eng)
                 z = self.root / "engine" / setup.PREBUILT_ASSET
                 self.assertFalse(z.exists())
@@ -334,7 +336,7 @@ class Engine(unittest.TestCase):
             raise AssertionError("asked the network for an installed engine")
 
         with mock.patch.object(setup.urllib.request, "urlopen", urlopen):
-            eng, out = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
+            eng, out = quiet(setup.get_prebuilt, "https://mirror.example/x/", {"arch": 89}, "gpu")
         self.assertEqual(eng, self.root / "engine")
         self.assertEqual((self.root / "engine" / setup.EXE).read_bytes(), b"old")
 
