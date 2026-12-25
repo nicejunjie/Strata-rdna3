@@ -18202,9 +18202,10 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude 12-25] the running replies' time beside prompt reads (docs: the request scheduler).  read_slice_ms: how long a reply may stand
         // still before a read stops for it, between two layers (Prefill::tp_pause) or before the next request is taken; 0: only between chunks.
-        // The windows then get reply_share() x the time that went by: STRATA_READ_REPLY_SHARE, or unset: the replies running / the requests to be
-        // read (the one being read and those the server holds that a free slot could take), 1/8 .. 2, so few replies do not hold up a long
-        // queue in badly filled windows, and many get most of the time
+        // The windows then get reply_share() x the time that went by: STRATA_READ_REPLY_SHARE, or unset: the replies running / twice the
+        // requests to be read (the one being read and those the server holds that a free slot could take), 1/8 .. 2: few replies do not hold up a
+        // long queue in badly filled windows, many get most of the time.  (The factor: simulated over 24 loads at four rates; at 1 chats gain
+        // 1 s at most and 32K prompts lose 2 to 3)
         static const double read_slice_ms = [] { const char* v = std::getenv("STRATA_READ_SLICE_MS"); return v ? std::max(0.0, std::atof(v)) : 0.0; }();
         static const double read_share_set = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : -1.0; }();
         Clock::time_point last_win = Clock::now();   // the last window's end, and whether replies went on after it
@@ -18214,7 +18215,7 @@ int main(int argc, char** argv) {
             if (read_share_set >= 0.0) return read_share_set;
             int run = 0;
             for (const BSlot& x : bs) run += x.active ? 1 : 0;
-            return std::clamp((double) run / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
+            return std::clamp(0.5 * run / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
         };
 #endif
         auto batch_step = [&](bool concurrent_read = false) -> bool {
