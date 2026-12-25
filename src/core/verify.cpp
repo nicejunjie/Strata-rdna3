@@ -1740,6 +1740,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     uint32_t tp_sendrun = 0;
     auto tp_slot = [&](int mode) -> int {
         tp_sendrun = mode == 1 ? tp_sendrun + 1 : 0;
+        if (tp_k >= 256) {   // the epoch moves on by 256 a window: a later exchange would meet the next window's numbers
+            std::fprintf(stderr, "strata verify: FATAL: more than 256 TP exchanges in a window\n");
+            std::fflush(stderr);
+            std::abort();
+        }
         if (tp_slots == (uint32_t) strata::core::kTpSlots && tp_sendrun + 1 >= tp_slots) {
             std::fprintf(stderr, "strata verify: FATAL: %u TP send-only exchanges in a row at exchange %u: the %d inbox slots "
                                  "cannot keep them apart (raise kTpSlots in core/tp.hpp)\n", tp_sendrun, tp_k, strata::core::kTpSlots);
@@ -6417,6 +6422,10 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     if (old->second) { graph_nodes_.erase(old->second); cudaGraphExecDestroy(old->second); }
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
+#if __has_include("strata/core/geometry_selected.hpp")
+    lazy_bm_.erase(old_key);
+    lazy_multi_bm_.erase(old_key);
+#endif
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
         if (commit_old->second) { graph_nodes_.erase(commit_old->second); cudaGraphExecDestroy(commit_old->second); }
@@ -6459,6 +6468,10 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     exec_bm_.clear();
     commit_bm_.clear();
     bm_used_.clear();
+#if __has_include("strata/core/geometry_selected.hpp")
+    lazy_bm_.clear();
+    lazy_multi_bm_.clear();
+#endif
     (void) cudaGetLastError();
     return true;
 }
@@ -6618,7 +6631,16 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     }
-    if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) { bf_ = BatchFail::layout; return false; }
+    if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) {
+        bf_ = BatchFail::layout;
+        if (const auto it = exec_bm_.find(key); it != exec_bm_.end() && it->second == nullptr) {   // nothing was made: no entry that counts as a held layout
+            exec_bm_.erase(it);
+            bm_used_.erase(key);
+            lazy_bm_.erase(key);
+            lazy_multi_bm_.erase(key);
+        }
+        return false;
+    }
     return true;
 }
 

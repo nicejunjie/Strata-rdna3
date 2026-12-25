@@ -37,6 +37,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <stdexcept>
 #include <exception>
 #include <filesystem>
 #include <cuda_runtime.h>
@@ -1387,6 +1388,7 @@ bool kv_shared_tail(KvSharedPool& pool, int64_t first_page) {
     return true;
 }
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages) {
+    if (table != nullptr && sink_pages < 1) throw std::invalid_argument("kv_shared_bind: a shared K/V pool needs a sink run of a page at least");   // (a page number is taken modulo it)
     g_kvs_pool = pool; g_kvs_table = table; g_kvs_sink = sink_pages; g_kvs_layer = 0;
 }
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1) {
