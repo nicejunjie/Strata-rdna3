@@ -21994,7 +21994,7 @@ int main(int argc, char** argv) {
                         double dec_ms = 0;
                         tp_read_ok = true;
                         while (q < p_end) {
-                            const int64_t r = std::min(p_end, q + tp_pc);
+                            const int64_t r = std::min(p_end, q + strata::program::segment_plan::tp_read_step(p_end - q, tp_pc));
                             const auto tq = Clock::now();
                             if (!strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + q, r - q, q, seg_cur.read_chunk, kDpMinLast, te)) {
                                 if (q == a0 + head) { tp_read_ok = false; break; }   // the first piece declined: the usual paths read it

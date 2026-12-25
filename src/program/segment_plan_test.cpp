@@ -37,6 +37,18 @@ int main() {
     CHECK(sp::tpp_chunk_for(16377, 32768, t) == 16384);
     sp::Thresholds q = q4_2gpu();
     CHECK(sp::tpp_chunk_for(28665, 40960, q) == 28672);
+    // a TP read's chunks: whole ones and a last one of 256 or more; only a length that left fewer changes its boundaries
+    for (const int64_t C : {1024, 2048, 8192, 16384})
+        for (int64_t n = 256; n < 6 * C; n += (n % C < 520 || n % C > C - 4) ? 1 : 97) {
+            int64_t c0 = 0, same = 1;
+            while (c0 < n) {
+                const int64_t T = std::min(sp::tp_read_step(n - c0, C), n - c0);
+                if (T < 256 || T > C || c0 % 256 != 0) { CHECK(!"a chunk a TP read cannot run"); break; }
+                same &= T == std::min(C, n - c0);
+                c0 += T;
+            }
+            CHECK(c0 == n && (same != 0) == (n < C || n % C == 0 || n % C >= 256));
+        }
     // pipe chunk, PIPE_HALF off
     CHECK(sp::pipe_chunk_for(4096, t) == 8448);
     sp::Thresholds h = t; h.pipe_half_max = 8192; CHECK(sp::pipe_chunk_for(4096, h) == 2048);

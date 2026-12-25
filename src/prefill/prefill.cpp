@@ -32,6 +32,7 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/program/segment_plan.hpp"   // [claude 12-25] tp_read_step (a TP read never leaves a last chunk under 256)
 
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -4021,13 +4022,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // pipeline's fill and drain shrink.  Every stage derives the same boundaries from (n, C).
     static const bool ramp = [] { const char* v = std::getenv("STRATA_PREFILL_RAMP"); return v != nullptr && v[0] == '1'; }();
     const int64_t first_step = (ramp && n >= 2 * C && C >= 2048) ? (C / 2 + 255) / 256 * 256 : C;
-    auto step_at = [first_step, C, dp, this, n](int64_t c0) -> int64_t {
+    auto step_at = [first_step, C, dp, tp, this, n](int64_t c0) -> int64_t {
         if (dp) {   // [claude] DP: the plan's boundaries (both paths walk the same plan)
             for (const DpChunk& c : dp_plan_)
                 if (c.c0 == c0) return c.T;
             return n - c0;
         }
-        return c0 == 0 ? first_step : C;
+        const int64_t step = c0 == 0 ? first_step : C;
+        return tp ? strata::program::segment_plan::tp_read_step(n - c0, step) : step;
     };
     // the next chunk this path reads after the one at c0 (DP: the next of its own; n: none)
     auto next_mine = [&](int64_t c0) -> int64_t {
