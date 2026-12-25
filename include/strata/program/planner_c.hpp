@@ -463,19 +463,22 @@ inline std::vector<std::string> nul_list(const std::string& path) {
 /// kArgsEnvSkip: values that legitimately differ between identical loads -
 ///   STRATA_OWNER_ATTEST_KEY  a fresh secret per launch (serve/launch_identity: the owner's attestation key)
 ///   STRATA_DS4_SLOT_DIR      a folder the server derives from the log path (DeepSeek only; the cache lives in the log directory anyway)
+///   STRATA_DEBUG*            --debug, and the timers its level 2 names in STRATA_DEBUG_SET: they change what is printed, not the load
 inline constexpr const char* kArgsEnvSkip[] = {"STRATA_OWNER_ATTEST_KEY", "STRATA_DS4_SLOT_DIR"};
 inline uint64_t args_env_hash(const std::vector<std::string>& cmdline, const std::vector<std::string>& environ_kv) {
     std::vector<std::string> env;
+    std::string debug_set = ",";
+    for (const std::string& kv : environ_kv) if (kv.compare(0, 17, "STRATA_DEBUG_SET=") == 0) debug_set += kv.substr(17) + ",";
     for (const std::string& kv : environ_kv) {
         if (kv.compare(0, 7, "STRATA_") != 0 && kv.compare(0, 4, "HSA_") != 0 && kv.compare(0, 4, "GPU_") != 0) continue;
         const std::string name = kv.substr(0, kv.find('='));
-        bool skip = false;
+        bool skip = name.compare(0, 12, "STRATA_DEBUG") == 0 || debug_set.find("," + name + ",") != std::string::npos;
         for (const char* s : kArgsEnvSkip) skip = skip || name == s;
         if (!skip) env.push_back(kv);
     }
     std::sort(env.begin(), env.end());
     uint64_t h = fnv_str("args");
-    for (size_t i = 1; i < cmdline.size(); ++i) { h = fnv_str(cmdline[i], h); h = fnv_str(std::string(1, '\0'), h); }
+    for (size_t i = 1; i < cmdline.size(); ++i) { if (cmdline[i].compare(0, 7, "--debug") == 0) continue; h = fnv_str(cmdline[i], h); h = fnv_str(std::string(1, '\0'), h); }
     h = fnv_str(std::string(1, '\x01') + "env", h);
     for (const std::string& kv : env) { h = fnv_str(kv, h); h = fnv_str(std::string(1, '\0'), h); }
     return h;

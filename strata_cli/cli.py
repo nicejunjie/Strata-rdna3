@@ -60,6 +60,8 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--ready-file", help="absolute path for a new instance record (use a private directory)")
     serve.add_argument("--shutdown-timeout", type=float, default=30,
                        help="seconds to drain owned inference calls on stop (0..300)")
+    serve.add_argument("--debug", nargs="?", const="1", choices=("0", "1", "2"), metavar="LEVEL",
+                       help="write a report file for a bug report (no prompts, answers or keys); --debug=2 is slower")
     serve.add_argument("--plan", action="store_true", help="validate and print the effective launch without starting")
     serve.add_argument("--output", choices=("human", "json", "jsonl"), default="human",
                        help="human output, JSON plan, or JSONL foreground lifecycle")
@@ -803,6 +805,8 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
         server_args.append("--offline")
     if origins["batch_telemetry"] not in ("run_config", "default"):
         server_args.append("--batch-telemetry" if values["batch_telemetry"] else "--no-batch-telemetry")
+    if getattr(cli, "debug", None) is not None:
+        server_args.append(f"--debug={cli.debug}")
     ready_path = None
     if cli is not None and cli.ready_file:
         from serve.ready import preflight as ready_preflight
