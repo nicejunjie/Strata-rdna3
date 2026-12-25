@@ -4,7 +4,7 @@ What fits goes in, in arrival order; what does not fit is passed, but never star
   - a request is READY when a free seat is long enough for it and the shared K/V pool can still take every admitted stream
     to its declared maximum (streams change places by way of host RAM: include/strata/core/kv_turns.hpp; the engine stays the
     authority, this copy only spares the queue a request the engine would hold everybody behind);
-  - the oldest ready request goes first;
+  - the oldest ready request goes first (or the first of another order: serve/schedule.py);
   - a request passed `max_passes` times, or waiting `max_wait` seconds, is AGED: from then on a younger one goes in only
     where it cannot delay it (its seat and its whole maximum stay free beside every stream's maximum).
 Only the order changes, never what is read or generated."""
@@ -38,6 +38,8 @@ class Ask:
     own: bool = False           # one of an engine start's own requests (self-test, warm-up)
     ids: list | None = field(default=None, repr=False)   # its tokens (the server announces the next prompt: BAHEAD)
     passes: int = 0             # younger requests admitted before it
+    priority: int = 0           # the client's (serve/schedule.py); higher goes first
+    left: int | None = None     # prompt tokens really left to read, when known (a kept conversation); else plen
 
 
 @dataclass
@@ -91,14 +93,16 @@ def delays(young: Ask, aged: Ask, seats: list[int], busy: list[bool], streams: l
 
 
 def pick(asks: list[Ask], seats: list[int], busy: list[bool], streams: list[Stream], total: int, now: float,
-         max_passes: int, max_wait: float, host: int = -1) -> Ask | None:
-    """The request that goes next, or None: everybody waits for a stream to end."""
-    aged = None
-    for a in sorted(asks, key=lambda a: (a.since, a.order)):
-        if ready(a, seats, busy, streams, total, host) and (a.anywhere or aged is None or not delays(a, aged, seats, busy, streams, total, host)):
+         max_passes: int, max_wait: float, host: int = -1, key=None) -> Ask | None:
+    """The request that goes next, or None: everybody waits for a stream to end.  `key`: the policy (serve/schedule.py); None: arrival order.
+    Under every policy a request that came after the oldest aged one goes in only where it cannot delay that one."""
+    aged = min((a for a in asks if not a.anywhere and (a.passes >= max_passes or now - a.since >= max_wait)),
+               key=lambda a: (a.since, a.order), default=None)
+    for a in sorted(asks, key=(lambda a: (a.since, a.order)) if key is None else (lambda a: key(a, now))):
+        if ready(a, seats, busy, streams, total, host) and (
+                a.anywhere or aged is None or (a.since, a.order) <= (aged.since, aged.order)
+                or not delays(a, aged, seats, busy, streams, total, host)):
             return a
-        if aged is None and not a.anywhere and (a.passes >= max_passes or now - a.since >= max_wait):
-            aged = a
     return None
 
 

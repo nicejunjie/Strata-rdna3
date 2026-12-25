@@ -1,9 +1,10 @@
 """python3 admission_test.py - the queue's rule against a random load (no engine)."""
 import random
-from admission import Ask, Stream, admitted, pick, pool_ok, turns
+from admission import Ask, Stream, admitted, delays, pick, pool_ok, ready, turns
+from schedule import POLICIES, policy
 
 
-def simulate(seed, seats, total, n=300, max_passes=16, max_wait=30.0, fifo=False, load=0.45):
+def simulate(seed, seats, total, n=300, max_passes=16, max_wait=30.0, fifo=False, load=0.45, order=None):
     r = random.Random(seed); t = 0.0; todo = []; wait = []; run = {}; done = []; worst = 0
     for i in range(n):
         t += r.expovariate(load)
@@ -20,7 +21,7 @@ def simulate(seed, seats, total, n=300, max_passes=16, max_wait=30.0, fifo=False
             busy = [b in run for b in range(len(seats))]
             st = [Stream(int(x['a'].now + x['gen']), x['a'].most) for x in run.values()]
             assert total <= 0 or sum(-(-s.held // 1024) for s in st) <= total // 1024, 'pool overrun'
-            a = pick(wait, seats, busy, st, total, t, max_passes, max_wait)
+            a = pick(wait, seats, busy, st, total, t, max_passes, max_wait, key=policy(order))
             if fifo and a is not None and a is not min(wait, key=lambda x: (x.since, x.order)):
                 a = None
             if a is None:
@@ -46,7 +47,41 @@ def simulate(seed, seats, total, n=300, max_passes=16, max_wait=30.0, fifo=False
     return dict(short_p50=q(small, .5), short_p95=q(small, .95), short_max=q(small, 1), long_p50=q(big, .5), long_max=q(big, 1), passes=worst)
 
 
+def arrival_pick(asks, seats, busy, streams, total, now, max_passes, max_wait, host=-1):
+    """pick() as it was before the policies (release 24a): the reference of `fifo`."""
+    aged = None
+    for a in sorted(asks, key=lambda a: (a.since, a.order)):
+        if ready(a, seats, busy, streams, total, host) and (a.anywhere or aged is None or not delays(a, aged, seats, busy, streams, total, host)):
+            return a
+        if aged is None and not a.anywhere and (a.passes >= max_passes or now - a.since >= max_wait):
+            aged = a
+    return None
+
+
+def random_state(r):
+    seats = [r.choice([4096, 8192, 65536]) for _ in range(r.choice([1, 4, 16]))]; busy = [r.random() < .7 for _ in seats]
+    asks = []
+    for _ in range(r.randint(1, 12)):
+        p, g = r.choice([50, 900, 7000, 40000]), r.randint(1, 3000)
+        asks.append(Ask(plen=p, seat=p + g, now=p + 2, most=p + g + 2, since=r.uniform(0, 100), anywhere=r.random() < .1, passes=r.randint(0, 20), priority=r.randint(-1, 1)))
+    st = [Stream(r.randint(0, s), s, slot=k) for k, (s, b) in enumerate(zip(seats, busy)) if b]
+    return asks, seats, busy, st, r.choice([0, sum(seats) // 2048 * 1024, 859136]), 100.0, 16, 30.0, r.choice([-1, 0, 360448])
+
+
 if __name__ == '__main__':
+    r = random.Random(1)
+    for k in range(20000):                                                        # arrival order: request for request as before the policies
+        v = random_state(r); old = arrival_pick(*v)
+        assert pick(*v) is old and pick(*v, key=policy('fifo')) is old
+        for spec in ('radiance', 'strata', f'random:{k}'):                        # another order: only what may go in, and never nobody where somebody could
+            a = pick(*v, key=policy(spec)); assert (a is None) == (old is None) or a is None or ready(a, v[1], v[2], v[3], v[4], v[8])
+            assert a is not None or old is None, spec
+    chat, big, old_big = Ask(plen=300, since=50.), Ask(plen=90000, since=10.), Ask(plen=90000, since=-90.)
+    first = lambda spec, *a: min(a, key=lambda x: policy(spec)(x, 60.))
+    assert first('radiance', big, chat) is chat and first('strata', big, chat) is chat and first('strata', old_big, chat) is old_big and first('radiance', old_big, chat) is old_big
+    assert first('fifo', big, chat) is big and first('radiance', chat, Ask(plen=9000, since=50., priority=1)).priority == 1
+    try: policy('best'); assert False
+    except ValueError: pass
     # an engine that parks streams: all maxima together fit the host room, or the pool; no single one is larger than the pool
     assert pool_ok(10240, [Stream(4096, 10240)], 4096, 10240, 20480) and not pool_ok(10240, [Stream(4096, 10240)], 4096, 10240, 0)
     assert not pool_ok(10240, [Stream(0, 10240), Stream(0, 10240)], 1024, 1024, 20480) and not pool_ok(10240, [], 11264, 11264, 99999)
@@ -62,7 +97,7 @@ if __name__ == '__main__':
     assert turns([big, *chats], 9, 14700) == ([big, *chats], [], [])
     Q4 = ([65536] * 4 + [16384] * 4 + [8192] * 8, 859136); Q8 = ([65536] * 4 + [16384] * 4 + [8192] * 8, 72704)
     for name, (s, tot) in (('Q4', Q4), ('Q8 (small pool)', Q8), ('no pool, 4 seats', ([65536] * 4, 0))):
-        for lab, kw in (('arrival order only', dict(fifo=True)), ('fit, no ageing', dict(max_passes=10**9, max_wait=1e9)), ('fit + ageing', {})):
+        for lab, kw in (('arrival order only', dict(fifo=True)), ('fit, no ageing', dict(max_passes=10**9, max_wait=1e9)), ('fit + ageing', {}), *((p, dict(order=p)) for p in ('radiance', 'strata', 'random:3'))):
             res = [simulate(k, s, tot, **kw) for k in range(6)]
             print(f'{name:18s} {lab:20s}', {k: max(x[k] for x in res if x[k] is not None) for k in res[0]})
     print('admission_test: ok')
