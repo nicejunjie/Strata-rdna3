@@ -117,6 +117,24 @@ class SlotFull(FakeEngineCase):
         e.slot_ctx = 0
         self.assertEqual(e._slot_room(1000, 200000, None), 200000)
 
+    def test_seats(self):
+        """[claude 12-22] a shared K/V pool: a few long seats, the rest short; a request takes the shortest that holds it, and one without
+        a limit goes into the windows too - and on alone, the same tokens, when its short seat is full."""
+        self.start(4, slot_cache=True)
+        e = self.engine
+        e.slot_ctx, e.slot_seats = 40960, [40960, 40960, 12288, 12288]
+        self.assertEqual(e._seat_need(100, 500, None), 608)
+        self.assertEqual(e._seat_need(100, 200000, None), 100 + 8192 + 8)
+        self.assertIn(e.pick_slot([1] * 100, 608), (2, 3))
+        self.assertIn(e.pick_slot([1] * 100, 20000), (0, 1))
+        self.assertIsNone(e.pick_slot([1] * 100, 50000))
+        self.assertEqual(e._room_in(2, 100, 200000, None), 12288 - 108)
+        self.assertEqual(e._room_in(0, 100, 500, None), 500)
+        self.assertGreater(e._slot_room(100, 200000, None), 0)
+        e.slot_ctx, e.slot_seats = 200, [200, 200, 60, 60]
+        with mock.patch.object(type(e), "_seat_need", lambda self, p, l, m: p + min(l, 20) + 8), mock.patch.dict(os.environ, {"STRATA_SLOT_ROOM": "15"}):
+            self.assertEqual(self.run_all([f"LONGREPLY number {i}" for i in range(6)]), [REPLY] * 6)
+
 
 if __name__ == "__main__":
     unittest.main()

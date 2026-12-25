@@ -33,6 +33,9 @@
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/program/segment_plan.hpp"   // [claude 12-25] tp_read_step (a TP read never leaves a last chunk under 256)
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -519,6 +522,47 @@ static bool handoff_pipe_worker() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HANDOFF_PIPE_WORKER"); return !e || std::atoi(e) != 0; }();
     return handoff_pipe_pieces() > 0 && v;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-25] a thread inherits the single CPU its creator, the host, is pinned to.  The hand worker drives the second half of a prompt while the host
+// drives the next prompt's first half: each layer's routing round trip then waited for the other thread's launches, about 1.4 ms a layer (review 6).  It
+// goes to the CPUs neither the host nor the pool's workers use, and not to the other thread of the host's core.  STRATA_HAND_OFF_HOST=0: as before
+static void leave_host_core() {
+#if defined(__linux__)
+    static const bool on = [] { const char* e = std::getenv("STRATA_HAND_OFF_HOST"); return !(e && e[0] == '0'); }();
+    if (!on || strata::aux_cpus::enabled()) return;
+    cpu_set_t was, now;
+    if (sched_getaffinity(0, sizeof was, &was) != 0 || CPU_COUNT(&was) != 1 || !strata::aux_cpus::place_off_host()) return;
+    int host = 0;
+    while (!CPU_ISSET(host, &was)) ++host;
+    if (sched_getaffinity(0, sizeof now, &now) != 0) return;
+    const std::string p = "/sys/devices/system/cpu/cpu" + std::to_string(host) + "/topology/thread_siblings_list";
+    if (std::FILE* f = std::fopen(p.c_str(), "r")) {
+        char b[256] = {};
+        const bool got = std::fgets(b, sizeof b, f) != nullptr;
+        std::fclose(f);
+        for (const char* c = b; got && *c != 0;) {   // "0,16" or "0-1"
+            char* z = nullptr;
+            const long lo = std::strtol(c, &z, 10);
+            if (z == c) break;
+            long hi = lo;
+            if (*z == '-') { c = z + 1; hi = std::strtol(c, &z, 10); }
+            for (long i = lo; i <= hi && i >= 0 && i < CPU_SETSIZE; ++i) CPU_CLR((int) i, &now);
+            c = *z == ',' ? z + 1 : z;
+            if (*z != ',') break;
+        }
+    }
+    if (CPU_COUNT(&now) > 0) (void) sched_setaffinity(0, sizeof now, &now);
+#endif
+}
+// The same for the other threads of a read: a two-card read's first path (the second runs on the host thread), both issuers, the copy threads and the
+// embedding rows' gather were four busy threads on one CPU.  STRATA_READ_OFF_HOST=0: as before
+static void read_thread_place() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_READ_OFF_HOST"); return !(e && e[0] == '0'); }();
+    if (on) leave_host_core();
+}
+#else
+static inline void read_thread_place() {}
+#endif
 struct HandWorker {
     std::mutex mu;
     std::condition_variable cv;
@@ -529,6 +573,9 @@ struct HandWorker {
         th = std::thread([this] {
             strata::platform::name_this_thread("strata-hand");
             strata::aux_cpus::pin_current_thread();
+#if __has_include("strata/core/geometry_selected.hpp")
+            leave_host_core();
+#endif
             for (;;) {
                 std::packaged_task<bool()> job;
                 {
@@ -865,7 +912,10 @@ struct Stager {
                 strata::platform::name_this_thread("strata-stage");
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
-                else strata::aux_cpus::pin_current_thread();
+                else {
+                    strata::aux_cpus::pin_current_thread();
+                    read_thread_place();
+                }
                 work();
             });
         return true;
@@ -4271,6 +4321,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (ple_on && !ple_next.valid())
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
+                read_thread_place();
                 return ple_gather(c0, b, ple_next_err);
             });
         bool ple_pending = ple_on;
@@ -4318,6 +4369,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = next_mine(c0), b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
+                    read_thread_place();
                     return ple_gather(c1, b, ple_next_err);
                 });
             }
@@ -4669,6 +4721,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
                 strata::aux_cpus::pin_current_thread();
+                read_thread_place();
                 const core::OnDevice od(m.device);
                 // [claude] STRATA_TP_PREFILL_AHEAD (experiment, TP reads only): stream at most this share of the ring ahead
                 // of the compute, leaving the receive link room for the exchanges (1 = the whole ring, as before)
@@ -4796,23 +4849,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else m.rsum_dev_n = tn;
                 }
             }
-            cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
+            // [claude 12-25] a layer whose experts all sit on one of the cards has nothing to plan: its flags are the same for every
+            // routing, so the host does not wait for the routing (that wait stood behind the other prompt's work on this card
+            // when two prompts are read at once).  STRATA_READ_PLAN_SYNC=1: wait at every layer, as before
+            bool plan = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+            static const bool plan_sync = [] { const char* v = std::getenv("STRATA_READ_PLAN_SYNC"); return v && std::atoi(v) != 0; }();
+            if (!plan_sync && !cpu_on) {
+                plan = false;
+                for (int32_t e = 0; e < E && !plan; ++e) plan = rcode[(size_t) (l * E + e)] == 2;
+            }
+#endif
+            if (plan) cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
             if (cpu_on) {
                 cudaMemcpyAsync(m.rw_h, m.w, tk * 4, cudaMemcpyDeviceToHost, m.cs);
                 cudaMemcpyAsync(m.cpu_x, m.mixed, tn * 4, cudaMemcpyDeviceToHost, m.cs);
             }
-            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            if (plan && cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: the routed walk's download: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             const int32_t* ids = m.ids_host.data();
             std::vector<int32_t> cnt((size_t) E, 0);
-            for (size_t i = 0; i < tk; ++i) {
+            for (size_t i = 0; plan && i < tk; ++i) {
                 if (ids[i] < 0 || ids[i] >= E) { err = "prefill: routed id out of range"; return false; }
                 ++cnt[(size_t) ids[i]];
             }
             skip.assign((size_t) E, 0);
-            for (int32_t e = 0; e < E; ++e) m.rprev_cnt[(size_t) (l * E + e)] = cnt[(size_t) e];   // the next read's prefetch
+            for (int32_t e = 0; plan && e < E; ++e) m.rprev_cnt[(size_t) (l * E + e)] = cnt[(size_t) e];   // the next read's prefetch
             std::vector<std::pair<int32_t, int32_t>> cand;
             int64_t n_routed = 0;
             for (int32_t e = 0; e < E; ++e) {
@@ -7931,6 +7995,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             } else
             next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
                 strata::aux_cpus::pin_current_thread();
+                read_thread_place();
                 return next_->run_impl(tokens + c0, T, p0, next_err_);
             });
             hand_buf_ ^= 1;
@@ -8596,6 +8661,7 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     std::string err_a;
     std::future<bool> fa = std::async(std::launch::async, [&] {
         strata::aux_cpus::pin_current_thread();
+        read_thread_place();
         bool r = a.run_impl(tokens, n, pos0, err_a);
         if (r && a.on_dp_done) {   // its device idle first: nothing of this prompt reads its buffers after this
             const core::OnDevice on(a.impl_->device);
@@ -9127,6 +9193,7 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     std::string err_a;
     std::future<bool> fa = std::async(std::launch::async, [&] {
         strata::aux_cpus::pin_current_thread();
+        read_thread_place();
         const bool r = a.run_impl(tokens, n, pos0, err_a);
         if (!r) { std::lock_guard<std::mutex> lk(a.dp_link_->mu); a.dp_link_->abort = true; }
         a.dp_link_->cv.notify_all();

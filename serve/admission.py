@@ -1,0 +1,109 @@
+"""[claude 12-23] Which waiting request goes next (--batch), as a rule of its own: no threads, no engine, no clock.
+
+What fits goes in, in arrival order; what does not fit is passed, but never starved:
+  - a request is READY when a free seat is long enough for it and the shared K/V pool can still take every admitted stream
+    to its declared maximum (streams change places by way of host RAM: include/strata/core/kv_turns.hpp; the engine stays the
+    authority, this copy only spares the queue a request the engine would hold everybody behind);
+  - the oldest ready request goes first;
+  - a request passed `max_passes` times, or waiting `max_wait` seconds, is AGED: from then on a younger one goes in only
+    where it cannot delay it (its seat and its whole maximum stay free beside every stream's maximum).
+Only the order changes, never what is read or generated."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from itertools import count
+
+RUN = 1024          # KvRunLedger::kRunCells
+_seq = count()
+
+
+def runs_for(cells: int) -> int:
+    return max(0, (cells + RUN - 1) // RUN)
+
+
+@dataclass(eq=False)
+class Ask:
+    """A waiting request."""
+    plen: int                   # prompt tokens (a shorter one may interrupt a longer one's read)
+    seat: int = 0               # cells its seat must have
+    now: int = 0                # cells it takes when it is admitted
+    most: int = 0               # ... and at most
+    since: float = 0.0          # when the request came (kept when it waits again)
+    order: int = field(default_factory=lambda: next(_seq))
+    anywhere: bool = False      # needs no seat now: it holds one already, or it goes on without one
+    after: int | None = None    # its read gave way: when (the server's count of admissions)
+    slot: int | None = None     # it filled this seat and asks for a longer one: what it holds there moves with it
+    own: bool = False           # one of an engine start's own requests (self-test, warm-up)
+    ids: list | None = field(default=None, repr=False)   # its tokens (the server announces the next prompt: BAHEAD)
+    passes: int = 0             # younger requests admitted before it
+
+
+@dataclass
+class Stream:
+    """An admitted request: cells it holds, cells it may come to hold."""
+    held: int
+    most: int
+    slot: int | None = None     # its seat
+
+
+def _others(a: Ask, streams: list[Stream]) -> list[Stream]:
+    """The streams beside `a`: one that changes its seat gives back what it holds in the old one."""
+    return streams if a.slot is None else [s for s in streams if s.slot != a.slot]
+
+
+def pool_ok(total: int, streams: list[Stream], now: int, most: int, host: int = -1) -> bool:
+    """Whether every stream still reaches its maximum once one with `now` / `most` cells is admitted.  total 0: no shared pool.
+    `host`: cells of host RAM the engine parks streams in; -1: an engine without it (include/strata/core/kv_turns.hpp): then all maxima together fit there, or in the pool."""
+    if total <= 0:
+        return True
+    if host >= 0:
+        cap = total // RUN                  # (a stream's maximum ends with its seat, which is never longer than the pool: `most` may name a few cells more)
+        want = sum(min(cap, max(runs_for(s.held), runs_for(s.most))) for s in streams) + min(cap, runs_for(max(now, most)))
+        return runs_for(now) <= cap and want <= max(total, host) // RUN
+    cap = total // RUN
+    has = [(runs_for(s.held), max(runs_for(s.held), runs_for(s.most))) for s in streams] + [(runs_for(now), runs_for(max(now, most)))]
+    avail = cap - sum(h for h, _ in has)
+    if avail < 0 or has[-1][1] > cap:
+        return False
+    for more, h in sorted((m - h, h) for h, m in has):
+        if more > avail:
+            return False
+        avail += h
+    return True
+
+
+def ready(a: Ask, seats: list[int], busy: list[bool], streams: list[Stream], total: int, host: int = -1) -> bool:
+    if a.anywhere or not any(busy):         # (nothing runs: whatever it is, it is this one's turn - no wait without an end)
+        return True
+    return any(not b and s >= a.seat for s, b in zip(seats, busy)) and pool_ok(total, _others(a, streams), a.now, a.most, host)
+
+
+def delays(young: Ask, aged: Ask, seats: list[int], busy: list[bool], streams: list[Stream], total: int, host: int = -1) -> bool:
+    """Whether admitting `young` could make `aged` wait longer."""
+    free = sorted(s for s, b in zip(seats, busy) if not b and s >= young.seat)
+    if free and free[0] >= aged.seat and sum(1 for s, b in zip(seats, busy) if not b and s >= aged.seat) < 2:
+        return True                         # it would take the only free seat that is long enough
+    cap = total // RUN
+    return total > 0 and (sum(min(cap, max(runs_for(s.held), runs_for(s.most))) for s in _others(aged, _others(young, streams))) + min(cap, runs_for(young.most)) + min(cap, runs_for(aged.most))
+                          > max(total, host) // RUN)
+
+
+def pick(asks: list[Ask], seats: list[int], busy: list[bool], streams: list[Stream], total: int, now: float,
+         max_passes: int, max_wait: float, host: int = -1) -> Ask | None:
+    """The request that goes next, or None: everybody waits for a stream to end."""
+    aged = None
+    for a in sorted(asks, key=lambda a: (a.since, a.order)):
+        if ready(a, seats, busy, streams, total, host) and (a.anywhere or aged is None or not delays(a, aged, seats, busy, streams, total, host)):
+            return a
+        if aged is None and not a.anywhere and (a.passes >= max_passes or now - a.since >= max_wait):
+            aged = a
+    return None
+
+
+def admitted(a: Ask, asks: list[Ask]) -> None:
+    """`a` went in: every older request still waiting for a seat was passed once."""
+    if a.anywhere:
+        return
+    for o in asks:
+        if o is not a and not o.anywhere and (o.since, o.order) < (a.since, a.order):
+            o.passes += 1

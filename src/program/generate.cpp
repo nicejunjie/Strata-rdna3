@@ -3053,7 +3053,7 @@ int main(int argc, char** argv) {
         // [claude 12-23] the runtime of ROCm 10.1 shares a card's queues between streams on demand unless told not to: the pair's
         // 58 streams sat on 9 hardware queues, the verify windows' queue holding 12 of them (the TP exchange and the adapt
         // stream too: a window can then wait forever).  Off: 16 queues, none of these shared; 1K, 16 streams +1.4 % (2 pairs,
-        // gputest).  The runtime of ROCm 7 knows the variable too.  A value the user set stays.
+        // a second test machine).  The runtime of ROCm 7 knows the variable too.  A value the user set stays.
         if (tp) setenv("DEBUG_HIP_DYNAMIC_QUEUES", "0", 0);
     }
 #endif
@@ -24733,6 +24733,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-25] an admission moves this state to the pair again at once (copy_to_slot): the two sides hold the same pages now, so that move
+            // takes none of them (every move and every part that writes the stages clears the credit).  STRATA_TP_ADMIT_CREDIT=0: all pages again
+            static const bool admit_credit = [] { const char* v = std::getenv("STRATA_TP_ADMIT_CREDIT"); return v == nullptr || v[0] != '0'; }();
+            if (tp_on && turn_was_tp && admit_credit && admit_slot >= 0 && !ra.moved && !cancelled) tp_clean_cells = (int64_t) consumed.size() + S + 8;
             static const bool turn_credit = [] { const char* v = std::getenv("STRATA_TP_TURN_CREDIT"); return v == nullptr || v[0] != '0'; }();
             if (tp_on && turn_was_tp && turn_credit && o.batch <= 0) {
                 tp_turn_clean = (int64_t) consumed.size() + S + 8;

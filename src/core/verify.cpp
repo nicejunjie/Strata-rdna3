@@ -6643,18 +6643,6 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     }
-    // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
-    // decoding may change the prefix length after comparing the draft with these picks.
-    const int64_t CB = 2 + max_t_;
-    for (int t = 0; t < S;) {
-        const int first = t;
-        while (t < S && rows[t] == rows[first]) ++t;
-        int32_t* c = h_commitb_ + (size_t) rows[first] * CB;
-        c[0] = t - first;
-        c[1] = t - first - 1;
-        for (int64_t j = 0; j < max_t_; ++j)
-            c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
-    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -7125,6 +7113,18 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    // The commit behind this window keeps every row: its record.  Written here only: elsewhere commit_slot_prefixes writes the window's own once its
+    // results are known.  Staging wrote it for every window, while the commit of the window before - asynchronous, and behind the drafts' round -
+    // could still have to read it: a late card would have kept rejected rows at the next window's positions [claude 12-25, review 4]
+    const int64_t CB = 2 + max_t_;
+    for (int t = 0; t < S; ++t) {
+        int32_t* c = h_commitb_ + (size_t) rows[t] * CB;
+        c[0] = 1;
+        c[1] = 0;
+        c[2] = (int32_t) pos[t];
+        for (int64_t j = 1; j < max_t_; ++j) c[2 + j] = -1;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     // (#12: both on the launcher; the commit right behind the window: every row is kept - unless the window kept them itself)
     cudaError_t le = launch_window(exec_bm_[bkey(rows, S, base)],
                                    batch_self_commits(rows, S) ? nullptr : commit_bm_[bkey(rows, S, base)]);
