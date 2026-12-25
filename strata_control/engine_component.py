@@ -427,6 +427,21 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
         raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
 
+def refuse_unlisted(component: EngineComponent) -> None:
+    """Raise IntegrityProblem when the folder holds anything its manifest does not list. For a package that just arrived, before it is
+    installed: a library beside the engine is loaded with it, and a signature covers only what the manifest names. (Not at a start: an
+    installed engine's folder may have a log or a file manager's own file in it.)"""
+    folder = longpath.long_path(component.root)
+    listed = {rel for rel, _digest, _size in component.files} | {MANIFEST}
+    extra = []
+    for base, dirs, names in os.walk(folder):
+        here = Path(base)
+        links = [d for d in dirs if (here / d).is_symlink()]      # (not walked into)
+        extra += [rel for rel in ((here / n).relative_to(folder).as_posix() for n in names + links) if rel not in listed]
+    if extra:
+        raise IntegrityProblem(f"it holds {len(extra)} file{'s' if len(extra) > 1 else ''} its manifest does not list ({', '.join(sorted(extra)[:3])})")
+
+
 def runtime_version() -> str | None:
     try:
         return RUNTIME_VERSION_FILE.read_text(encoding="utf-8").strip() or None

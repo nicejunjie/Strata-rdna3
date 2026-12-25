@@ -684,6 +684,7 @@ def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, a
         try:
             ec.verify_signature(component, {**ctx.environ, ec.ENV_REQUIRE_SIGNED: "1"})
             ec.verify(component, full=True)
+            ec.refuse_unlisted(component)
         except ec.ComponentProblem as exc:
             raise UpdateError(f"the package failed its check: {exc}", 5) from None
         finally:
