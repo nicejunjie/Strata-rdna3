@@ -286,6 +286,17 @@ class Main(Base):
         self.assertNotIn("has not been run on AMD cards yet", out)
         self.assertIn("RAM budget: 40 GiB of UD-Q4_K_XL's experts", out)
 
+    def test_the_hipblaslt_table_keeps_the_models_own_switches(self):
+        xtx = [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100", "driver": "amdgpu"}]
+        with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"), \
+                mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"), \
+                mock.patch.object(setup, "unsloth_default_env", lambda *a: {"STRATA_MMQ_KQ": "1"}), \
+                mock.patch.object(setup, "hipblaslt_table", lambda *a: Path("/t/gfx1100.txt")):
+            code, out, cfg = self.main(["--context", "8192", "--backend", "hip", "--vision", "no"], amd=xtx)
+        self.assertEqual(code, 0, out)
+        self.assertEqual({k: cfg["env"].get(k) for k in ("STRATA_MMQ_KQ", "STRATA_HIPBLASLT_TUNING")},
+                         {"STRATA_MMQ_KQ": "1", "STRATA_HIPBLASLT_TUNING": str(Path("/t/gfx1100.txt"))})
+
     def test_resumed_download_needs_room_for_the_rest_only(self):
         """#425: the disk check counts the finished shards and .part files already there (sizes scaled down: a
         2 MB "model" with 1.5 MB on the disk, 8 GB of other room needed, 8.001 GB free)."""
