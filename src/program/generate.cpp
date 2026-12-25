@@ -18247,9 +18247,14 @@ int main(int argc, char** argv) {
             for (const BSlot& x : bs) { run += x.active ? 1 : 0; before += x.active && 2 * x.asked <= reading ? 1 : 0; }
             return std::clamp(read_weight * before / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.05, 2.0);
         };
-        // a stop is at least one window: it waits until the replies' share of the time that went by pays for one, 250 ms at most
+        // a stop is at least one window: it waits until the replies' share of the time that went by pays for one, 250 ms at most;
+        // 500 ms where every running reply had a prompt of this one's size (nobody is served sooner by it: 4 prompts of 32K at once lost 6 %)
         double win_ms = 15.0;                        // what a window took lately
-        auto stop_due = [&](double gap) { return gap >= read_slice_ms && (gap >= 250.0 || reply_share() * gap >= win_ms); };
+        auto stop_due = [&](double gap) {
+            if (gap < read_slice_ms) return false;
+            const bool alike = std::none_of(bs.begin(), bs.end(), [&](const BSlot& x) { return x.active && 2 * x.asked <= reading; });
+            return alike ? gap >= 500.0 : gap >= 250.0 || reply_share() * gap >= win_ms;
+        };
 #endif
         auto batch_step = [&](bool concurrent_read = false) -> bool {
 #if __has_include("strata/core/geometry_selected.hpp")
