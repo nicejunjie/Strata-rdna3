@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,15 @@ test('which hosts the listener answers', () => {
   assert.ok(ok(createAppSession({ port: 1, env: { STRATA_ALLOWED_HOSTS: 'box.lan, other' } }), 'box.lan:1'));
   const open = createAppSession({ port: 1, bind: '0.0.0.0', env: {} });       // opened on purpose: inference by address, never the host's own routes
   assert.ok(ok(open, '192.168.1.5:1', '/v1/models')); assert.ok(!ok(open, '192.168.1.5:1')); assert.ok(!ok(open, 'evil.example', '/v1/models'));
+});
+
+test('which pages may use the inference API', () => {
+  const s = createAppSession({ port: 1, env: { STRATA_ALLOWED_HOSTS: 'box.lan' } });
+  const may = (origin, key = false, host = '127.0.0.1:1') => s.inferenceOrigin({ headers: { host, ...(origin === undefined ? {} : { origin }) } }, key);
+  for (const o of [undefined, 'http://127.0.0.1:1', 'http://localhost:3000', 'https://box.lan', 'chrome-extension://abc', 'tauri://localhost']) assert.ok(may(o).allowed, String(o));
+  assert.ok(may('http://192.168.1.5:8792', false, '192.168.1.5:8792').allowed, 'its own page through sharing');
+  for (const o of ['https://example.com', 'null', 'https://localhost.example.com', 'http://192.168.1.9', 'nonsense']) { assert.deepEqual(may(o), { allowed: false, cors: null }, o); assert.deepEqual(may(o, true), { allowed: true, cors: '*' }, o); }
+  assert.ok(!may('http://evil.example:8792', false, 'evil.example:8792').allowed, 'a name that was pointed at this computer');
 });
 
 test('the running host: Host, Origin and cookie; the page gets the cookie and works with it', { timeout: 40000 }, async () => {
@@ -63,6 +72,17 @@ test('the running host: Host, Origin and cookie; the page gets the cookie and wo
     assert.equal((await ask(port, '/api/serving', { headers: { cookie: cookie.replace(/.$/, c => c === '0' ? '1' : '0') } })).status, 403);
     // the inference API and the shell need no cookie
     assert.equal((await ask(port, '/v1/models')).status, 200);
+    // a page of another site may use the model only with a key: the request is refused, not just its answer hidden
+    const plainPost = { method: 'POST', headers: { origin: 'https://example.com', 'content-type': 'text/plain' }, body: '{"messages":[]}' };
+    const refused = await ask(port, '/v1/chat/completions', plainPost);
+    assert.equal(refused.status, 403); assert.equal(refused.headers['access-control-allow-origin'], undefined);
+    assert.equal((await ask(port, '/v1/chat/completions', { method: 'OPTIONS', headers: { origin: 'https://example.com' } })).status, 403);
+    assert.equal((await ask(port, '/v1/models', { headers: { origin: 'http://localhost:3000' } })).headers['access-control-allow-origin'], 'http://localhost:3000');
+    assert.equal((await ask(port, '/api/serving', { method: 'PATCH', headers: { cookie, 'content-type': 'application/json' }, body: '{"apiKey":"k-1"}' })).status, 200);
+    assert.equal((await ask(port, '/v1/models', { headers: { origin: 'https://example.com' } })).status, 401);
+    const withKey = await ask(port, '/v1/models', { headers: { origin: 'https://example.com', authorization: 'Bearer k-1' } });
+    assert.equal(withKey.status, 200); assert.equal(withKey.headers['access-control-allow-origin'], '*');
+    if (process.platform !== 'win32') assert.equal((await stat(join(home, 'data', 'state.json'))).mode & 0o077, 0, 'the key is for this user only');
     assert.equal((await ask(port, '/api/control/status')).status, 200);
     assert.equal((await ask(port, '/api/control/ui', { method: 'POST', headers: { 'x-strata-shutdown': secret }, body: '{}' })).status, 200);
     assert.equal((await ask(port, '/api/control/ui', { method: 'POST', body: '{}' })).status, 403);

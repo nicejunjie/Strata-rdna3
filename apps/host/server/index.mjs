@@ -940,12 +940,8 @@ const server = http.createServer(guarded(async (req, res, url) => {
   const method = req.method ?? 'GET';
 
   if (!appSession.hostAllowed(req, path)) return error(res, 403, 'This address is not one of this computer. Names you use on purpose go in STRATA_ALLOWED_HOSTS.');
-  // The inference API is for programs and pages of the person's choice; the host's own routes are for the app's page, which needs no permission here.
-  if (!path.startsWith('/api/')) {
-    res.setHeader('access-control-allow-origin', '*');
-    res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
-    res.setHeader('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-  }
+  // The inference API is for programs and pages of the person's choice (pagePermission); the host's own routes are for the app's page, which needs no permission here.
+  if (path.startsWith('/v1/') && !pagePermission(req, res)) return error(res, 403, OTHER_PAGE);
   if (method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -2000,7 +1996,21 @@ async function api(req, res, path, method, url) {
 
 /* -------------------------------------------------- OpenAI-compatible API --- */
 
+const OTHER_PAGE = 'A web page of another site may use this API only when an API key is set. Create one under Serving, or add the site’s name to STRATA_ALLOWED_HOSTS.';
+/** Set what a browser needs to know; false when the page that sent the request may not use the model. */
+function pagePermission(req, res) {
+  const { allowed, cors } = appSession.inferenceOrigin(req, !!store.get().serving?.apiKey);
+  res.setHeader('vary', 'Origin');
+  if (cors) {
+    res.setHeader('access-control-allow-origin', cors);
+    res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
+    res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+  }
+  return allowed;
+}
+
 async function openai(req, res, path, method) {
+  if (!pagePermission(req, res)) return error(res, 403, OTHER_PAGE);      // sharing and the tunnel come in here
   if (!serving.authorized(req)) return error(res, 401, 'Invalid API key');
   if(native.state().instances.length){
     if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:native.state().instances.filter(i=>i.status==='ready').map(i=>({id:i.apiModelId,object:'model',owned_by:'strata',meta:{instanceId:i.id,gpus:i.gpus,label:i.label,aliases:i.aliases}}))});
@@ -2228,7 +2238,7 @@ const shutdown = async () => {
   clearInterval(taskTimer);tasks.close();
   const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
   server.close();server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close()]);
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),supervisor.close()]);   // the last: a llama-server, a plain child that outlives this process on Linux and macOS
   process.exit(0);
 };
 // Every ordinary way of being told to stop takes the clean path: Ctrl+C, kill, the terminal closing (SIGHUP), Ctrl+Break.

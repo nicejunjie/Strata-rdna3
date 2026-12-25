@@ -3346,7 +3346,7 @@
   "s8257": "a cada {0} min",
   "s8258": "Este motor do Strata não tem código para a placa de vídeo que tentou usar.",
   "s8259": "Escolha outra placa em «Executar em» ou abra os detalhes para ver quais placas foram encontradas e para quais o motor foi compilado.",
-  "s8260": "Este botão não faz nada no app. Páginas web de qualquer site já podem chamar a API mostrada em API. Para permitir só alguns sites, ou para usar o servidor próprio do motor (porta 8080), adicione \"cors_origins\": [\"https://seu.site\"] ao arquivo de configuração do modelo.",
+  "s8260": "Este botão não faz nada no app. Páginas web deste computador podem chamar a API mostrada em API; as de outros sites, só quando uma chave de API estiver definida ali. Para permitir só alguns sites, ou para usar o servidor próprio do motor (porta 8080), adicione \"cors_origins\": [\"https://seu.site\"] ao arquivo de configuração do modelo.",
   "s8301": "Criar uma chave de API (recomendado)",
   "s8302": "Sem uma chave de API, qualquer dispositivo desta rede pode usar o seu modelo.",
   "s8303": "Apenas a API de inferência é compartilhada. Os clientes precisam da sua chave de API quando houver uma. Use uma rede local confiável; esta conexão usa HTTP.",

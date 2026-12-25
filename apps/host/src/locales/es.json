@@ -3346,7 +3346,7 @@
   "s8257": "cada {0} min",
   "s8258": "Este motor de Strata no tiene código para la tarjeta gráfica que intentó usar.",
   "s8259": "Elige otra tarjeta en «Ejecutar en», o abre los detalles para ver qué tarjetas se encontraron y para cuáles está compilado el motor.",
-  "s8260": "Este interruptor no hace nada en la app. Las páginas web de cualquier sitio ya pueden llamar a la API que se muestra en Servicio. Para permitir solo algunos sitios, o para usar el servidor propio del motor (puerto 8080), añada \"cors_origins\": [\"https://su.sitio\"] al archivo de configuración del modelo.",
+  "s8260": "Este interruptor no hace nada en la app. Las páginas web de este equipo pueden llamar a la API que se muestra en Servicio; las de otros sitios, solo cuando allí se ha definido una clave de API. Para permitir solo algunos sitios, o para usar el servidor propio del motor (puerto 8080), añada \"cors_origins\": [\"https://su.sitio\"] al archivo de configuración del modelo.",
   "s8301": "Crear una clave de API (recomendado)",
   "s8302": "Sin una clave de API, cualquier dispositivo de esta red puede usar tu modelo.",
   "s8303": "Solo se comparte la API de inferencia. Los clientes necesitan tu clave de API si hay una. Usa una red local de confianza; esta conexión usa HTTP.",
