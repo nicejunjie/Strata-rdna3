@@ -188,6 +188,9 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <string>
 #include <set>
 #include "strata/program/planner_rows.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/program/schedule_option.hpp"
+#endif
 #include "strata/program/tp_deal.hpp"
 #include "strata/core/trace_clock.hpp"
 #include <vector>
@@ -1265,6 +1268,9 @@ struct Options {
     /// [claude ms-20261214] --batch-context N: the batch slots' sessions hold N cells (0: --max-context, as before).  The solo
     /// session keeps --max-context and its --kv-grow; a request goes into a slot only while it fits there.
     int64_t batch_context = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    strata::program::Schedule schedule;   ///< [claude 12-25] --schedule: who goes first, who gets the time
+#endif
 #endif
     std::string spec_oracle;
     int spec_corrupt = 0;
@@ -3628,6 +3634,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--batch-mtp") o.batch_mtp = true;
 #if __has_include("strata/core/geometry_selected.hpp")
+#if __has_include("strata/core/geometry_selected.hpp")
+        else if (a == "--schedule") {   // [claude 12-25] schedule_option.hpp
+            if (const std::string why = strata::program::parse_schedule(next("--schedule"), o.schedule); !why.empty()) { std::fprintf(stderr, "%s\n", why.c_str()); return 2; }
+        }
+#endif
         else if (a == "--batch-context") o.batch_context = std::atoll(next("--batch-context"));   // [claude ms-20261214]
 #endif
         else if (a == "--spec-oracle") o.spec_oracle = next("--spec-oracle");
@@ -16738,7 +16749,7 @@ int main(int argc, char** argv) {
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
 #if __has_include("strata/core/geometry_selected.hpp")
-                                       " batch_groups=" + std::to_string(o.batch_groups) +   // [claude ms-20261214] the slots' cells (--batch-context)
+                                       " batch_groups=" + std::to_string(o.batch_groups) + " schedule=" + o.schedule.name + " schedule_order=" + o.schedule.order +   // [claude ms-20261214] the slots' cells (--batch-context)
                                        " batch_context=" + std::to_string(STRATA_SLOT_CTX) + " slot_sampling=1" + kvp_info()).c_str() : "");
 #else
                                        " batch_groups=" + std::to_string(o.batch_groups)).c_str() : "");
@@ -18204,12 +18215,15 @@ int main(int argc, char** argv) {
         // [claude 12-25] the running replies' time beside prompt reads (docs: the request scheduler).  read_slice_ms: how long a reply may stand
         // still before a read stops for it, between two layers (Prefill::tp_pause) or before the next request is taken; 0: only between chunks.
         // The windows then get reply_share() x the time that went by: STRATA_READ_REPLY_SHARE, or unset: the replies running
-        // that had at most half as much to read as this request / twice the requests to be read (the one being read and those the server holds that a free slot could take), 1/8 .. 2: few replies do not hold up a
+        // that had at most half as much to read as this request / twice the requests to be read (the one being read and those the server holds that a free slot could take), 1/20 .. 2: few replies do not hold up a
         // long queue in badly filled windows, many get most of the time.  Requests of a size gain nothing from
         // going one before the other and lose the full windows: 16 prompts of 8K at once took 18 % longer when all replies counted.  (The factor: simulated over 24 loads at four rates; at 1 chats gain
         // 1 s at most and 32K prompts lose 2 to 3)
-        static const double read_slice_ms = [] { const char* v = std::getenv("STRATA_READ_SLICE_MS"); return v ? std::max(0.0, std::atof(v)) : 0.0; }();
-        static const double read_share_set = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : -1.0; }();
+        // (all of it one plan: --schedule, schedule_option.hpp; the two environment switches set one value over it, for tests)
+        static const auto over = [](const char* name, double v) { const char* e = std::getenv(name); return e ? std::max(0.0, std::atof(e)) : v; };
+        static const double read_slice_ms = over("STRATA_READ_SLICE_MS", o.schedule.slice_ms);
+        static const double read_share_set = std::min(2.0, over("STRATA_READ_REPLY_SHARE", o.schedule.share));
+        static const double read_weight = o.schedule.weight;
         Clock::time_point last_win = Clock::now();   // the last window's end, and whether replies went on after it
         bool last_win_live = false;
         int64_t reading = 0;                         // the prompt tokens this request (or the last one) has to have read, all its parts
@@ -18219,12 +18233,19 @@ int main(int argc, char** argv) {
             int run = 0;
             int before = 0;
             for (const BSlot& x : bs) { run += x.active ? 1 : 0; before += x.active && 2 * x.asked <= reading ? 1 : 0; }
-            return std::clamp(0.5 * before / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
+            return std::clamp(read_weight * before / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.05, 2.0);
         };
+        // a stop is at least one window: it waits until the replies' share of the time that went by pays for one, 250 ms at most
+        double win_ms = 15.0;                        // what a window took lately
+        auto stop_due = [&](double gap) { return gap >= read_slice_ms && (gap >= 250.0 || reply_share() * gap >= win_ms); };
 #endif
         auto batch_step = [&](bool concurrent_read = false) -> bool {
 #if __has_include("strata/core/geometry_selected.hpp")
-            struct WinEnd { std::function<void()> f; ~WinEnd() { f(); } } win_end{[&] { last_win = Clock::now(); last_win_live = batch_on(); }};
+            const auto win_t0 = Clock::now();
+            struct WinEnd { std::function<void()> f; ~WinEnd() { f(); } } win_end{[&] {
+                last_win = Clock::now(); last_win_live = batch_on();
+                win_ms = 0.8 * win_ms + 0.2 * std::min(60.0, std::chrono::duration<double, std::milli>(last_win - win_t0).count());
+            }};
             if (const double gap = since_win(); gap >= 300.0) std::fprintf(stderr, "strata batch: the running replies stood still for %.0f ms\n", gap);
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -19443,7 +19464,7 @@ int main(int argc, char** argv) {
 #endif
             if (batch_on() || (piped && pipe_inflight())) {
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (const double gap = since_win(); tp_on && read_slice_ms > 0.0 && gap >= read_slice_ms && batch_on()) {   // short reads one after another
+                if (const double gap = since_win(); tp_on && read_slice_ms > 0.0 && batch_on() && stop_due(gap)) {   // short reads one after another
                     const auto t = Clock::now();
                     const double budget = reply_share() * gap;
                     do { if (!batch_step()) return 1; } while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - t).count() < budget);
@@ -22349,7 +22370,7 @@ int main(int argc, char** argv) {
                     double slice_dec = 0, slice_most = 0;
                     int64_t slice_n = 0;
                     if (read_slice_ms > 0.0 && o.batch > 0 && read_share_set != 0.0) {
-                        sp.tp_pause_due = [&] { return batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - slice_t0).count() >= read_slice_ms; };
+                        sp.tp_pause_due = [&] { return batch_on() && stop_due(std::chrono::duration<double, std::milli>(Clock::now() - slice_t0).count()); };
                         sp.tp_pause = [&](std::string& pe) -> bool {
                             {
                                 std::lock_guard<std::mutex> lk(in_mu);

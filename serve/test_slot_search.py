@@ -46,6 +46,20 @@ class Search(unittest.TestCase):
         self.assertEqual(e._left_to_read(a), len(turn))                # ... or holds another conversation by now
         self.assertEqual(e._left_to_read(admission.Ask(plen=9, ids=None)), 9)
 
+    def test_the_engine_says_which_order_the_queue_has(self):
+        """--schedule is the engine's option: the server orders by what INFO names, and by arrival when an engine names nothing."""
+        from serve import admission
+        e = test_parallel.PickSlot().engine(2)
+        long, short = admission.Ask(plen=30000, since=0.0), admission.Ask(plen=100, since=1.0)
+        e.asks, e.slot_ctx, e.solo_wanted, e.starting, e.ctl_epoch = [long, short], 65536, 0, False, 0
+        with mock.patch.dict(server.os.environ), mock.patch.object(server.time, "monotonic", return_value=2.0):
+            server.os.environ.pop("STRATA_SCHEDULE", None)
+            for info, first in (({}, long), ({"schedule_order": "strata"}, short), ({"schedule_order": "fifo"}, long), ({"schedule_order": "radiance"}, short)):
+                e.info = info
+                self.assertIs(e._next_ask(), first, info)
+            server.os.environ["STRATA_SCHEDULE"] = "fifo"
+            self.assertIs(e._next_ask(), long)
+
     def test_a_pick_copies_no_conversation_that_differs(self):
         """16 slots of 256K tokens each: every copy of one is a millisecond in which nobody else gets a slot."""
         copied = []

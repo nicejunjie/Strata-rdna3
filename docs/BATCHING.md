@@ -562,3 +562,25 @@ On top of `GEN` / `GENI`:
 
 `tools/batch_test.py` drives the engine directly: the same prompts alone, then together, compared token by token,
 and the aggregate rate.
+
+## Who goes first: `--schedule`
+
+With several requests at once, something has to wait. `--schedule NAME` (Qwen4-35B-A3B on two cards, in the config's `args`) says what:
+
+| Name | Queue | Running replies beside a long read |
+|---|---|---|
+| `fifo` (default) | in the order they came | wait for the read's chunk, up to 1.8 s; the most tokens in all |
+| `throughput` | short requests first | get just enough to go on, every 0.25 s |
+| `balanced` | short requests first | chats get their share, stops of about 0.2 s |
+| `chat` | short requests first | twice the share of `balanced`; long prompts wait longest |
+| `radiance` | priority, then the shortest, 120 s at most | as `balanced` |
+
+"Short first" is arrival plus an allowance of up to two minutes that grows with what is left to read, so a long prompt cannot be passed for ever.
+A follow-up turn counts with its new tokens only. No plan changes what is read or written, only when: replies stay the same.
+
+Single values can be set after the name: `--schedule balanced,slice=40,weight=1`
+
+- `slice`: how long a reply may stand still for a read, in ms (0: until the read's chunk ends)
+- `weight`: the replies' time in a stop = weight x (running replies with at most half as much to read) / (requests to be read) x the time that went by
+- `share`: that time as a fixed share instead
+- `order`: `fifo`, `radiance`, `strata` (short first) or `random:SEED` (tests)

@@ -335,7 +335,6 @@ try:
 except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
-SCHEDULE = schedule.policy(os.environ.get("STRATA_SCHEDULE"))     # [claude 12-25] the order of the waiting requests
 # [claude 12-24] a client that stops reading loses its own request only: a write to it that does not end within CLIENT_STALL_S fails
 # (0: no limit), and at most CLIENT_BACKLOG tokens (--batch) wait here for a client that reads slower than its reply is written
 CLIENT_STALL_S = _timeout_env("STRATA_CLIENT_STALL_S", 60.0)
@@ -2451,10 +2450,13 @@ class StrataEngine:
             asks = [a for a in asks if a.anywhere]
         for a in asks:
             a.left = self._left_to_read(a)
+        spec = os.environ.get("STRATA_SCHEDULE") or (self.info or {}).get("schedule_order")     # [claude 12-25] the engine's --schedule
+        if getattr(self, "_order", (0, 0))[0] != spec:
+            self._order = (spec, schedule.policy(spec))
         for some in admission.turns(asks, self.ctl_epoch, getattr(self, "ctl_tokens", 0)):
             a = admission.pick(some, seats, self.slot_busy, streams, int((self.info or {}).get("kv_pool_cells") or 0),
                                time.monotonic(), max(4, self.batch), ADMIT_MAX_WAIT_S or 1e9,
-                               host=int((self.info or {}).get("kv_host_cells", -1)), key=SCHEDULE)
+                               host=int((self.info or {}).get("kv_host_cells", -1)), key=self._order[1])
             if a is not None:
                 return a
         return None

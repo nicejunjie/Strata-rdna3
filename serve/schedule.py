@@ -3,7 +3,8 @@
 A policy is one function: Ask, time -> a sort key; the smallest goes first.  It says who is ahead of whom, nothing else: what may go in (seats,
 shared K/V pool) and that nobody waits without an end stay in serve/admission.py, for every policy alike.  A new policy is one function here.
 
-STRATA_SCHEDULE=<name>[:<setting>]
+The engine's option names it (--schedule, include/strata/program/schedule_option.hpp: INFO schedule_order=); STRATA_SCHEDULE=<name>[:<setting>]
+sets it over that, for tests.
   fifo         arrival order
   radiance     Radiance 2.13's model: priority; within it a request that waited `setting` seconds (120), then the least prompt left to read
   strata       arrival + an allowance that grows with the prompt left to read: `setting` seconds (60) for each 32K tokens, two of them at most;
