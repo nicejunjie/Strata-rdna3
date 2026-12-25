@@ -116,6 +116,22 @@ class CalibrationFlowTests(unittest.TestCase):
                              rollback_id)
             self.assertTrue(send("calibration.job", {"job_id": rollback_id})["job"]["result"]["changed"])
 
+    def test_the_engine_variable_a_measurement_chose_is_kept(self):
+        from strata_control import calibration
+        from tools import calibrate
+        config = json.loads(self.config.read_text())
+        config["env"] = {"OTHER": "x"}
+        self.config.write_text(json.dumps(config))
+        path = self.root / "env-calibration.json"
+        result = dict(self.fake_result(None, lambda _s: None), env={calibrate.SH_STREAM: "1"})
+        with mock.patch("tools.calibrate.run", return_value=result), \
+                mock.patch("strata_control.calibration._smoke", return_value=2):
+            calibration.measure("local", path, exclusive_ack=True, say=lambda _s: None)
+            calibration.apply_result("local", path, exclusive_ack=True)
+        self.assertEqual(json.loads(self.config.read_text())["env"], {"OTHER": "x", calibrate.SH_STREAM: "1"})
+        stored = json.loads(self.settings_file.read_text())["calibration"]["test-gpu|24GB|test-cpu"]
+        self.assertEqual(stored["env"], {calibrate.SH_STREAM: "1"})
+
     def test_saved_measurement_reconciles_exact_unfinished_job(self):
         def send(action, params):
             return management.dispatch({"schema_version": 1, "action": action,

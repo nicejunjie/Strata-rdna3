@@ -3965,6 +3965,10 @@ def amd_gpus(sysfs="/sys"):
             g["pci_id"] = int((dev / "device").read_text().strip(), 16)
         except (OSError, ValueError):
             pass
+        try:
+            g["bus"] = dev.resolve(strict=True).name   # the PCI address: which of two cards of one name
+        except OSError:
+            pass
         found.append(amd_apply_uma(g, gtt))            # Strix Halo: unified memory (carve-out + shared)
     return found
 
@@ -6670,14 +6674,20 @@ def hardware_key(cfg: dict) -> str:
     if isinstance(sel, str):
         sel = gpu_sel(sel)
     if cfg.get("backend") == "hip":
-        gl = hip_config_cards(sel)
+        gl, here = hip_config_cards(sel), amd_gpus()
     else:
-        gl = [gpu_info(i) or {} for i in sel] if isinstance(sel, list) else [gpu_info(sel) or {}]
+        gl, here = [gpu_info(i) or {} for i in sel] if isinstance(sel, list) else [gpu_info(sel) or {}], gpus()
+    # a card with a twin that is not in use is named by its slot too: two cards of one name can sit on links of another width
+    same = lambda a, b: (a.get("arch"), round(a.get("vram_gb", 0), 1)) == (b.get("arch"), round(b.get("vram_gb", 0), 1))  # noqa: E731
+    twins = any(sum(same(x, y) for y in here) > sum(same(x, y) for y in gl) for x in gl if x)
     g = {"name": " + ".join(x.get("name", "?") for x in gl), "vram_gb": sum(x.get("vram_gb", 0) for x in gl)}
     a = cfg.get("args", [])
     ctx = a[a.index("--max-context") + 1] if "--max-context" in a else "?"
+    kv = a[a.index("--kv") + 1] if "--kv" in a[:-1] else "int8"
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",
-                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
+                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"]
+                    + ([f"kv {kv}"] if kv != "int8" else [])
+                    + (["slot " + "+".join(str(x.get("bus") or x.get("index")) for x in gl)] if twins else []))
 
 
 def calibrate_config(cfg_path: Path) -> bool:

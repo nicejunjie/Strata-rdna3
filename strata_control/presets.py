@@ -125,10 +125,15 @@ def default_name(choices: dict[str, Any]) -> str:
     return f"{label} {ctx_s} – {wish}"
 
 
-def slot_key(choices: dict[str, Any], model_digest: str | None) -> str:
-    """Presets of the same model file, context, KV format, pictures and wish compete for the active place."""
-    return tune_machine.stable_hash({"m": model_digest, "ctx": choices.get("context"), "kv": choices.get("kv"),
-                                     "v": bool(choices.get("vision")), "g": choices.get("goal")})
+def slot_key(choices: dict[str, Any], identity: dict[str, Any]) -> str:
+    """Presets of the same model file, context, KV format, pictures, wish and (in a PC with several graphics cards) the same cards compete
+    for the active place."""
+    key = {"m": (identity.get("model") or {}).get("sha256_shard1"), "ctx": choices.get("context"), "kv": choices.get("kv"),
+           "v": bool(choices.get("vision")), "g": choices.get("goal")}
+    run_on = ((identity.get("hardware") or {}).get("hard") or {}).get("run_on")
+    if run_on:
+        key["cards"] = run_on
+    return tune_machine.stable_hash(key)
 
 
 # --------------------------------------------------------------------------- identity and staleness
@@ -150,7 +155,7 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
             engine_path = engine_component.expand(ref, cfg, full=False) if ref else None
         except Exception:  # noqa: BLE001
             engine_path = cfg.get("exe")
-    return {"hardware": tune_machine.hardware_identity(pcie=pcie),
+    return {"hardware": tune_machine.hardware_identity(pcie=pcie, cfg=cfg),
             "engine": tune_machine.engine_identity(engine_path) if engine_path else {},
             "model": tune_machine.model_identity([first]) if first and Path(first).is_file() else {}}
 
@@ -165,6 +170,8 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     if oh and nh:
         if oh.get("gpus") != nh.get("gpus"):
             hard.append("the graphics card changed")
+        elif oh.get("run_on") != nh.get("run_on"):
+            hard.append("the model runs on other graphics cards")
         if oh.get("cpu") != nh.get("cpu") or oh.get("logical") != nh.get("logical"):
             hard.append("the processor changed")
         a, b = oh.get("ram_gib"), nh.get("ram_gib")
@@ -180,9 +187,7 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
         hard.append("the engine's graphics backend changed")
     if oe and ne and int(oe.get("tuning_epoch") or 0) != int(ne.get("tuning_epoch") or 0):
         soft.append("the engine was updated in a way that can change speed")
-    elif oe.get("version") and ne.get("version") and oe["version"] != ne["version"] and \
-            oe.get("sha256") and ne.get("sha256") and oe["sha256"] != ne["sha256"] and \
-            int(oe.get("tuning_epoch") or 0) != int(ne.get("tuning_epoch") or 0):
+    elif oe.get("sha256") and ne.get("sha256") and oe["sha256"] != ne["sha256"]:
         soft.append("the engine was updated")
     os_, ns = (old.get("hardware") or {}).get("soft") or {}, (now.get("hardware") or {}).get("soft") or {}
     if os_.get("driver") and ns.get("driver") and os_["driver"] != ns["driver"]:
@@ -266,24 +271,24 @@ def _unique_name(name: str) -> str:
 
 
 def create(result: dict[str, Any], *, choices: dict[str, Any], identity: dict[str, Any], name: str | None = None,
-           mode: str = "quick", activate: bool = True, base_args: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Save a tune result as a named preset (active at once unless ``activate`` is False)."""
+           mode: str = "quick", activate: bool = True, base_args: dict[str, Any] | None = None,
+           ctx: tune_knobs.Context | None = None) -> dict[str, Any]:
+    """Save a tune result as a named preset (active at once unless ``activate`` is False). ``ctx``: the machine it was tuned on."""
     settings = result.get("settings") or {"args": {}, "env": {}, "per_request": {}}
     problems = tune_knobs.check_setting(settings.get("args") or {}, settings.get("env") or {},
-                                        tune_knobs.Context(context_tokens=choices.get("context") or 32768,
-                                                           family=choices.get("family") or "flash-next"))
+                                        ctx or tune_knobs.Context(context_tokens=choices.get("context") or 32768,
+                                                                  family=choices.get("family") or "flash-next"))
     if problems:
         raise PresetError("these settings are outside the safe rules and cannot be saved: " + "; ".join(problems))
     base = result.get("base") or {}
     chosen = result.get("chosen") or {}
     pid = uuid.uuid4().hex
     now = time.time()
-    digest = (identity.get("model") or {}).get("sha256_shard1")
     preset = {
         "schema": SCHEMA, "id": pid, "name": _unique_name(name or default_name(choices)),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "created_epoch": now,
         "tuner": {"mode": mode, "version": "1", "seconds": result.get("seconds"), "outcome": result.get("outcome")},
-        "choices": choices, "identity": identity, "slot": slot_key(choices, digest),
+        "choices": choices, "identity": identity, "slot": slot_key(choices, identity),
         "settings": {"args": settings.get("args") or {}, "env": settings.get("env") or {},
                      "per_request": settings.get("per_request") or {}},
         "answers": result.get("answers") or {"class": "exact", "fields": []},
@@ -450,8 +455,7 @@ def overlay(cfg: dict[str, Any], *, now: dict[str, Any] | None = None, use: str 
             return cfg, info
         choices = choices_from_config(cfg, use=use)
         now = now or current_identity(cfg)
-        digest = (now.get("model") or {}).get("sha256_shard1")
-        entry = _index().get(slot_key(choices, digest))
+        entry = _index().get(slot_key(choices, now))
         if not isinstance(entry, dict) or not entry.get("active"):
             return cfg, info
         preset = load(entry["active"])
@@ -461,7 +465,9 @@ def overlay(cfg: dict[str, Any], *, now: dict[str, Any] | None = None, use: str 
             info["why_not"] = "not applied: " + "; ".join(stale["reasons"])
             return cfg, info
         s = preset.get("settings") or {}
-        ctx = tune_knobs.Context(context_tokens=choices.get("context") or 32768, family=choices.get("family") or "flash-next")
+        from strata_control import autotune                 # (it needs the engine's modules: only when there is a preset to put on)
+        ctx = autotune.context_from_config(cfg, engine_backend=(now.get("engine") or {}).get("backend"),
+                                           opts=autotune.Options(goal=choices["goal"], use=use), family=choices.get("family"))
         problems = tune_knobs.check_setting(s.get("args") or {}, s.get("env") or {}, ctx)
         if problems:
             info["why_not"] = "not applied: " + "; ".join(problems)

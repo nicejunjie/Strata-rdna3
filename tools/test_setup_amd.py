@@ -503,6 +503,17 @@ class CalibrationKey(unittest.TestCase):
         keys = {setup.hardware_key(self.cfg(i)) for i in (0, 1, 2)}
         self.assertEqual(len(keys), 3)
 
+    def test_two_cards_of_one_name_and_another_kv_are_other_keys(self):
+        twins = [{"index": i, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 23.98, "arch": "gfx1100", "bus": f"0000:0{i + 3}:00.0"} for i in (0, 1)]
+        with mock.patch.object(setup, "amd_gpus", lambda *a, **k: [dict(g) for g in twins]):
+            keys = [setup.hardware_key(self.cfg(i)) for i in (0, 1)]
+            self.assertNotEqual(*keys)
+            self.assertTrue(keys[1].endswith("|text|slot 0000:04:00.0"))
+            self.assertTrue(setup.hardware_key(self.cfg([0, 1])).endswith("|text"))        # both are in use: nothing to tell apart
+        q4 = self.cfg(0)
+        q4["args"] = ["--max-context", "32768", "--kv", "q4"]
+        self.assertEqual(setup.hardware_key(q4), setup.hardware_key(self.cfg(0)) + "|kv q4")
+
     def test_a_split_names_every_card(self):
         self.assertTrue(setup.hardware_key(self.cfg([1, 0])).startswith(
             "AMD Radeon RX 7900 XT (gfx1100) + AMD Radeon RX 7900 XTX (gfx1100)|44GB|"))
