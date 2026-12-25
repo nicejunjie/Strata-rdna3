@@ -1,6 +1,7 @@
 """Suite `ab-window`: the 46-prompt greedy A/B used for change-by-change decisions (decode ms/window, replies identical?, drafts).
 
-6 fixed short prompts + 40 arithmetic questions (benchmarks/ab/qa.json), temperature 0, 96 output tokens, thinking off, one engine load.
+6 fixed short prompts + 40 arithmetic questions (benchmarks/ab/qa.json), temperature 0, 96 output tokens, thinking off, one engine load,
+the conversation cache as users run it (abwindow-v1; no two prompts share a conversation, so nothing is resumed).
 ms/window = sum(predicted_ms) / sum(predicted_n - draft_n_accepted): one verify window per generated group of tokens, so it is independent of how many
 drafts happen to be accepted and is the metric for A/B decisions (a change is real only if ms/window moves by more than the same-exe noise, ~1 %).
 Compare two result files:  ab-window --compare BASE.json NEW.json   -> replies identical x/46, ms/window delta, tok/s delta, drafts."""
@@ -51,6 +52,10 @@ def run(config, exe, out, port, python, quick=False, server_src=None, log=print)
 
 def compare(base_path, new_path, log=print):
     a, b = (json.loads(Path(p).read_text()) for p in (base_path, new_path))
+    if [x['prompt'] for x in a['replies']] != [x['prompt'] for x in b['replies']] or \
+            a['meta'].get('inputs_sha256') != b['meta'].get('inputs_sha256'):
+        raise SystemExit(f"these two files are not the same work ({len(a['replies'])} and {len(b['replies'])} prompts, e.g. one was run "
+                         "with --quick): run both the same way")
     same = sum(x['text'] == y['text'] for x, y in zip(a['replies'], b['replies']))
     sa, sb = a['summary'], b['summary']
     d = lambda k: 100 * (sb[k] / sa[k] - 1)

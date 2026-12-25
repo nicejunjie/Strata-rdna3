@@ -22,14 +22,17 @@ Scenarios (--scenarios, default all but `pressure`):
 
     python -m strata_benchmarks robustness --config CFG.json [--exe EXE] --out DIR [--scenarios a,b] [--long 200000] [--switch 80000]
 """
+import contextlib
+import http.client
 import json
 import os
 import random
 import re
+import socket
 import subprocess
 import threading
 import time
-import urllib.request
+import urllib.parse
 from pathlib import Path
 from . import PROTOCOLS, protocol, runner
 
@@ -86,20 +89,40 @@ class Health:
 
 def ask(base, msgs, max_tokens=96, stall_s=30, ttft_max_s=900, drop_after=None, timeout=3600, tools=None):
     """Streamed request.  -> dict(text, ttft_s, max_gap_s, wall_s, error, dropped).  drop_after=('prefill'|'decode', secs)
-    closes the connection that long after the start (prefill) or after the first token (decode)."""
+    closes the connection that long after the start (prefill) or after the first token (decode), on a timer: nothing need arrive.
+    ttft_s None in a dropped answer: it was dropped before the first token."""
     body = {'model': 'x', 'messages': msgs, 'temperature': 0, 'max_tokens': max_tokens, 'stream': True,
             'chat_template_kwargs': {'enable_thinking': False}}
     if tools:
         body['tools'] = tools
-    r = urllib.request.Request(base + '/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
-    t0 = time.monotonic(); first = None; last = None; gap = 0.0; text = []; err = None; dropped = False
+    u = urllib.parse.urlsplit(base)
+    conn = (http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection)(u.netloc, timeout=max(stall_s, ttft_max_s))
+    t0 = time.monotonic(); first = None; last = None; gap = 0.0; text = []; err = None; dropped = False; timer = None
+
+    def drop():
+        nonlocal dropped
+        dropped = True
+        try:
+            conn_sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def arm():
+        nonlocal timer
+        timer = threading.Timer(drop_after[1], drop); timer.daemon = True; timer.start()
     try:
-        with urllib.request.urlopen(r, timeout=max(stall_s, ttft_max_s)) as f:
+        conn.connect()
+        conn_sock = conn.sock                 # http.client lets go of it when the answer says "Connection: close"
+        conn.request('POST', u.path.rstrip('/') + '/v1/chat/completions', json.dumps(body).encode(), {'Content-Type': 'application/json'})
+        if drop_after and drop_after[0] == 'prefill':
+            arm()
+        with contextlib.closing(conn), conn.getresponse() as f:
+            if f.status >= 400:
+                raise RuntimeError('HTTP %d: %s' % (f.status, f.read(300).decode('utf-8', 'replace')))
             for raw in f:
                 now = time.monotonic()
-                if drop_after and ((drop_after[0] == 'prefill' and now - t0 > drop_after[1]) or
-                                   (drop_after[0] == 'decode' and first is not None and now - t0 - first > drop_after[1])):
-                    dropped = True; break
+                if dropped:
+                    break
                 line = raw.decode().strip()
                 if not line.startswith('data:'):
                     continue
@@ -115,6 +138,8 @@ def ask(base, msgs, max_tokens=96, stall_s=30, ttft_max_s=900, drop_after=None, 
                     if piece:
                         if first is None:
                             first = now - t0
+                            if drop_after and drop_after[0] == 'decode':
+                                arm()
                         elif last is not None:
                             gap = max(gap, now - last)
                         last = now; text.append(piece)
@@ -123,6 +148,12 @@ def ask(base, msgs, max_tokens=96, stall_s=30, ttft_max_s=900, drop_after=None, 
     except Exception as e:   # a socket timeout here is a stall: nothing arrived for max(stall_s, ttft_max_s)
         if not dropped:
             err = repr(e)[:300]
+    finally:
+        if timer is not None:
+            timer.cancel()
+        conn.close()
+    if dropped:
+        err = None
     res = dict(text=''.join(text), ttft_s=first, max_gap_s=round(gap, 2), wall_s=round(time.monotonic() - t0, 2), error=err, dropped=dropped)
     if not err and not dropped:
         if first is None:
@@ -247,7 +278,10 @@ def run(config, exe, out, port, python=None, server_src=None, scenarios=None, lo
     if 'cancel' in scenarios:
         def body(base, row, h):
             c = Conv('X', switch_tokens, 30)
-            step(row, 'drop in prompt read', base, c, drop_after=('prefill', 3.0))
+            r = step(row, 'drop in prompt read', base, c, drop_after=('prefill', 3.0))
+            if not r['error'] and (not r['dropped'] or r['ttft_s'] is not None):
+                row.setdefault('warn', []).append('drop in prompt read: the first token came before the drop, so no prompt read was cancelled '
+                                                  '(it needs a longer prompt: switch_tokens)')
             c2 = Conv('Y', 4000, 31)
             step(row, 'drop in reply', base, c2, max_tokens=512, drop_after=('decode', 1.0))
             step(row, 'after drops', base, Conv('Z', 2000, 32), check=True)

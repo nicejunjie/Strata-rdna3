@@ -175,7 +175,38 @@ class Summaries(unittest.TestCase):
                 rr = [dict(x, timings=dict(x['timings'], predicted_ms=ms)) for x in rows]
                 (Path(d) / name).write_text(json.dumps({'meta': {'engine_sha256': name}, 'summary': ab_window.summarize(rr), 'replies': rr}))
             out = ab_window.compare(Path(d) / 'a', Path(d) / 'b', log=lambda *a: None)
+            short = {'meta': {'engine_sha256': 'c'}, 'summary': ab_window.summarize(rows[:1]), 'replies': rows[:1]}
+            (Path(d) / 'c').write_text(json.dumps(short))
+            with self.assertRaises(SystemExit):              # a --quick file against a full one
+                ab_window.compare(Path(d) / 'a', Path(d) / 'c', log=lambda *a: None)
         self.assertEqual(out['replies_identical'], '2/2'); self.assertLess(out['ms_per_window'][2], 0)
+
+    def test_a_drop_does_not_wait_for_a_line(self):
+        import http.server, threading, time
+        from strata_benchmarks import robustness
+
+        class Quiet(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+                if self.server.talk:
+                    self.wfile.write(b'data: {"choices": [{"delta": {"content": "a"}}]}\n\n'); self.wfile.flush()
+                self.server.gone.wait(5)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Quiet)
+        srv.gone = threading.Event(); srv.talk = False
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            for kind, talk in (('prefill', False), ('decode', True)):
+                srv.talk = talk; t = time.monotonic()
+                r = robustness.ask('http://127.0.0.1:%d' % srv.server_port, [], drop_after=(kind, 0.3))
+                self.assertLess(time.monotonic() - t, 2)
+                self.assertTrue(r['dropped']); self.assertIsNone(r['error'])
+                self.assertEqual(r['ttft_s'] is not None, talk)
+        finally:
+            srv.gone.set(); srv.shutdown(); srv.server_close()
 
     def test_ab_prompt_count(self):
         self.assertEqual(len(ab_window.prompts()), 46)
