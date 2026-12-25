@@ -18285,8 +18285,11 @@ int main(int argc, char** argv) {
             WinEvt::get().host_done();
             WinEvt::get().rec(0, (tp_on ? tpv[1] : ver).device(), (tp_on ? tpv[1] : ver).stream());
             if (g_tap_src_pending) {   // [claude 12-19] the last window's slot tap copies have read its taps
-                if (cudaEventSynchronize(g_tap_src_ev) != cudaSuccess) { err = "the slot tap copies failed"; }
                 g_tap_src_pending = false;
+                if (cudaEventSynchronize(g_tap_src_ev) != cudaSuccess) {
+                    std::printf("ERR the slot tap copies failed\n");
+                    return false;
+                }
             }
             if (!stage_slot_hist(rows, S, tok, [&](int b) -> const std::vector<int32_t>& { return bs[(size_t) b].ids; })) {
                 std::printf("ERR the slots' penalty histories did not reach the card\n");
@@ -18662,6 +18665,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d2(slot_df2[0]->device());
                     if (g_tap_src_ev == nullptr) cudaEventCreateWithFlags(&g_tap_src_ev, cudaEventDisableTiming);
                     if (g_tap_src_ev != nullptr && cudaEventRecord(g_tap_src_ev, tapq) == cudaSuccess) g_tap_src_pending = true;
+                    else cudaStreamSynchronize(tapq);   // (no event: waited for here)
                 }
                 for (const CtxDefer& cd : ctx_defer) {   // [claude 12-19] the deferred passes, then the spare row to row 0 (all on tapq)
                     BSlot& sl = bs[(size_t) cd.b];
@@ -18688,6 +18692,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d2(slot_df2[0]->device());
                     if (g_tap_src_ev == nullptr) cudaEventCreateWithFlags(&g_tap_src_ev, cudaEventDisableTiming);
                     if (g_tap_src_ev != nullptr && cudaEventRecord(g_tap_src_ev, tapq) == cudaSuccess) g_tap_src_pending = true;
+                    else cudaStreamSynchronize(tapq);   // (no event: waited for here)
                 }
                 if (nd > 0 && tap_copies && tapq != nullptr && dl[0]->stream() != tapq) {   // [claude 12-15] the rounds read the staged taps
                     const strata::core::OnDevice on_d2(dl[0]->device());
@@ -24497,8 +24502,11 @@ int main(int argc, char** argv) {
                     strata::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
                                                   hist_n, hist_stage.data());
                     const strata::core::OnDevice on_h(hist_dev);
-                    cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice);
+                    if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        std::printf("ERR the penalty history did not reach the card\n");
+                        return 1;
+                    }
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
