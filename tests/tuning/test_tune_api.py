@@ -249,5 +249,19 @@ class TestMemory(unittest.TestCase):
         self.assertIsNone(process_tree_peak_mib(999999))
 
 
+class TestTheRightServer(unittest.TestCase):
+    def test_a_server_that_is_already_there_is_never_the_one_measured(self):
+        import socket
+        from strata_control.tune_api import ApiHarness
+        from strata_control.tune_engine import MeasurementError
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen(5)
+            harness = ApiHarness(python=sys.executable, serve_dir=Path(__file__).resolve().parents[2], config_path=Path("none.json"),
+                                 port=other.getsockname()[1])
+            with self.assertRaisesRegex(MeasurementError, "already has a server"):
+                harness.start()
+
+
 if __name__ == "__main__":
     unittest.main()

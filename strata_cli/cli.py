@@ -439,9 +439,9 @@ def parser() -> argparse.ArgumentParser:
     tune_run.add_argument("--api-expect", default=None,
                           help="a regular expression the answer must match for the run to count as "
                                "correct; without it correctness is not checked")
-    tune_run.add_argument("--api-port", type=int, default=8123)
+    tune_run.add_argument("--api-port", type=int, default=0, help="the port the api mode's worker listens on (default: a free one)")
     tune_run.add_argument("--config", default=None,
-                          help="the run configuration the api mode starts the worker with")
+                          help="the run configuration (strata-<model>.json) the engine is started from")
     tune_run.add_argument("--boot-timeout", type=float, default=600.0,
                           help="how long one candidate may take to become ready")
     tune_run.add_argument("--request-timeout", type=float, default=600.0,
@@ -464,7 +464,7 @@ def parser() -> argparse.ArgumentParser:
         "apply", help="apply a reviewed recommendation, after verifying the candidate runs")
     tune_apply.add_argument("job_id", help="the completed sweep whose recommendation to apply")
     tune_apply.add_argument("--config", default=None,
-                            help="the run configuration to change (strata-<model>.json)")
+                            help="the run configuration to change (default: the one the sweep measured)")
     tune_apply.add_argument("--model-path", default=None,
                             help="the model file, to re-check the identity before writing")
     tune_apply.add_argument("--context", type=int, default=None)
@@ -1763,21 +1763,24 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
     engine = _engine_arg(a.engine, a.backend)
     if not engine.exists():
         return _error(f"no engine binary at {engine}", 2, a.output == "json")
+    if not a.config:
+        return _error("strata tune run needs --config strata-<model>.json: the engine is started from it, so the model, the context and the "
+                      "cards are the ones you use", 2, a.output == "json")
+    from strata_control import runtime, tune_apply
+    wrong = tune_apply.config_mismatch(Path(a.config), engine=engine, model_path=Path(a.model_path) if a.model_path else None)
+    if wrong:
+        return _error("; ".join(wrong), 2, a.output == "json")
 
     plan = tuning.plan_tuning(
         engine, a.backend, a.model, a.objective,
         {"prompt_tokens": a.prompt_tokens, "max_new": a.max_new, "seed": 1, "temperature": 0.0},
         hold=a.hold, max_trials=a.trials, total_time_s=a.total_time, repeats=a.repeats, devices=[],
         model_path=Path(a.model_path) if a.model_path else None, context=a.context,
-        full_digests=a.full_digests)
+        full_digests=a.full_digests, config=Path(a.config))
 
     workload = {"prompt_tokens": a.prompt_tokens, "max_new": a.max_new, "seed": 1, "temperature": 0.0}
     if a.mode == "api":
         from strata_control import tune_api
-        if not a.config:
-            return _error("--mode api needs --config: the worker is started from a run "
-                          "configuration so the candidate's flags are the ones it boots with",
-                          2, a.output == "json")
         if not a.api_expect:
             return _error("--mode api needs --api-expect: without an expectation a fast wrong answer "
                           "cannot be told from a fast right one", 2, a.output == "json")
@@ -1787,13 +1790,13 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
             expect=a.api_expect, port=a.api_port, boot_timeout_s=a.boot_timeout,
             request_timeout_s=a.request_timeout)
     else:
-        measure = tune_engine.make_measure(engine, workload=workload)
+        measure = tune_engine.make_measure(engine, workload=workload, config_path=Path(a.config))
 
     if a.output != "json":
         searched = ", ".join(d["id"] for d in plan.dimensions) or "(nothing)"
         print(f"sweeping {searched}")
         if a.mode == "api":
-            print(f"measuring through the HTTP API at port {a.api_port}, "
+            print(f"measuring through the HTTP API{f' at port {a.api_port}' if a.api_port else ''}, "
                   f"checking the answer against {a.api_expect!r}")
         else:
             print("measuring the engine's own serve protocol")
@@ -1804,7 +1807,14 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
                   "sweep will measure the baseline and stop", file=sys.stderr)
 
     job = tuning.Tuner(store_root, plan, measure)
-    result = job.run()
+    try:
+        lease = runtime.acquire_activity_lease(shared=False)     # no model is serving here and none starts while this measures
+    except ProfileError as exc:
+        return _error(f"{exc}; stop it before a sweep", exc.exit_code, a.output == "json")
+    try:
+        result = job.run()
+    finally:
+        runtime.release_activity_lease(lease)
 
     if a.output == "json":
         return _success({"job": result}, machine=True)
@@ -1864,9 +1874,10 @@ def _tune_apply(a: argparse.Namespace, *, store_root: Path) -> int:
     if job is None:
         return _error(f"no tuning job {a.job_id} in {store_root}", 2, a.output == "json")
 
-    config = Path(a.config) if a.config else _find_config_for(job)
+    measured = (job.get("plan") or {}).get("config")
+    config = Path(a.config or measured) if a.config or measured else None
     if config is None or not config.exists():
-        return _error("no run configuration found; pass --config strata-<model>.json",
+        return _error("the sweep does not say which run configuration it measured; pass --config strata-<model>.json",
                       2, a.output == "json")
 
     identity = None
@@ -1901,6 +1912,11 @@ def _tune_apply(a: argparse.Namespace, *, store_root: Path) -> int:
                       "configuration that may have been measured against different bytes",
                       2, a.output == "json")
 
+    wrong = tune_apply.config_mismatch(config, engine=Path((job.get("plan") or {}).get("engine") or ""),
+                                       model_path=Path(a.model_path) if a.model_path else None)
+    if wrong:
+        return _error("; ".join(wrong) + "; nothing was changed", 6, a.output == "json")
+
     try:
         result = tune_apply.apply_recommendation(
             job=job, config_path=config, current_identity=identity, state_dir=store_root,
@@ -1923,19 +1939,6 @@ def _tune_apply(a: argparse.Namespace, *, store_root: Path) -> int:
     print("  machine. The configuration was checked for staleness, identity and diff, and the")
     print("  previous bytes were retained. Verify generation before relying on this configuration.")
     return 0
-
-
-def _find_config_for(job: dict) -> Path | None:
-    """The run configuration for the sweep's model, found next to the repository."""
-    from strata_control import tune_apply
-    model = (job.get("plan") or {}).get("model") or ""
-    candidates = tune_apply.find_config_files(Path.cwd())
-    if not candidates:
-        return None
-    for path in candidates:
-        if model and model.lower() in path.stem.lower():
-            return path
-    return candidates[0] if len(candidates) == 1 else None
 
 
 def _workload_of(job: dict) -> dict:

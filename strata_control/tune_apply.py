@@ -34,14 +34,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from strata_control import user_args
+from strata_control import private_files, user_args
 from strata_control import atomic as _atomic_mod
 
 SCHEMA_VERSION = 1
@@ -113,6 +112,32 @@ def find_config_files(root: Path, *, limit: int = 200) -> list[Path]:
         if isinstance(data, dict) and isinstance(data.get("args"), list):
             out.append(path)
     return out
+
+
+def config_mismatch(config_path: Path, *, engine: Path, model_path: Path | None) -> list[str]:
+    """Why this run configuration is not the one that runs `engine` with the model file `model_path`; [] when it is.
+
+    A name proves nothing ("q4" is in the name of several configurations), so the engine is compared by content and the model by
+    its place: an argument of the configuration must be the model file, or the folder it is in."""
+    from strata_control import engine_component, tune_history
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        base = Path(cfg.get("cwd") or ".")
+        exe = str(cfg["exe"])
+        exe = Path(engine_component.expand(exe, cfg)) if engine_component.is_reference(exe) else base / exe
+        args = [str(x) for x in cfg["args"]]
+    except (OSError, ValueError, KeyError, TypeError, engine_component.EngineMissing) as exc:
+        return [f"{config_path} is not a run configuration that can start ({type(exc).__name__})"]
+    reasons = []
+    want, have = tune_history.file_identity(engine), tune_history.file_identity(exe)
+    if not have["digest"] or have["digest"] != want["digest"]:
+        reasons.append(f"{config_path} starts another engine ({exe})")
+    if model_path is not None:
+        model = Path(model_path).resolve()
+        named = {(base / x).resolve() for x in args if x and not x.startswith("--") and (base / x).exists()}
+        if model not in named and model.parent not in named:
+            reasons.append(f"{config_path} does not run the model file {model_path}")
+    return reasons
 
 
 def apply_args_to_config(config: dict[str, Any], argv: Sequence[str]) -> dict[str, Any]:
@@ -259,6 +284,11 @@ def review_apply(*, job: dict[str, Any], config_path: Path,
     if not argv:
         reasons.append("the recommendation carries no flags, so there is nothing to apply")
 
+    from strata_control.tuning import LOSSY_FLAGS
+    lossy = sorted(LOSSY_FLAGS & set(rec.get("args") or {}))
+    if lossy:
+        reasons.append(f"it would change {', '.join(lossy)}, which can change the model's answers: set that by hand if you want it")
+
     candidate = apply_args_to_config(before, argv)
     after_args = [str(x) for x in candidate["args"]]
     added, removed = _diff(before_args, after_args)
@@ -299,7 +329,8 @@ def _report_digest(job: dict[str, Any]) -> str:
 
 def _application_dir(root: Path) -> Path:
     d = Path(root) / "applications"
-    d.mkdir(parents=True, exist_ok=True)
+    d.parent.mkdir(parents=True, exist_ok=True)
+    private_files.private_mkdir(d)
     return d
 
 
@@ -344,10 +375,10 @@ def apply_recommendation(*, job: dict[str, Any], config_path: Path,
     directory = _application_dir(state_dir) / application_id
     if directory.exists():
         raise ApplyError(f"an application record already exists at {directory}")
-    directory.mkdir(parents=True)
-    shutil.copy2(config_path, directory / "before.json")
-    (directory / "candidate.json").write_bytes(
-        (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+    private_files.private_mkdir(directory, exist_ok=False)       # a run configuration can hold an API key
+    for name, payload in (("before.json", config_path.read_bytes()),
+                          ("candidate.json", (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))):
+        _atomic_write(directory / name, payload)                  # mkstemp's file: only the user can read it
 
     _atomic_write(config_path, (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
 
