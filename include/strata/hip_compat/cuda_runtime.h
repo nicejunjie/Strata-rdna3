@@ -161,8 +161,13 @@ inline void note(hipStream_t s, const char* file, int line) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_recs.push_back({s, file, line, q});
 }
+// What a stream is for (the critical ones below)
+enum class Role { window, prompt, beside };
+struct Crit { hipStream_t s; const char* name; Role role; };
+inline std::vector<Crit> g_crit;
 inline void drop(hipStream_t s) {
     std::lock_guard<std::mutex> lk(g_mu);
+    for (size_t i = 0; i < g_crit.size(); ++i) if (g_crit[i].s == s) { g_crit.erase(g_crit.begin() + (long) i); break; }
     for (size_t i = 0; i < g_recs.size(); ++i) if (g_recs[i].s == s) { g_recs.erase(g_recs.begin() + (long) i); break; }
 }
 inline unsigned long long queue_of(hipStream_t s) {
@@ -170,26 +175,33 @@ inline unsigned long long queue_of(hipStream_t s) {
     for (const Rec& r : g_recs) if (r.s == s) return r.queue;
     return 0;
 }
-// The stream the verify windows spin on (generate.cpp's main stream): a later stream that lands on its queue is
-// recreated (the runtime hands queues out in turn, so holding the first attempt moves the next one on), at most 3
-// times, and named if it still shares (Fable K1 self-heal).
-inline unsigned long long g_spin_q = 0;
-inline hipStream_t g_spin_s = nullptr;
-inline void mark_spin(hipStream_t s) { g_spin_s = s; }
-// The critical streams (Fable K1 rule H*): the verify windows' main stream, the expert-adapt stream and the MTP draft stream
-// - the three whose work runs WHILE a window spins - must sit on pairwise-distinct hardware queues.  All three known hangs had
-// two of them on one queue (main + MTP, MTP + adapt, main + adapt) with every queue drained (AQL write == read at the stall):
-// a kernel at the head of a shared queue waits for CUs the spinning window holds, and the work behind it (what the host
-// waits for) never starts.  DFlash2's draft streams are not critical: their rounds run between windows, and production
-// one-card DFlash2 has shared df2b + adapt for months.  Two critical streams on one queue = WARNING + the stall report's
-// first line; other sharing is listed only.
-inline std::vector<hipStream_t> g_crit;
-inline std::vector<const char*> g_crit_name;
-inline void mark_critical(hipStream_t s, const char* name = "drafter") {
+// The critical streams (Fable K1 rule H*).  window: a stream verify windows run and spin on - each Verifier's own, on every
+// card (Verifier::init marks it; [claude 12-25] the engine's main stream was taken for it until then, but that one carries
+// the prompt path).  beside: a stream whose work the host may wait for WHILE a window spins - each card's expert-adapt
+// stream, the MTP draft stream.  prompt: the engine's main stream.  A `beside` stream must have a hardware queue apart from
+// every other critical stream.  All three known hangs had two of them on one queue (main + MTP, MTP + adapt, main + adapt)
+// with every queue drained (AQL write == read at the stall): a kernel at the head of a shared queue waits for CUs the
+// spinning window holds, and the work behind it (what the host waits for) never starts.  DFlash2's draft streams are not
+// critical: their rounds run between windows, and production one-card DFlash2 has shared df2b + adapt for months.  A
+// violation = WARNING + the stall report's first line; other sharing is listed only.
+inline void mark_critical(hipStream_t s, const char* name, Role role) {
     std::lock_guard<std::mutex> lk(g_mu);
-    g_crit.push_back(s);
-    g_crit_name.push_back(name);
+    for (const Crit& c : g_crit) if (c.s == s) return;   // (verifiers that share one stream)
+    g_crit.push_back({s, name, role});
 }
+inline unsigned long long queue_locked(hipStream_t s) {
+    for (const Rec& r : g_recs) if (r.s == s) return r.queue;
+    return 0;
+}
+// is `q` a hardware queue verify windows spin on?  A stream made after READY that lands on one is recreated (the runtime
+// hands queues out in turn, so holding the first attempt moves the next one on), at most 3 times, and named if it still
+// shares (Fable K1 self-heal)
+inline bool window_queue_locked(unsigned long long q) {
+    if (q <= 2) return false;
+    for (const Crit& c : g_crit) if (c.role == Role::window && queue_locked(c.s) == q) return true;
+    return false;
+}
+inline bool window_queue(unsigned long long q) { std::lock_guard<std::mutex> lk(g_mu); return window_queue_locked(q); }
 // at READY: probe every stream recorded during the load, then probe (and heal) each later stream at its creation
 inline void probe_all() {
     std::vector<hipStream_t> todo;
@@ -199,18 +211,17 @@ inline void probe_all() {
         std::lock_guard<std::mutex> lk(g_mu);
         for (Rec& r : g_recs) if (r.s == s) r.queue = q;
     }
-    if (g_spin_s != nullptr) g_spin_q = queue_of(g_spin_s);
     g_ready = true;
 }
 inline void warn_shared(hipStream_t s, const char* file, int line) {
     const unsigned long long q = queue_of(s);
     if (q <= 1) return;
     std::lock_guard<std::mutex> lk(g_mu);
-    if (q != g_spin_q) return;   // sharing among the other streams is normal (one-card DFlash2 always ran so); READY lists it
+    if (!window_queue_locked(q)) return;   // sharing among the other streams is normal (one-card DFlash2 always ran so); READY lists it
     for (const Rec& r : g_recs)
         if (r.s != s && r.queue == q) {
-            std::fprintf(stderr, "strata streams: WARNING: the stream made at %s:%d shares hardware queue %#llx with %s:%d%s\n", file, line, q,
-                         r.file, r.line, q == g_spin_q ? " (the verify windows' queue: a window can wait forever for work behind it)" : "");
+            std::fprintf(stderr, "strata streams: WARNING: the stream made at %s:%d shares hardware queue %#llx with %s:%d (a verify "
+                         "windows' queue: a window can wait forever for work behind it)\n", file, line, q, r.file, r.line);
             return;
         }
 }
@@ -220,7 +231,7 @@ inline hipError_t create_healed(hipStream_t* s, Make make, const char* file, int
     if (e != hipSuccess) return e;
     note(*s, file, line);
     std::vector<hipStream_t> held;
-    while (g_spin_q > 2 && queue_of(*s) == g_spin_q && held.size() < 3) {
+    while (g_ready && window_queue(queue_of(*s)) && held.size() < 3) {
         hipStream_t t = nullptr;
         if (make(&t) != hipSuccess) { (void) hipGetLastError(); break; }
         note(t, file, line);
@@ -230,7 +241,7 @@ inline hipError_t create_healed(hipStream_t* s, Make make, const char* file, int
     for (hipStream_t h : held) { drop(h); (void) hipStreamDestroy(h); }
     if (!held.empty())
         std::fprintf(stderr, "strata streams: the stream made at %s:%d was recreated %zu time(s) to leave the verify windows' queue%s\n",
-                     file, line, held.size(), queue_of(*s) == g_spin_q ? " - it still shares it" : "");
+                     file, line, held.size(), window_queue(queue_of(*s)) ? " - it still shares it" : "");
     warn_shared(*s, file, line);
     return e;
 }
@@ -243,10 +254,11 @@ inline hipError_t create_prio(hipStream_t* s, unsigned flags, int prio, const ch
 }
 // [claude 12-23] after READY: is `s` on the hardware queue of one of `apart` (or of the verify windows)?  Then make it again (the runtime hands
 // queues out in turn: held attempts move the next one on), at most `tries` times.  Roles, not a queue count, decide who may share
+// a queue.  Call it with the stream's card current.  The result: how many times it was made again, or -(that + 1) when it still shares
 inline int settle(hipStream_t* s, const hipStream_t* apart, int n_apart, const char* file, int line, int tries = 12) {
     auto clash = [&](unsigned long long q) {
         if (q <= 2) return false;
-        if (q == g_spin_q) return true;
+        if (window_queue(q)) return true;
         for (int i = 0; i < n_apart; ++i) if (apart[i] != nullptr && queue_of(apart[i]) == q) return true;
         return false;
     };
@@ -263,12 +275,27 @@ inline int settle(hipStream_t* s, const hipStream_t* apart, int n_apart, const c
     for (hipStream_t h : held) { drop(h); (void) hipStreamDestroy(h); }
     return left ? -made - 1 : made;
 }
+// [claude 12-25] a critical stream nothing has been captured on yet (the expert-adapt streams), at READY and with its card current: made again
+// until its queue is apart from every other critical stream's.  The caller hands the new handle to whoever kept the old one
+inline int settle_critical(hipStream_t* s, const char* file, int line) {
+    std::vector<hipStream_t> apart;
+    Crit self{nullptr, nullptr, Role::beside};
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const Crit& c : g_crit) if (c.s == *s) self = c; else apart.push_back(c.s);
+    }
+    if (self.name == nullptr) return 0;
+    const int r = settle(s, apart.data(), (int) apart.size(), file, line);
+    if (r < 0) (void) settle(s, nullptr, 0, file, line);   // more critical streams than queues: at least off the windows'
+    mark_critical(*s, self.name, self.role);   // (drop took the old handle out; a new stream may have its address)
+    return r;
+}
 inline bool critical_shared_locked() {
     for (size_t i = 0; i < g_crit.size(); ++i)
         for (size_t j = i + 1; j < g_crit.size(); ++j) {
-            unsigned long long qi = 0, qj = 0;
-            for (const Rec& r : g_recs) { if (r.s == g_crit[i]) qi = r.queue; if (r.s == g_crit[j]) qj = r.queue; }
-            if (qi > 2 && qi == qj) return true;
+            if (g_crit[i].role != Role::beside && g_crit[j].role != Role::beside) continue;
+            const unsigned long long q = queue_locked(g_crit[i].s);
+            if (q > 2 && q == queue_locked(g_crit[j].s)) return true;
         }
     return false;
 }
@@ -282,8 +309,8 @@ inline void report(std::FILE* f, const char* when) {
     size_t nq = 0;
     for (auto q : qs) nq += q > 2;
     std::fprintf(f, "strata streams (%s): %zu streams on %zu hardware queues%s\n", when, g_recs.size(), nq,
-                 crit_shared ? " - WARNING: two of the main / expert-adapt / MTP draft streams share a hardware queue; a verify "
-                 "window can then wait forever (raise GPU_MAX_HW_QUEUES to the card's slots)" : "");
+                 crit_shared ? " - WARNING: an expert-adapt or MTP draft stream shares a hardware queue with a verify window's, the prompt's "
+                 "or another of them; a verify window can then wait forever (raise GPU_MAX_HW_QUEUES to the card's slots)" : "");
     int unk = 0;
     for (const Rec& r : g_recs) unk += r.queue <= 2;
     if (unk > 0) std::fprintf(f, "  %d stream(s) not identified (not probed yet, the probe did not run within 200 ms, or could not launch)\n", unk);
@@ -296,7 +323,7 @@ inline void report(std::FILE* f, const char* when) {
         for (const Rec& r : g_recs) if (r.queue == q) {
             const char* b = r.file; for (const char* c = r.file; *c; ++c) if (*c == '/') b = c + 1;
             const char* cn = nullptr;
-            for (size_t i = 0; i < g_crit.size(); ++i) if (g_crit[i] == r.s) cn = g_crit_name[i];
+            for (const Crit& c : g_crit) if (c.s == r.s) cn = c.name;
             std::fprintf(f, " %s:%d%s%s%s", b, r.line, cn ? " [" : "", cn ? cn : "", cn ? "]" : "");
         }
         if (q > 2) {   // Fable: which stream is stuck behind which - the queue's AQL write / read indexes

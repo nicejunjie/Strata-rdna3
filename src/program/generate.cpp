@@ -2051,7 +2051,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     strata::core::Progress& p = strata::core::progress();
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (strata_streams::critical_shared())   // [claude 12-21] Fable 21b: lead with the cause the READY check named
-        std::fprintf(f, "strata serve: stall report: two of the main / expert-adapt / MTP draft streams share a hardware queue (see \"strata streams\" below): "
+        std::fprintf(f, "strata serve: stall report: an expert-adapt or MTP draft stream shares a hardware queue with a window's, the prompt's or another of them (see \"strata streams\" below): "
                         "GPU_MAX_HW_QUEUES below the engine's stream count is not supported with one-card MTP\n");
     strata_streams::report(f, "at the stall");
     {   // [claude 12-24] the kernels at the head of a queue that stands still.  On a thread of its own: the read of card memory may not come back either
@@ -5257,8 +5257,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
-    strata_streams::mark_spin(main_stream);   // [claude 12-21] rel21b K1: later streams keep off the verify windows' queue
-    strata_streams::mark_critical(main_stream, "main");
+    strata_streams::mark_critical(main_stream, "prompt", strata_streams::Role::prompt);   // (the windows' streams: Verifier::init)
 #endif
     void* const main_cs = (void*) main_stream;
 
@@ -14750,7 +14749,8 @@ int main(int argc, char** argv) {
             return 1;
         }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
-        strata_streams::mark_critical(adapt_stream, "adapt");
+        strata_streams::mark_critical(adapt_stream, "adapt", strata_streams::Role::beside);
+        for (auto& st : stages) strata_streams::mark_critical(st->adapt_stream, "adapt", strata_streams::Role::beside);
 #endif
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
@@ -16743,6 +16743,24 @@ int main(int argc, char** argv) {
         debug_devices("at READY");
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
         strata_streams::probe_all();
+        {   // [claude 12-25] each card's adapt stream on a hardware queue of its own among the critical ones: made again here, before its first use
+            const Clock::time_point s0 = Clock::now();
+            int made = 0, left = 0;
+            auto one = [&](cudaStream_t& s, int dev) {
+                if (s == nullptr) return;
+                const strata::core::OnDevice on(dev);   // (-1: the first card, current here)
+                const cudaStream_t was = s;
+                const int r = strata_streams::settle_critical(&s, "generate.cpp", __LINE__);
+                made += r < 0 ? -r - 1 : r;
+                left += r < 0;
+                for (AHome& h : ahomes) if (h.stream == was) h.stream = s;
+            };
+            one(adapt_stream, -1);
+            for (auto& st : stages) one(st->adapt_stream, st->dev);
+            std::fprintf(stderr, "strata streams: the expert-adapt streams have hardware queues apart from the windows', the prompt's and the "
+                                 "MTP drafter's%s (made again %d time(s), %.1f ms)\n", left > 0 ? ": NOT possible, still shared" : "", made,
+                         std::chrono::duration<double, std::milli>(Clock::now() - s0).count());
+        }
         if (tp2 && !stages.empty() && o.batch > 0) {   // [claude 12-23] who shares a queue is decided by role, not by the queue count
             sp.tp_settle();
             { const strata::core::OnDevice on(stages[0]->dev); stages[0]->sp.tp_settle(); }
