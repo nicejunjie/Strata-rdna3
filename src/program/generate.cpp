@@ -14329,7 +14329,15 @@ int main(int argc, char** argv) {
         // #752: the whole park (the checkpoint split included) is under one try, so a host OOM skips parking instead of
         // ending the server
         auto park_current = [&](size_t held) -> bool {
+#if __has_include("strata/core/geometry_selected.hpp")
+            try {
+                const bool parked = park_current_body(held);
+                if (park_failed) { err = "a batch window failed"; return false; }   // (also where the body made a skipped park of it)
+                return parked;
+            }
+#else
             try { return park_current_body(held); }
+#endif
             catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
 #if __has_include("strata/core/geometry_selected.hpp")
