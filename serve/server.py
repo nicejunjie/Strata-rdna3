@@ -2344,6 +2344,7 @@ class StrataEngine:
                 ask.own = own
                 ask.after = after_epoch
                 self.asks.append(ask)
+                self._tell_queue()
         beat = time.monotonic()
         try:
             while True:
@@ -2413,6 +2414,7 @@ class StrataEngine:
                     self.admitting = max(0, self.admitting - 1)
                 if ask is not None and ask in self.asks:
                     self.asks.remove(ask)
+                    self._tell_queue()
                     self.slot_cv.notify_all()
         with self.slot_cv:
             self.ctl_epoch += 1
@@ -2421,6 +2423,15 @@ class StrataEngine:
                 admission.admitted(ask, self.asks)
             self.slot_cv.notify_all()
         return True
+
+    def _tell_queue(self):
+        """[claude 12-25] the engine learns how many requests wait here (the caller holds slot_cv): how much of a long read's time the running
+        replies get depends on it.  Only a hint."""
+        if (self.info or {}).get("queue_len") == 1 and self.alive():
+            try:
+                self._send(f"BQUEUE {len(self.asks)}")
+            except EngineDied:
+                pass
 
     def _fair(self) -> bool:
         """[claude 12-23] the queue of serve/admission.py orders the requests (STRATA_ADMIT_SHORT_FIRST keeps its own order)."""

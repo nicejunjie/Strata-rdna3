@@ -460,7 +460,7 @@ static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for park
 static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return "";
-    std::string t = " slot_move=1 read_ahead=1 read_yields=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
+    std::string t = " slot_move=1 read_ahead=1 read_yields=1 queue_len=1 kv_pool_cells=" + std::to_string(g_kvp_cells) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
 }
@@ -16030,6 +16030,7 @@ int main(int argc, char** argv) {
             std::condition_variable cv;
             std::deque<std::string> lines;
 #if __has_include("strata/core/geometry_selected.hpp")
+            std::atomic<int> queued{0};          // [claude 12-25] the last "BQUEUE n": requests the server holds back
             std::string ahead;                   // [claude 12-24] the last "BAHEAD id,id,..": the prompt the server will send next (a hint)
 #endif
             bool eof = false;
@@ -16076,6 +16077,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (st->stops.read(l)) continue;
                 if (l.rfind("BAHEAD ", 0) == 0) { std::lock_guard<std::mutex> lk(st->mu); st->ahead = l.substr(7); continue; }
+                if (l.rfind("BQUEUE ", 0) == 0) { st->queued.store(std::max(0, std::atoi(l.c_str() + 7))); continue; }
 #endif
                 if (l == "STOP") { st->stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
@@ -22296,15 +22298,17 @@ int main(int argc, char** argv) {
                     static const double tp_share = [] { const char* v = std::getenv("STRATA_TP_DECODE_SHARE"); return v ? std::max(0.0, std::atof(v)) : 0.2; }();
                     bool tp_read_ok = false;
                     // [claude 12-25] pauses between two layers (Prefill::tp_pause): with replies running, the read stops when STRATA_READ_SLICE_MS
-                    // have gone by since their last window, and the windows get STRATA_READ_REPLY_SHARE x the slice (1.0: half the time); the
-                    // chunks, and so the reply, stay as they are.  Only windows and BSTOP inside a stop: no admission, no give-way (the running
+                    // have gone by since their last window, and the windows get a time for it: STRATA_READ_REPLY_SHARE x the slice, or unset: the
+                    // replies running / the requests to be read (this one and those the server holds that a free slot could take), 1/8 .. 2: every
+                    // request gets about the same share of the cards, so few replies do not hold up a long queue in badly filled windows, and
+                    // many get most of the time.  The chunks, and so the reply, stay as they are.  Only windows and BSTOP inside a stop: no admission, no give-way (the running
                     // state is new below the layer and old above it).  0: only between chunks, as before
                     static const double slice_ms = [] { const char* v = std::getenv("STRATA_READ_SLICE_MS"); return v ? std::max(0.0, std::atof(v)) : 0.0; }();
-                    static const double slice_share = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : 1.0; }();
+                    static const double slice_share = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : -1.0; }();
                     Clock::time_point slice_t0 = Clock::now();   // (written on this thread only while the other path waits)
                     double slice_dec = 0, slice_most = 0;
                     int64_t slice_n = 0;
-                    if (slice_ms > 0.0 && o.batch > 0 && slice_share > 0.0) {
+                    if (slice_ms > 0.0 && o.batch > 0 && slice_share != 0.0) {
                         sp.tp_pause_due = [&] { return batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - slice_t0).count() >= slice_ms; };
                         sp.tp_pause = [&](std::string& pe) -> bool {
                             {
@@ -22317,7 +22321,14 @@ int main(int argc, char** argv) {
                                 }
                             }
                             const auto t = Clock::now();
-                            const double gap = std::chrono::duration<double, std::milli>(t - slice_t0).count(), budget = slice_share * gap;
+                            const double gap = std::chrono::duration<double, std::milli>(t - slice_t0).count();
+                            double share = slice_share;
+                            if (share < 0.0) {
+                                int run = 0;
+                                for (const BSlot& x : bs) run += x.active ? 1 : 0;
+                                share = std::clamp((double) run / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
+                            }
+                            const double budget = share * gap;
                             in_prompt_read = true;
                             bool ok = true;
                             do ok = batch_step();
