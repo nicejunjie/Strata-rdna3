@@ -4370,7 +4370,13 @@ def engine_from_feed(eng: Path, updating: bool = False) -> Path | None:
     env["STRATA_COMPONENTS_DIR"] = str(store)
     say("  Fetching the ready-made engine from the signed update feed ...")
     try:
-        run = subprocess.run([sys.executable, str(ROOT / "strata.py"), "update", "--no-control", "--output", "json"],
+        from strata_control import release_source
+        # a first engine may be upstream's, and is said to be; an update never takes it by itself (no_engine_source)
+        upstream = not updating and not release_source.feed() and not env.get("STRATA_UPDATE_FEED")
+        if upstream:
+            say(f"  ({release_source.SOURCE['project']} publishes no ready-made engine: this is {REPO}'s, without this project's work)")
+        run = subprocess.run([sys.executable, str(ROOT / "strata.py"), "update", "--no-control", "--output", "json",
+                              *(["--feed", release_source.UPSTREAM_FEED] if upstream else [])],
                              env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=3600)
     except (OSError, subprocess.SubprocessError) as e:
         warn(f"the update feed could not be run ({e})")
@@ -5347,6 +5353,19 @@ def engine_update_note() -> None:
                  + ("UPDATE.bat" if WIN else "./update.sh") + " (or `strata install --update`) to update it")
 
 
+def no_engine_source(url_base) -> bool:
+    """[rdna3 fork] An update of a ready-made engine takes it only from a source of this project or one the person named
+    (--prebuilt / STRATA_PREBUILT_URL).  The built-in address is upstream's: its engine has none of this fork's work, so it
+    never replaces an installed one by itself."""
+    from strata_control import release_source
+    if not url_base or str(url_base).rstrip("/") != PREBUILT_URL.rstrip("/") or release_source.feed():
+        return False
+    warn(f"the installed ready-made engine is kept: {release_source.SOURCE['project']} publishes no ready-made engine, and "
+         f"{REPO}'s has none of its work.  To take one from there all the same: --prebuilt <address or folder> "
+         "(or STRATA_PREBUILT_URL)")
+    return True
+
+
 def update_installed_engine(url_base, toolkit=None) -> None:
     """An installed ready-made engine older than MIN_ENGINE is replaced before the model starts, so a plain
     START-HERE.bat on an existing install picks up a new release.  If that cannot happen (no internet, the model
@@ -5365,7 +5384,7 @@ def update_installed_engine(url_base, toolkit=None) -> None:
     meta = json.loads(meta_text)
     if meta.get("backend") == "hip" and WIN:           # AMD on Windows: the ready-made HIP engine, when older
         ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
-        if meta.get("source") == "prebuilt" and ver < WIN_HIP_MIN_ENGINE:
+        if meta.get("source") == "prebuilt" and ver < WIN_HIP_MIN_ENGINE and not no_engine_source(url_base):
             try:
                 g = next((x for x in amd_gpus() if amd_problem(x) is None), None)
                 if g is None:
@@ -5399,7 +5418,7 @@ def update_installed_engine(url_base, toolkit=None) -> None:
         if meta.get("src") == source_hash(ENGINE_SOURCES) and not stale_binary(eng / EXE) and \
                 (vision == "none" or meta.get("vision_src") == source_hash(VISION_SOURCES)):
             return
-    elif ver >= MIN_ENGINE:
+    elif ver >= MIN_ENGINE or no_engine_source(url_base):
         return
     try:                                               # a running engine cannot be replaced (Windows keeps it locked)
         for x in (EXE, VEXE):
@@ -7911,7 +7930,12 @@ def get_dsv41_engine(eng: Path, hip: bool, package: str | None = None) -> Path |
             return exe
     acquisition.require("the DeepSeek engine")
     from strata_cli import update_cmd
-    source = update_cmd._feed_source(argparse.Namespace(feed=None), root.parent)
+    from strata_control import release_source
+    try:
+        source = update_cmd._feed_source(argparse.Namespace(feed=None), root.parent)
+    except release_source.NoReleases:                  # its own package beside the engine: it replaces nothing of this project
+        source = release_source.UPSTREAM_FEED
+        say(f"  ({release_source.SOURCE['project']} publishes no DeepSeek engine: this is {REPO}'s)")
     say("  Downloading the DeepSeek engine (its own package, separate from the Strata engine) ...")
     hw = None
     if hip:

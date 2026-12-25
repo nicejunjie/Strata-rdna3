@@ -31,14 +31,14 @@ class Scripts(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         text = (ROOT / "packaging" / "install.sh").read_text(encoding="utf-8")
         self.assertNotIn("__FEED__", text)                                # no placeholder: the GitHub Releases address is the built-in default
-        self.assertIn(":-" + mlf.RELEASE_FEED + "}", text)                # the default a local feed bakes its own address over
+        self.assertEqual(len(mlf.FOLDER_LINE.findall(text)), 1)           # the line a local feed bakes its own address into
         self.assertIn("Installed. Run: ", text)
         self.assertNotIn("\r", text)
 
     def test_install_ps1_parses_and_guard(self):
         text = (ROOT / "packaging" / "install.ps1").read_text(encoding="utf-8")
         self.assertNotIn("__FEED__", text)
-        self.assertIn("else { '" + mlf.RELEASE_FEED + "' }", text)
+        self.assertEqual(len(mlf.FOLDER_LINE.findall(text)), 1)
         self.assertIn("Installed. Run: strata launch", text)
         ps = shutil.which("powershell") or shutil.which("pwsh")
         if not ps:
@@ -49,10 +49,12 @@ class Scripts(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_the_built_in_address_is_the_default_feed(self):
-        """install.sh / install.ps1 and `strata update` use the same GitHub Releases folder; STRATA_FEED stays an override."""
-        from strata_cli import update_cmd
-        self.assertEqual(update_cmd.DEFAULT_FEED, mlf.RELEASE_FEED + "/strata-feed.json")
-        self.assertIn(":-" + mlf.RELEASE_FEED + "}", (ROOT / "packaging" / "install.sh").read_text(encoding="utf-8"))
+        """install.sh / install.ps1 and `strata update` use the same release folder (or none); STRATA_FEED stays an override."""
+        from strata_control import release_source
+        folder = release_source.SOURCE["release_folder"] or ""
+        for name in ("install.sh", "install.ps1"):
+            line = mlf.FOLDER_LINE.search((ROOT / "packaging" / name).read_text(encoding="utf-8")).group(0)
+            self.assertTrue(line.endswith(f"'{folder}'"), line)
         self.assertIn("$env:STRATA_FEED", (ROOT / "packaging" / "install.ps1").read_text(encoding="utf-8"))
 
 
@@ -91,7 +93,7 @@ class Feed(unittest.TestCase):
             self.assertEqual(control.stat().st_size, int(line[4]))
             sh_text = (feed / "install.sh").read_text()
             self.assertIn("http://127.0.0.1:1", sh_text)
-            self.assertNotIn(mlf.RELEASE_FEED, sh_text)                  # the GitHub address was replaced everywhere by the local one
+            self.assertIn("RELEASE_FOLDER='http://127.0.0.1:1'", sh_text)
             self.assertIn("Installed. Run:", (feed / "install.ps1").read_text())
             doc = json.loads((feed / "strata-feed.json").read_text())
             self.assertEqual(doc["control"]["packages"][0]["sha256"], line[3])

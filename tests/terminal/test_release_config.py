@@ -37,9 +37,11 @@ class ReleaseConfig(unittest.TestCase):
     def test_the_mac_app_needs_the_macos_the_metal_engine_needs(self):
         self.assertEqual(load("tauri.conf.json")["bundle"]["macOS"]["minimumSystemVersion"], "15.0")
 
-    def test_the_updater_points_at_github_releases(self):
+    def test_the_updater_points_at_this_projects_releases_or_at_none(self):
+        from strata_control import release_source
         up = load("tauri.conf.json")["plugins"]["updater"]
-        self.assertEqual(up["endpoints"], ["https://github.com/Niko1221/Strata/releases/latest/download/latest.json"])
+        folder = release_source.SOURCE["release_folder"]
+        self.assertEqual(up["endpoints"], [folder + "/latest.json"] if folder else [])
         self.assertNotIn("REPLACE", up["pubkey"])
 
     def test_the_update_overlay_drops_only_the_engine(self):

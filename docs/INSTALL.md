@@ -44,6 +44,9 @@ packages during an update.
 
 ## The app
 
+> **This fork publishes no release files.** The installers and the app below are upstream's (Niko1221/Strata), without this fork's work. For this
+> fork, clone the repository and run `./setup.sh` ([README](../README.md)).
+
 The app is the easiest way. It has the engine inside, so there is nothing to build and no setup window.
 
 1. Download the installer for your system from the [releases page](https://github.com/Niko1221/Strata/releases/latest).

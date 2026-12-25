@@ -555,6 +555,16 @@ class Runner:
                 self.emit("engine", f"Engine {eng['version']} ({eng['backend']}) is installed.", 100)
                 return
         feed = self.feed or os.environ.get("STRATA_UPDATE_FEED")
+        if not feed and not self._has_update_source(root or ec.components_dir()):
+            # Nothing is fetched from a source nobody chose: upstream's engine would take the place of this project's.
+            from strata_control import release_source
+            if stale:
+                self.notices.append(stale + " " + release_source.NO_RELEASES)
+                self.emit("engine", stale + " It is started as it is. " + release_source.NO_RELEASES, 100, level="warn")
+            else:
+                # a better reason first: no graphics card Strata knows, or a package here that is for another card
+                self.no_engine(self._no_engine_words(None, report, release_source.NO_RELEASES))
+            return
         if stale:
             self.emit("engine", stale + " Looking for a newer one…", 0, level="warn")
         else:
@@ -625,6 +635,15 @@ class Runner:
                               "Check your internet connection, or point Strata at an update source with --feed, then try again.", 6)
         self.emit("engine", "The engine is installed.", 100)
 
+    def _has_update_source(self, root: Path) -> bool:
+        import argparse
+        from strata_cli import update_cmd
+        from strata_control import release_source
+        try:
+            return bool(update_cmd._feed_source(argparse.Namespace(feed=None), root))
+        except release_source.NoReleases:
+            return False
+
     def needed_engine(self) -> tuple[int, ...] | None:
         """The oldest engine this model runs on, from setup.py's own tables (MIN_ENGINE for everything, GYRO_ENGINE for Gyro), or None."""
         try:
@@ -665,7 +684,7 @@ class Runner:
             raise LaunchError("Stopped. Nothing was downloaded.", "Install the engine first, or run this again and answer yes.", 130)
 
     @staticmethod
-    def _no_engine_words(last: object, report: dict) -> str:
+    def _no_engine_words(last: object, report: dict, otherwise: str = "There is no engine for this computer's graphics card in the update source.") -> str:
         """The one plain sentence for "no usable engine for this PC": the update's own note (the wrong-card-family line, or "the feed has no
         engine package for this PC"), else the engine report's plain notice. Never the raw list of reasons."""
         note = ""
@@ -684,7 +703,7 @@ class Runner:
                 pass
             return no_gpu_words(names)
         if not note or note.startswith("No engine for this PC was found"):
-            note = "There is no engine for this computer's graphics card in the update source."
+            note = otherwise
         return note
 
     # ---- 2. the model

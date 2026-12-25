@@ -13,6 +13,8 @@ export const PHASE_TEXT = {
   done: 'Done.',
 };
 
+import { NO_RELEASES_MESSAGE } from './release-source.mjs';
+
 /** True when the failure looks like a computer with no internet (no DNS, no route, refused), not a slow or broken server. */
 export function looksOffline(error) {
   const text = [error?.message, error?.cause?.message, error?.cause?.code, error?.code, error].filter(x => typeof x === 'string').join(' ');
@@ -29,6 +31,7 @@ export function plainUpdateError(error, subject = 'engine') {
   const keep = 'Your current version still works.';
   let message = `The update didn't finish and nothing was changed. ${keep}`;
   let next = `Press ${button} in Settings to try again.`;
+  if (/publishes no release files/i.test(raw)) return { message: NO_RELEASES_MESSAGE, headline: NO_RELEASES_MESSAGE, next: '', details: raw };
   if (code === 'engine_serving' || exit === 7 || /is serving/i.test(raw)) {
     message = 'A model is running, so nothing was changed.';
     next = `Unload the model in Models, then press ${button} in Settings.`;
