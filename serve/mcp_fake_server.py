@@ -4,7 +4,7 @@
     python serve/mcp_fake_server.py --http 8765      Streamable HTTP on 127.0.0.1:8765/mcp
 
 Tools: echo (returns its text), fail (a tool error, isError), sleep (answers after `seconds`), big (`n` characters),
-die (the process exits mid-call), add (two integers).  tools/list pages two tools at a time (`--page N`), so the
+die (the process exits mid-call), add (two integers), odd (an answer that is not an object, after one with a list as its id).  tools/list pages two tools at a time (`--page N`), so the
 client's pagination is exercised.  `--crash-at-start` exits before answering anything.  With FAKE_MCP_LOG set, the
 server appends what it saw (calls, cancellations) to that file, one JSON line each.
 """
@@ -53,6 +53,9 @@ def handle(msg: dict):
             log({"cancelled": params.get("requestId")})
         return None
     if method == "initialize":
+        flag = os.environ.get("FAKE_MCP_SILENT_IF")     # a file: once it exists, a start is never answered
+        while flag and os.path.exists(flag):
+            time.sleep(0.05)
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
             "serverInfo": {"name": "fake", "version": "0.1"}}}
@@ -78,6 +81,9 @@ def handle(msg: dict):
             sys.stderr.write("dying on purpose\n")
             sys.stderr.flush()
             os._exit(3)
+        elif name == "odd":
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": [1, {}], "result": {}}) + "\n")
+            return {"jsonrpc": "2.0", "id": rid, "result": ["not", "an", "object"]}
         elif name == "add":
             result = text(str(int(args.get("a", 0)) + int(args.get("b", 0))))
         else:
