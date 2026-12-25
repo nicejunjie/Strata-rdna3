@@ -212,7 +212,7 @@ class GpuLists(unittest.TestCase):
         """build_engine_hip compiles for the set of the chosen cards' archs and records it in BUILD.json."""
         calls = {}
         saved = {k: getattr(setup, k) for k in ("ROOT", "rocm_root", "cmake_build", "source_hash", "source_version",
-                                                "ok", "shutil")}
+                                                "ok", "shutil", "get_rocwmma")}
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
 
@@ -226,6 +226,7 @@ class GpuLists(unittest.TestCase):
                 copy2 = staticmethod(lambda a, b: Path(b).write_text(Path(a).read_text()))
             setup.ROOT, setup.cmake_build, setup.ok, setup.shutil = root, fake_build, lambda *a: None, Sh
             setup.source_hash, setup.source_version = (lambda *a: "h"), (lambda: "0.1.31")
+            setup.get_rocwmma = lambda: root / "rocwmma"     # (the real one downloads the headers)
             setup.rocm_root = lambda archs: (calls.setdefault("archs", archs) and root, [str(root / "lib")])
             try:
                 setup.build_engine_hip({"arch": "gfx1201", "archs": ["gfx1201", "gfx1100", "gfx1201"]}, root)

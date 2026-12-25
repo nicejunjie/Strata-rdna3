@@ -49,7 +49,7 @@ class RuntimeTests(unittest.TestCase):
                           "    if line.startswith(('GEN ', 'BGEN ')):\n"
                           "        slot = int(line.split()[1]) if line.startswith('BGEN ') else None\n"
                           "        if Path('fail-generation').exists():\n"
-                          "            print('ERR generation-failed', flush=True)\n"
+                          "            print('ERR bad request: generation-failed', flush=True)\n"
                           "            continue\n"
                           "        if Path('empty-generation').exists():\n"
                           "            print('DONE 0 1 1.0 0.0 stop 0 0 0', flush=True)\n"
@@ -875,9 +875,11 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(runtime.verify("local", timeout=10)["generation_ready"])
 
     def test_failed_generation_probe_does_not_report_ready(self):
+        # (a refusal the server knows the engine goes on after: any other ERR is answered only once it has waited
+        # Engine.ERR_EXIT_WAIT_S for the engine to end)
         engine = self.root / "engine.py"
         engine.write_text(engine.read_text().replace("        print('T 97', flush=True)",
-                                                      "        print('ERR probe-failed', flush=True)\n        continue"))
+                                                      "        print('ERR bad request: probe-failed', flush=True)\n        continue"))
         result = runtime.start("local", wait=10, shutdown_timeout=2)
         self.assertFalse(result["ok"])
         self.assertEqual(result["state"], "failed")
@@ -953,7 +955,7 @@ class RuntimeTests(unittest.TestCase):
         engine.write_text(engine.read_text().replace(
             "        print('T 97', flush=True)",
             "        if slot is not None:\n"
-            "            print('ERR batch-probe-failed', flush=True)\n"
+            "            print('ERR bad request: batch-probe-failed', flush=True)\n"
             "            continue\n"
             "        print('T 97', flush=True)"))
         profiles.set_values("local", ["parallel=2"])

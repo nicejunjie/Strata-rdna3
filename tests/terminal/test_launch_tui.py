@@ -319,10 +319,11 @@ class FolderStep(Base):
             self.assertIn("Free space in that folder's drive", t)
             f = app.screen.query_one("#folderpath")
             f.value = ""
-            await typed(pilot, str(self.home.base / "Strata-data"))
-            self.assertEqual(f.value, str(self.home.base / "Strata-data"))
+            own = str(self.home.base / "my-models")                          # (not Strata-data beside the install: that is the default, kept as None)
+            await typed(pilot, own)
+            self.assertEqual(f.value, own)
             await press(pilot, "enter")
-            self.assertEqual(ctx.settings.data_dir, str(self.home.base / "Strata-data"))
+            self.assertEqual(ctx.settings.data_dir, own)
             self.assertIn("How much text should it remember at once?", text_of(app))
         self.run_app(case)
 
@@ -681,11 +682,11 @@ class AccessStep(Base):
                 await press(pilot, *self.reach(), "down", "down")
                 t = text_of(app)
                 self.assertIn("cloudflared is not installed on this computer", t)
-                self.assertIn("quick tunnel", t)
+                self.assertIn("quick tunnel", " ".join(t.split()))       # (Linux has the longer text: it wraps between the two words)
                 await press(pilot, "enter")
-            self.assertEqual(ctx.settings.access, "cloudflare")
-            self.assertIn("Save as preset, then launch", text_of(app))
-            self.assertTrue(any("cloudflared" in w for w in ctx.warnings()))
+                self.assertEqual(ctx.settings.access, "cloudflare")
+                self.assertIn("Save as preset, then launch", text_of(app))
+                self.assertTrue(any("cloudflared" in w for w in ctx.warnings()))   # (asks again: under the patch, the PC may have it)
         self.run_app(case)
 
     def test_tailscale_found(self):
