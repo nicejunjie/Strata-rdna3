@@ -4087,7 +4087,10 @@ bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, co
     if (!on || ncols < 1 || ncols > (STRATA_W16 ? 16 : 8) || n_ff != 512 || n_embd % 1024 != 0) return false;
 #if defined(STRATA_Q80_SUM32)
     // [claude 12-23] from 9 rows the five launches on matrix cores (q80_wmma.cuh, the same bits) beat the two dot launches: 16 rows 15.20 -> 14.82 ms a window
-    if (ncols > 8 && q80w::on()) return false;
+    // [claude 12-25] and at 8 rows (2 streams): 9.04 -> 8.82 ms a window (d1138); a lone stream's narrower windows keep the two dot launches,
+    // and so does a call that rides in the top-k + plan launch (one card).  STRATA_Q4_SHEXP_ROWS: the most rows of the two launches
+    static const int most = [] { const char* v = std::getenv("STRATA_Q4_SHEXP_ROWS"); return v ? std::atoi(v) : 7; }();
+    if (ncols > (t_q4s_capture ? 8 : most) && q80w::on()) return false;
 #endif
     if (out == nullptr) return true;   // the query form: applicable, nothing launched
     if (!xq || !wg || !wu || !wd || !h || (scale && (!g || !xf || !wgi)) || !stream) return false;
