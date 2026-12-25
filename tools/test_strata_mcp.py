@@ -1013,6 +1013,41 @@ class DiskUsageTest(unittest.TestCase):
         self.assertEqual([m for m in desc["missing_files"] if m.endswith(".gguf")], [])
 
 
+    def test_deleting_a_model_in_parts_removes_every_part(self):
+        parts = [self.blob(self.data / "models" / "gyro-Gyro-S" / f"M-{i:05d}-of-00004.gguf", 1000 * i) for i in range(1, 5)]
+        self.write_config("m", ["--native", parts[0]])
+        s = M.Strata(self.root)
+        plan = s.removal_plan(s.configs()[0])
+        self.assertEqual(sorted(x["path"] for x in plan["remove"] if x["path"].endswith(".gguf")), parts)
+        self.assertGreaterEqual(plan["bytes"], 10_000)
+
+    def test_deleting_keeps_what_another_strata_folder_uses(self):
+        other = Path(self.tmp.name) / "second-install"
+        other.mkdir()
+        parts = [self.blob(self.data / "models" / "gyro-Gyro-S" / f"M-{i:05d}-of-00002.gguf", 100) for i in (1, 2)]
+        pack = self.data / "packs" / "swift-iq2_xs"
+        self.blob(pack / "experts.bin", 40)
+        args = ["--native", parts[0], "--pack", str(pack)]
+        self.write_config("m", args)
+        (other / "strata-m.json").write_text(json.dumps({"args": args}), encoding="utf-8")
+        s = M.Strata(self.root)
+        self.assertIn(str(pack), [x["path"] for x in s.removal_plan(s.configs()[0])["remove"]])    # nobody else known: its own
+        settings = Path(self.tmp.name) / "settings.json"
+        settings.write_text(json.dumps({"data_dir": str(self.data), "installs": [str(self.root), str(other)]}), encoding="utf-8")
+        plan = s.removal_plan(s.configs()[0])
+        self.assertEqual(sorted(x["path"] for x in plan["keep"]), sorted([*parts, str(pack)]))
+        self.assertEqual([Path(x["path"]).name for x in plan["remove"]], ["strata-m.json"])
+
+    def test_a_model_its_run_script_serves_is_not_deleted(self):
+        gguf = self.blob(self.data / "models" / "gyro-Gyro-S" / "m.gguf", 100)
+        (self.root / "strata-m.json").write_text(json.dumps({"args": ["--native", gguf], "model_name": "M", "port": 8123}), encoding="utf-8")
+        s = M.Strata(self.root)
+        with mock.patch.object(s, "probe", side_effect=lambda port, deep: {"model": "M"} if port == 8123 else None), \
+                self.assertRaisesRegex(M.ToolError, "running on port 8123"):
+            M.Tools(s).strata_remove(model="m", confirm=True)
+        self.assertTrue(Path(gguf).exists())
+
+
 class DraftLayerAndCancel(unittest.TestCase):
     """#3257: the draft layer's download shows real progress, and a cancel ends the whole tree."""
 

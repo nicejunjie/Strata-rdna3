@@ -143,6 +143,22 @@ class DataFolderChoice(unittest.TestCase):
         self.assertEqual(dest.resolve(), self.old.resolve())
         self.assertTrue((self.old / "models" / "Q2_0" / "extra.gguf").is_file())
 
+    def test_files_another_install_runs_from_stay_unless_asked_to_move(self):
+        other = self.base / "Strata-old"
+        other.mkdir()
+        (other / "setup.py").write_text("# old\n")
+        gguf = put(other / "models" / "Q2_0" / "extra.gguf")
+        (other / "strata-q2_0.json").write_text(json.dumps({"exe": "engine", "args": ["--native", str(gguf)]}), encoding="utf-8")
+        self.write_settings({"data_dir": str(self.old), "installs": [str(other)]})
+        for asked in (None, str(self.old)):                    # no --data-dir, and one that names the remembered folder
+            (dest, elsewhere), said = self.call(asked, yes=True)
+            self.assertTrue(gguf.is_file())
+            self.assertIn(other.resolve(), [Path(e).resolve() for e in elsewhere])     # and are found there
+            self.assertIn("stay there", said)
+        self.call(None, move=True, yes=True)
+        self.assertTrue((self.old / "models" / "Q2_0" / "extra.gguf").is_file())
+        self.assertIn(str(self.old), (other / "strata-q2_0.json").read_text(encoding="utf-8"))
+
     def test_the_same_folder_again_is_not_a_change(self):
         (dest, elsewhere), _ = self.call(str(self.old), yes=False)
         self.assertEqual(elsewhere, [])

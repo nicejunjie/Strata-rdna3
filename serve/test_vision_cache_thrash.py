@@ -25,7 +25,7 @@ def counting_vision(d: Path) -> Vision:
     v.dir, v.cache, v.lock = d, {}, threading.Lock()
     v.load = lambda src: src.encode()
     v.normalize = staticmethod(lambda data: data)
-    v.elastic, v.stopped = False, False
+    v.elastic, v.stopped, v.spawn = False, False, ([], None, None)
     v.encodes = 0
 
     class Pipe:

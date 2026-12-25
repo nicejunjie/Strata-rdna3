@@ -233,6 +233,37 @@ bool run(int fmt) {
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
     }
+
+    // 5. the most a window can ask: 16 rows whose selections share no block, on just the slots kv_slots_for_rows says
+    {
+        const int64_t R16 = 16, per = k::kv_slots_for_rows(1, s), slots16 = k::kv_slots_for_rows(R16, s);
+        k::KvStreamMap w = m;
+        w.n_slots = slots16;
+        w.page_table = dalloc<int32_t>(n_blocks);
+        w.slot_block = dalloc<int32_t>(slots16); w.slot_stamp = dalloc<int32_t>(slots16); w.slot_ref = dalloc<int32_t>(slots16);
+        w.miss_block = dalloc<int32_t>(slots16); w.miss_slot = dalloc<int32_t>(slots16);
+        w.ctl = dalloc<int32_t>(k::kKvCtlInts);
+        Pools few;
+        few.alloc(slots16, s, fmt, false);
+        int32_t* ids16 = dalloc<int32_t>(R16 * cap);
+        int32_t* st16 = dalloc<int32_t>(R16 * k::kStepCount);
+        std::vector<int32_t> hi((size_t) (R16 * cap), 0), hs((size_t) (R16 * k::kStepCount), 0);
+        for (int64_t t = 0; t < R16; ++t) {
+            for (int64_t i = 0; i < cap; ++i) hi[(size_t) (t * cap + i)] = (int32_t) (t * per * s.page_size + i);
+            hs[(size_t) (t * k::kStepCount + 3)] = (int32_t) cap;
+        }
+        ck(cudaMemcpy(ids16, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice), "ids16");
+        ck(cudaMemcpy(st16, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice), "steps16");
+        k::kv_stream_reset(w, nullptr);
+        k::kv_stream_resolve(w, few.attn(w.page_table), host.p, fmt, ids16, st16, (int) R16, cap, s, nullptr);
+        ck(cudaDeviceSynchronize(), "rows16");
+        ck(cudaMemcpy(pt.data(), w.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt16");
+        int64_t in = 0;
+        for (int64_t b = 0; b < n_blocks; ++b) in += pt[(size_t) b] >= 0;
+        const bool ok = !k::kv_stream_counters(w).overflow && in == R16 * per;
+        std::printf("  %s 16 rows with no block in common: %lld of %lld blocks resident: %s\n", name, (long long) in, (long long) (R16 * per), ok ? "ok" : "FAILS");
+        if (!ok) ++bad;
+    }
     return bad == 0;
 }
 }  // namespace

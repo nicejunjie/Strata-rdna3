@@ -99,6 +99,13 @@ inline int64_t tpp_chunk_floor(int64_t c, int64_t n, int64_t cap) {
     return c;
 #endif
 }
+/// [claude 12-25] the tokens a TP read takes next: `step` of the `left` ones, or kTpMinTail fewer where a chunk under kTpMinTail
+/// would stay behind (each card's half of a chunk needs 128 rows: Prefill::run_tp fails such a read).  Every other length: `step`
+constexpr int64_t kTpMinTail = 256;
+inline int64_t tp_read_step(int64_t left, int64_t step) {
+    const int64_t rest = left - step;
+    return rest > 0 && rest < kTpMinTail && step >= 2 * kTpMinTail ? step - kTpMinTail : step;
+}
 inline int64_t tpp_chunk_for(int64_t n, int64_t cap, const Thresholds& t) {
     const int64_t C = std::min(cap, t.tp_chunk);
     const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);

@@ -121,7 +121,6 @@ static constexpr int kRsRows = strata::kernels::kVerifyMaxT;   // [claude 12-15]
 static constexpr int kRsRows = 8;
 #endif
 namespace strata::core {
-#if __has_include("strata/core/geometry_selected.hpp")
 namespace {
 strata::kernels::QsaIndexerBuffers indexer_of(const strata::core::QsaState& st) {
     strata::kernels::QsaIndexerBuffers b;
@@ -133,6 +132,7 @@ strata::kernels::QsaIndexerBuffers indexer_of(const strata::core::QsaState& st) 
 }
 }  // namespace
 
+#if __has_include("strata/core/geometry_selected.hpp")
 namespace {
 /// [claude 12-22] the position table of the current device (mrope.hpp) while this lives: `tab` + `cells`; a null `tab` changes nothing
 struct RopeTabAs {
@@ -3179,7 +3179,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                if (!qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs)) {
+                    err = "verify: " + std::to_string(n) + " rows of one conversation select more K/V blocks than stay in VRAM (--kv-resident)";
+                    return false;
+                }
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);

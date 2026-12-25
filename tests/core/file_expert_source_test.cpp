@@ -982,6 +982,31 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+/// A window that fails half way (an expert id out of range, a blob that cannot be read) gave jobs to the experts before it; none may be left
+/// for the next request.
+void test_failed_window_leaves_no_jobs() {
+    using namespace strata::kernels::cpu;
+    struct Blobs : strata::core::ExpertSource {
+        std::vector<uint8_t> bytes = std::vector<uint8_t>((size_t) strata::kernels::cpu::BLOB);
+        const uint8_t* blob(int64_t, int64_t e) override { return e == 9 ? nullptr : bytes.data(); }
+    } src;
+    const std::vector<float> x((size_t) (2 * 8192), 0.5f);
+    std::vector<float> out((size_t) (2 * 4 * 8192));
+    for (const int32_t last : {-5, 9}) {
+        strata::core::ExpertDispatch d;
+        ExpertPool pool(1);
+        d.src = &src;
+        d.pool = &pool;
+        d.n_expert = 16;
+        const int32_t ids[8] = {1, 2, 3, 4, 2, 3, 5, last};
+        strata::core::expert_pool_dispatch_multi(d, x.data(), ids, 2, 4, out.data());
+        require(d.failed && d.multi_entries == 7, "the window was meant to fail at its last entry");
+        for (const int16_t j : d.job_of) require(j == -1, "a failed window left an expert with a job");
+        for (const ExpertJobMulti& j : d.jobs_multi) require(j.nt == 0, "a failed window left rows in a job");
+    }
+    std::cout << "failed window: no jobs left: PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -998,6 +1023,7 @@ int main(int argc, char** argv) {
         test_canonical_layout();
         test_unbuffered_reads();
         test_io_prefetch();
+        test_failed_window_leaves_no_jobs();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();
 #endif

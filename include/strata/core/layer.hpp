@@ -447,8 +447,8 @@ void qsa_stream_end(QsaState& st);
 bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells);
 #endif
 int64_t qsa_kv_resident();
-/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
-/// in whole blocks) must fit at once, with room to spare.
+/// The fewest resident cells a streamed layer may have: the selections of one conversation's rows in a verify window (8 queries x
+/// 2,051 cells in whole blocks, 16 in a geometry build) must fit at once.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
@@ -476,11 +476,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* host_owner = nullptr);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
-void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
+/// false (nothing launched): more rows than the layer's slots are sure to hold (kv_slots_for_rows).
+bool qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-17] streamed batch slots: n (<= kKvResolveMaxMaps) distinct streamed states resolved in one launch, state i for
-/// queries [q0[i], q0[i] + nq[i]) of ids/steps.  false (nothing launched): a state not streamed, mixed formats, too many.
+/// queries [q0[i], q0[i] + nq[i]) of ids/steps.  false (nothing launched): a state not streamed, mixed formats, too many states or rows.
 bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* nq, int n, const ModelGeometry& g,
                          const int32_t* ids, const int32_t* steps, int64_t cap, void* stream);
 #endif

@@ -353,12 +353,6 @@ def engine_elastic(eng) -> bool:
     return "--vram-elastic" in (args or [])
 
 
-def _client_gone(svc) -> Exception:
-    """The server module's ClientGone (it may run as __main__, so not imported by name)."""
-    import sys
-    return getattr(sys.modules.get(type(svc).__module__), "ClientGone", RuntimeError)()
-
-
 @contextlib.contextmanager
 def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = None):
     """The image job's turn on the GPU: the service's FIFO (and, with parallel requests, the engine's control lines
@@ -371,23 +365,15 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
             with svc.status_lock:
                 svc.status["queued"] -= 1
             queued = False
-            ctl = getattr(svc.engine, "ctl", None) if getattr(svc.engine, "batch", 0) else None
-            if ctl is not None:
-                while not ctl.acquire(timeout=0.25):
-                    if cancel is not None and cancel.is_set():
-                        raise _client_gone(svc)
-            try:
-                if ctl is not None:                   # running parallel requests finish first
-                    while getattr(svc, "live_reqs", None):
-                        if cancel is not None and cancel.is_set():
-                            raise _client_gone(svc)
-                        time.sleep(0.25)
+            with svc.engine_alone(cancel) as give_lines_back:      # running parallel requests finish first
                 need = need_mib(gen.cfg, job["width"], job["height"])
                 policy = resolve_policy(svc, gen, need)
                 with svc.status_lock:
                     svc.status.update(busy=True, phase="generating an image", started=time.time(),
                                       first_token=None, prompt_tokens=None, generated=None, max_tokens=None)
                 restore = _make_room(svc, gen, policy, need)
+                if policy == "unload":
+                    give_lines_back()                 # nothing runs, and the next start tests itself over them
                 try:
                     yield policy
                 finally:
@@ -395,9 +381,6 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
                     with svc.status_lock:
                         svc.status["busy"] = False
                     svc.last_request_at = time.time()
-            finally:
-                if ctl is not None:
-                    ctl.release()
     finally:
         if queued:
             with svc.status_lock:
