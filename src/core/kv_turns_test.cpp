@@ -118,7 +118,29 @@ static void fixed_cases() {
     }
 }
 
+// [claude 12-24] the pool's end on loan: only when it is free and nobody can need it; never handed out meanwhile; whole again after
+static int lend_checks() {
+    using strata::core::KvTurns;
+    int bad = 0;
+    auto ck = [&](bool ok, const char* w) { if (!ok) { std::fprintf(stderr, "lend: %s\n", w); ++bad; } };
+    std::vector<size_t> ev; std::vector<KvTurns::Move> mv;
+    KvTurns k; k.init(1, 100, 100, 4);
+    ck(k.admit(0, 3, 30, 0, 0, ev, mv), "admit 0");
+    ck(k.lend(71), "free end"); ck(k.lent.size() == 30, "30 runs"); ck(k.lend(71), "again: the same loan");
+    k.step({30, 0, 0, 0}, 1, ev, mv);
+    ck(k.held(0) == 30, "grows beside the loan");
+    for (const int32_t r : k.s[0].runs) ck(r < 71, "a lent run was handed out");
+    k.lend_back(); ck(k.free_runs.size() == 70 && k.lent.empty(), "all back");
+    ck(k.admit(1, 5, 60, 2, 0, ev, mv), "admit 1");
+    ck(!k.lend(71), "stream 1 may still need it"); ck(k.lent.empty() && k.free_runs.size() == 65, "a refusal changes nothing");
+    k.step({30, 60, 0, 0}, 3, ev, mv); k.idle(0, 4); k.release(0);
+    ck(!k.lend(71), "stream 1 is in it");
+    k.release(1); ck(k.lend(71), "free again"); k.lend_back(); ck(k.free_runs.size() == 100, "whole");
+    return bad;
+}
+
 int main(int argc, char** argv) {
+    if (lend_checks() != 0) return 1;
     fixed_cases();
     const int seeds = argc > 1 ? std::atoi(argv[1]) : 40;
     for (int i = 1; i <= seeds; ++i) {

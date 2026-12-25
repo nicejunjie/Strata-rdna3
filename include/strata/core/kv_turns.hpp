@@ -38,7 +38,28 @@ struct KvTurns {
     double run_copy = 0.0;           ///< seconds to move one run out or in (measured by the caller): a turn is at least 10 round trips long
     std::vector<int32_t> free_runs;
     std::vector<Stream> s;
+    bool shuffled = false;
     int64_t tick = 0, evictions = 0, parks = 0;
+
+    std::vector<int32_t> lent;       ///< [claude 12-24] runs out on loan (lend): no stream's
+
+    /// Every run from `from` on, for as long as a prompt is read, if all are free and every admitted stream can still grow to its maximum without them.
+    bool lend(int32_t from) {
+        if (!lent.empty()) return true;
+        int64_t tail = 0, more = 0;
+        for (const Stream& x : s) {
+            if (x.at == At::parked) return false;
+            if (x.at == At::live) more += std::max<int64_t>(0, x.max - (int64_t) x.runs.size());
+            for (const int32_t r : x.runs) if (r >= from) return false;
+        }
+        for (const int32_t r : free_runs) tail += r >= from;
+        if (tail == 0 || (int64_t) free_runs.size() - tail < more) return false;
+        std::vector<int32_t> rest;
+        for (const int32_t r : free_runs) (r >= from ? lent : rest).push_back(r);
+        free_runs.swap(rest);
+        return true;
+    }
+    void lend_back() { free_runs.insert(free_runs.begin(), lent.begin(), lent.end()); lent.clear(); }
 
     static int64_t runs_for(int64_t cells) { return cells <= 0 ? 0 : (cells + kRunCells - 1) / kRunCells; }
     /// Runs [lane, lane + lane_n) among them are the solo session's: never handed out, not counted.
@@ -49,6 +70,8 @@ struct KvTurns {
         free_runs.clear();
         for (int64_t i = n; i-- > 0;)
             if (const int32_t r = first + (int32_t) i; r < lane || r >= lane + lane_n) free_runs.push_back(r);
+        shuffled = seed != 0;
+        lent.clear();
         if (seed != 0) std::shuffle(free_runs.begin(), free_runs.end(), std::mt19937(seed));
         s.assign(streams, {});
     }
@@ -182,7 +205,11 @@ private:
             evicted.push_back(v);
             ++evictions;
         }
-        while (held(i) < to) { s[i].runs.push_back(free_runs.back()); free_runs.pop_back(); }
+        while (held(i) < to) {   // the lowest free run (tests with a shuffled pool: the last), so that the pool's end stays free for a loan
+            if (!shuffled) std::iter_swap(std::min_element(free_runs.begin(), free_runs.end()), free_runs.end() - 1);
+            s[i].runs.push_back(free_runs.back());
+            free_runs.pop_back();
+        }
     }
 };
 
