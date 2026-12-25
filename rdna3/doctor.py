@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Why is my setup slower than the README? A read-only self-check of one run config, this host and (optionally) an engine log.
+"""Why is my setup slower than the README, and what to attach to a bug report. A read-only self-check of one run config,
+this host and (optionally) an engine log.
 
     python3 rdna3/doctor.py --config docs/qwen4/strata-qwen4-best-1gpu.json
     python3 rdna3/doctor.py --config my-config.json --log engine.log      # the engine's stderr of one start + a request
+    python3 rdna3/doctor.py --report --config my-config.json --log engine.log      # one text file to attach to a bug report
+
+--report writes strata-report-<date>.txt: the system's facts, this check and the log without names, keys, addresses, home
+paths or text.  It also works afterwards, on the log of an earlier run or on a file that --debug wrote.
 
 It starts nothing and touches no GPU: it reads the config, /proc, the PCI tree in /sys and the log.  Each check prints
 OK / NOTE / WARN, and the end names the most likely cause.  The README's numbers were measured with: every Qwen4 expert
@@ -12,9 +17,13 @@ tuning table that matches the runtime, both cards at PCIe 4.0 x16, no display on
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
+import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,12 +155,86 @@ def check_log(path: Path) -> None:
         say(1, w)
 
 
+def write_report(out: Path | None, cfg: dict, cfg_path: Path | None, log: Path | None) -> int:
+    """One text file for a bug report, from what is there now and (after the fact) from an old log."""
+    sys.path.insert(0, str(ROOT))
+    from serve import debugreport as dr
+    clean = dr.Redactor()
+    clean.secret(*dr.secrets_of(cfg, {k: v for k, v in os.environ.items() if dr.SECRET_NAME.search(k)}))
+    check = io.StringIO()
+    with contextlib.redirect_stdout(check):
+        for step in ([lambda: check_config(cfg, cfg_path)] if cfg else []) + [check_host] + ([lambda: check_log(log)] if log else []):
+            try:
+                step()
+            except Exception as e:   # noqa: BLE001 - a file that cannot be read must not cost the rest of the report
+                print(f"  WARN  this check stopped: {type(e).__name__}")
+    args = [str(x) for x in cfg.get("args", [])] if isinstance(cfg.get("args"), list) else []
+    env = {**os.environ, **{k: str(v) for k, v in (cfg.get("env") or {}).items()}}
+    parts = [("date", lambda: [time.strftime("%Y-%m-%d %H:%M:%S"), *dr.code_facts()]),
+             ("this computer", lambda: [*dr.host_facts(), *dr.driver_facts(cfg.get("lib_dirs") or [])]),
+             ("graphics cards", dr.gpu_facts)]
+    if cfg:
+        cwd = cfg.get("cwd") or str(ROOT)
+        exe = str(cfg.get("exe") or "")
+        parts += [("run config", lambda: dr.config_facts(cfg)),
+                  ("engine", lambda: ["engine options: " + dr._args_words(args), *(dr.engine_facts(os.path.join(cwd, exe)) if exe else [])]),
+                  ("switches (a config's or your own)", lambda: dr.env_facts(env, dict(os.environ), cfg)),
+                  ("model files", lambda: dr.model_facts(args, cwd))]
+    parts += [("self-check", lambda: check.getvalue().splitlines()), ("kernel log", dr.kernel_lines)]
+    if log:
+        def log_lines():
+            size = log.stat().st_size
+            with open(log, "rb") as f:   # a long log: its start (the start-up lines) and its end
+                head = f.read(dr.HEAD_BYTES)
+                skipped = max(0, size - len(head) - dr.TAIL_BYTES)
+                f.seek(len(head) + skipped)
+                tail = f.read(dr.TAIL_BYTES + (1 << 20))
+            text = head.decode("utf-8", "replace") + (f"\n== {skipped} bytes left out here ==\n" if skipped else "") + tail.decode("utf-8", "replace")
+            if text.startswith(dr.TITLE):   # written by --debug: clean already (and cleaned once more below)
+                return text.splitlines()
+            lines, left = dr.old_log_lines(text)
+            kinds: dict = {}
+            for x in lines:
+                k = dr.kind_of(x)
+                if k:
+                    fam = (k, dr.family(clean(x)))
+                    kinds[fam] = kinds.get(fam, 0) + 1
+            top = [f"{n} x {k}: {f}" for (k, f), n in sorted(kinds.items(), key=lambda x: -x[1])[:40]]
+            return [f"{len(lines)} lines; {left} lines that Strata did not write, or that can hold text, are left out", *top, "", *lines]
+        parts.append((f"log {log.name}", log_lines))
+    text = f"{dr.TITLE} (format 1, made by rdna3/doctor.py --report)\n" + "=" * 72 + "\n" + \
+        dr.ABOUT.replace("This file was written because Strata was started with --debug. It", "This file") + "\n"
+    for title, make in parts:
+        try:
+            lines = make()
+        except Exception as e:   # noqa: BLE001
+            lines = [f"not available ({type(e).__name__})"]
+        text += f"\n== {clean(title)} ==\n" + "".join(clean(x) + "\n" for x in lines)
+    try:
+        f = dr.ReportFile([out or Path.cwd() / f"strata-report-{time.strftime('%Y%m%d-%H%M%S')}.txt"], max_bytes=2 * dr.MAX_BYTES)
+    except OSError:
+        print("the report could not be written there; name another file: --report /tmp/strata-report.txt")
+        return 1
+    f.write(text)
+    f.close()
+    print(f"written: {f.path}\nPlease look through it, then attach it to your bug report.")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--config", type=Path)
     ap.add_argument("--log", type=Path)
+    ap.add_argument("--report", nargs="?", const="", metavar="FILE", help="write one text file to attach to a bug report")
     a = ap.parse_args()
-    check_config(json.loads(a.config.read_text()), a.config)
+    if a.report is None and a.config is None:
+        ap.error("--config is needed (or --report)")
+    cfg = json.loads(a.config.read_text(encoding="utf-8-sig")) if a.config else {}
+    if a.report is not None:
+        if a.log is None and isinstance(cfg.get("log"), str) and (p := Path(cfg.get("cwd") or ROOT) / cfg["log"]).is_file():
+            a.log = p
+        return write_report(Path(a.report) if a.report else None, cfg, a.config, a.log)
+    check_config(cfg, a.config)
     check_host()
     if a.log:
         check_log(a.log)

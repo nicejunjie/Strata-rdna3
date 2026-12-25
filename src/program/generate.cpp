@@ -21,6 +21,7 @@
 
 #include "strata/platform/memory.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/debug_report.hpp"   // --debug: what a bug report needs
 #include "strata/core/l3_prefetch.hpp"   // [claude] c2ship-20261203: the L3 prefetch auto-enable decision
 #include "strata/core/nv_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1473,6 +1474,7 @@ void usage() {
                  "  --dump-prompt-counts PATH  (developer) append each staged prompt chunk's per-expert routed-token counts per layer\n"
                  "  --planner-shadow PACK.txt  (developer, needs --calibration-plans) derive option C's one-card staged limit and LOG it;\n"
                  "                    the plan is never changed\n"
+                 "  --debug[=2]  write a report file to attach to a bug report (docs/TROUBLESHOOTING.md); 2 is slower\n"
                  "  --planner PACK.txt  one card: read the pack's canned start prompts before READY (no trace in the caches) and APPLY\n"
                  "                    the derived staged limit (key present: max(configured, X); absent: X; no X: the pack's value)\n"
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
@@ -2044,6 +2046,7 @@ constexpr int64_t kVramSafeMib =
 #endif
 
 void stall_report(std::FILE* f, uint64_t layers_during) {
+    strata::core::debug::stalled();   // --debug: the last steps and the host's stack, before anything that could hang
     strata::core::Progress& p = strata::core::progress();
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (strata_streams::critical_shared())   // [claude 12-21] Fable 21b: lead with the cause the READY check named
@@ -3016,7 +3019,46 @@ static void prime_hw_queues() {
 // value, which the split-ring rule must not replace (decide_split_ring)
 static bool g_prefill_ring_user = false;
 #endif
+/// --debug: every card as the GPU runtime sees it, and whether the cards reach each other (no-op without the flag)
+static void debug_devices(const char* when) {
+    if (!strata::core::debug::on()) return;
+    int n = 0, rt = 0, drv = 0, cur = 0;
+    const cudaError_t e = cudaGetDeviceCount(&n);
+    if (e != cudaSuccess) { std::fprintf(stderr, "strata debug: the GPU runtime lists no card: %s\n", cudaGetErrorString(e)); (void) cudaGetLastError(); return; }
+    (void) cudaRuntimeGetVersion(&rt);
+    (void) cudaDriverGetVersion(&drv);
+    (void) cudaGetDevice(&cur);
+    std::fprintf(stderr, "strata debug: %d card(s) %s, GPU runtime %d, driver interface %d\n", n, when, rt, drv);
+    for (int d = 0; d < n; ++d) {
+        cudaDeviceProp p{};
+        size_t free_b = 0, total_b = 0;
+        if (cudaGetDeviceProperties(&p, d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+#if defined(STRATA_USE_HIP)
+        const bool ask = true;
+#else
+        const bool ask = d == cur;   // (CUDA: asking another card would make a context on it)
+#endif
+        if (ask && cudaSetDevice(d) == cudaSuccess) (void) cudaMemGetInfo(&free_b, &total_b);
+        std::string peers;
+        for (int o = 0; o < n; ++o) {
+            int can = 0;
+            if (o != d && cudaDeviceCanAccessPeer(&can, d, o) == cudaSuccess) peers += " " + std::to_string(o) + (can ? ":yes" : ":no");
+        }
+#if defined(STRATA_USE_HIP)
+        const char* arch = p.gcnArchName;
+#else
+        const std::string sm = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
+        const char* arch = sm.c_str();
+#endif
+        std::fprintf(stderr, "strata debug:   card %d: %s (%s), pci %04x:%02x:%02x, %d compute units, %s, VRAM %lld MiB free of %lld, reaches other cards directly:%s\n",
+                     d, p.name, arch, p.pciDomainID, p.pciBusID, p.pciDeviceID, p.multiProcessorCount, p.integrated ? "built in" : "discrete",
+                     (long long) (free_b >> 20), (long long) (total_b >> 20), peers.empty() ? " (one card)" : peers.c_str());
+    }
+    (void) cudaSetDevice(cur);
+    (void) cudaGetLastError();
+}
 int main(int argc, char** argv) {
+    strata::core::debug::start(argc, argv, STRATA_VERSION);   // --debug / STRATA_DEBUG; nothing without it
 #if __has_include("strata/core/geometry_selected.hpp") && defined(__linux__)
     // [claude q4reg 12-10] host buffers as kernel-owned GTT memory, not HMM-tracked user mappings the kernel's compaction /
     // reclaim invalidates (KFD then evicts the queues and re-faults them; the "Bad page state" events came with these):
@@ -3836,6 +3878,8 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 #endif
+    strata::core::debug::say_env("the engine turned on for these cards");
+    debug_devices("before loading");
     // [claude] c2ship-20261203: the C2a L3 prefetch's auto-enable decision (include/strata/core/l3_prefetch.hpp,
     // results/c2ship-20261203/answer.md §1): explicit env > planner-table `l3_pf` row + static gates > off, said
     // once, before the pool and the verifier exist.  It sits after BOTH arch-defaults blocks (not inside the HIP
@@ -16028,6 +16072,7 @@ int main(int argc, char** argv) {
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
         auto tr = [&](const char* what, long long a = -1, long long b = -1) {
+            strata::core::debug::event(what, a, b);   // (--debug: kept in memory, printed when the engine dies)
             if (!trace) return;
             // (d trace, exitfix-20261121) the stamps' origin is the shared trace clock (trace_clock.hpp), so the checkpoint
             // copy and latch lines stamp on the same clock; its origin is fixed at its first use, as tr0 was
@@ -16666,6 +16711,8 @@ int main(int argc, char** argv) {
                 }).detach();
         }
         strata::core::pin_sim_report("at READY");
+        strata::core::debug::say_env("changed while loading");
+        debug_devices("at READY");
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
         strata_streams::probe_all();
         if (tp2 && !stages.empty() && o.batch > 0) {   // [claude 12-23] who shares a queue is decided by role, not by the queue count
@@ -23246,6 +23293,7 @@ int main(int argc, char** argv) {
                             // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                             // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
                             if (fault) {
+                                strata::core::debug::leaving();
                                 std::fflush(stdout);
                                 std::fflush(stderr);
                                 std::_Exit(1);

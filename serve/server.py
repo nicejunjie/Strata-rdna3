@@ -79,6 +79,7 @@ from strata_control import draft_layer  # noqa: E402
 from strata_control import drafting  # noqa: E402
 from strata_control import user_args  # noqa: E402
 from strata_control import gpu_roles  # noqa: E402
+from serve import debugreport  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
@@ -686,7 +687,7 @@ BATCH_FIT_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expand
 
 def batch_fit_key(exe, args, env) -> str:
     import hashlib
-    keep = {k: v for k, v in (env or {}).items() if k.startswith("STRATA_") or k in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
+    keep = {k: v for k, v in (env or {}).items() if k.startswith("STRATA_") and not k.startswith("STRATA_DEBUG") or k in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
     return hashlib.sha256(json.dumps([str(exe), [str(a) for a in args], sorted(keep.items())]).encode()).hexdigest()[:24]
 
 
@@ -1237,7 +1238,7 @@ class StrataEngine:
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        self.log = open(log, "a", encoding="utf-8") if log else debugreport.engine_log() or subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0  # where this start's lines begin (start_failure_hint)
         self.log_start = log_start                      # #596: the Monitor's conversation cache reads from here
@@ -1267,10 +1268,11 @@ class StrataEngine:
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         spawned_at = time.monotonic()
+        debugreport.engine_starting(exe, args, cwd, log, log_start, env)
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env,
-                              **pin)
+                              stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1,
+                              env=debugreport.engine_env(env), **pin)
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log:
@@ -1392,6 +1394,7 @@ class StrataEngine:
             # through the request path's handler - a RuntimeError there left the turn with no answer (#1527)
             note = "" if timed_out else start_exit_note(self.proc.returncode, exe)
             tail = start_log_tail(log, log_start)
+            debugreport.engine_start_failed(why, engine_exit_words(self.proc.returncode))
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
             if tail and lines and all(x.strip().startswith("[strata]") for x in lines):
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
@@ -1407,6 +1410,7 @@ class StrataEngine:
             self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
+        debugreport.engine_ready(self.info, self.max_context, time.monotonic() - spawned_at)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own): counted before its queues and
         # slot lists replace the last one's, and alive only after them (below), so no request ever takes one process's for the other's
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
@@ -1655,6 +1659,8 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
+            if debugreport.ACTIVE is not None and line.startswith(("ERR", "INFO")):
+                debugreport.event("engine-out", line.rstrip())
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split(None, 2)[1])
@@ -1671,6 +1677,7 @@ class StrataEngine:
             self.ended = True                           # its output closed: it is gone, even before the OS says so
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
+            debugreport.engine_gone(self, proc, engine_exit_words, self.last_err or "")
         lines.put(None)
         for q in slot_q:
             q.put(None)
@@ -3456,6 +3463,7 @@ class StrataEngine:
         EngineStuck when it still runs after all three."""
         if self.proc is None:
             return
+        debugreport.engine_closing(self.proc)
         try:
             if self.proc.poll() is None:
                 try:
@@ -5075,6 +5083,9 @@ class Service:
         if outcome is not None:
             row["outcome"] = outcome
         self.terminal_events.append(row)
+        if debugreport.ACTIVE is not None:
+            debugreport.request_event(request_id, event, outcome, self.status.get("queued", 0),
+                                      len(self.live_reqs) or int(bool(self.status.get("busy"))))
 
     def reserve_inference(self) -> bool | None:
         """Reserve one bounded HTTP inference call before response headers are written."""
@@ -6370,7 +6381,7 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
-        raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        raw_ids = []                                    # every generated id (STRATA_DEBUG_TEXT: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
@@ -6414,6 +6425,7 @@ class Service:
                                                     "prompt_tokens": len(ids)}
             self._terminal_event_locked(request_id, "queued")
         queued_counted = True
+        debugreport.request_started(request_id, len(ids), max_new, thinking, tools, sampling, bool(emb), budget)
         try:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
@@ -6798,6 +6810,7 @@ class Service:
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
+                            debugreport.request_done(self.history[-1])
                             t = self.totals
                             t["requests"] += 1
                             t["prompt_tokens"] += seen
@@ -6832,6 +6845,9 @@ class Service:
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {len(raw_ids)} tokens, {len(self.tok.decode(raw_ids))} characters, last "
                                       f"token {raw_ids[-1]}, the parser ended in {parser.state}", flush=True)   # (never the text)
+                            if os.environ.get("STRATA_DEBUG_TEXT") and raw_ids:   # text: never by --debug alone
+                                print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                                print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
                         st["busy"] = False
                         if par:
                             self.live_reqs.pop(id(st), None)
@@ -6970,17 +6986,19 @@ def request_stats(segments: list[dict]) -> dict:
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
-    """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""
-    if not os.environ.get("STRATA_DEBUG"):
+    """One compact line per request while diagnosing blank/empty turns (--debug or STRATA_DEBUG=1).  The last message's
+    first words only with STRATA_DEBUG_TEXT=1: --debug is made for logs that are sent to someone."""
+    if debugreport.ACTIVE is None and not debugreport.level_of():
         return
     last = messages[-1] if messages else {}
     body = last.get("content")
     if isinstance(body, list):
         body = " ".join(p.get("text", "") for p in body if isinstance(p, dict))
+    preview = f":{(str(body or '')[:80])!r}".replace("\\n", " ") if os.environ.get("STRATA_DEBUG_TEXT") else f":{len(str(body or ''))} characters"
     print(f"[strata] req {api}: msgs={len(messages)} tools={len(tools or [])} "
           f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
           f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
-          f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{len(str(body or ''))} characters", flush=True)
+          f"prompt_tokens={prompt_tokens} last={last.get('role')!r}{preview}", flush=True)
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
@@ -7456,6 +7474,8 @@ def make_handler(svc: Service):
             self._drain_body()
 
         def send_response(self, code, message=None):
+            if code >= 400:
+                debugreport.http_error(getattr(self, "path", ""), code)
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
             limit_sends(self.connection, CLIENT_STALL_S)
             super().send_response(code, message)
@@ -9626,6 +9646,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
                          "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
+    ap.add_argument("--debug", nargs="?", const="1", choices=["0", "1", "2"], default=None, metavar="LEVEL",
+                    help="write a report file for a bug report: versions, settings, this computer, the engine's messages "
+                         "and what went wrong - no prompts, answers or keys. --debug=2 also times every step and is "
+                         "slower (also \"debug\" in the config, or STRATA_DEBUG=1)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -9660,6 +9684,13 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     if a.config and a.engine == "strata":
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
+    debug = debugreport.level_of(a.debug, cfg=cfg)
+    if isinstance(cfg.get("args"), list):               # the engine is told through its environment: its options stay the same
+        cfg["args"] = [x for x in cfg["args"] if not (isinstance(x, str) and (x == "--debug" or x.startswith("--debug=")))]
+    if not debug and a.debug == "0":
+        os.environ.pop("STRATA_DEBUG", None)            # the option wins over the environment, for the engine too
+    if debug:
+        debugreport.start(debug, cfg, launch_args, keys=[k for k in (a.api_key, attestation_key) if k])
     launch_attestation = None
     if a.owner_fd is not None:
         if attestation_key is None or not re.fullmatch(r"[0-9a-f]{64}", attestation_key):
@@ -9859,6 +9890,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    debugreport.attach(svc)
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
     svc.max_queue = max_queue
@@ -10130,6 +10162,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             finished.set()
         if interrupted:
             print("[strata] stopped", flush=True)
+        debugreport.stop(f"the server was asked to stop ({termination})" if interrupted else "the server ended")
     exit_code = (8 if not drained else
                  interrupt_exit_code if interrupted and termination == "sigint" else 0)
     notify_lifecycle("stopped", {"instance_id": svc.instance_id, "reason": termination if interrupted else "normal",

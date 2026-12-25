@@ -235,23 +235,40 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
             const uint8_t* xq = (const uint8_t*) x_q8_1_ready;
             const size_t xb = (size_t) (n_embd / 32) * 36, qb = (size_t) (n_ff / 32) * 36;
             uint8_t* hq = (uint8_t*) nw.q8_1;
-            native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n0, stream);
-            own_dispatch_mark(cs);
-            native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n0, stream);
-            own_dispatch_mark(cs);
-            native_mmvq(nw.gate_type, nw.gate_data, xq + n0 * xb, gate + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
-            own_dispatch_mark(cs);
-            native_mmvq(nw.up_type, nw.up_data, xq + n0 * xb, up + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
-            own_dispatch_mark(cs);
-            bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n0, stream);
-            own_dispatch_mark(cs);
-            bf16_gemv_fp32_mmvf_multi(x + n0 * n_embd, n_embd, gate_inp_bf16, g + n0, 1, n_embd, 1, n1, stream);
-            native_swiglu_quantize_q8_1(gate, up, hq, (int) n_ff, n0, stream);
-            own_dispatch_mark(cs);
-            native_swiglu_quantize_q8_1(gate + n0 * n_ff, up + n0 * n_ff, hq + n0 * qb, (int) n_ff, n1, stream);
-            native_mmvq(nw.down_type, nw.down_data, hq, out, (int) n_ff, (int) n_embd, n0, stream);
-            own_dispatch_mark(cs);
-            native_mmvq(nw.down_type, nw.down_data, hq + n0 * qb, out + n0 * n_embd, (int) n_ff, (int) n_embd, n1, stream);
+            // [claude 12-25] the matrices take up to 32 rows in one launch (q80w::kern32, the same sums a row), so three of the launches go:
+            // a wide launch costs less than two side by side.  STRATA_SHEXP_WIDE=0: the two parts
+            static const bool wide = [] { const char* v = std::getenv("STRATA_SHEXP_WIDE"); return !(v && v[0] == '0'); }();
+            if (wide) {
+                native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n0, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x + n0 * n_embd, n_embd, gate_inp_bf16, g + n0, 1, n_embd, 1, n1, stream);
+                native_swiglu_quantize_q8_1(gate, up, hq, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_swiglu_quantize_q8_1(gate + n0 * n_ff, up + n0 * n_ff, hq + n0 * qb, (int) n_ff, n1, stream);
+                native_mmvq(nw.down_type, nw.down_data, hq, out, (int) n_ff, (int) n_embd, n_tok, stream);
+            } else {
+                native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.gate_type, nw.gate_data, xq + n0 * xb, gate + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.up_type, nw.up_data, xq + n0 * xb, up + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n0, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x + n0 * n_embd, n_embd, gate_inp_bf16, g + n0, 1, n_embd, 1, n1, stream);
+                native_swiglu_quantize_q8_1(gate, up, hq, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_swiglu_quantize_q8_1(gate + n0 * n_ff, up + n0 * n_ff, hq + n0 * qb, (int) n_ff, n1, stream);
+                native_mmvq(nw.down_type, nw.down_data, hq, out, (int) n_ff, (int) n_embd, n0, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.down_type, nw.down_data, hq + n0 * qb, out + n0 * n_embd, (int) n_ff, (int) n_embd, n1, stream);
+            }
             if (nw.beside != nullptr && nw.beside_done != nullptr && !*nw.beside_done) {
                 own_dispatch_mark(cs);
                 nw.beside(nw.beside_arg);

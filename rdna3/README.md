@@ -211,3 +211,9 @@ written above, with system Python 3.14. The fresh install was kept apart from an
 - decode was within 0.95-1.09x of `reference.json` in every cell but one. The exception, `iq3-1gpu` at 4K, read
   1.26x: the reference cell there is low (86 tok/s against 95-108 for its neighbours).
 
+## Reporting a problem
+
+Add `--debug` to `python3 rdna3/run.py ...`, make the problem happen again, stop the server and attach the
+`strata-debug-<date>-<time>.txt` file it names. It holds the versions, settings, card facts and engine messages, and no
+prompts, answers or keys. For a problem that is already over, `python3 rdna3/doctor.py --report --config <config> --log <log>`
+makes a file from the old log. More: [`docs/TROUBLESHOOTING.md`](../docs/TROUBLESHOOTING.md).

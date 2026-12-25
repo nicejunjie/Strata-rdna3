@@ -563,6 +563,15 @@ static void read_thread_place() {
 #else
 static inline void read_thread_place() {}
 #endif
+// [claude 12-25] a read's copies between the cards.  The runtime runs cudaMemcpyPeerAsync as a copy kernel on the sending card, queued between its
+// expert kernels; STRATA_READ_PEER_SDMA=1 asks for the copy engine instead (experiment, off).
+static cudaError_t read_peer_copy(void* dst, int dd, const void* src, int sd, size_t n, cudaStream_t s) {
+#if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp")
+    static const bool eng = [] { const char* e = std::getenv("STRATA_READ_PEER_SDMA"); return e && std::atoi(e) != 0; }();
+    if (eng) return hipMemcpyAsync(dst, src, n, hipMemcpyDeviceToDeviceNoCU, s);
+#endif
+    return cudaMemcpyPeerAsync(dst, dd, src, sd, n, s);
+}
 struct HandWorker {
     std::mutex mu;
     std::condition_variable cv;
@@ -4849,34 +4858,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else m.rsum_dev_n = tn;
                 }
             }
-            // [claude 12-25] a layer whose experts all sit on one of the cards has nothing to plan: its flags are the same for every
-            // routing, so the host does not wait for the routing (that wait stood behind the other prompt's work on this card
-            // when two prompts are read at once).  STRATA_READ_PLAN_SYNC=1: wait at every layer, as before
-            bool plan = true;
-#if __has_include("strata/core/geometry_selected.hpp")
-            static const bool plan_sync = [] { const char* v = std::getenv("STRATA_READ_PLAN_SYNC"); return v && std::atoi(v) != 0; }();
-            if (!plan_sync && !cpu_on) {
-                plan = false;
-                for (int32_t e = 0; e < E && !plan; ++e) plan = rcode[(size_t) (l * E + e)] == 2;
-            }
-#endif
-            if (plan) cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
+            cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
             if (cpu_on) {
                 cudaMemcpyAsync(m.rw_h, m.w, tk * 4, cudaMemcpyDeviceToHost, m.cs);
                 cudaMemcpyAsync(m.cpu_x, m.mixed, tn * 4, cudaMemcpyDeviceToHost, m.cs);
             }
-            if (plan && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: the routed walk's download: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             const int32_t* ids = m.ids_host.data();
             std::vector<int32_t> cnt((size_t) E, 0);
-            for (size_t i = 0; plan && i < tk; ++i) {
+            for (size_t i = 0; i < tk; ++i) {
                 if (ids[i] < 0 || ids[i] >= E) { err = "prefill: routed id out of range"; return false; }
                 ++cnt[(size_t) ids[i]];
             }
             skip.assign((size_t) E, 0);
-            for (int32_t e = 0; plan && e < E; ++e) m.rprev_cnt[(size_t) (l * E + e)] = cnt[(size_t) e];   // the next read's prefetch
+            for (int32_t e = 0; e < E; ++e) m.rprev_cnt[(size_t) (l * E + e)] = cnt[(size_t) e];   // the next read's prefetch
             std::vector<std::pair<int32_t, int32_t>> cand;
             int64_t n_routed = 0;
             for (int32_t e = 0; e < E; ++e) {
@@ -6426,9 +6424,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const cudaStream_t ps = P.s;
                             cudaStreamWaitEvent(ps, P.ev_in, 0);
                             const size_t xb = fused::f16_on() ? (size_t) T * N * 2 : fused::act_bytes(T, N);
-                            cudaMemcpyPeerAsync(P.hXq, P.dev, m.Xq, m.device, xb, ps);
-                            cudaMemcpyPeerAsync(P.hids, P.dev, m.ids, m.device, (size_t) T * K * 4, ps);
-                            cudaMemcpyPeerAsync(P.hw, P.dev, m.w, m.device, (size_t) T * K * 4, ps);
+                            read_peer_copy(P.hXq, P.dev, m.Xq, m.device, xb, ps);
+                            read_peer_copy(P.hids, P.dev, m.ids, m.device, (size_t) T * K * 4, ps);
+                            read_peer_copy(P.hw, P.dev, m.w, m.device, (size_t) T * K * 4, ps);
                             help_remap(P.hids, P.flag_h + (size_t) l * NE, 1, P.ids_rh, T * K, (int) NE, ps);
                             fused::group(P.ids_rh, T * K, (int) K, ne_grp, P.hGU, P.hslot, P.hsrc, ps);
                             const auto& f = lay.fmt[(size_t) l];
@@ -6601,7 +6599,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             cudaEventRecord(P.ev_pdone, m.cs);
                             const core::OnDevice on(P.dev);
                             cudaStreamWaitEvent(P.s, P.ev_pdone, 0);
-                            cudaMemcpyPeerAsync(m.H, m.device, P.hsum, P.dev, (size_t) T * N * 2, P.s);
+                            read_peer_copy(m.H, m.device, P.hsum, P.dev, (size_t) T * N * 2, P.s);
                             cudaEventRecord(P.ev_done, P.s);
                         }
                     } else {
@@ -8741,7 +8739,7 @@ bool Prefill::tp_send(int64_t l, int x, void* dst, const void* src, size_t bytes
     Impl& m = *impl_;
     if (bytes == 0) return true;
     if (cudaEventRecord(m.tp_rdy, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.tp_cs, m.tp_rdy, 0) != cudaSuccess ||
-        cudaMemcpyPeerAsync(dst, dp_peer_->impl_->device, src, m.device, bytes, m.tp_cs) != cudaSuccess) {
+        read_peer_copy(dst, dp_peer_->impl_->device, src, m.device, bytes, m.tp_cs) != cudaSuccess) {
         err = std::string("prefill TP: a copy to the other GPU: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }

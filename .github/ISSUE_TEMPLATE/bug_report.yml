@@ -90,8 +90,10 @@ body:
     attributes:
       label: Logs
       description: |
+        Best: one file. Start Strata with `--debug` (or `STRATA_DEBUG=1` in front of the run script), make the problem happen again, stop Strata, and drag in the `strata-debug-….txt` it names. It holds your settings, your computer's facts and the engine's messages, and no prompts, answers or keys. Speed problem: a normal `--debug` run is right, not `--debug=2`.
+        Cannot repeat it? `python3 rdna3/doctor.py --report --config strata-<model>.json --log strata-<model>.log` makes a file from the old log.
         The app: Settings > Engine > Diagnostics > View logs > Save logs, then drag the file in. The Terminal: paste the output of `strata doctor`. From source: drag in `strata-<model>.log` from your Strata folder.
-        Remove API keys, passwords and private text first.
+        Look through the file first, and remove API keys, passwords and private text if you find any.
     validations:
       required: false
   - type: markdown
