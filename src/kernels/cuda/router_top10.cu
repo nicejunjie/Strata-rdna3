@@ -438,6 +438,29 @@ __global__ void __launch_bounds__(NE) q4_topk_plan_kernel(const float* __restric
     }
 }
 
+// [claude 12-24] router_recv_plan: tp_exchange_kernel's mode 2 in one block, then resident_plan_kernel's body
+template <int PM>
+__global__ void __launch_bounds__(256) q4_recv_plan_kernel(float4* __restrict__ mine, int n4, TpXArgs x, RouterPlanArgs pa) { STRATA_KACQ();
+    if (threadIdx.x == 0) {
+        const uint32_t want = *x.epoch_d + x.k;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (x.vram) { while (__hip_atomic_load(x.my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
+        else
+#endif
+        while (*(const volatile uint32_t*) x.my_flag < want) strata_spin_pause();
+        __threadfence_system();
+    }
+    __syncthreads();
+    tp_race_delay(x.epoch_d, x.rank);
+    __threadfence_system();   // every wave's acquire (else stale lines of the reused inbox)
+    const volatile float4* in = (const volatile float4*) x.my_inbox;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) mine[i] = const_cast<const float4*>(in)[i];
+    __threadfence();
+    __syncthreads();
+    __threadfence();          // the ids the other waves (the block's other CU) stored
+    q4_plan_body<PM>(pa);
+}
+
 // the launch counters of q4_topk_plan_kernel: per device (module globals), one per plan buffer for the process's life
 // (q4_plan_ctr): two launches only share a counter when they write the same plan, which would race anyway
 constexpr int kQ4PlanSlots = 64;
@@ -600,6 +623,22 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
+bool router_recv_plan(float* buf, long long n, const TpXArgs& xa, const RouterPlanArgs& plan, void* stream) {
+#if defined(__HIPCC__)
+    if (plan.n < 1 || plan.n > kQ4PlanWide || n < 4 || (n & 3) != 0 || ((uintptr_t) buf & 15u) != 0) return false;
+    if (plan.n > kQ4PlanMax) q4_recv_plan_kernel<kQ4PlanWide><<<1, 256, 0, (cudaStream_t) stream>>>((float4*) buf, (int) (n / 4), xa, plan);
+    else q4_recv_plan_kernel<kQ4PlanMax><<<1, 256, 0, (cudaStream_t) stream>>>((float4*) buf, (int) (n / 4), xa, plan);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "router_recv_plan launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+#else
+    (void) buf; (void) n; (void) xa; (void) plan; (void) stream;
+    return false;
+#endif
+}
 void router_top10_attach_plan(const RouterPlanArgs* plan) {
 #if defined(__HIPCC__)
     t_plan = plan;

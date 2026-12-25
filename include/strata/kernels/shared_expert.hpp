@@ -44,6 +44,8 @@ struct NativeSharedWeights {
     void (*beside)(void*) = nullptr;
     void* beside_arg = nullptr;
     bool* beside_done = nullptr;
+    // [claude 12-24] set: at 2+ rows on the separate launches the gate's sigmoid x rows is left to the caller's combine (then *gate_left)
+    bool* gate_left = nullptr;
 #endif
 };
 

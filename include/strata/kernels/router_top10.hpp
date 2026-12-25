@@ -41,6 +41,9 @@ struct RouterPlanArgs {
 };
 void router_top10_attach_plan(const RouterPlanArgs* plan);
 bool router_top10_plan_taken();
+/// [claude 12-24] the peer's routing taken in (tp_exchange mode 2 of n floats into buf: weights then ids) and resident_plan on it, in one
+/// launch; bitwise the two.  False: more entries than the block has threads, nothing launched.
+bool router_recv_plan(float* buf, long long n, const TpXArgs& xa, const RouterPlanArgs& plan, void* stream);
 #endif
 
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,

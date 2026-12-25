@@ -512,7 +512,7 @@ __global__ void combine_rows_xchg(const float* __restrict__ parts, const int32_t
 }  // namespace
 int native_moe_combine_rows_xchg(const float* parts, const int32_t* dst, const int32_t* count, const float* weights,
                                  const float* shared, const float* shared_gate, float* output, int64_t n_embd, int64_t k,
-                                 int n_tok, const TpXArgs& tx, void* stream, bool count_only) {
+                                 int n_tok, const TpXArgs& tx, void* stream, bool count_only, bool zadd) {
     if (n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !dst || !count || (shared_gate && !shared) || (n_embd & 3) != 0 ||
         ((uintptr_t) output & 15u) != 0)
         throw std::invalid_argument("native MoE combine (rows, TP exchange) requires a width of 4s, 1..15 experts, tokens, the rows");
@@ -521,7 +521,8 @@ int native_moe_combine_rows_xchg(const float* parts, const int32_t* dst, const i
     const dim3 grid(unsigned((n_embd + 255) / 256), (unsigned) n_tok);
     if (count_only) return (int) (grid.x * grid.y);
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (shared_gate) combine_rows_xchg<true, true><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), shared_gate, tx);
+    if (shared_gate && !zadd) combine_rows_xchg<false, true><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), shared_gate, tx);
+    else if (shared_gate) combine_rows_xchg<true, true><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), shared_gate, tx);
     else combine_rows_xchg<false, false><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), nullptr, tx);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

@@ -3245,7 +3245,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         bool sh_done = false;
         bool rs_got = false;   // [claude 12-24] the routing's receive ran beside the shared expert's down projection
-        auto rs_take = [&]() { tp_xchg(rs_buf, rs_n, 2); };
+#if defined(STRATA_Q4TPX_UNION)
+        const bool q4p_tp = tp_gpu_only_ || tp_r0_union(tp_dev_plan_, ar_off_);
+#else
+        const bool q4p_tp = tp_gpu_only_;
+#endif
+        // [claude 12-24] the card that takes the routing builds its plan in the receive's launch, and its combine applies the shared
+        // expert's gate: two launches fewer before the experts, which this card started ~10 us after the other one in every layer
+        // (d1048).  The same bits.  STRATA_TP_RS_PLAN=0: the receive, the sigmoid and the plan as launches of their own
+        static const bool rs_plan_on = [] { const char* e = std::getenv("STRATA_TP_RS_PLAN"); return !(e && e[0] == '0'); }();
+        static const bool rows_combine = [] { const char* e = std::getenv("STRATA_TP_NOMEMSET"); return e != nullptr && std::atoi(e) == 1; }();
+        const bool rs_fuse_plan = rs_plan_on && rs_recv && q4p_tp && !noxchg && !kFlashNextShape && !rs_on_ && !prof_on_ && NE == 256 && K == 8 &&
+                                  dec_batch && n > 1 && n * K <= 256 && (rs_n & 3) == 0 && ((uintptr_t) rs_buf & 15u) == 0;
+        bool rs_planned = false, gate_left = false;
+        auto rs_take = [&]() {
+            if (rs_fuse_plan) {
+                const strata::kernels::RouterPlanArgs pa{ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                                         hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                                         plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                                         nullptr, 0, nullptr, true};
+                rs_planned = strata::kernels::router_recv_plan(rs_buf, rs_n, tp_xargs(1, 2), pa, cs);
+                return;   // (rs_fuse_plan holds every condition it refuses on)
+            }
+            tp_xchg(rs_buf, rs_n, 2);
+        };
         auto shexp_run = [&]() -> bool {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
@@ -3262,6 +3285,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 nsw.beside = [](void* a) { (*static_cast<decltype(rs_take)*>(a))(); };
                 nsw.beside_arg = &rs_take;
                 nsw.beside_done = &rs_got;
+                if (rs_fuse_plan && xfuse_comb && rows_combine) nsw.gate_left = &gate_left;
             }
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
@@ -3277,7 +3301,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, tp_ && tp_shexp_split() ? g.n_ff / 2 : g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
-                sg_gated_[grp] = sg_ready;
+                sg_gated_[grp] = sg_ready || gate_left;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
@@ -3288,11 +3312,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // [claude] q4topk: the device plan below built in the top-k's launch (one node fewer on the MoE's serial chain; ids,
         // weights and the plan bitwise the two launches').  Only where nothing between the routing and the plan reads or
         // writes the plan: Qwen4's routing (NE 256, K 8) in one window call, no STRATA_ROUTE_STATS
-#if defined(STRATA_Q4TPX_UNION)
-        const bool q4p_tp = tp_gpu_only_ || tp_r0_union(tp_dev_plan_, ar_off_);
-#else
-        const bool q4p_tp = tp_gpu_only_;
-#endif
         strata::kernels::RouterPlanArgs q4pa{};
         const bool q4p_want = !kFlashNextShape && NE == 256 && K == 8 && dec_batch && n * K <= q4_plan_most() /* [claude 12-23] 32-row windows (16 before) */ && !rs_recv && !rs_on_ &&
                               (q4p_tp || ar_on());
@@ -3326,7 +3345,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!shexp_run()) return false;
             sh_done = true;
             if (!rs_got) rs_take();
-            else strata::kernels::own_dispatch_mark(cs);   // the plan (the next launch) beside the shared expert's sigmoid x rows
+            else if (!rs_planned) strata::kernels::own_dispatch_mark(cs);   // the plan (the next launch) beside the shared expert's sigmoid x rows
+            q4p_done = rs_planned;
         } else
 #endif
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
@@ -3590,13 +3610,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaStreamWaitEvent(cs, ev_join_, 0);
 #if __has_include("strata/core/geometry_selected.hpp")
             const float* rx_sg = sg_gated_[grp] ? sh_g_ + tb : nullptr;
+            const bool rx_plain = K != 10;   // [claude 12-24] (the gate left by shexp_run: the sums of the call without one)
             const int rx_blocks = xfuse_comb && nomemset == 1 ?
                 native_moe_combine_rows_xchg(parts_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, rx_sg, bo_ + tb * N, N, K, n,
-                                             strata::kernels::TpXArgs{}, cs, true) : -1;
+                                             strata::kernels::TpXArgs{}, cs, true, !rx_plain) : -1;
             if (rx_blocks > 0) {   // [claude] q4tp2: the all-reduce fused into the combine (STRATA_TP_NOMEMSET=1's)
                 try {
                     native_moe_combine_rows_xchg(parts_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, rx_sg, bo_ + tb * N, N, K, n,
-                                                 tp_xargs(rx_blocks, 0), cs, false);
+                                                 tp_xargs(rx_blocks, 0), cs, false, !rx_plain);
                 } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
             } else if (xfuse_comb && nomemset == 0) {   // [claude] q4tp2: the all-reduce fused into the combine
                 try {

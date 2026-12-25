@@ -257,14 +257,17 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                 nw.beside(nw.beside_arg);
                 *nw.beside_done = true;
             }
-            launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+            if (nw.gate_left != nullptr) *nw.gate_left = true;
+            else launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
             return;
         }
+        NativeSharedWeights nwp = nw;
+        nwp.gate_left = nullptr;   // (one answer for all the parts: theirs could differ)
         for (int c0 = 0; c0 < n_tok; c0 += 16)
             shared_expert_multi(n_tok - c0 < 16 ? n_tok - c0 : 16, x ? x + (size_t) c0 * n_embd : nullptr, x_bf16 ? x_bf16 + (size_t) c0 * n_embd : nullptr,
-                                nw, gate_inp_bf16, gate + (size_t) c0 * n_ff, up + (size_t) c0 * n_ff, g ? g + c0 : nullptr, out + (size_t) c0 * n_embd,
+                                nwp, gate_inp_bf16, gate + (size_t) c0 * n_ff, up + (size_t) c0 * n_ff, g ? g + c0 : nullptr, out + (size_t) c0 * n_embd,
                                 n_embd, n_ff, stream,
                                 x_q8_1_ready ? (const void*) ((const uint8_t*) x_q8_1_ready + (size_t) c0 * (size_t) (n_embd / 32) * 36) : nullptr, lfuse);
         return;
@@ -396,6 +399,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         if (!g_early)
 #endif
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (nw.gate_left != nullptr) *nw.gate_left = true;
+        else
+#endif
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
     } else if (native_bf16 && n_tok == 1) {
         bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
