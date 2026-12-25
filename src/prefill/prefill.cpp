@@ -32,6 +32,9 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -518,6 +521,39 @@ static bool handoff_pipe_worker() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HANDOFF_PIPE_WORKER"); return !e || std::atoi(e) != 0; }();
     return handoff_pipe_pieces() > 0 && v;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-25] a thread inherits the single CPU its creator, the host, is pinned to.  The hand worker drives the second half of a prompt while the host
+// drives the next prompt's first half: each layer's routing round trip then waited for the other thread's launches, about 1.4 ms a layer (review 6).  It
+// goes to the CPUs neither the host nor the pool's workers use, and not to the other thread of the host's core.  STRATA_HAND_OFF_HOST=0: as before
+static void leave_host_core() {
+#if defined(__linux__)
+    static const bool on = [] { const char* e = std::getenv("STRATA_HAND_OFF_HOST"); return !(e && e[0] == '0'); }();
+    if (!on || strata::aux_cpus::enabled()) return;
+    cpu_set_t was, now;
+    if (sched_getaffinity(0, sizeof was, &was) != 0 || CPU_COUNT(&was) != 1 || !strata::aux_cpus::place_off_host()) return;
+    int host = 0;
+    while (!CPU_ISSET(host, &was)) ++host;
+    if (sched_getaffinity(0, sizeof now, &now) != 0) return;
+    const std::string p = "/sys/devices/system/cpu/cpu" + std::to_string(host) + "/topology/thread_siblings_list";
+    if (std::FILE* f = std::fopen(p.c_str(), "r")) {
+        char b[256] = {};
+        const bool got = std::fgets(b, sizeof b, f) != nullptr;
+        std::fclose(f);
+        for (const char* c = b; got && *c != 0;) {   // "0,16" or "0-1"
+            char* z = nullptr;
+            const long lo = std::strtol(c, &z, 10);
+            if (z == c) break;
+            long hi = lo;
+            if (*z == '-') { c = z + 1; hi = std::strtol(c, &z, 10); }
+            for (long i = lo; i <= hi && i >= 0 && i < CPU_SETSIZE; ++i) CPU_CLR((int) i, &now);
+            c = *z == ',' ? z + 1 : z;
+            if (*z != ',') break;
+        }
+    }
+    if (CPU_COUNT(&now) > 0) (void) sched_setaffinity(0, sizeof now, &now);
+#endif
+}
+#endif
 struct HandWorker {
     std::mutex mu;
     std::condition_variable cv;
@@ -528,6 +564,9 @@ struct HandWorker {
         th = std::thread([this] {
             strata::platform::name_this_thread("strata-hand");
             strata::aux_cpus::pin_current_thread();
+#if __has_include("strata/core/geometry_selected.hpp")
+            leave_host_core();
+#endif
             for (;;) {
                 std::packaged_task<bool()> job;
                 {
