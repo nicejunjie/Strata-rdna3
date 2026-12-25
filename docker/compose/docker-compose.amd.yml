@@ -4,10 +4,15 @@
 #   cp .env.example .env
 #   docker compose -f docker-compose.amd.yml up -d
 #
-# Images: ghcr.io/niko1221/strata (published from 0.2.1 on). To use one you built yourself: STRATA_IMAGE=strata:0.2.3-<flavor> docker compose up -d
+# STRATA_IMAGE (in .env) must name the image: there is one per card family, and the wrong one cannot run on your card.
+#   built from this repository, with its changes (docs/DOCKER.md, "Build it yourself"):   STRATA_IMAGE=strata:0.2.3-rocm-gfx110x
+#   the original project's ready-made images, without this repository's changes:
+#     RX 7000    ghcr.io/niko1221/strata:0.2.3-rocm-gfx110x
+#     RX 9000    ghcr.io/niko1221/strata:0.2.3-rocm-gfx120x
+#     Strix Halo ghcr.io/niko1221/strata:0.2.3-rocm-gfx1151
 services:
   strata:
-    image: ${STRATA_IMAGE:-ghcr.io/niko1221/strata:0.2.3-rocm-gfx120x}
+    image: ${STRATA_IMAGE:?set it in .env to the image for your card, see the top of docker-compose.amd.yml}
     container_name: strata
     restart: unless-stopped
     ports:
