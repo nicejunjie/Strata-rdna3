@@ -2576,6 +2576,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pair_kernel(const fl
 // the union scratch per device (grown to the largest call): ids and flags of 2 * cap cells a pair, the counts
 struct PairScratch { int32_t* uid = nullptr; uint8_t* ufl = nullptr; int32_t* un = nullptr; int64_t pairs = 0, cap = 0; };
 PairScratch g_pair[64];
+ScratchOwner g_pair_owner[64];
 // STRATA_PA_PAIR (q4pf2): 0 off; the minimum query count of a call that takes the pair kernel (default 512: a short
 // prompt keeps the one-query kernel's bits)
 int64_t pa_pair_min_q() {
@@ -2607,6 +2608,7 @@ bool launch_wmma_pair(const float* q, const QsaAttnPools& pools, const int32_t* 
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
     const int64_t pairs = (n_q + 1) / 2;
+    const ScratchUse use(g_pair_owner[dev], st);
     if (!pair_scratch(dev, pairs, cap)) return false;
     PairScratch& ps = g_pair[dev];
     static bool told = false;

@@ -1321,6 +1321,11 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         !scratch || !ids || !steps) {
         strata::kernels::launch_failed("qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    for (int64_t r = 1; r < n_q; ++r)   // one kernel reads every row's cells
+        if ((rows.p[r].k_q != nullptr) != (pools.k_q != nullptr) || (rows.p[r].k_q4 != nullptr) != (pools.k_q4 != nullptr) || (rows.p[r].v_q4 != nullptr) != (pools.v_q4 != nullptr))
+            strata::kernels::launch_failed("qsa_decode_attn_batch_rows: row %d has another K/V format than row 0\n", (int) r);
+#endif
     const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
                         : (pools.k_q != nullptr ? 1 : 0));
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);

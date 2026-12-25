@@ -964,6 +964,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 }
 
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
+    if (n > 64) strata::kernels::launch_failed("map_ids: %d rows, at most 64\n", n);   // (one block of 64 threads, a row each)
     map_ids_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(ids, table, n);
     check("map_ids");
 }
@@ -1448,6 +1449,7 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 }
 
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
+    if (n > 64) strata::kernels::launch_failed("dense_steps: %d rows, at most 64\n", n);
     dense_steps_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(cells, n, steps);
     check("dense_steps");
 }

@@ -2294,6 +2294,8 @@ bool qsa_block_scores_wmma(const float* pooled, const float* dead, const float* 
     const size_t qb = (size_t) ((nq + 3) / 4) * 4 * IDX_HEADS * IDX_DIM;
     static __half* scratch[64] = {};
     static size_t scratch_n[64] = {};
+    static ScratchOwner owner[64];
+    const ScratchUse use(owner[dev], stream);
     if (scratch_n[dev] < kb + qb) {
         cudaFree(scratch[dev]);
         cudaGetLastError();
@@ -3917,6 +3919,8 @@ bool qsa_block_select_prefilter(const float* pooled, const float* dead, const fl
     struct Scratch { float* kn = nullptr; float* qn = nullptr; float* L = nullptr; uint32_t* bits = nullptr; int32_t* list = nullptr;
                      int32_t* cnt = nullptr; int64_t blocks = 0; };
     static Scratch sc[64];
+    static ScratchOwner owner[64];
+    const ScratchUse use(owner[dev], stream);
     Scratch& x = sc[dev];
     constexpr int64_t NG = qsapf::SUB / 16;
     if (x.blocks < max_blocks) {
