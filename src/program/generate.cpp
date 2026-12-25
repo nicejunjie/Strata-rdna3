@@ -17382,6 +17382,7 @@ int main(int argc, char** argv) {
             std::array<int32_t, 8> pend_tok{};
             std::shared_ptr<strata::spec::SuffixDrafter> look;   ///< [claude 12-24] its prompt and reply, searched for the text being written (few streams)
             int lk = 0;                    ///< its next drafts are that many tokens copied from there (0: a model's)
+            bool copies = false;   // [claude 12-24] its last copied draft held whole
             uint32_t mtp_ring = 0;         ///< [claude 12-24] which filling of the batched MTP drafter's ring is this request's (0: none yet)
 #endif
         };
@@ -18449,6 +18450,7 @@ int main(int argc, char** argv) {
                     sl.nd = 0;
 #if __has_include("strata/core/geometry_selected.hpp")
                     bt_look_kept += sl.lk > 0 ? std::min(kept - 1, used) : 0;
+                    if (sl.lk > 0) sl.copies = kept - 1 >= sl.lk;
                     sl.lk = 0;
 #endif
                     if (!sl.active || !sl.df2_ok || (size_t) b >= slot_df2.size() || kept < 1 || kept > strata::core::Dflash2Drafter::kRows) {
@@ -18752,7 +18754,9 @@ int main(int argc, char** argv) {
                         sl.look->append(sl.ids.data() + had, sl.ids.size() - had);
                         int32_t c[7];
                         const int k = sl.look->propose_after(&sl.x, 1, 7, c);
-                        if (k < 4 || sl.look->last_match() < look_min) continue;
+                        // (a window with a copying stream is another layout, captured once a set of slots: only a full draft is worth it, and a stream's
+                        // first one after twice the match - ordinary replies repeat 16 tokens now and then, and lost 0.4 % to layouts used once)
+                        if (k < 7 || sl.look->last_match() < (sl.copies ? look_min : 2 * look_min)) continue;
                         for (int q = 0; q < k; ++q) { sl.d2[(size_t) q] = c[q]; sl.d2p[(size_t) q] = 0.97f; }
                         sl.nd = sl.lk = k;
                         bt_look += k;
