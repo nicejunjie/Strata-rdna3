@@ -3189,6 +3189,73 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     prime_hw_queues();
+
+    // Experimental early peer access for dual RDNA3.
+    // Enable before loading weights and registering large arenas.
+    {
+        const char* early = std::getenv("STRATA_EARLY_P2P");
+
+        if (early && std::strcmp(early, "1") == 0) {
+            int count = 0;
+            int original = 0;
+
+            if (cudaGetDeviceCount(&count) == cudaSuccess &&
+                count == 2 &&
+                cudaGetDevice(&original) == cudaSuccess) {
+
+                for (int d = 0; d < 2; ++d) {
+                    const int peer = 1 - d;
+                    int can = 0;
+
+                    if (cudaDeviceCanAccessPeer(
+                            &can, d, peer) != cudaSuccess ||
+                        !can) {
+                        std::fprintf(stderr,
+                            "[EARLY P2P] GPU%d -> GPU%d unavailable\n",
+                            d, peer);
+                        (void) cudaGetLastError();
+                        continue;
+                    }
+
+                    if (cudaSetDevice(d) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        continue;
+                    }
+
+                    const auto t0 =
+                        std::chrono::steady_clock::now();
+
+                    const cudaError_t e =
+                        cudaDeviceEnablePeerAccess(peer, 0);
+
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0
+                        ).count();
+
+                    std::fprintf(stderr,
+                        "[EARLY P2P] GPU%d -> GPU%d: "
+                        "%.3f ms, result=%d (%s)\n",
+                        d, peer, ms, (int)e,
+                        cudaGetErrorString(e));
+
+                    std::fflush(stderr);
+                    (void) cudaGetLastError();
+                }
+
+                if (cudaSetDevice(original) != cudaSuccess) {
+                    std::fprintf(stderr,
+                        "[EARLY P2P] Failed to restore device\n");
+                    (void) cudaGetLastError();
+                }
+            } else {
+                std::fprintf(stderr,
+                    "[EARLY P2P] Requires exactly two visible GPUs\n");
+                (void) cudaGetLastError();
+            }
+        }
+    }
+
 #endif
     Options o;
     bool have_tokens = false;
