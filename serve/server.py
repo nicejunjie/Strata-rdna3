@@ -1305,6 +1305,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_name_stop = "stopn" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1735,6 +1736,8 @@ class StrataEngine:
         proc = self.proc                                 # read once: restart() / close() may set it to None meanwhile
         return proc is not None and not getattr(self, "ended", False) and proc.poll() is None
 
+    can_name_stop = False       # STOP <n> ends the request sent with req=<n> (READY ... stopn)
+    asked = 0                   # the number of the last request sent
     # todo 7: after a request's ERR line, how long Service.run waits to see whether the engine ends (an engine that
     # cannot go on prints its ERR, unwinds and exits: ~2 s on a 2-GPU Q4 engine).  ERR_GOES_ON: lines after which the
     # engine certainly waits for its next command (it refused the request before reading it, or failed only this
@@ -1995,7 +1998,22 @@ class StrataEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
+    def _named(self, text: str) -> str:
+        """[claude 12-25] A request's line with its number (req=N, before its other keys), a STOP with the number of the request it is for
+        (the last one sent: requests are sent one after the other).  An engine that does not know the numbers gets the lines as they are."""
+        if not self.can_name_stop:
+            return text
+        if text == "STOP":
+            return f"STOP {self.asked}" if self.asked else text
+        if text.startswith(("GEN ", "GENI ", "BGEN ", "BGENI ")):
+            f = text.split(" ", 3 if text[0] == "B" else 2)
+            self.asked += 1
+            f.insert(len(f) - 1, f"req={self.asked}")
+            return " ".join(f)
+        return text
+
     def _send(self, text: str):
+        text = self._named(text)
         btrace("send>", text[:60])
         try:
             with self.wlock:
@@ -3196,7 +3214,7 @@ class StrataEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            self.proc.stdin.write(self._named(f"{head} {','.join(str(int(t)) for t in ids)}") + "\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -3278,7 +3296,7 @@ class StrataEngine:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
+                        self.proc.stdin.write(self._named("STOP") + "\n")
                         self.proc.stdin.flush()
                     except OSError:
                         pass

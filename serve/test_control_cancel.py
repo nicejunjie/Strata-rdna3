@@ -1,9 +1,11 @@
 """#879: a Stop that arrives while the engine reads the prompt (PP lines, no tokens yet) is sent at once, not after the
 first token."""
+import io
 import os
 import queue
 import sys
 import threading
+import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -44,6 +46,19 @@ class ControlCancelTest(unittest.TestCase):
         for _ in eng._control(threading.Event(), lambda t: None):
             pass
         self.assertEqual(eng.sent, [])
+
+    def test_a_stop_names_its_request(self):
+        eng = server.StrataEngine.__new__(server.StrataEngine)
+        eng.proc = types.SimpleNamespace(stdin=io.StringIO())
+        eng.wlock = threading.Lock()
+        eng._send("GEN 5 temperature=0.6 1,2")
+        eng._send("STOP")
+        self.assertEqual(eng.proc.stdin.getvalue(), "GEN 5 temperature=0.6 1,2\nSTOP\n")   # an engine without the numbers
+        eng.can_name_stop, eng.proc.stdin = True, io.StringIO()
+        for l in ("GEN 5 1,2", "STOP", "BGEN 3 5 pin=4 1,2", "BSTOP 2", "STOP", "BGENI 3 5 /tmp/a b 1,2"):
+            eng._send(l)
+        self.assertEqual(eng.proc.stdin.getvalue().splitlines(),
+                         ["GEN 5 req=1 1,2", "STOP 1", "BGEN 3 5 req=2 pin=4 1,2", "BSTOP 2", "STOP 2", "BGENI 3 5 req=3 /tmp/a b 1,2"])
 
 
 if __name__ == "__main__":

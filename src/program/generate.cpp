@@ -41,6 +41,7 @@
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/request_switches.hpp"
+#include "strata/core/stop_lines.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -15975,7 +15976,7 @@ int main(int argc, char** argv) {
         struct StdinShared {
             std::atomic<bool> stop_req{false};
 #if __has_include("strata/core/geometry_selected.hpp")
-            std::atomic<bool> stop_own{false};   // [claude 12-22] a STOP came after the last GEN / BGEN line: it is that request's, not a stale one
+            strata::core::StopLines stops{stop_req};   // [claude 12-25] whose a STOP is: the request it names, or the last line's
 #endif
             std::mutex mu;
             std::condition_variable cv;
@@ -16025,8 +16026,7 @@ int main(int argc, char** argv) {
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0) st->stop_own.store(false);
-                if (l == "STOP") st->stop_own.store(true);
+                if (st->stops.read(l)) continue;
                 if (l.rfind("BAHEAD ", 0) == 0) { std::lock_guard<std::mutex> lk(st->mu); st->ahead = l.substr(7); continue; }
 #endif
                 if (l == "STOP") { st->stop_req.store(true); continue; }
@@ -16833,7 +16833,11 @@ int main(int argc, char** argv) {
         host_canary("READY");
 #endif
         char ready_buf[64];
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb stopn\n", (long long) o.max_context);   // "stopn": STOP <n> ends the request sent with req=<n>
+#else
         std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP
+#endif
         // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
         // staged limit configured at start (3072 keyless); production sizes it with its key (8705).  Once the planner has applied
         // its limit, the start-up loan and the prompt path's layout are sized again exactly as start-up does it (the last
@@ -19263,7 +19267,7 @@ int main(int argc, char** argv) {
                 }
                 if (leave) break;
                 int b = 0; int64_t now = 0, most = 0;
-                const int r = in_shared->stop_own.load() || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)), kvp_now() - kvp_held_t);
+                const int r = in_shared->stops.stopped(kvp_held) || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)), kvp_now() - kvp_held_t);
                 if (r == -1) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 if (r == -2 || (r == 0 && !batch_on())) {
                     std::printf("ERR %s\n", r == -2 ? "cancelled while it waited for the K/V pool" : "the request is larger than the K/V pool");
@@ -19430,7 +19434,7 @@ int main(int argc, char** argv) {
                 }
             }
 #if __has_include("strata/core/geometry_selected.hpp")
-            stop_req.store(g_kvp_cells > 0 && in_shared->stop_own.load());   // (one behind this request's own line is not: it may have waited for the pool)
+            in_shared->stops.begin(line, g_kvp_cells > 0);   // (one behind this request's own line is not: it may have waited for the pool)
 #else
             stop_req.store(false);   // a STOP that arrived between requests is stale
 #endif
