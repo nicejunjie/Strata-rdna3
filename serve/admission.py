@@ -98,12 +98,19 @@ def delays(young: Ask, aged: Ask, seats: list[int], busy: list[bool], streams: l
                           > max(total, host) // RUN)
 
 
+MOST_PASSED = 16      # (simulated at twice what the cards can do: 4 costs the chats 34 -> 54 s at worst; strata has a bound of its own and does not come here)
+
+
 def pick(asks: list[Ask], seats: list[int], busy: list[bool], streams: list[Stream], total: int, now: float,
          max_passes: int, max_wait: float, host: int = -1, key=None) -> Ask | None:
     """The request that goes next, or None: everybody waits for a stream to end.  `key`: the policy (serve/schedule.py); None: arrival order.
     Under every policy a request that came after the oldest aged one goes in only where it cannot delay that one."""
     aged = min((a for a in asks if not a.anywhere and (a.passes >= max_passes or now - a.since >= max_wait)),
                key=lambda a: (a.since, a.order), default=None)
+    # the prompts are read one after another: a request that has a seat can still be passed at that door, by any number under a policy
+    # that ranks the others first (random; radiance with a long wait).  MOST_PASSED times as many as age it, and it is next
+    if aged is not None and aged.passes >= MOST_PASSED * max_passes and ready(aged, seats, busy, streams, total, host):
+        return aged
     for a in sorted(asks, key=(lambda a: (a.since, a.order)) if key is None else (lambda a: key(a, now))):
         if ready(a, seats, busy, streams, total, host) and (
                 a.anywhere or aged is None or (a.since, a.order) <= (aged.since, aged.order)

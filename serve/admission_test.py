@@ -79,6 +79,14 @@ if __name__ == '__main__':
     chat, big, old_big = Ask(plen=300, since=50.), Ask(plen=90000, since=10.), Ask(plen=90000, since=-90.)
     first = lambda spec, *a: min(a, key=lambda x: policy(spec)(x, 60.))
     assert first('radiance', big, chat) is chat and first('strata', big, chat) is chat and first('strata', old_big, chat) is old_big and first('radiance', old_big, chat) is old_big
+    for spec in ('random:0', 'radiance:1e9', 'strata:1e9'):      # one long request, and for ever two short ones beside it: it goes in after 256 of them
+        old, n = Ask(plen=90000, since=0., order=0), 0
+        asks = [old] + [Ask(plen=100, since=1. + i, order=i + 1) for i in range(2)]
+        while old in asks and n < 1000:
+            n += 1
+            a = pick(asks, [1 << 20] * 4, [True, True, False, False], [], 0, 100. + n, 16, 30., key=policy(spec))
+            asks.remove(a); admitted(a, asks); asks.append(Ask(plen=100, since=100. + n, order=n + 2))
+        assert n <= 257, (spec, n)
     assert first('fifo', big, chat) is big and first('radiance', chat, Ask(plen=9000, since=50., priority=1)).priority == 1
     try: policy('best'); assert False
     except ValueError: pass
