@@ -14138,7 +14138,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude 12-25] a park copies up to gigabytes while the replies stood still (90K tokens: 587 ms, a hundred parks in 90 s of mixed load): between
         // two pieces of it the running slots get a window (set where they are known; STRATA_PARK_WINDOWS=0: as before)
-        std::function<bool()> park_window;
+        std::function<bool(double)> park_window;   // (after how many ms without a window)
         bool park_failed = false;   // a window in it failed: the engine ends, whatever became of the park
         int park_src = -1;          // the slot the starting request copies from after the park: no window that could take its cells
 #endif
@@ -14246,7 +14246,7 @@ int main(int argc, char** argv) {
             bool window_ok = true;
             struct Between { ~Between() { strata::core::g_kv_save_between = nullptr; } } between;
             if (park_window) strata::core::g_kv_save_between = [&] {
-                if (window_ok && !(window_ok = park_window())) park_failed = true;
+                if (window_ok && !(window_ok = park_window(150.0))) park_failed = true;
                 strata::core::progress_at("request: parking the previous conversation");
             };
 #endif
@@ -19312,9 +19312,10 @@ int main(int argc, char** argv) {
         };
 #if __has_include("strata/core/geometry_selected.hpp")
         static const bool park_windows = [] { const char* v = std::getenv("STRATA_PARK_WINDOWS"); return v == nullptr || v[0] != '0'; }();
-        if (park_windows && tp_on) park_window = [&]() -> bool {
-            // (150 ms: a window every 30 ms made a refill of 0.2 s one of 1 s, and the requests behind it waited for that)
-            if (in_prompt_read || !batch_on() || since_win() < 150.0) return true;
+        if (park_windows && tp_on) park_window = [&](double after_ms) -> bool {
+            // (within a copy 150 ms: a window every 30 ms made a refill of 0.2 s one of 1 s, and the requests behind it waited for that.  Before a part of a
+            // read 60 ms: a short part has no stop of its own, 208 ms for 3,500 tokens on slower cards, and came right after a park of 135)
+            if (in_prompt_read || !batch_on() || since_win() < after_ms) return true;
             if (park_src >= 0 && park_src != admit_slot) {
                 // the starting request's source is another slot: its cells stay only while no window has to take runs from anybody, that is while nobody
                 // waits outside the pool and every live slot finds a free run (a window needs one more at most); one that ended uncached goes at the next sync
@@ -21864,7 +21865,7 @@ int main(int argc, char** argv) {
                 if (in_pieces) {
                     size_t most = 0;
                     for (const PfPart& p : pf_parts) most = std::max(most, p.lent.size());
-                    if (!park_window()) { e = "a batch window failed"; return false; }
+                    if (!park_window(150.0)) { e = "a batch window failed"; return false; }
                     for (size_t t0 = 0; t0 < most; t0 += 256) {
                         for (PfPart& p : pf_parts) {
                             const strata::core::OnDevice on(p.dev);
@@ -21886,7 +21887,7 @@ int main(int argc, char** argv) {
                             const strata::core::OnDevice on(p.dev);
                             if (p.lent.size() > t0 && !p.cache->sync_queued(e)) return false;
                         }
-                        if (!park_window()) { e = "a batch window failed"; return false; }
+                        if (!park_window(150.0)) { e = "a batch window failed"; return false; }
                     }
                     for (PfPart& p : pf_parts) {
                         for (const auto& [i, slot] : p.lent) tbl_of(p)[(size_t) i] = slot;
@@ -23723,7 +23724,7 @@ int main(int argc, char** argv) {
                 tr("part next", at, to);
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude 12-25] a prompt's last parts are short (a few hundred tokens, then its last windows) and none of them stops for the replies: before each
-                if (tp_on && o.batch > 0 && park_window && !park_window()) {
+                if (tp_on && o.batch > 0 && park_window && !park_window(60.0)) {
                     std::printf("ERR a batch window failed\n");
                     return 1;
                 }
@@ -23772,7 +23773,7 @@ int main(int argc, char** argv) {
                 }
 #if __has_include("strata/core/geometry_selected.hpp")
                 tr("part rebalanced+lent", at, to);
-                if (tp_on && o.batch > 0 && park_window && !park_window()) {   // (the last part's slots came back and this one's went out: 100 ms and more)
+                if (tp_on && o.batch > 0 && park_window && !park_window(60.0)) {   // (the last part's slots came back and this one's went out: 100 ms and more)
                     std::printf("ERR a batch window failed\n");
                     return 1;
                 }
