@@ -1515,6 +1515,8 @@ struct Dflash2Drafter::Batch {
     float* hs_lg0 = nullptr;                 ///< (other card) [group][kDrafts][R - row0]
     uint32_t* hs_scr0 = nullptr;             ///< (other card) [group] partials
     uint32_t* hs_scr1 = nullptr;             ///< (this card) the same, by position
+    void* hs_ran = nullptr;                  ///< [claude 12-25] the other card's queue the round's half went to (null: no split round to look at)
+    int hs_late = 0;                         ///< rounds in a row in which a card waited in vain
     uint32_t *hs_cnt0 = nullptr, *hs_cnt1 = nullptr;
     size_t xqb = 0, partw = 0;               ///< a group's q8_1 bytes (256-aligned) and partial words
 };
@@ -1988,6 +1990,13 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
         }
     }
     volatile uint32_t* hf = (volatile uint32_t*) b.hs_host;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (b.hs_ran != nullptr) {   // the last round ended on an error between the cards' halves
+        const OnDevice on(b.hs_dev);
+        if (cudaStreamSynchronize((cudaStream_t) b.hs_ran) != cudaSuccess) { err = std::string("dflash2 head split: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        b.hs_ran = nullptr;
+    }
+#endif
     for (int i = 0; i < 4; ++i) hf[i] = 0u;   // both cards finished the last round (draft_many synchronizes)
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -1996,6 +2005,12 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
         const int64_t gxs = (int64_t) ((size_t) b.rows * b.rowb), base = 64 + 8 * (int64_t) b.xqb;   // a slot's rows lie b.rows apart: sent as they are
         if (gxs > (int64_t) b.xqb) return no("the rows' layout");
         const int64_t send = (G - 1) * gxs + kd * (int64_t) b.rowb;
+        // everything that can fail for memory comes before the first launch: the other card's half waits for this one's rows
+        if (b.hs_scr1 == nullptr && cudaMalloc((void**) &b.hs_scr1, 8 * b.partw * 4) != cudaSuccess) { (void) cudaGetLastError(); b.hs_scr1 = nullptr; b.hs_state = -1; return no("no memory for the partials"); }
+        Df2PickSlots z{};
+        const int32_t* given = nullptr;
+        if (!first_list(n, z.first, z.first_below, given, err)) return false;
+        b.hs_ran = ps;
         try {
             {
                 const OnDevice on(b.hs_dev);
@@ -2011,7 +2026,6 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
                 if (hst) cudaEventRecord(he0[3], ps);
                 (void) cudaStreamQuery(ps);
             }
-            if (b.hs_scr1 == nullptr && cudaMalloc((void**) &b.hs_scr1, 8 * b.partw * 4) != cudaSuccess) { (void) cudaGetLastError(); b.hs_state = -1; return no("no memory for the partials"); }
             const Dflash2Drafter* f = ds[0];
             float* lg = (float*) ((uint8_t*) f->logits_ - (int64_t) f->wide_idx_ * (int64_t) f->wide_stride_);
             uint32_t* f1 = (uint32_t*) b.hs_h1;
@@ -2023,7 +2037,6 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
             if (hst) cudaEventRecord(he1[2], cs);
             wait_handoff(f1 + 1, 1u, f1 + 2, 100000000ull, cs);
             if (hst) cudaEventRecord(he1[3], cs);
-            Df2PickSlots z{};
             for (int i = 0; i < n; ++i) {
                 Dflash2Drafter* d = ds[i];
                 z.val[i] = d->topval_; z.tok[i] = d->toptok_; z.hp[i] = b.hsel_of(i, d->rank_); z.anchor[i] = b.d_tab + 32 * i + 16;
@@ -2032,8 +2045,6 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
             z.idx_map = f->dvocab_; z.rank = f->rank_; z.rows = kd;
             z.pred_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.predecessor_codebook").off);
             z.succ_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.successor_codebook").off);
-            const int32_t* given = nullptr;
-            if (!first_list(n, z.first, z.first_below, given, err)) return false;
             struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
             df2_pick_slots_split(z, n, b.hs_scr1, (int64_t) b.partw, (const uint32_t*) (b.hs_h1 + base), (int64_t) b.partw, split, cs,
                                  given == nullptr ? nullptr : [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
@@ -2044,6 +2055,7 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
         }
         return true;
     }
+    b.hs_ran = b.hs_cs;
 #endif
     try {
         {   // the other card: wait for the rows, its rows of every group's head, its partials, publish
@@ -2534,6 +2546,23 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     const double ms = ms_since(t0);
 #if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-25] the split head's flags, as draft() reads them: where a card waited 100 ms in vain the picks may come from an older round's rows.
+    // The round's drafts are dropped, and the other card's queue ends before the next round clears the flags
+    bool drop = false;
+    if (bt != nullptr && bt->hs_ran != nullptr) {
+        const volatile uint32_t* hf = (const volatile uint32_t*) bt->hs_host;
+        static const long fail_at = [] { const char* e = std::getenv("STRATA_DF2_HS_FAIL_AT"); return e ? std::atol(e) : -1L; }();   // (tests)
+        static long split_rounds = 0;
+        drop = hf[2] != 0u || hf[3] != 0u || (fail_at >= 0 && split_rounds++ == fail_at);
+        bt->hs_late = drop ? bt->hs_late + 1 : 0;
+        if (drop) {
+            std::fprintf(stderr, "strata dflash2: the batched head split timed out (CUDA%d waited %u, CUDA%d %u): the round's drafts are dropped (%d in a row)%s\n",
+                         ds[0]->device_, hf[2], bt->hs_dev, hf[3], bt->hs_late, bt->hs_late >= 3 ? "; the head runs on one card from now on" : "");
+            { const OnDevice on(bt->hs_dev); if (cudaStreamSynchronize((cudaStream_t) bt->hs_ran) != cudaSuccess) { err = std::string("dflash2 head split: ") + cudaGetErrorString(cudaGetLastError()); return false; } }
+            if (bt->hs_late >= 3) bt->hs_state = -1;
+        }
+        bt->hs_ran = nullptr;
+    }
     // [claude 12-23] STRATA_DF2_TIME=1: the round's stages by drafting slots and by head path (0 split over both cards, 1 whole head in one
     // pass, 2 short head on one card, 3 not batched: a round a slot), GPU ms from the stamps
     if (tsplit) {
@@ -2569,7 +2598,7 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     for (int i = 0; i < n; ++i) {
         ds[i]->round_finish(n_new[i], pos0[i], drafts[i], probs[i]);
 #if __has_include("strata/core/geometry_selected.hpp")
-        for (int k = kd; k < kDrafts; ++k) { drafts[i][k] = -1; if (probs[i]) probs[i][k] = 0.0f; }
+        for (int k = drop ? 0 : kd; k < kDrafts; ++k) { drafts[i][k] = -1; if (probs[i]) probs[i][k] = 0.0f; }
 #endif
         ds[i]->ms_draft += ms / n;
     }
