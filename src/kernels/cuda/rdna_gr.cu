@@ -63,17 +63,59 @@ struct GrRecv { static constexpr bool on = true; const float* in; const uint32_t
 thread_local GrRecv t_recv{};
 thread_local float* t_recv_mine = nullptr;      // set: a receive is attached
 thread_local long long t_recv_n = 0;
-__device__ __forceinline__ void gr_recv_wait(const GrRecv& r) {
-    if (threadIdx.x == 0) {
-        const uint32_t want = *r.epoch_d + r.k;
-#if defined(__HIP_PLATFORM_AMD__)
-        if (r.vram) { while (__hip_atomic_load(r.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
-        else
+#if defined(STRATA_GR2_TRACE)   // harness only (mxr.cpp): the peer's half "arrives" at a time set by the kernel before; stamp 7 = seen
+__device__ unsigned long long g_gr2_tr[256 * 8], g_gr2_go;
 #endif
-        while (*(const volatile uint32_t*) r.flag < want) strata_spin_pause();
+/// Is the peer's half there?  One group looks at the flag: it lives in uncached memory, and 160 groups reading it held up everything behind it
+/// (harness mxr: 2 us a mixer; every wave looking between its loads: 22 us).  Group 0 passes it on through `relay`, a word in the L2 (its own word of the
+/// device's barrier block), and clears it again behind the kernel's last barrier (gr_recv_done).
+__device__ __forceinline__ bool gr_recv_flag(const GrRecv& r) {
+#if defined(STRATA_GR2_TRACE)
+    { const uint32_t f = __hip_atomic_load(r.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM); asm volatile("" :: "v"(f)); }
+    return wall_clock64() >= *(volatile unsigned long long*) &g_gr2_go;
+#elif defined(__HIP_PLATFORM_AMD__)
+    if (r.vram) return __hip_atomic_load(r.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= *r.epoch_d + r.k;
+    return *(const volatile uint32_t*) r.flag >= *r.epoch_d + r.k;
+#else
+    return *(const volatile uint32_t*) r.flag >= *r.epoch_d + r.k;
+#endif
+}
+/// This wave's look at the relay, no wait.
+__device__ __forceinline__ bool gr_recv_here(const unsigned* relay) {
+    int y = 0;
+    if ((threadIdx.x & 31) == 0) y = __hip_atomic_load(relay, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0;
+    return __builtin_amdgcn_readfirstlane(y) != 0;
+}
+/// The group's one look at the flag itself (`w`: a word of its LDS nobody uses yet): there already is the common case, and costs no relay.
+__device__ __forceinline__ bool gr_recv_look(const GrRecv& r, uint32_t* w) {
+    if (threadIdx.x == 0) *(volatile uint32_t*) w = gr_recv_flag(r) ? 1u : 0u;
+    __syncthreads();
+    const bool y = *(volatile uint32_t*) w != 0;
+    __syncthreads();
+    return y;
+}
+/// `here`: gr_recv_look's answer.
+__device__ __forceinline__ void gr_recv_wait(const GrRecv& r, unsigned* relay, bool here) {
+    if (threadIdx.x < 32 && (!here || blockIdx.x == 0)) {   // wave 0 as a whole: no loop that only one lane is in (it can hang on gfx11)
+#if defined(GO_NORELAY)
+        while (!__builtin_amdgcn_readfirstlane((int) gr_recv_flag(r))) strata_spin_pause();
+#else
+        if (blockIdx.x == 0) {
+            while (!__builtin_amdgcn_readfirstlane((int) gr_recv_flag(r))) strata_spin_pause();
+            __hip_atomic_store(relay, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        } else
+            while (!__builtin_amdgcn_readfirstlane((int) __hip_atomic_load(relay, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT))) strata_spin_pause();
+#endif
+#if defined(STRATA_GR2_TRACE)
+        if (threadIdx.x == 0) g_gr2_tr[blockIdx.x * 8 + 7] = wall_clock64();
+#endif
     }
     __syncthreads();
     __threadfence_system();   // every wave's acquire (else stale lines of the reused inbox)
+}
+/// Behind the last barrier: every group is past the wait.
+__device__ __forceinline__ void gr_recv_done(unsigned* relay) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) __hip_atomic_store(relay, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 __device__ __forceinline__ float gr_recv_add(float mine, float peer, int rank) { return rank == 0 ? mine + peer : peer + mine; }
 __device__ __forceinline__ float4 gr_recv_add(const float4 a, const float4 b, int rank) {
@@ -945,7 +987,6 @@ constexpr int UC2 = 2 * UC, UB2 = N / UC2;   // the up pass: 32 columns (one q8_
 // groups instead of 16, half the L2 traffic and staging work; harness: T1-T6 -0.2..0.4 us a read, T7-T8 even); the
 // per-row arithmetic is the same either way
 #if defined(STRATA_GR2_TRACE)   // [claude 12-15] harness-only phase stamps of rdna_gr_fused2 (never in an engine build)
-__device__ unsigned long long g_gr2_tr[256 * 8];
 #define GR2_ST(i) do { if (threadIdx.x == 0) g_gr2_tr[blockIdx.x * 8 + (i)] = wall_clock64(); } while (0)
 #define GR2_STH(i) do { if (threadIdx.x == 0) g_gr2_tr[blockIdx.x * 8 + (i)] = wall_clock64(); } while (0)
 #else
@@ -1903,6 +1944,8 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 template <int T>
 static void launch_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2<T><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m); }
 #if defined(STRATA_GR2_TRACE)
+__global__ void gr2_go_kernel(int us) { g_gr2_go = wall_clock64() + (unsigned long long) us * 100; }
+void gr2_trace_go(int us, void* s) { gr2_go_kernel<<<1, 1, 0, (cudaStream_t) s>>>(us); }
 void gr2_trace_read(unsigned long long* h) { cudaMemcpyFromSymbol(h, g_gr2_tr, sizeof(g_gr2_tr)); }   // harness only
 #endif
 template <int T>

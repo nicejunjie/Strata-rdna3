@@ -250,6 +250,7 @@ private:
     // [claude] q4lat: the prefix draft head (bind): the round reads the head's first n_dvocab_ rows unless a token at or past them
     // is in the last kHighWindow positions of the session, when it reads all n_full_ rows (exec_full_, the same round's graphs)
     static constexpr int64_t kHighWindow = 512;
+    friend class MtpBatch;   // (kSpecialFrom)
     static constexpr int32_t kSpecialFrom = 248044;   ///< Qwen4's control / added tokens (token_type != 1): the chat template's, not text
     bool high(int64_t tok) const { return tok >= n_dvocab_ && tok < kSpecialFrom; }
     int64_t n_full_ = 0;            ///< the whole head's rows when the prefix is in use (0: no prefix)

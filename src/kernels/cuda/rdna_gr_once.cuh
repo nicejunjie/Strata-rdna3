@@ -42,13 +42,68 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         const int to = ((b - 128) & 3) * 4;
         float (*xsi)[H] = reinterpret_cast<float (*)[H]>(A);
         if (m.a[0].w_inject != nullptr) {
+#if !defined(GO_INJ2)
+            // the four tokens in one pass, everything that does not come from the other card loaded before the wait: these 32 blocks were the
+            // last at the first barrier (harness mxr: 8.5 us after the peer's half arrived, the down blocks 3.1)
+            const int ir = wv & 3;
+            static_assert(sizeof(A) == 2 * H * 4 && sizeof(B) >= 2 * H * 4, "two inject rows each");
+            const float *aR[4], *aB[4], *aI[4]; bool aA[4];
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                const FusedGrArgs& a = m.a[to + x];   // (absent rows repeat row 0's arguments)
+                aR[x] = a.R; aA[x] = a.apply; aI[x] = a.apply ? a.inj_prev : a.R; aB[x] = a.apply ? a.bo_prev : a.R;
+            }
+            uint4 wb[HQ]; float4 r[4], bb[4]; float gi[4];
+            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) ir * D + e0);
+#pragma unroll
+            for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
+            const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                r[x] = *reinterpret_cast<const float4*>(aR[x] + e0 + 4 * t);
+                bb[x] = *reinterpret_cast<const float4*>(aB[x] + h * H + 4 * t);
+                gi[x] = aI[x][c];
+            }
+            if constexpr (RX::on) {
+                gr_recv_wait(rx, m.bar + 14, gr_recv_look(rx, A));
+                float4 pp[4];
+#pragma unroll
+                for (int x = 0; x < 4; ++x) pp[x] = *reinterpret_cast<const float4*>(rx.in + (size_t) (to + x < nt ? to + x : 0) * N + h * H + 4 * t);
+#pragma unroll
+                for (int x = 0; x < 4; ++x) bb[x] = gr_recv_add(bb[x], pp[x], rx.rank);
+            }
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                float4 q = r[x];
+                if (aA[x]) {
+                    const float gw = 2.0f * sigm(gi[x] / (float) HC);
+                    q.x = fmaf(bb[x].x, gw, q.x); q.y = fmaf(bb[x].y, gw, q.y); q.z = fmaf(bb[x].z, gw, q.z); q.w = fmaf(bb[x].w, gw, q.w);
+                }
+                float* o = x < 2 ? reinterpret_cast<float*>(A) + x * H : B + (x - 2) * H;
+                *reinterpret_cast<float4*>(o + 4 * t) = make_float4(q.x * gn.x, q.y * gn.y, q.z * gn.z, q.w * gn.w);
+            }
+            lds_barrier();
+#pragma unroll
+            for (int y = 0; y < 2; ++y) {
+                const int x = (wv >> 2) + 2 * y, k = to + x;
+                const float* o = y == 0 ? reinterpret_cast<const float*>(A) + x * H : B + (x - 2) * H;
+                float acc = 0.0f;
+#pragma unroll
+                for (int qq = 0; qq < HQ; ++qq) {
+                    const int i = (lane + 32 * qq) * 8;
+                    acc = dot8(wb[qq], *reinterpret_cast<const float4*>(o + i), *reinterpret_cast<const float4*>(o + i + 4), acc);
+                }
+                const float s = wsum(acc);
+                if (lane == 0 && k < nt) ip[(k * 8 + slice) * 4 + ir] = s;
+            }
+#else
             const int ir = wv & 3;
             uint4 wb[HQ];
             const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) ir * D + e0);
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
-            if constexpr (RX::on) gr_recv_wait(rx);
+            if constexpr (RX::on) gr_recv_wait(rx, m.bar + 14, false);
 #pragma unroll 1
             for (int k0 = to; k0 < to + 4 && k0 < nt; k0 += 2) {
 #pragma unroll
@@ -81,6 +136,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 }
                 lds_barrier();
             }
+#endif
         }
     } else {
         const int sl = b >> 2, rg = b & 3, c = sl >> 3, e0 = sl * 256;   // 256 values of stream c, 64 rows
@@ -115,8 +171,24 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 for (int p = 0; p < 2; ++p) wd4[j][p] = go_load(qd + row * D + e0 + 128 * kh + 32 * j + 16 * p);
             wds = *reinterpret_cast<const uint2*>(sd + row * (D / 32) + e0 / 32 + 4 * kh);
         }
+        bool here = false;
+        if constexpr (RX::on) here = gr_recv_look(rx, A);
+#if !defined(GO_NOTOUCH)
+        if constexpr (RX::on) if (up && !here) {   // while the peer's half is on its way: the up part's weights into the L2 (no registers to keep them in)
+#if defined(GO_TOUCH2)   // behind this block's own weights
+#pragma unroll
+            for (int j = 0; j < 4; ++j) asm volatile("" : "+v"(wd4[j][0]), "+v"(wd4[j][1]));
+#endif
+            const int8_t* q = m.a[0].r8_up + ((size_t) wuc * N + ub * UC2 + wx * 16 + r16) * LR;
+#pragma unroll 1
+            for (int u = 0; u < 4 && !gr_recv_here(m.bar + 14); ++u) {
+                const go4 v = *reinterpret_cast<const volatile go4*>(q + 64 * u);
+                asm volatile("" :: "v"(v));
+            }
+        }
+#endif
         if constexpr (RX::on) {
-            gr_recv_wait(rx);
+            gr_recv_wait(rx, m.bar + 14, here);
 #pragma unroll
             for (int x = 0; x < 4; x += 2) {   // both halves, two rows at a time: four at once pass 144 registers (4 groups a WGP, GR_ROOM refuses)
                 int at = (e0 & (N - 1)) + el;
@@ -235,7 +307,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             if (k < nt && lane < 16 && (lane & 3) == 0 && a.w_inject != nullptr) a.inject_out[lane >> 2] = s;
         }
     }
-    
+    GR2_STH(6);
     if (!up) { grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x); return; }
     const int ru = wuc * N + ub * UC2 + wx * 16 + hi, rb = ub * UC2 + wx * 16 + hi;   // rows ru + 2 i of token jn
     float rv[8], bv[8], wn[8], gu;
@@ -261,7 +333,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         for (int i = 0; i < 8; ++i) { wn[i] = pw[r2 + 2 * i]; rv[i] = pR[r2 + 2 * i]; }
     }
     grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x);
-    
+    if constexpr (RX::on) gr_recv_done(m.bar + 14);
+    GR2_STH(5);
 
     // ---- up: the folded, quantized lo of every token, then the rows' dots, the gate and the q8_1 tail
     *reinterpret_cast<uint4*>(&A[(t & 15) * 64 + (((t >> 4) + (t & 15)) & 15) * 4]) = reinterpret_cast<const uint4*>(lq)[t];

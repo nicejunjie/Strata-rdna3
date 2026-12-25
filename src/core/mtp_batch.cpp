@@ -2,6 +2,7 @@
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/core/mtp_batch.hpp"
 
+#include "strata/core/dflash2.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/own_dispatch.hpp"
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -126,12 +128,22 @@ bool MtpBatch::init(MtpDrafter& d, int slots, int window, std::string& err) {
     carve(real);
     vram_ += count.used + rb;
     cudaDeviceSynchronize();
+    // a draft head that is the vocabulary's first rows in order: read in steps (head_rows)
+    static const bool steps_on = [] { const char* e = std::getenv("STRATA_BATCH_MTP_STEPS"); return !(e && e[0] == '0'); }();
+    if (const char* e = std::getenv("STRATA_BATCH_MTP_STEP_COST"); e != nullptr && *e) step_cost_ = (float) std::atof(e);   // (tests)
+    bool prefix = steps_on;
+    for (size_t i = 0; prefix && i < d.dvocab_host_.size(); ++i) prefix = d.dvocab_host_[i] == (int32_t) i;
+    special_ = Dflash2Drafter::kSpecialFrom;
+    n_step_ = 0;
+    if (prefix)
+        for (int r : {65536, 131072, (int) d.n_dvocab_})
+            if (r <= (int) d.n_dvocab_ && (n_step_ == 0 || r > step_[n_step_ - 1])) step_[n_step_++] = r;
     ready_ = true;
     std::fprintf(stderr, "strata mtp batch: %d slots, rings of %d cells, %.0f MiB (rings %.0f)\n", slots, W_, (double) vram_ / 1048576.0, (double) rb / 1048576.0);
     return true;
 }
 
-bool MtpBatch::record(int T, int S, const float* hidden, std::string& err) {
+bool MtpBatch::record(int T, int S, int nv, const float* hidden, std::string& err) {
     using namespace strata::kernels;
     MtpDrafter& d = *d_;
     const ModelGeometry& g = *d.g_;
@@ -204,7 +216,6 @@ bool MtpBatch::record(int T, int S, const float* hidden, std::string& err) {
         native_moe_combine_multi(parts_, w_, shared_, y_, N, K, S, cs);
         // ---- the head
         mix("hyper_connection_mixer", 4, S, y_, inj2_, nullptr, sample_);
-        const int nv = (int) d.n_dvocab_;
         if (df2_head_wide_takes(d.dhead_type_))
             df2_head_wide_t(d.dhead_type_, d.dhead_, xq_, (int64_t) (N / 32) * 36, logits_, (int64_t) nv * 4, nv, nv, N, S, 1, cs);
         else
@@ -221,6 +232,26 @@ bool MtpBatch::record(int T, int S, const float* hidden, std::string& err) {
         return false;
     }
     return true;
+}
+
+int MtpBatch::head_rows(const Row* rows, int T, int S) {
+    if (n_step_ < 2) return (int) d_->n_dvocab_;
+    for (int t = 0; t < T; ++t) {
+        const int32_t w = rows[t].token;
+        if (w >= special_) continue;
+        for (int k = 0; k < n_step_; ++k) far_[rows[t].slot][(size_t) k] += ((w >= step_[k] ? 1.0f : 0.0f) - far_[rows[t].slot][(size_t) k]) / 32.0f;
+    }
+    // words gained a stream by reading on to step k, against what the reading costs (step_cost_ of a window's words for 64K rows)
+    int best = 0;
+    float most = 0.0f;
+    for (int k = 1; S > 0 && k < n_step_; ++k) {
+        float g = 0.0f;
+        for (int i = 0; i < S; ++i) g += far_[rows[i].slot][0] - far_[rows[i].slot][(size_t) k];
+        g = g / (float) S - step_cost_ * (float) (step_[k] - step_[0]) / 65536.0f;
+        if (g > most) { most = g; best = k; }
+    }
+    if (S > 0) ++rounds_at_[best];
+    return step_[best];
 }
 
 bool MtpBatch::run_on(cudaStream_t s) {
@@ -273,13 +304,14 @@ bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::st
         ((volatile int32_t*) h_out_)[i] = -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const Key key{Tp, S, hidden};
+    const int nv = head_rows(rows, T, S);
+    const Key key{Tp, S, nv, hidden};
     auto it = execs_.find(key);
     if (it == execs_.end()) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t x = nullptr;
         if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp batch: begin capture"; return false; }
-        const bool ok = record(Tp, S, hidden, err);
+        const bool ok = record(Tp, S, nv, hidden, err);
         const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
         size_t nodes = 0;
         if (!ok || ce != cudaSuccess || cudaGraphInstantiate(&x, graph, 0) != cudaSuccess) {
@@ -291,7 +323,7 @@ bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::st
         cudaGraphDestroy(graph);
         if (od_ == nullptr && own_dispatch_enabled()) od_ = new OwnDispatch(device_, cs_);
         if (od_ != nullptr) od_->note(x, nodes);
-        std::fprintf(stderr, "strata mtp batch: %d rows, %d drafts: %zu launches\n", Tp, S, nodes);
+        std::fprintf(stderr, "strata mtp batch: %d rows, %d drafts, %d words: %zu launches\n", Tp, S, nv, nodes);
         it = execs_.emplace(key, x).first;
     }
     cudaError_t oe = cudaSuccess;

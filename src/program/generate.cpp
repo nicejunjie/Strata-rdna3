@@ -21348,7 +21348,10 @@ int main(int argc, char** argv) {
                             const bool mi = cudaMemGetInfo(&fr, &tot) == cudaSuccess;
                             for (int64_t c = kOwnChunk; mi && c >= 1024 && took == 0; c -= 256) {
                                 need = strata::prefill::Prefill::bytes_needed(g, *p.ses, c, true);
-                                if (need > 0 && (uint64_t) fr >= need + (1ull << 30) && cudaMalloc((void**) &p.own, (size_t) need) == cudaSuccess) { p.own_bytes = need; p.own_T = took = c; }
+                                // what is still to come: the window graphs and their floor, the other stage's help buffers (under a quarter of these),
+                                // 128 MiB to spare.  It was a flat 1 GiB, 6 MiB from refusing (measured use after this point: 330 MiB)
+                                const uint64_t after = o.batch > 1 ? strata::core::Verifier::kGraphFloorBytes + strata::core::Verifier::kBatchGraphsBytes + need / 4 + (128ull << 20) : 1ull << 30;
+                                if (need > 0 && (uint64_t) fr >= need + after && cudaMalloc((void**) &p.own, (size_t) need) == cudaSuccess) { p.own_bytes = need; p.own_T = took = c; }
                                 else { (void) cudaGetLastError(); p.own = nullptr; }
                                 if (!tiers) break;
                             }

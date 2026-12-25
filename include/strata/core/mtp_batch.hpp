@@ -8,6 +8,7 @@
 #if __has_include("strata/core/geometry_selected.hpp")
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -33,7 +34,7 @@ public:
     bool ready() const { return ready_; }
     uint64_t vram_bytes() const { return vram_; }
     int window() const { return W_; }
-    void reset(int slot) { first_[slot] = next_[slot] = 0; }      ///< an empty ring
+    void reset(int slot) { first_[slot] = next_[slot] = 0; far_[slot].fill(0.0f); }      ///< an empty ring
     int32_t next_cell(int slot) const { return next_[slot]; }     ///< the cell the ring continues at (0 with an empty one: anywhere)
     /// `hidden`: residual rows, hc * n_embd floats each (this card).  rows[0, S): the drafting slots' last rows, one a slot; rows[S, T): the
     /// other new rows.  A slot's rows continue its ring; a gap empties it first.  out / prob: S drafts.  S == 0: the K/V only.
@@ -43,7 +44,8 @@ public:
     bool finish(int32_t* out, float* prob, std::string& err);
     cudaStream_t stream() const { return cs_; }
 private:
-    bool record(int T, int S, const float* hidden, std::string& err);
+    bool record(int T, int S, int nv, const float* hidden, std::string& err);
+    int head_rows(const Row* rows, int T, int S);
     void release();
     MtpDrafter* d_ = nullptr;
     bool ready_ = false;
@@ -53,9 +55,20 @@ private:
     int live_ = 0;   ///< the launched round's drafts
     cudaStream_t cs_ = nullptr;
     OwnDispatch* od_ = nullptr;
-    struct Key { int T, S; const float* h; bool operator<(const Key& o) const { return T != o.T ? T < o.T : S != o.S ? S < o.S : h < o.h; } };
+    struct Key { int T, S, nv; const float* h; bool operator<(const Key& o) const { return T != o.T ? T < o.T : S != o.S ? S < o.S : nv != o.nv ? nv < o.nv : h < o.h; } };
     std::map<Key, cudaGraphExec_t> execs_;
     int32_t first_[kSlots] = {}, next_[kSlots] = {};
+    /// The draft head is read as far as the replies' own words need (a prefix vocabulary only): 64K rows cover English and code, but half to
+    /// three quarters of a Chinese, Japanese, Korean or Russian text lies past them and could never be drafted.  Per slot: the share of its
+    /// last ~32 tokens past each step's end; a round reads the longest step whose words are worth its reading time.
+    static constexpr int kSteps = 3;
+    int step_[kSteps] = {}, n_step_ = 0;
+    int32_t special_ = 0;   ///< control tokens (from here on) do not count
+    std::array<float, kSteps> far_[kSlots] = {};
+    /// The share of a stream's words that must lie in each further 64K rows to pay for reading them: 0.15 ms of a 17.8 ms window at 16 streams
+    /// (0.9 %), a drafted word being worth about 0.37 of a stream's words a window: 2.4 % breaks even, twice that decides
+    float step_cost_ = 0.05f;
+    uint64_t rounds_at_[kSteps] = {};
     // the round's integers, mapped and on the card: tok, src, slot, cell [kRows] each, then posk, posq, dslot, dlast, dfirst
     static constexpr int kTok = 0, kSrc = 32, kSlot = 64, kCell = 96, kPosK = 128, kPosQ = 256, kDSlot = 768, kDLast = 784, kDFirst = 800, kInts = 816;
     int32_t *h_in_ = nullptr, *m_in_ = nullptr, *in_ = nullptr;
