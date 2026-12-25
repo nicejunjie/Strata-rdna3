@@ -318,6 +318,41 @@ class MoveTests(MoveCase):
                     self.assertFalse(kept.exists())
                     self.assertEqual(same.read_bytes(), self.files["models/gyro-s/b.gguf"])   # had been there: stays
 
+    def test_a_resumed_move_that_moves_nothing_is_still_remembered(self):
+        self.cut_off(1)
+        self.assertIsNotNone(mm.interrupted(self.old))
+        with self.copy_mode():
+            r = mm.move(self.old, self.new, cancelled=lambda: True)
+            self.assertEqual((r["stopped"], r["files_moved"]), (True, 0))
+            self.assertIsNotNone(mm.interrupted(self.old))                           # the first run's file is still in the new folder
+            with mock.patch.object(mm, "_copy_verified", side_effect=mm.MoveError("io", "no")), self.assertRaises(mm.MoveError):
+                mm.move(self.old, self.new)
+            self.assertIsNotNone(mm.interrupted(self.old))
+            mm.leave(self.old, self.new)
+        self.check_old_whole()
+
+    def test_a_file_set_aside_gets_its_name_back_when_ours_does_not_come(self):
+        dst = self.new / "models/gyro-s/a.gguf"
+        dst.parent.mkdir(parents=True)
+        dst.write_bytes(b"theirs")
+        real = mm._copy_verified
+        for how in (mm.Stopped(), mm.MoveError("io", "no")):
+            def copy(src, to, *rest):
+                if to == dst:
+                    raise how
+                return real(src, to, *rest)
+            with self.subTest(how=how), self.copy_mode(), mock.patch.object(mm, "_copy_verified", side_effect=copy):
+                try:
+                    mm.move(self.old, self.new)
+                except mm.MoveError:
+                    pass
+                self.assertEqual(dst.read_bytes(), b"theirs")
+                self.assertEqual(list(self.new.rglob("*.strata-old")), [])
+        with self.copy_mode():
+            mm.leave(self.old, self.new)
+        self.check_old_whole()
+        self.assertEqual(dst.read_bytes(), b"theirs")
+
     def check_old_whole(self):
         for rel, data in self.files.items():
             self.assertEqual((self.old / rel).read_bytes(), data, rel)
