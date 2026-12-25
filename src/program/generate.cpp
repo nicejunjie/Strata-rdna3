@@ -17376,6 +17376,8 @@ int main(int argc, char** argv) {
             int pend = 0;
             int64_t pend_p0 = 0;
             std::array<int32_t, 8> pend_tok{};
+            std::shared_ptr<strata::spec::SuffixDrafter> look;   ///< [claude 12-24] its prompt and reply, searched for the text being written (few streams)
+            int lk = 0;                    ///< its next drafts are that many tokens copied from there (0: a model's)
             uint32_t mtp_ring = 0;         ///< [claude 12-24] which filling of the batched MTP drafter's ring is this request's (0: none yet)
 #endif
         };
@@ -17383,6 +17385,9 @@ int main(int argc, char** argv) {
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
+#if __has_include("strata/core/geometry_selected.hpp")
+        int64_t bt_look = 0, bt_look_kept = 0;   // [claude 12-24] drafts copied from the stream's own text, and how many held
+#endif
         double bt_draft = 0;   // [claude ms-20261214] G4b: draft passes (inside emit)
         int64_t bt_reused = 0;   // [claude 12-15] slot-windows that kept their drafts (no draft round)
         int64_t bt_ctx_passes = 0;   // [claude 12-15] step 4: slot drafter context passes (rows kept while windows had no drafts)
@@ -18005,6 +18010,8 @@ int main(int argc, char** argv) {
                         // [claude 12-23] above 8 streams one draft each at most: a second one for a few of them sends the draft stage back to two
                         // rounds (15 streams in 32 rows: 4.1 -> 5.1 ms) for rows accepted less often than a first draft's
                         if (A > 8) extra[a] = std::min(extra[a], 1);
+                        // [claude 12-24] a stream that copies earlier text takes what it can: these drafts nearly always hold
+                        if (A <= 4 && bs[(size_t) active[a]].lk > 0) extra[a] = std::min(want[a], batch_rows_max() / A - 1);
 #endif
                     }
                     spare = 0;
@@ -18016,7 +18023,7 @@ int main(int argc, char** argv) {
                     if (batch_uneven(A, W)) {
                         static const double worth = [] { const char* e = std::getenv("STRATA_BATCH_ROW_WORTH"); return e && e[0] ? std::atof(e) : 0.3; }();
                         for (int a = 0; a < A; ++a) {
-                            if (extra[a] < 2) continue;
+                            if (extra[a] < 2 || bs[(size_t) active[a]].lk > 0) continue;
                             double p = (double) bs[(size_t) active[a]].d2p[0], sum = 0.0;
                             for (int q = 1; q < extra[a]; ++q) sum += p *= (double) bs[(size_t) active[a]].d2p[(size_t) q];
                             if (sum < worth * (extra[a] - 1)) extra[a] = 1;
@@ -18337,6 +18344,10 @@ int main(int argc, char** argv) {
                     const int used = nrow[t] - 1, kept = keep[b];
                     const int nd_before = sl.nd;
                     sl.nd = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    bt_look_kept += sl.lk > 0 ? std::min(kept - 1, used) : 0;
+                    sl.lk = 0;
+#endif
                     if (!sl.active || !sl.df2_ok || (size_t) b >= slot_df2.size() || kept < 1 || kept > strata::core::Dflash2Drafter::kRows) {
                         sl.pend = 0;
                         continue;
@@ -18619,6 +18630,28 @@ int main(int argc, char** argv) {
 #endif
                         }
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-24] a stream that writes out earlier text again (an edited file, a quotation): after 16 tokens that match, the next seven come
+                // from there instead of the drafters'.  Up to 4 streams (rows to spare); the drafters keep their context.  STRATA_BATCH_LOOKUP=0: off,
+                // N: the shortest match
+                static const int look_min = [] { const char* e = std::getenv("STRATA_BATCH_LOOKUP"); return e && *e ? std::atoi(e) : 16; }();
+                if (look_min >= 3 && A <= 4 && nd > 0) {
+                    for (int i = 0; i < nd; ++i) {
+                        BSlot& sl = bs[(size_t) who[i]];
+                        if (!sl.active || !sl.df2_ok || sl.ids.empty()) continue;
+                        if (sl.look == nullptr) sl.look = std::make_shared<strata::spec::SuffixDrafter>(look_min, 64, (size_t) std::max<int64_t>(4096, (int64_t) sl.ids.size() + sl.max_new));
+                        if (sl.look->size() > sl.ids.size()) sl.look->reset();
+                        const size_t had = sl.look->size();
+                        sl.look->append(sl.ids.data() + had, sl.ids.size() - had);
+                        int32_t c[7];
+                        const int k = sl.look->propose_after(&sl.x, 1, 7, c);
+                        if (k < 4 || sl.look->last_match() < look_min) continue;
+                        for (int q = 0; q < k; ++q) { sl.d2[(size_t) q] = c[q]; sl.d2p[(size_t) q] = 0.97f; }
+                        sl.nd = sl.lk = k;
+                        bt_look += k;
+                    }
+                }
+#endif
                 bt_draft += msd(wd, Clock::now());
             }
 #endif
@@ -18740,6 +18773,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: DFlash2 slot drafts: %.2f ms/window drafting (in emit), %.2f tokens a window, %.2f slot drafts kept a window, %.2f context passes a window\n",
                                  bt_draft / w, (double) bt_rows / w, (double) bt_reused / w, (double) bt_ctx_passes / w);
                 bt_draft = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (bt_look > 0) std::fprintf(stderr, "strata batch: %lld drafts copied from the streams' own text, %lld accepted\n", (long long) bt_look, (long long) bt_look_kept);
+                bt_look = bt_look_kept = 0;
+#endif
                 bt_reused = 0;
                 bt_ctx_passes = 0;
 #endif
@@ -18983,6 +19020,7 @@ int main(int argc, char** argv) {
 #endif
         for (;;) {
             line_drain_ms = 0.0;
+            admit_slot = -1;   // (a request refused after its admission: its slot gives the pool's cells back before the next window, not at the next line)
 #if __has_include("strata/core/geometry_selected.hpp")
             if (!kvp_held.empty()) {
                 bool leave = false;
@@ -21724,6 +21762,18 @@ int main(int argc, char** argv) {
                     seg_cur_set = true;
                     seg_ran = seg_cur.path;
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                // read ahead by the pipeline, but this part goes another way (tensor parallel from some length on): from the start again
+                if (ra.use && (seg_cur.path == strata::program::segment_plan::Path::TP || seg_cur.path == strata::program::segment_plan::Path::DP)) {
+                    ra.use = false;
+                    ++ra.dropped;
+                    sp.ahead_drop();
+                    strata::core::session_zero(ss, g, nullptr, main_cs);
+                    cudaStreamSynchronize(main_stream);
+                    std::fprintf(stderr, "strata batch: the prompt read ahead to %lld is read again: its request is read by %s\n", (long long) ra.m,
+                                 strata::program::segment_plan::path_name(seg_cur.path));
+                }
+#endif
                 if (seg_cur.path == strata::program::segment_plan::Path::TP) {
                     // [claude] TP prefill: both GPUs read every layer of the same chunks (Prefill::run_tp); a head to the
                     // next K/V block boundary first (the pipeline, as DP); a prompt it cannot take goes on below
@@ -22791,6 +22841,16 @@ int main(int argc, char** argv) {
                 int64_t c0 = -1, c1 = -1;   // the first place this prompt is read to, and whether only windows follow
                 for (const int64_t to : cuts) if (to > at) { if (c0 < 0) c0 = to; else if (to > c0 && c1 < 0) c1 = to; }
                 if (at == 0 && c0 > 0 && (c0 == n - 1 || (c0 == turn_at && c1 == n - 1 && windows_ok(c0, c1)))) ra.first = c0;
+                // read ahead for another cut than this request's first (a pin the announcement did not name): dropped before anything is read.  A
+                // first part through the windows would start from the state behind the whole prompt
+                if (ra.use && (at != 0 || c0 != ra.m || windows_ok(0, c0))) {
+                    ra.use = false;
+                    ++ra.dropped;
+                    sp.ahead_drop();
+                    strata::core::session_zero(ss, g, nullptr, main_cs);
+                    cudaStreamSynchronize(main_stream);
+                    std::fprintf(stderr, "strata batch: the prompt read ahead to %lld is read again: its request's first cut is %lld\n", (long long) ra.m, (long long) c0);
+                }
             }
 #endif
             for (const int64_t to : cuts) {

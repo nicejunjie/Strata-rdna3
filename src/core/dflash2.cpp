@@ -2314,6 +2314,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
                                            cudaHostGetDevicePointer((void**) &m_first, h_first, 0) != cudaSuccess)) { err = "dflash2: the first drafts' list"; return false; }
                 for (int i = 0; i < n; ++i) h_first[i] = -1;
                 z.first = m_first;
+                // where this drafter is sure of its own first draft it keeps it (0.8, replayed on 15 texts: 4 streams +0.8..1.5 %); 2: never
+                static const float own_from = [] { const char* e = std::getenv("STRATA_DF2_FIRST_OWN"); return e ? (float) std::atof(e) : 0.8f; }();
+                z.first_below = own_from;
                 struct Arg { int n; int32_t* f; } a{n, h_first};
                 kernels::df2_pick_slots(z, n, cs, [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
             } else kernels::df2_pick_slots(z, n, cs);

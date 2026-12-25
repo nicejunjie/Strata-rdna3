@@ -1196,9 +1196,9 @@ __device__ __forceinline__ float quad_score(const float4 (&kk)[8], const float4*
     }
     return score;
 }
-__global__ void __launch_bounds__(256) block_scores_quad_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
-                                                                const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
-                                                                int nq, int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
+__device__ __forceinline__ void block_scores_quad_body(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                       const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                       int nq, int64_t max_blocks, float* __restrict__ out) {
     __shared__ __align__(16) float4 qs[MQ * IDX_HEADS * (IDX_DIM / 4)];
     __shared__ int64_t s_nbid[MQ], s_nkv[MQ];
     constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
@@ -1240,6 +1240,20 @@ __global__ void __launch_bounds__(256) block_scores_quad_kernel(const float* __r
             if (j4 == 0 && valid && b < s_nbid[qi]) out[(int64_t) qi * max_blocks + b] = score;
         }
     }
+}
+__global__ void __launch_bounds__(256) block_scores_quad_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                                 const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                                 int nq, int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
+    block_scores_quad_body(pooled, dead, q_idx, steps, nq, max_blocks, out);
+}
+/// A batch window's rows in one launch, grid.y = a run of up to MQ rows of one slot: the slot's keys are read once for them, not once a row (128 B a
+/// cell, row and layer: 1.8 ms of a 16-row window at 64K).  The quad kernel's text, so the per-row kernels' score bits.
+struct ScoreRuns { const float* pooled[kScoreRowsMax]; const float* dead[kScoreRowsMax]; uint8_t first[kScoreRowsMax], n[kScoreRowsMax]; };
+__global__ void __launch_bounds__(256) block_scores_runs_kernel(ScoreRuns g, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                                int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
+    const int z = blockIdx.y, t0 = g.first[z];
+    block_scores_quad_body(g.pooled[z], g.dead[z], q_idx + (size_t) t0 * IDX_HEADS * IDX_DIM, steps + (size_t) t0 * kStepCount, g.n[z], max_blocks,
+                           out + (size_t) t0 * max_blocks);
 }
 #endif
 
@@ -1817,6 +1831,21 @@ bool qsa_block_scores_window(const float* const* pooled, const float* const* dea
     if (nq <= 0) return true;
     if (nq > kScoreRowsMax || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     ScoreRowKeys keys{};
+    // rows of one slot (a stream's drafts) read its keys together (STRATA_MS_SCORES_RUNS=0: once a row)
+    static const bool runs_on = [] { const char* v = std::getenv("STRATA_MS_SCORES_RUNS"); return !(v && v[0] == '0'); }();
+    static const unsigned rgrid = [] { const char* v = std::getenv("STRATA_MS_SCORES_RUNS_GRID"); const int g = v ? std::atoi(v) : 0; return g > 0 ? (unsigned) g : 256u; }();
+    ScoreRuns rn{};
+    int nr = 0;
+    for (int64_t z = 0; z < nq; ++z) {
+        if (nr > 0 && rn.pooled[nr - 1] == pooled[z] && rn.n[nr - 1] < MQ) { ++rn.n[nr - 1]; continue; }
+        rn.pooled[nr] = pooled[z]; rn.dead[nr] = dead[z]; rn.first[nr] = (uint8_t) z; rn.n[nr++] = 1;
+    }
+    if (runs_on && nr < nq) {
+        block_scores_runs_kernel<<<dim3(rgrid, (unsigned) nr), 256, 0, (cudaStream_t) stream>>>(rn, q_idx, steps, max_blocks, scores);
+        const cudaError_t er = cudaGetLastError();
+        if (er != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_window runs: %s\n", cudaGetErrorString(er)); std::exit(1); }
+        return true;
+    }
     for (int64_t z = 0; z < nq; ++z) { keys.pooled[z] = pooled[z]; keys.dead[z] = dead[z]; }
     block_scores_window_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(keys, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();

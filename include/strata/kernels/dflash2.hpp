@@ -151,6 +151,7 @@ struct Df2PickSlots {
     const float* hp[kDf2BatchSlots]; const int32_t* anchor[kDf2BatchSlots]; int32_t* out_tok[kDf2BatchSlots]; float* out_prob[kDf2BatchSlots];
     const int32_t* idx_map; const uint16_t* pred_cb; const uint16_t* succ_cb;
     int rank, rows;
+    float first_below = 2.0f;         ///< ... taken where the selector's own pick has a smaller probability than this
     const int32_t* first = nullptr;   ///< [claude 12-24] a slot's first draft given (another drafter's; -1: the selector's own): the later ones follow it
 };
 /// `before_select`: called when the candidates are queued, before the selector (which reads `first`) is

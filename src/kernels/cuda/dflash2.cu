@@ -487,6 +487,10 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
         if (z.rings != nullptr) { kring = (const float*) z.rings[i]; vring = (const float*) z.rings[kDf2BatchSlots + i]; }
 #endif
     }
+#if defined(__HIPCC__)
+    // addresses read from memory are generic: their loads would be flat ones, and every wait for local memory would wait for them too
+    kring = (const float*) (const __attribute__((address_space(1))) float*) kring; vring = (const float*) (const __attribute__((address_space(1))) float*) vring;
+#endif
     constexpr int HD = 128, NQB = GQA * 8 / QB, GS = Df2Log2<GQA>::v, NHQ = KV * GQA, QG = GQA * 8 / 32, CH = kDf2Chunk;
     constexpr int QS = 132, PSS = QB + 1;
     constexpr int DPT = QB * HD / NT / QPT;   // PV: dims a thread
@@ -537,7 +541,8 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
             const float* kr = key_row(kring, kblk, live ? k : 0);
 #pragma unroll 4
             for (int d = 0; d < HD; d += 4) {
-                const float4 kv = live ? *reinterpret_cast<const float4*>(kr + d) : make_float4(0.f, 0.f, 0.f, 0.f);
+                float4 kv = *reinterpret_cast<const float4*>(kr + d);   // (a key past the last: key 0's row, not used: no branch around the loads)
+                if (!live) kv = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
                 for (int i = 0; i < QBS; ++i) {
                     const float4 qv = *reinterpret_cast<const float4*>(&Qs[(qs0 + i) * QS + d]);
@@ -605,7 +610,8 @@ __global__ void __launch_bounds__(NT) attn_part_q4_kernel(const float* __restric
                 for (int i = 0; i < QPT; ++i) pv[i] = Ps[(j * 32 + t) * PSS + pq + i];
 #pragma unroll
                 for (int j4 = 0; j4 < DPT; j4 += 4) {
-                    const float4 va = live ? *reinterpret_cast<const float4*>(vr + j4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                    float4 va = *reinterpret_cast<const float4*>(vr + j4);
+                    if (!live) va = make_float4(0.f, 0.f, 0.f, 0.f);
                     const float vv[4] = {va.x, va.y, va.z, va.w};
 #pragma unroll
                     for (int i = 0; i < QPT; ++i)
@@ -1186,7 +1192,7 @@ const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
                               const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob
 #if __has_include("strata/core/geometry_selected.hpp")
-                              , int first = -1
+                              , int first = -1, float first_below = 2.0f
 #endif
                               ) { STRATA_KACQ();
     __shared__ float vp[256];
@@ -1222,7 +1228,7 @@ const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __
             out_tok[i] = tok[i * kDf2TopK + bj];
             out_prob[i] = 1.0f / z;
 #if __has_include("strata/core/geometry_selected.hpp")
-            if (i == 0 && first >= 0) out_tok[0] = first;   // [claude 12-24] another drafter's first draft
+            if (i == 0 && first >= 0 && out_prob[0] < first_below) out_tok[0] = first;   // [claude 12-24] another drafter's first draft
 #endif
             prev = out_tok[i];
         }
@@ -1250,7 +1256,7 @@ __global__ void topk_merge_slots_kernel(const Df2PickSlots z) {
 }
 __global__ void select_slots_kernel(const Df2PickSlots z) {
     const int i = blockIdx.x;
-    select_body(z.hp[i], z.val[i], z.tok[i], z.pred_cb, z.succ_cb, z.rank, z.rows, z.anchor[i], z.out_tok[i], z.out_prob[i], z.first ? z.first[i] : -1);
+    select_body(z.hp[i], z.val[i], z.tok[i], z.pred_cb, z.succ_cb, z.rank, z.rows, z.anchor[i], z.out_tok[i], z.out_prob[i], z.first ? z.first[i] : -1, z.first_below);
 }
 #endif
 

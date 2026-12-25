@@ -143,6 +143,8 @@ void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk,
 /// [claude] layer split, fused-path help: out[i] = ids[i] when flag[ids[i]] == want, else ne (the dummy expert that
 /// collects the pairs the other card computes, so neither card's grouping hands it their rows)
 void help_remap(const int32_t* ids, const uint8_t* flag, int want, int32_t* out, int64_t n, int ne, void* stream);
+/// n 32-bit words by a kernel, either side mapped host memory: a small piece the next step waits for does not queue behind the experts on the copy engine.
+void copy_words(void* dst, const void* src, int64_t n, void* stream);
 /// [claude] out[i] = ne for i in [r0, r1), ids[i] elsewhere (out may equal ids): one half's pairs on the dummy expert
 void ids_dummy_range(const int32_t* ids, int32_t* out, int64_t n, int64_t r0, int64_t r1, int ne, void* stream);
 void ids_spread(int32_t* ids, int64_t n, int ne, const uint8_t* flag, int want, void* stream);   // [claude] loan-20261128 canary (test only)

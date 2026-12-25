@@ -287,6 +287,9 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 const float* q = rx.in + (size_t) (16 * s2 + jn < nt ? 16 * s2 + jn : 0) * N + rb;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) bv[s2][i] = gr_recv_add(bv[s2][i], q[2 * i], rx.rank);
+                // the first token's sums are done before the second's loads: else 24 registers spill, and a kernel with private memory
+                // may get fewer waves at a time on a full card while its barrier needs all of them (gr_room_of refuses such a kernel)
+                asm volatile("" : "+v"(bv[s2][0]), "+v"(bv[s2][1]), "+v"(bv[s2][2]), "+v"(bv[s2][3]), "+v"(bv[s2][4]), "+v"(bv[s2][5]), "+v"(bv[s2][6]), "+v"(bv[s2][7]));
             }
         }
         const float* pw = m.w_norm;

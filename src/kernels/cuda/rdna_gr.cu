@@ -1763,12 +1763,12 @@ static volatile float* inj_rec() {
 bool gr_room_of(const void* kernel, int grid, int dev, const char* what) {
 #if defined(STRATA_USE_HIP)
     // (not hipOccupancyMaxActiveBlocksPerMultiprocessor: it counts half of a WGP's local memory)
-    int cus = 0, regs = 0, lds = 0;
+    int cus = 0, regs = 0, lds = 0, priv = 0;
     hipFunction_t f = nullptr;
     hipDeviceProp_t pr;
     if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || cus <= 0 || hipGetFuncBySymbol(&f, kernel) != hipSuccess ||
         hipFuncGetAttribute(&regs, HIP_FUNC_ATTRIBUTE_NUM_REGS, f) != hipSuccess || hipFuncGetAttribute(&lds, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, f) != hipSuccess ||
-        regs <= 0 || hipGetDeviceProperties(&pr, dev) != hipSuccess)
+        hipFuncGetAttribute(&priv, HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f) != hipSuccess || regs <= 0 || hipGetDeviceProperties(&pr, dev) != hipSuccess)
         return true;   // unknown: as before
     // a WGP: 4 SIMDs of 16 wave32 slots, 128 KiB of local memory; a SIMD's registers: 1536 in steps of 24, gfx1102 / gfx1103 1024 in steps of 16
     const bool small = std::strncmp(pr.gcnArchName, "gfx1102", 7) == 0 || std::strncmp(pr.gcnArchName, "gfx1103", 7) == 0;
@@ -1776,9 +1776,10 @@ bool gr_room_of(const void* kernel, int grid, int dev, const char* what) {
     const int per = std::min(waves / WV, lds > 0 ? (128 << 10) / ((lds + 1023) / 1024 * 1024) : 1 << 20);
     static const int test_cus = [] { const char* v = std::getenv("STRATA_TEST_GR_WGPS"); return v ? std::atoi(v) : 0; }();   // a smaller card, for the tests
     if (test_cus > 0) cus = test_cus;
-    const bool ok = (long long) grid * 100 <= (long long) cus * per * 77;
+    // (private memory, registers spilled: the runtime may run fewer waves at a time when the card has no room for it, and the barrier would stand)
+    const bool ok = priv == 0 && (long long) grid * 100 <= (long long) cus * per * 77;
     static const bool log = std::getenv("STRATA_GR_ROOM_LOG") != nullptr;
-    if (log || !ok) std::fprintf(stderr, "strata mixer: %s needs %d groups on the card at once, GPU %d holds %d x %d (%d registers, %d bytes): %s\n", what, grid, dev, cus, per, regs, lds, ok ? "ok" : "too few to spare, the form without that barrier runs instead");
+    if (log || !ok) std::fprintf(stderr, "strata mixer: %s needs %d groups on the card at once, GPU %d holds %d x %d (%d registers, %d bytes, %d private): %s\n", what, grid, dev, cus, per, regs, lds, priv, ok ? "ok" : "too few to spare, the form without that barrier runs instead");
     return ok;
 #else
     return true;
@@ -1959,6 +1960,10 @@ static thread_local bool g_wide_q8 = false;
 bool rdna_gr_wide_q8() { return g_wide_q8; }
 const void* rdna_gr_barrier_words(int dev) { return dev >= 0 && dev < 64 ? g_gr_bar[dev] : nullptr; }
 void gr_receive_attach(float* mine, long long n, const TpXArgs& tx) {
+    if (t_recv_mine != nullptr) {   // the sum before was never taken in: the window's text would be wrong without a word
+        std::fprintf(stderr, "strata mixer: a sum over both cards is still to be received when the next one starts\n");
+        std::exit(1);
+    }
     t_recv = GrRecv{tx.my_inbox, tx.my_flag, tx.epoch_d, tx.k, tx.rank, tx.vram};
     t_recv_mine = mine; t_recv_n = n;
 }
@@ -2084,6 +2089,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
             m.bar = g_gr_bar[dev];
             cudaStream_t st = (cudaStream_t) stream;
             g_wide_q8 = a[0].q8_mixed != nullptr;
+            gr_receive_settle(stream);
             switch (np / 2) {
                 case 5: launch_half_wide<5>(m, st); break;
                 case 6: launch_half_wide<6>(m, st); break;
@@ -2103,6 +2109,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr) return false;
     m.bar = g_gr_bar[dev];
     cudaStream_t st = (cudaStream_t) stream;
+    gr_receive_settle(stream);
     switch (n_tok) {
         case 9: launch_wide<9>(m, st); break;
         case 10: launch_wide<10>(m, st); break;
