@@ -22306,10 +22306,26 @@ int main(int argc, char** argv) {
 #endif
                     return b0 - q > std::max<int64_t>(C_read, o.short_read);
                 };
+#if __has_include("strata/core/geometry_selected.hpp")
+                // A read that gives way copies its state to its slot (0.3 - 0.5 s at 140K) and hands the borrowed expert slots back (0.25 s):
+                // the replies get a window before and after the copy, not one after it all (1.1 s)
+                auto window_between = [&]() -> bool {
+                    if (!tp_on || !batch_on() || since_win() < 30.0) return true;
+                    in_prompt_read = true;
+                    std::string we;
+                    const bool ok = batch_step() && tpv[0].wait_commit(we);
+                    in_prompt_read = false;
+                    if (!ok) batch_fatal = true;
+                    return ok;
+                };
+#endif
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && keeps_parts &&
                                      rest_reads_alike(q);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (can && !window_between()) { err = "a batch window failed"; return true; }
+#endif
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -22341,6 +22357,9 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
                                              "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
                                      std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (!window_between()) { err = "a batch window failed"; return true; }
+#endif
                         err = "yield";
                         return true;
                     }
