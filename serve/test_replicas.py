@@ -157,6 +157,39 @@ class RouteChoice(unittest.TestCase):
         self.assertEqual(selected, [1])
 
 
+class Leaving(unittest.TestCase):
+    def test_a_reply_left_early_is_read_to_its_end_before_the_next_one_starts(self):
+        class Solo(FakeEngine):
+            def __init__(self):
+                super().__init__(0)
+                self.free_at_drain = []
+                self.silent = False
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                try:
+                    yield from (7, 8, 9)
+                finally:                                            # what the engine does with STOP: read to DONE
+                    self.free_at_drain.append(not e.run_locks[e.engines.index(self)].locked())
+                    if self.silent:
+                        raise RuntimeError("the engine never answered the stop")
+        e = ReplicaEngine([Solo(), Solo()], load_tokens=3000)
+        gen = e.generate([1, 2, 3], 10, {}, None)
+        self.assertEqual(next(gen), 7)
+        gen.close()
+        drained = e.engines[0].free_at_drain + e.engines[1].free_at_drain
+        self.assertEqual(drained, [False])                          # the replica was still held
+        self.assertFalse(any(x.locked() for x in e.run_locks))
+        self.assertEqual(e.inflight, [0, 0])
+        for x in e.engines:
+            x.silent = True
+        gen = e.generate([1, 2, 3], 10, {}, None)
+        next(gen)
+        with self.assertRaises(RuntimeError):                       # and what goes wrong there is heard
+            gen.close()
+        self.assertFalse(any(x.locked() for x in e.run_locks))
+        self.assertEqual(e.inflight, [0, 0])
+
+
 class ReplicaService(unittest.TestCase):
     def start(self, slots=4, n=2):
         import serve.server as server
