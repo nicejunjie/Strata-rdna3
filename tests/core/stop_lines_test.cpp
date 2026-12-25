@@ -59,6 +59,34 @@ int main() {
         check(!stop, "... unless a STOP between requests does not count (no shared pool)");
         check(!s.read("QUIT") && !s.read("BSTOP 1"), "other lines go on to the loop");
     }
+    {   // a bare STOP while the last line's request waits behind the one that runs (a shared pool)
+        const std::string c = "BGEN 1 100 4,5,6";
+        StopLines s(stop);
+        s.read(old);
+        s.begin(old, true);
+        s.read(c);
+        s.read("STOP");
+        check(!stop, "the old form leaves the request that runs alone when another line came after it");
+        s.begin(c, true);
+        check(stop, "... and ends the one it was for");
+        s.read(old);
+        s.begin(old, true);
+        check(!stop, "... and nobody else");
+        s.read(c);
+        s.begin(c, true);                  // seen once, then held until the pool has room
+        s.read("STOP");
+        check(stop && s.stopped(c), "a request that began and is held is ended too");
+    }
+    {
+        StopLines s(stop);
+        s.read(old);
+        s.begin(old, false);
+        s.read(b);
+        s.read("STOP");
+        check(stop, "no shared pool: it ends what runs, as before");
+        s.begin(b, false);
+        check(!stop, "... and not the next one");
+    }
     std::printf("stop_lines_test: %s\n", bad == 0 ? "all passed" : "FAILED");
     return bad != 0;
 }

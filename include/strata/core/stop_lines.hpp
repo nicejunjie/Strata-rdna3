@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -27,8 +28,17 @@ public:
     /// A line arrived.  True: it was a STOP and is dealt with.
     bool read(const std::string& l) {
         std::lock_guard<std::mutex> g(mu_);
-        if (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0) { own_ = false; return false; }
-        if (l == "STOP") { own_ = true; flag_.store(true); return true; }
+        if (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0) {
+            own_ = last_begun_ = false;
+            last_ = std::hash<std::string>{}(l);
+            return false;
+        }
+        if (l == "STOP") {
+            own_ = true;
+            // the last line's request still waits behind the one that runs, and begin() will take this STOP for it: the running one goes on
+            if (last_begun_ || !own_counts_) flag_.store(true);
+            return true;
+        }
         if (l.rfind("STOP ", 0) != 0) return false;
         const uint64_t n = std::strtoull(l.c_str() + 5, nullptr, 10);
         if (n == 0) return true;                       // names nobody
@@ -39,6 +49,8 @@ public:
     /// The serve loop starts on line `l`.  `own_counts`: a bare STOP behind the last line read is this request's.
     void begin(const std::string& l, bool own_counts) {
         std::lock_guard<std::mutex> g(mu_);
+        own_counts_ = own_counts;
+        if (std::hash<std::string>{}(l) == last_) last_begun_ = true;
         const uint64_t n = request_of(l);
         const bool named = n != 0 && std::find(named_.begin(), named_.end(), n) != named_.end();
         if (n != 0) {
@@ -59,7 +71,10 @@ private:
     mutable std::mutex mu_;
     std::vector<uint64_t> named_;
     uint64_t running_ = 0;
-    bool own_ = false;
+    bool own_ = false;          // a bare STOP came behind the last line read
+    size_t last_ = 0;           // that line (its hash)
+    bool last_begun_ = true;    // ... and whether begin() has seen it (no line yet: whatever runs)
+    bool own_counts_ = false;   // begin()'s, for the lines behind it
 };
 
 }  // namespace strata::core
