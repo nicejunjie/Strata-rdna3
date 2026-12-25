@@ -108,6 +108,22 @@ class Setup(unittest.TestCase):
                 self.assertEqual((eng / "BUILD.json").read_text(encoding="utf-8"), text)
             self.assertIn("--prebuilt", said[0])
 
+    def test_a_first_engine_is_said_to_be_the_original_projects_before_it_is_fetched(self):
+        import setup
+        for get, args in ((setup.get_prebuilt, ({"arch": 89}, "gpu")), (setup.get_prebuilt_hip, ({"arch": "gfx1100"},))):
+            for url, told in ((setup.PREBUILT_URL, True), ("https://example.org/dl/", False)):
+                order = []
+                with tempfile.TemporaryDirectory() as tmp, mock.patch.object(setup, "ROOT", Path(tmp)), \
+                        mock.patch.object(setup, "engine_dir", lambda toolkit=13: Path(tmp) / "engine"), \
+                        mock.patch.object(setup.acquisition, "require", lambda what: None), mock.patch.object(setup, "_urlopen", mock.Mock()), \
+                        mock.patch.object(setup, "source_version", lambda: "0.1.46"), \
+                        mock.patch.object(setup, "warn", lambda m, *a: order.append(m)), mock.patch.object(setup, "say", lambda *a: None), \
+                        mock.patch.object(setup, "download", side_effect=lambda *a, **k: order.append("download") or (_ for _ in ()).throw(KeyError)):
+                    with self.assertRaises(KeyError):
+                        get(url, *args)
+                self.assertEqual(order[-1], "download")
+                self.assertEqual(any("original project's build" in m for m in order[:-1]), told, (get.__name__, url))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4374,7 +4374,7 @@ def engine_from_feed(eng: Path, updating: bool = False) -> Path | None:
         # a first engine may be upstream's, and is said to be; an update never takes it by itself (no_engine_source)
         upstream = not updating and not release_source.feed() and not env.get("STRATA_UPDATE_FEED")
         if upstream:
-            say(f"  ({release_source.SOURCE['project']} publishes no ready-made engine: this is {REPO}'s, without this project's work)")
+            say_whose_engine(release_source.UPSTREAM_FEED)
         run = subprocess.run([sys.executable, str(ROOT / "strata.py"), "update", "--no-control", "--output", "json",
                               *(["--feed", release_source.UPSTREAM_FEED] if upstream else [])],
                              env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=3600)
@@ -4448,6 +4448,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
                 continue
             warn(f"no ready-made AMD engine at {base} ({e})")
             return engine_from_feed(eng, updating)
+    say_whose_engine(base)
     say("  Downloading the ready-made Strata engine for AMD GPUs (with the ROCm libraries it uses) ...")
     download(base + WIN_HIP_ASSET, z, "Strata AMD engine")
     try:
@@ -5249,6 +5250,7 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
                     return got
             warn(f"no ready-made engine at {base} ({e})" + ("" if updating else ": compiling instead"))
             return None
+    say_whose_engine(base)
     say("  Downloading the ready-made Strata engine" + (" (CUDA 12, experimental)" if int(toolkit) == 12 else "") + " ...")
     download(base + asset, z, "Strata engine")
     try:
@@ -5351,6 +5353,14 @@ def engine_update_note() -> None:
             warn(f"the installed engine ({meta.get('version') or 'unknown version'}) is older than this Strata expects: "
                  "starting it as it is. Starting never updates anything; run "
                  + ("UPDATE.bat" if WIN else "./update.sh") + " (or `strata install --update`) to update it")
+
+
+def say_whose_engine(base) -> None:
+    """[rdna3 fork] Before a ready-made engine is fetched from the original project: say whose build it is."""
+    if f"github.com/{REPO}/" in str(base):
+        from strata_control import release_source
+        warn(f"this ready-made engine is the original project's build ({REPO}): it does not have the changes of "
+             f"{release_source.SOURCE['project']}, which publishes none of its own")
 
 
 def no_engine_source(url_base) -> bool:
