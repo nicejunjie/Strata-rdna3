@@ -759,6 +759,11 @@ endif()
   if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS)
     # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
     # synthetic GGUF shards at the real expert dimensions
+    if(NOT MSVC)
+      add_executable(q8g_table_test tests/core/q8g_table_test.cpp)   # the exp2 table's index belongs to its table
+      target_link_libraries(q8g_table_test PRIVATE strata_engine)
+      add_test(NAME q8g_table_test COMMAND q8g_table_test)
+    endif()
     add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
     target_link_libraries(expert_layout_test PRIVATE strata_engine)
     add_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)

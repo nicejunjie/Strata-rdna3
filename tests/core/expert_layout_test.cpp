@@ -186,6 +186,19 @@ void arena() {
     bool ok = load(pack, 2, 512, err);
     check(ok, "the v4 manifest of the split layer loads" + (ok ? "" : ": " + err));
     if (!ok) return;
+    {   // numbers no pack can mean end with a message, and the layout loaded before stays
+        const fs::path bad = d.path / "bad";
+        fs::create_directories(bad);
+        const std::string good = text(at(wa, 3), B.filename().string() + "," + B.filename().string() + ",");
+        for (const auto& [from, to, what] : {std::tuple{"\n1 13 8 ", "\n1 9999 8 ", "a type id no ggml has"}, std::tuple{"\n1 13 8 ", "\n1 -3 8 ", "a negative type id"},
+                                             std::tuple{"n_expert 2,", "n_expert 0,", "no experts"}, std::tuple{"n_expert 2,", "n_expert 600,", "more experts than the model"}}) {
+            std::string t = good, e;
+            t.replace(t.find(from), std::strlen(from), to);
+            write_text(bad / "native_experts.txt", t);
+            const bool loaded = load(bad, 2, 512, e);
+            check(!loaded && !e.empty(), std::string("native_experts.txt with ") + what + " is refused");
+        }
+    }
     const ExpertLayout& L = strata::kernels::cpu::expert_layout();
     ok = strata::core::check_experts_gguf(A.string(), L, err);
     check(ok, "check_experts_gguf: every span is its tensor" + (ok ? "" : ": " + err));

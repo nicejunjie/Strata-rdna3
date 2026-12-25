@@ -19763,6 +19763,13 @@ int main(int argc, char** argv) {
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (!req_env.empty() && o.batch > 0) {   // the switches are the engine's, not a stream's: they would change the replies that are running
+                std::printf("ERR bad request: strata_tune env= is not possible with parallel requests (--batch)\n");
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             {   // [claude] per-request A/B: this request's switches, before anything of it reads one
                 // (every GEN/GENI starts from the start-up values)
                 std::string said;

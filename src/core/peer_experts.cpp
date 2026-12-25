@@ -1,6 +1,7 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
 
+#include "strata/core/bounded_wait.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -386,8 +387,15 @@ bool PeerExperts::finish(float* out, std::string& err) {
         const cudaStream_t completion = primary?transport_->primary_stream:stream_;
         // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!wait_bounded([&] { e = cudaStreamQuery(completion); return e != cudaErrorNotReady; }, [] {}, gpu_stall_s())) {
+            err = "peer experts: the helper card did not finish within " + std::to_string((int) gpu_stall_s()) + " s";
+            return false;
+        }
+#else
         while ((e = cudaStreamQuery(completion)) == cudaErrorNotReady) {
         }
+#endif
         if (!ck(e, "finish", err)) return false;
     }
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -454,6 +462,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
+        src_->note_async_read(b, refill_);   // #1237, as at the start: a stage buffer is not recycled under the copy
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
