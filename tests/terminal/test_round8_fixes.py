@@ -21,6 +21,34 @@ def runner_for(**kw) -> Runner:
     return Runner(S.LaunchSettings(family="qwen", model="IQ3_XXS", context=32768, vision="off", **kw), catalog=catalog(HW_12))
 
 
+class ASlowDisk(unittest.TestCase):
+    """A big model on a slow disk loads for more than ten minutes: the launcher and the owner host both wait for it."""
+
+    def test_launcher_and_host_wait_half_an_hour(self):
+        from strata_control import runtime
+        home = Home()
+        home.__enter__()
+        self.addCleanup(home.__exit__)
+        asked = []
+
+        def start(name, *, wait):
+            asked.append(wait)
+            return {"ok": True}
+        r = runner_for()
+        with mock.patch.object(runtime, "start", start), mock.patch.object(runtime, "status", lambda name: {"state": "stopped"}), \
+                mock.patch.multiple(r, stop_others=mock.DEFAULT, check_port_free=mock.DEFAULT, log_marks=mock.DEFAULT, report_drafting=mock.DEFAULT):
+            r.start()
+        self.assertGreaterEqual(asked[0], 1800)
+        host = mock.Mock()
+        with mock.patch.object(runtime, "Host", host):
+            runtime.main(["--host", "slow", "--startup-wait", str(asked[0])])
+        self.assertEqual(host.call_args.args[2], asked[0])
+        with self.assertRaisesRegex(Exception, "no saved profile|not found|does not exist|No profile|profile"):
+            runtime.start("slow-missing", wait=asked[0])      # the wait itself is accepted
+        with self.assertRaisesRegex(Exception, "start wait"):
+            runtime.start("slow-missing", wait=asked[0] + 1)
+
+
 class EngineExitIsExplained(unittest.TestCase):
     """F5 (L3): an Arc engine died with 'No device of requested type available' and the person saw only 'server_exited'."""
 
