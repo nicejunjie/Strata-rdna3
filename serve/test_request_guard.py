@@ -162,6 +162,14 @@ class Numbers(Http):
         self.assertEqual(self.post("/settings", b'{"defaults": {"temperature": NaN}}')[0], 400)
         self.assertEqual(self.post("/v1/chat/completions", self.chat(temperature=0.25, top_p=1e-3))[0], 200)
 
+    def test_json_nested_too_deeply_is_a_400(self):
+        for depth in (300, 1000, 3000, 100000):
+            tools = b'[{"type": "function", "function": {"name": "f", "parameters": ' + b'{"a": ' * depth + b"1" + b"}" * depth + b"}}]"
+            for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                with self.subTest(depth=depth, path=path):
+                    body = json.dumps(self.chat())[:-1].encode() + b', "input": "x", "tools": ' + tools + b"}"
+                    self.assertIn(self.post(path, body)[0], (200, 400) if depth == 300 else (400,))
+
     def test_sampling_values(self):
         for bad in (float("nan"), float("inf"), 10 ** 400, "nan", "1e999"):
             with self.subTest(bad=str(bad)[:9]), self.assertRaisesRegex(ValueError, "temperature: a number"):

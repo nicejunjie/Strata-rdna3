@@ -3,6 +3,8 @@ import json
 import io
 import os
 import subprocess
+import sys
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -43,6 +45,51 @@ class ResidentEngine(StrataEngine):
 
     def generate(self, *args, **kwargs):
         yield from self.reply.generate(*args, **kwargs)
+
+
+STOPPED_TWICE = """
+import sys, time
+sys.path.insert(0, {root!r})
+from serve import server
+server.Service.begin_drain = lambda self: 1
+def drain(self, timeout):
+    print("DRAINING", flush=True)
+    time.sleep(60)
+    return 1
+server.Service.wait_for_drain = drain
+server.MockEngine.close = lambda self: print("ENGINE CLOSED", flush=True)
+sys.exit(server.main(["--port", "0", "--shutdown-timeout", "60", "--ready-file", {ready!r}]))
+"""
+
+
+@unittest.skipIf(os.name == "nt", "POSIX signals")
+class StoppedTwice(unittest.TestCase):
+    def test_a_second_stop_signal_during_the_drain_still_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = Path(tmp) / "ready.json"
+            script = Path(tmp) / "run.py"
+            script.write_text(STOPPED_TWICE.format(root=str(Path(__file__).resolve().parents[1]), ready=str(ready)))
+            child = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     env={**os.environ, "XDG_CONFIG_HOME": tmp, "XDG_STATE_HOME": tmp, "PYTHONUNBUFFERED": "1"})
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(child.kill)
+            for _ in range(300):
+                if ready.exists() or child.poll() is not None:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(ready.exists())
+            child.terminate()
+            seen = ""
+            for line in child.stdout:
+                seen += line
+                if "DRAINING" in line:
+                    break
+            child.terminate()
+            seen += child.communicate(timeout=20)[0]
+            self.assertIn("ENGINE CLOSED", seen)
+            self.assertFalse(ready.exists())
+            self.assertEqual(child.returncode, 8)
+            self.assertNotIn("Traceback", seen)
 
 
 class Lifecycle(unittest.TestCase):

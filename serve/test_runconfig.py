@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -25,6 +26,19 @@ CFG = {"exe": "engine/strata.exe", "args": ["--pack", "data/packs/q2_0", "--kv",
        "sampling": {"temperature": 0.7, "presence_penalty": 1.5},
        "mcp_servers": {"files": {"command": "npx", "args": ["-y", "server-filesystem", "."]}},
        "cors_origins": ["http://localhost:3000"]}
+
+
+@unittest.skipIf(os.name == "nt", "POSIX file modes")
+class Private(unittest.TestCase):
+    def test_a_config_only_its_owner_can_read_stays_that_way(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.json"
+            for mode in (0o600, 0o644):
+                path.write_text(json.dumps(CFG))
+                path.chmod(mode)
+                bak = runconfig.save(path, {**CFG, "port": 8081})
+                self.assertEqual([p.stat().st_mode & 0o777 for p in (path, bak)], [mode, mode])
+                self.assertEqual((json.loads(path.read_text())["port"], json.loads(bak.read_text())["port"]), (8081, 8080))
 
 
 class Apply(unittest.TestCase):
