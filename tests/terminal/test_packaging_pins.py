@@ -113,6 +113,12 @@ class Launchers(unittest.TestCase):
     def test_start_here_setup_and_update_use_it(self):
         bat = (ROOT / "START-HERE.bat").read_text(encoding="utf-8")
         self.assertLess(bat.index('if exist "python\\python.exe" goto bundled'), bat.index("call :findpy"))
+        # the Python installer from python.org runs only once its signature has been looked at
+        fetch = next(line for line in bat.splitlines() if "python.org/ftp" in line)
+        self.assertLess(fetch.index("Invoke-WebRequest"), fetch.index("Get-AuthenticodeSignature"))
+        self.assertLess(fetch.index("Get-AuthenticodeSignature"), fetch.index("Start-Process"))
+        self.assertLess(len(fetch), 8000)                             # cmd's longest line is 8191 characters
+        self.assertNotIn("%TEMP%", bat)
         self.assertIn("START-HERE.bat", (ROOT / "SETUP.bat").read_text(encoding="utf-8"))
         self.assertIn("START-HERE.bat", (ROOT / "UPDATE.bat").read_text(encoding="utf-8"))
         sh = (ROOT / "setup.sh").read_text(encoding="utf-8")

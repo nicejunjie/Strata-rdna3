@@ -22,8 +22,10 @@ call :findpy
 if defined PY goto venv
 :pyorg
 echo  Downloading the Python installer from python.org ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; Invoke-WebRequest -UseBasicParsing https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe -OutFile \"$env:TEMP\strata-python-setup.exe\""
-if exist "%TEMP%\strata-python-setup.exe" "%TEMP%\strata-python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0
+rem installed only when its signature is valid and is the Python Software Foundation's (checked by Windows); a new name each time, so nothing older is run
+rem (an inherited module path of PowerShell 7 would keep Windows PowerShell from finding its signature check)
+set "PSModulePath="
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol='Tls12'; $f=Join-Path $env:TEMP ('strata-python-'+[Guid]::NewGuid().ToString('N')+'.exe'); try { Invoke-WebRequest -UseBasicParsing https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe -OutFile $f; $s=Get-AuthenticodeSignature -LiteralPath $f; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Python Software Foundation(,|$)') { throw ('the download is not signed by the Python Software Foundation ('+$s.Status+'); it was not run') }; Start-Process -FilePath $f -ArgumentList '/quiet','InstallAllUsers=0','PrependPath=1','Include_launcher=1','Include_test=0' -Wait } catch { Write-Host (' '+$_.Exception.Message) } finally { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $f }"
 call :findpy
 if defined PY goto venv
 echo.
