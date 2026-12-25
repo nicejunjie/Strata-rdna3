@@ -29,8 +29,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 // The copies are complete on return; the residency refresh is queued on the legacy stream like the restore's.
 // `queued`: the copies are only queued on the private copy stream, the refresh is ordered after them on the device,
 // and the caller synchronizes the device before it reads or writes either state.
+// `from_page` (states of the shared K/V pool only): pages [0, from_page) are the same on both sides already and are not copied
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool include_index, std::string& error, bool queued = false);
+                          int64_t upto, bool include_index, std::string& error, bool queued = false,
+                          int64_t from_page = 0);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// Test: how many of the pages [0, pages) differ between the two states (every pool, byte for byte); -1: could not compare
+int64_t conversation_kv_differ(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, int64_t pages);
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-23] the indexer's keys of the first `upto` tokens alone: for two sessions of one shared K/V pool, where the cells change hands by their
 // runs.  Queued: the caller synchronizes the device before and after.

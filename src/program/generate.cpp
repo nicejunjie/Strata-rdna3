@@ -13752,6 +13752,8 @@ int main(int argc, char** argv) {
         // move to the TP sessions copies every resident page again (no credit for them) - the 12-17 340K chain caught it
         bool tp_read_dirty = false;
 #endif
+        // [claude 12-25] the leading pages of the batch slot being filled that hold this state's K/V already (slot_keep_*): not moved to the pair
+        int64_t tp_slot_has = 0;
         std::string tp_pre_err;
         auto tp_pre_join = [&]() -> int64_t {   // the precopy's pages (0: none, or it failed)
             if (tp_pre_th.joinable()) tp_pre_th.join();
@@ -13795,7 +13797,7 @@ int main(int argc, char** argv) {
             tp_clean_cells = -1;
             const int64_t skip = want_tp ? std::max(pre, clean) : (tp_back_skip_env && tp_moved_cells > 0 && PSc > 0 ? tp_moved_cells / PSc : 0);
 #if __has_include("strata/core/geometry_selected.hpp")
-            const int64_t rskip = want_tp ? (tp_read_dirty ? 0 : clean) : skip;   // (resident: never the precopy's pages)
+            const int64_t rskip = want_tp ? std::max(tp_slot_has, tp_read_dirty ? 0 : clean) : skip;   // (resident: never the precopy's pages)
             strata::core::g_tp_resident_skip_pages = rskip;
             if (want_tp) tp_read_dirty = false;
             tp_turn_clean = -1;
@@ -17711,6 +17713,11 @@ int main(int argc, char** argv) {
         strata::core::BatchFailRule fail_rule;
         int64_t kvp_waits = 0, kvp_peak = 0;
         std::vector<char> kvp_wait((size_t) std::max(o.batch, 0), 0);   // live slots without their next run: not in the windows
+        // [claude 12-25] a long read gives way several times, and a chat goes on in the slot that held it: the slot still has the cells
+        // [0, slot_keep_cells) the live state was filled from (copy_from_slot), so the copy back brings only the pages behind them.  Any change of the
+        // slot's page table below that, a read that starts lower, or a finished copy ends the claim.  STRATA_SLOT_KEEP=0: every page, as before
+        int slot_keep = -1;
+        int64_t slot_keep_cells = 0;
         auto kvp_map = [&](size_t b, int64_t r0) -> bool {   // slot b's runs [r0, ..) into its tables, every layer of both cards; no window reads them yet
             std::vector<int32_t>& t = kvp_table[b];
             const std::vector<int32_t>& run = kvp.s[b].runs;
@@ -17719,8 +17726,14 @@ int main(int argc, char** argv) {
             for (int64_t q = p0; q < n; ++q) {
                 const int64_t k = q / kvp_rp;
                 const int32_t to = (int32_t) (k < (int64_t) run.size() ? (int64_t) run[(size_t) k] * kvp_rp + q % kvp_rp : q % kvp_rp);
-                if (t[(size_t) q] != to) { t[(size_t) q] = to; p1 = q + 1; }
+                if (t[(size_t) q] != to) {
+                    if ((int) b == slot_keep) slot_keep_cells = std::min(slot_keep_cells, q * strata::kernels::qsa_real_shapes().page_size);
+                    t[(size_t) q] = to;
+                    p1 = q + 1;
+                }
             }
+            if ((int) b == slot_keep)   // (a run it does not own any more may look unchanged in the table)
+                slot_keep_cells = std::min(slot_keep_cells, (int64_t) run.size() * kvp_rp * strata::kernels::qsa_real_shapes().page_size);
             for (size_t r = 0; r < 2; ++r) {
                 const strata::core::OnDevice on_r(tp_dev[r]);
                 const strata::core::SessionState& u = *bslot_ss[r][b];
@@ -17899,7 +17912,7 @@ int main(int argc, char** argv) {
             return v != nullptr && v[0] != '\0' && v[0] != '0';
 #endif
         }();
-        auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+        auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e, int64_t from_page = 0) -> bool {
 #if __has_include("strata/core/geometry_selected.hpp")
             {   // [claude 12-15] the async batch commit (commit_slot_prefixes) lands before a slot's state is read or written
                 std::string we;
@@ -17936,7 +17949,7 @@ int main(int argc, char** argv) {
                         if (!strata::core::conversation_checkpoint_copy(from, to, ids, STRATA_LV_G(k), e, queued)) return failed();
                         for (int64_t j = so.q0; j < so.q1; ++j)
                             if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j],
-                                                                    STRATA_LV_G(k), upto, true, e, queued)) return failed();
+                                                                    STRATA_LV_G(k), upto, true, e, queued, from_page)) return failed();
                     }
                     continue;
                 }
@@ -17944,7 +17957,7 @@ int main(int argc, char** argv) {
                 if (!strata::core::conversation_checkpoint_copy(from, to, ids, STRATA_LV_G(k), e, queued)) return failed();
                 for (int64_t j = 0; j < from.qsa_alloc; ++j)
                     if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                            to.qsa_states[to.qsa_ord0 + j], STRATA_LV_G(k), upto, true, e, queued))
+                                                            to.qsa_states[to.qsa_ord0 + j], STRATA_LV_G(k), upto, true, e, queued, from_page))
                         return failed();
             }
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
@@ -17987,10 +18000,38 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude 12-15] TP batch: the prompt's state on the pair first (a copy: the stages keep it, and stay where the
             // conversation is - the flag back below, or the request after this one would move this state over its own prompt's)
-            if (tp_on && !tp_to(true, upto, e)) return false;
+            static const bool keep_on = [] { const char* v = std::getenv("STRATA_SLOT_KEEP"); return v == nullptr || v[0] != '0'; }();
+            const int64_t kept = keep_on && tp_on && slot_copy_direct && g_kvp_cells > 0 && slot_keep == b
+                                     ? std::max<int64_t>(0, std::min(slot_keep_cells, upto)) / strata::kernels::qsa_real_shapes().page_size : 0;
+            slot_keep = -1;   // (a copy that fails leaves nothing to rely on)
+            tp_slot_has = kept;
+            const bool moved = !tp_on || tp_to(true, upto, e);
+            tp_slot_has = 0;
+            if (kept > 0) tp_read_dirty = true;   // the pair's own sessions did not get those pages
+            if (!moved) return false;
 #endif
             if (slot_copy_direct) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (!direct_slot_copy(true, b, ids, e, kept)) return false;
+                static const bool keep_check = [] { const char* v = std::getenv("STRATA_SLOT_KEEP_CHECK"); return v != nullptr && v[0] == '1'; }();
+                if (keep_check && kept > 0) {   // test: the pages it did not bring against a full move of the live state
+                    tp_state_tp = false;
+                    tp_moved_cells = tp_clean_cells = -1;
+                    if (!tp_to(true, upto, e)) return false;
+                    int64_t bad = 0;
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        const strata::core::OnDevice on_k(STRATA_LV_DEV(k));
+                        const strata::core::SessionState &x = STRATA_LV_SS(k), &y = *bslot_ss[k][(size_t) b];
+                        for (int64_t j = 0; j < x.qsa_alloc; ++j) {
+                            const int64_t d = strata::core::conversation_kv_differ(x.qsa_states[x.qsa_ord0 + j], y.qsa_states[y.qsa_ord0 + j], STRATA_LV_G(k), upto, kept);
+                            bad += d < 0 ? 1000000 : d;
+                        }
+                    }
+                    std::fprintf(stderr, "strata batch: slot %d keep check: %lld pages kept, %lld differ\n", b, (long long) kept, (long long) bad);
+                }
+#else
                 if (!direct_slot_copy(true, b, ids, e)) return false;
+#endif
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = STRATA_LV_SS(k);
@@ -20741,6 +20782,9 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            slot_keep = -1;
+#endif
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
                 const auto t0 = Clock::now();
@@ -20756,6 +20800,10 @@ int main(int argc, char** argv) {
                     from_live = false;
                 } else {
                     checks.clear();   // the main session's checkpoints were of the conversation it held before
+#if __has_include("strata/core/geometry_selected.hpp")
+                    slot_keep = slot_source;
+                    slot_keep_cells = slot_ck != nullptr ? (int64_t) slot_ck->ids.size() : (int64_t) bs[(size_t) slot_source].ids.size();
+#endif
                     // a read that gave way, the same request again (into its own slot): on with it - its segments and
                     // checkpoints as if it had not stopped
                     if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
@@ -21065,6 +21113,9 @@ int main(int argc, char** argv) {
             tp_clean_cells = -1;
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+#if __has_include("strata/core/geometry_selected.hpp")
+            slot_keep_cells = std::min(slot_keep_cells, read_from);   // (cells read again are not the slot's)
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
             reading = std::max<int64_t>(0, (int64_t) ids.size() - (part_asked > 0 && resume > 0 ? resume - part_asked : read_from));
             reading = std::max(reading, read_before);

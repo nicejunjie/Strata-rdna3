@@ -244,7 +244,7 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 } // namespace
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool index, std::string& error, bool queued) {
+                          int64_t upto, bool index, std::string& error, bool queued, int64_t from_page) {
 #if __has_include("strata/core/geometry_selected.hpp")
     struct Paged { Paged() { g_paged_ok = true; } ~Paged() { g_paged_ok = false; } } paged;
 #endif
@@ -257,6 +257,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+    if (from_page > 0 && from.kv_pages == nullptr && to.kv_pages == nullptr) { error = "conversation snapshot: a partial copy needs the shared K/V pool"; return false; }
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
@@ -277,7 +278,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             }
             if (!src[i] || !dst[i] || (i < 4 && pb * (size_t) np != sizes[i])) { error = "conversation snapshot: bad paged copy"; return false; }
             auto at = [](const QsaState& st, int64_t q) { return st.kv_pages != nullptr ? (int64_t) st.kv_pages[q] : q; };
-            for (int64_t q = 0; q < np;) {
+            for (int64_t q = std::max<int64_t>(0, from_page); q < np;) {
                 int64_t n = 1;
                 while (q + n < np && at(from, q + n) == at(from, q) + n && at(to, q + n) == at(to, q) + n) ++n;
                 const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(dst[i]) + (size_t) at(to, q) * pb,
@@ -300,6 +301,29 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
+int64_t conversation_kv_differ(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, int64_t pages) {
+    struct Paged { Paged() { g_paged_ok = true; } ~Paged() { g_paged_ok = false; } } paged;
+    std::string error;
+    Layout lf{}, lt{};
+    if (!layout(from, g, upto, true, lf, error) || !layout(to, g, upto, true, lt, error)) return -1;
+    const auto a = pools(from), b = pools(to);
+    const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    int64_t bad = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (!sizes[i]) continue;
+        const int64_t np = i < 4 ? lf.cells / lf.page_size : lf.pooled_rows - 1;
+        const size_t pb = i < 4 ? sizes[i] / (size_t) np : (size_t) g.idx_key_dim * sizeof(float);
+        std::vector<uint8_t> x(pb), y(pb);
+        for (int64_t q = 0; q < std::min(np, pages); ++q) {
+            const size_t qa = (size_t) (from.kv_pages != nullptr ? from.kv_pages[q] : q), qb = (size_t) (to.kv_pages != nullptr ? to.kv_pages[q] : q);
+            if (cudaMemcpy(x.data(), static_cast<const uint8_t*>(a[i]) + qa * pb, pb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(y.data(), static_cast<const uint8_t*>(b[i]) + qb * pb, pb, cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+            bad += x != y;
+        }
+    }
+    return bad;
+}
+
 bool conversation_index_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& error) {
     struct Paged { Paged() { g_paged_ok = true; } ~Paged() { g_paged_ok = false; } } paged;
     Layout lf{}, lt{};
