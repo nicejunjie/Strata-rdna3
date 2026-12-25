@@ -505,7 +505,7 @@ PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
-void PleTable::read_row(uint32_t row, float* out160) const {
+bool PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         uint8_t raw[PLE_ROW_BYTES_MAX];
@@ -513,18 +513,19 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         const auto t = impl_->reader.issue(&row, 1, raw);
         if (!impl_->reader.collect(t, err)) {
             std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-            return;
+            return false;
         }
         impl_->decode(raw, out160);
         impl_->bytes_read += impl_->rb;
-        return;
+        return true;
     }
     if (impl_->data == nullptr || row >= impl_->n_rows) {
         std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-        return;
+        return impl_->data != nullptr;
     }
     impl_->decode(impl_->data + (size_t) row * impl_->rb, out160);
     impl_->bytes_read += impl_->rb;
+    return true;
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
@@ -565,7 +566,8 @@ bool PleTable::collect(float* out2560, std::string& err) {
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    for (int h = 0; h < PLE_N_HEADS; ++h)
+        if (!read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM)) { err = "the n-gram table is not open"; return false; }
     return true;
 }
 
@@ -714,11 +716,13 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
         const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+        for (size_t i = w; i < e; ++i)
+            if (!read_row(rows[i], out + i * PLE_HEAD_DIM)) { err = "the n-gram table is not open"; return false; }
     }
     return true;
 }
 
+void PleTable::set_injected_failures(int reads) { impl_->reader.set_injected_failures(reads); }
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 
 // [claude] q4r1: the row cache image (the planner's start reads leave no PLE rows behind: probe_restore.hpp)
@@ -761,7 +765,7 @@ std::string PleTable::io_report() const {
     return buf;
 }
 
-void PleTable::gather(const uint32_t* rows16, float* out2560) const {
+bool PleTable::gather(const uint32_t* rows16, float* out2560) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);   // issue + collect as one
     if (impl_->mode == PleIo::Direct) {
         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
@@ -770,8 +774,9 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         if (!self->issue(rows16) || !self->collect(out2560, err)) {
             std::fprintf(stderr, "PleTable::gather: %s\n", err.empty() ? "a token is already in flight" : err.c_str());
             std::memset(out2560, 0, (size_t) NG_N_EMBD * sizeof(float));
+            return false;
         }
-        return;
+        return true;
     }
     // ================================ SIXTEEN SERIAL PAGE FAULTS, MEASURED ================================
     //
@@ -803,7 +808,9 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    bool ok = true;
+    for (int h = 0; h < PLE_N_HEADS; ++h) ok = read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM) && ok;
+    return ok;
 }
 
 }  // namespace strata::kernels
