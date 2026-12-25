@@ -21345,7 +21345,8 @@ int main(int argc, char** argv) {
                     }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
-                    if (constexpr int32_t kTailFirst = -4; kvp_tail_run > 0 && tp_read && !o.prefill_head_alias && srcp != nullptr) {   // [claude 12-24] the K/V pool's free end
+                    static const bool tail_short = [] { const char* v = std::getenv("STRATA_KV_POOL_LEND"); return !(v && v[0] == '2'); }();   // (2: long prompts only)
+                    if (constexpr int32_t kTailFirst = -4; kvp_tail_run > 0 && (tp_read || tail_short) && !o.prefill_head_alias && srcp != nullptr) {   // [claude 12-24] the K/V pool's free end (a short prompt: when it has no buffers of its own; nothing is read ahead then)
                         const strata::core::KvSharedPool& pm = kvp_mem[p.dev == tp_dev[1] ? 1 : 0];
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true);
                         const int64_t pg = need > 0 ? strata::core::kv_shared_tail_page(pm, need) : -1;
