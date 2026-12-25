@@ -45,6 +45,7 @@ class Ctx:
     move_data: bool = False
     retune: bool = False
     restart: bool = False
+    one_off: bool = False                    # flags beside --preset: they change this start only, the saved preset stays as it is
     pending_save: str | None = None          # the preset name "Save as a preset and launch" saves once nothing blocks the launch
     notes: list[str] = field(default_factory=list)
     start_own_files: bool = False
@@ -368,7 +369,8 @@ class LaunchApp(App):
         s = self.ctx.settings
         try:
             if s.name and store.load(s.name, missing_ok=True) is not None:
-                store.save(s, s.name)
+                if not self.ctx.one_off:
+                    store.save(s, s.name)
                 store.touch_used(s.name)
         except Exception:                                # noqa: BLE001
             pass
@@ -437,7 +439,7 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
 
 def run_tui(settings: S.LaunchSettings | None, *, catalog: Catalog | None = None, feed: str | None = None, auto_run: bool = False,
             save: bool = False, open_page: bool = False, move_data: bool = False, retune: bool = False,
-            restart: bool = False) -> int:
+            restart: bool = False, one_off: bool = False) -> int:
     """Open the launch screens. `settings` given and `auto_run`: skip the questions and go straight to the run."""
     catalog = catalog or Catalog()
     print("Looking at this computer…", flush=True)
@@ -452,7 +454,8 @@ def run_tui(settings: S.LaunchSettings | None, *, catalog: Catalog | None = None
             s.name = f"{s.model or 'model'} {S.context_label(s.context)}"
         if save:
             store.save(s, s.name)
-    ctx = Ctx(catalog=catalog, computer=computer, rows=rows, settings=s, glyphs=Glyphs(), feed=feed, move_data=move_data, retune=retune, restart=restart)
+    ctx = Ctx(catalog=catalog, computer=computer, rows=rows, settings=s, glyphs=Glyphs(), feed=feed, move_data=move_data, retune=retune, restart=restart,
+              one_off=one_off)
     app = LaunchApp(ctx, auto_run=auto_run)
     result = app.run()
     if getattr(app, "return_code", 0) not in (0, None) or getattr(app, "_exception", None) is not None:

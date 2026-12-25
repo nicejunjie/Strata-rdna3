@@ -199,6 +199,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    saved = s.to_dict()
     if a.preset:
         s.name = s.name or a.preset
     if getattr(a, "dsv41_package", None):
@@ -278,7 +279,15 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.extra = {**s.extra, "--pool-cores": text}
     if a.save_preset:
         s.name = a.save_preset
+    now = s.to_dict()
+    if a.preset and any(now[k] != saved[k] for k in TUNED_FOR):       # the preset's tuning was measured with other choices
+        s.tuned_preset = s.tuned_at = None
+    a.one_off = bool(a.preset) and not a.save_preset and any(now[k] != saved[k] for k in now if k not in ("name", "tuned_preset", "tuned_at"))
     return s, notices
+
+
+#: The choices a tuning result belongs to.
+TUNED_FOR = ("family", "model", "model_path", "gpus", "gpu_roles", "context", "kv", "vision", "parallel", "drafting", "mtp", "extra")
 
 
 def _placement_lines(placement: dict | None) -> None:
@@ -780,7 +789,8 @@ def run_launch(a: argparse.Namespace) -> int:
         if interactive and have_choices:
             from strata_cli.launch import app
             return _tui(app.run_tui, s, catalog=catalog, feed=a.feed, auto_run=True, save=bool(a.save_preset), open_page=bool(a.open),
-                         move_data=move_data, retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)))
+                         move_data=move_data, retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)),
+                         one_off=bool(getattr(a, "one_off", False)))
         try:
             result = runner.run()
         except LaunchError as e:
@@ -874,6 +884,11 @@ def run_connect(a: argparse.Namespace) -> int:
                                                        if k != "files"},
                    "files": [{**f, "text": harness.mask(f["text"], key)} for f in out["files"]],
                    "vendor_tested": h.tested or None}
+        if a.write:
+            if not a.yes:
+                print(json.dumps({**payload, "ok": False, "error": {"code": 2, "message": "--write with --output json asks nothing: add --yes"}}))
+                return 2
+            payload["written"] = [harness.write_file(f) for f in out["files"]]
         if not a.check:
             print(json.dumps(payload))
             return 0

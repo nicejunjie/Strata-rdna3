@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -212,6 +213,11 @@ class PresetStore(unittest.TestCase):
             store.touch_used("IQ3_XXS 128K")
             self.assertTrue(store.load("IQ3_XXS 128K").last_used)
             self.assertEqual(store.list_presets()[0].name, "IQ3_XXS 128K")          # most recently used first
+            with self.assertRaisesRegex(store.PresetError, "too close"):      # both names make coder-64k.json
+                store.save(S.LaunchSettings(name="coder-64k", context=8192))
+            with self.assertRaises(store.PresetError):
+                store.check_name("coder-64k")
+            self.assertEqual(store.load("Coder 64K").context, 65536)
             store.delete("Coder 64K")
             self.assertEqual([p.name for p in store.list_presets()], ["IQ3_XXS 128K"])
             with self.assertRaises(store.PresetError) as e:
@@ -1294,6 +1300,35 @@ class GpuRolesFlag(unittest.TestCase):
         saved = {"gpu": [0, 1], "gpu_order": "as_given", "gpu_roles": {"0": "helper", "1": "main"}}
         self.assertEqual(installed_cards(saved), [0, 1])
         self.assertIsNone(cards_for_launch(S.LaunchSettings(family="qwen", model="IQ3_XXS"), catalog(HW_2X16), base=saved))
+
+
+class OneOffFlags(unittest.TestCase):
+    """Flags beside --preset change this start only; a tuning measured with other choices is not this start's."""
+
+    def test_flags_beside_a_preset(self):
+        import argparse
+        from strata_cli.launch import cmd, store
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {"STRATA_LAUNCH_PRESET_DIR": t}):
+            store.save(S.LaunchSettings(name="Office", family="qwen", model="Q2_0", context=65536, tuned_at="2026-12-01", tuned_preset="p1"))
+            root = argparse.ArgumentParser()
+            cmd.add_parsers(root.add_subparsers())
+            for flags, tuned, one_off in (([], "p1", False), (["--context", "32k"], None, True), (["--port", "9001"], "p1", True),
+                                          (["--context", "32k", "--save-preset", "Other"], None, False)):
+                a = root.parse_args(["launch", "--preset", "Office", *flags])
+                s, _n = cmd.settings_from_args(a)
+                self.assertEqual((s.tuned_preset, a.one_off), (tuned, one_off), flags)
+
+    def test_connect_writes_a_private_file_through_a_link(self):
+        from strata_cli.launch import harness
+        with tempfile.TemporaryDirectory() as t:
+            real, link = Path(t) / "real.json", Path(t) / "link.json"
+            real.write_text('{"keep": 1}')
+            link.symlink_to(real)
+            harness.write_file({"path": str(link), "text": '{"key": "x"}', "kind": "json", "merge": True}, backup=False)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(json.loads(real.read_text()), {"keep": 1, "key": "x"})
+            self.assertEqual(real.stat().st_mode & 0o077, 0)
+            self.assertEqual(sorted(p.name for p in Path(t).iterdir()), ["link.json", "real.json"])
 
 
 class OneContextRule(unittest.TestCase):

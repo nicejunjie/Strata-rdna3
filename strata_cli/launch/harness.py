@@ -14,10 +14,13 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+from strata_control import atomic
 
 PLACEHOLDER_KEY = "strata-local"      # the tested configs' placeholder when the server has no key (not a secret)
 OUTPUT_CAP = 4096                     # the output cap every tested config used
@@ -289,11 +292,15 @@ def write_file(spec: dict, *, backup: bool = True) -> dict:
             text = json.dumps(_merge(old, json.loads(text)), indent=2)
         except ValueError:
             pass                                    # an old file that is not JSON is replaced (a backup was made)
-    path.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    real = path.resolve()                           # a link (dotfiles kept elsewhere) stays a link
+    fd, tmp = tempfile.mkstemp(prefix=".strata-", suffix=".tmp", dir=real.parent)      # only the user can read it: it can hold the API key
     try:
-        os.chmod(path, 0o600)                       # it can hold the API key
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text if text.endswith("\n") else text + "\n")
+        atomic.replace(tmp, real)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     return {"path": str(path), "backup": str(bak) if bak else None,
             "action": "merged" if existed and spec.get("merge") and spec["kind"] == "json" else ("replaced" if existed else "created")}
 

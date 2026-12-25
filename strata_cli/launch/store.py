@@ -65,11 +65,18 @@ def now_text() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)) + f".{int((now % 1) * 1000000):06d}"
 
 
+def _same_name(name: str, stored: LaunchSettings | None) -> None:
+    """Two names can make one file name ("Office A" and "office-a", or the same first 48 characters): the second never replaces the first."""
+    if stored is not None and (stored.name or name) != name:
+        raise PresetError(f"'{name}' is too close to the saved preset '{stored.name}' (both would be the file {_path(name).name}). "
+                          "Choose another name.")
+
+
 def check_name(name: str) -> None:
     """The error `save` would raise for this name, without writing anything."""
     if not (name or "").strip():
         raise PresetError("A preset needs a name.")
-    _path(name.strip())
+    _same_name(name.strip(), load(name.strip(), missing_ok=True))
 
 
 def save(settings: LaunchSettings, name: str | None = None) -> LaunchSettings:
@@ -79,6 +86,7 @@ def save(settings: LaunchSettings, name: str | None = None) -> LaunchSettings:
         raise PresetError("A preset needs a name.")
     path = _path(name)
     previous = load(name, missing_ok=True)
+    _same_name(name, previous)
     s = settings.copy(name=name)
     s.created = (previous.created if previous else None) or s.created or now_text()
     _private_write(path, (json.dumps(s.to_dict(), indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
@@ -140,7 +148,7 @@ def touch_used(name: str) -> None:
     s = load(name, missing_ok=True)
     if s is not None:
         s.last_used = now_text()
-        save(s, name)
+        save(s, s.name)
 
 
 def summary(s: LaunchSettings) -> dict[str, Any]:
