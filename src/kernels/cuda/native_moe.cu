@@ -55,7 +55,7 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     for (int expert = 1; expert < k; ++expert) {
         float p = parts[int64_t(expert) * n_embd + col];
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
@@ -230,7 +230,7 @@ __global__ void combine_rows(const float* __restrict__ parts, const int32_t* __r
     for (int expert = 1; expert < k; ++expert) {
         float p = ((mask >> expert) & 1) ? parts[int64_t(expert) * n_embd + col] : 0.0f;
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
     }
     if constexpr (GATED) {
 #pragma clang fp contract(off)
@@ -424,7 +424,7 @@ __global__ void combine_xchg(const float* __restrict__ parts, const float* __res
         for (int expert = 1; expert < k; ++expert) {
             float p = parts[int64_t(expert) * n_embd + col];
             if (ZADD) p = 0.0f + p;
-            sum += p * weights[expert];
+            sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
         }
         if constexpr (GATED) {
 #pragma clang fp contract(off)
@@ -490,7 +490,7 @@ __global__ void combine_rows_xchg(const float* __restrict__ parts, const int32_t
         for (int expert = 1; expert < k; ++expert) {
             float p = ((mask >> expert) & 1) ? parts[int64_t(expert) * n_embd + col] : 0.0f;
             if (ZADD) p = 0.0f + p;
-            sum += p * weights[expert];
+            sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
         }
         if constexpr (GATED) {
 #pragma clang fp contract(off)

@@ -161,8 +161,8 @@ __global__ void __launch_bounds__(256) kern(const uint8_t* __restrict__ w, const
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     if constexpr (D::MIN) {
-                        a1[t][i] = fmaf(d8, f1[i] * (float) D1[i] - fm[i] * m1, a1[t][i]);
-                        a2[t][i] = fmaf(d8, f1[i] * (float) D2[i] - fm[i] * m2, a2[t][i]);
+                        a1[t][i] = fmaf(d8, fmaf(f1[i], (float) D1[i], -(fm[i] * m1)), a1[t][i]);
+                        a2[t][i] = fmaf(d8, fmaf(f1[i], (float) D2[i], -(fm[i] * m2)), a2[t][i]);
                     } else {
                         a1[t][i] = fmaf(d8 * f1[i], (float) D1[i], a1[t][i]);
                         a2[t][i] = fmaf(d8 * (FMT == 14 ? f2[i] : f1[i]), (float) D2[i], a2[t][i]);
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(256) kern32(const uint8_t* __restrict__ w, con
                     const i8 D1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.b, true, k.b, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.a, true, k.a, z, false), false);
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        if constexpr (D::MIN) acc[t][i] = fmaf(d8, f1[i] * (float) D1[i] - fm[i] * m, acc[t][i]);
+                        if constexpr (D::MIN) acc[t][i] = fmaf(d8, fmaf(f1[i], (float) D1[i], -(fm[i] * m)), acc[t][i]);
                         else acc[t][i] = fmaf(d8 * f1[i], (float) D1[i], acc[t][i]);
                     }
                 }
@@ -346,7 +346,7 @@ __global__ void __launch_bounds__(256) kern32p(const uint8_t* __restrict__ w, co
                     const i8 D1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.b, true, k.b, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, r.a, true, k.a, z, false), false);
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        if constexpr (D::MIN) acc[p][t][i] = fmaf(d8, f1[i] * (float) D1[i] - fm[i] * m, acc[p][t][i]);
+                        if constexpr (D::MIN) acc[p][t][i] = fmaf(d8, fmaf(f1[i], (float) D1[i], -(fm[i] * m)), acc[p][t][i]);
                         else acc[p][t][i] = fmaf(d8 * f1[i], (float) D1[i], acc[p][t][i]);
                     }
                 }
@@ -437,7 +437,7 @@ __global__ void __launch_bounds__(256) kern32d(const uint8_t* __restrict__ w, co
                 else {
                     int s2 = dot2(0x01010101, 0x01010101, q, 0);
                     s2 += KQW_X(s2, 0x161); s2 += KQW_X(s2, 0x162);
-                    acc[c] = fmaf(d8, f1 * (float) s1 - fm * (float) s2, acc[c]);
+                    acc[c] = fmaf(d8, fmaf(f1, (float) s1, -(fm * (float) s2)), acc[c]);
                 }
             }
         }
