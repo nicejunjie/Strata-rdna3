@@ -317,7 +317,7 @@ struct KvSharedPool {
     uint64_t bytes = 0;                ///< memory mapped
     int64_t pages = 0, max_pages = 0;
     std::vector<std::pair<uint64_t, uint64_t>> arrays;   ///< (offset, bytes a page) of each array
-    struct Layer { int8_t* k_q; int8_t* v_q; uint16_t* k_scale; uint16_t* v_scale; };
+    struct Layer { int8_t* k_q; int8_t* v_q; uint16_t* k_scale; uint16_t* v_scale; float* key; };   ///< key: a page's block key (idx_dim floats)
     std::vector<Layer> layers;
     std::shared_ptr<VmmRange> tail;          ///< [claude 12-24] the pool's last pages a second time, as one stretch of addresses (kv_shared_tail)
     uint64_t tail_bytes = 0;

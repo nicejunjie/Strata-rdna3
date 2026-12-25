@@ -1196,9 +1196,12 @@ __device__ __forceinline__ float quad_score(const float4 (&kk)[8], const float4*
     }
     return score;
 }
+/// PAGED: the keys lie in the shared K/V pool's key arena, block b's in row pt[b]; a pool run is 256 blocks in a row, so one look-up serves a group of 8.
+template <bool PAGED = false>
 __device__ __forceinline__ void block_scores_quad_body(const float* __restrict__ pooled, const float* __restrict__ dead,
                                                        const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
-                                                       int nq, int64_t max_blocks, float* __restrict__ out) {
+                                                       int nq, int64_t max_blocks, float* __restrict__ out,
+                                                       const int32_t* __restrict__ pt = nullptr) {
     __shared__ __align__(16) float4 qs[MQ * IDX_HEADS * (IDX_DIM / 4)];
     __shared__ int64_t s_nbid[MQ], s_nkv[MQ];
     constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
@@ -1231,7 +1234,9 @@ __device__ __forceinline__ void block_scores_quad_body(const float* __restrict__
     for (int64_t g = (int64_t) blockIdx.x * 8 + w; g < ngroups; g += wstride) {
         const int64_t b = g * 8 + slot;
         const bool valid = b < lim;
-        const float4* kp = reinterpret_cast<const float4*>(pooled + (valid ? b : 0) * IDX_DIM);
+        int64_t row = valid ? b : 0;
+        if constexpr (PAGED) row = (int64_t) pt[g * 8] + (valid ? slot : 0);
+        const float4* kp = reinterpret_cast<const float4*>(pooled + row * IDX_DIM);
         float4 kk[8];
 #pragma unroll
         for (int m = 0; m < 8; ++m) kk[m] = kp[j4 + QG[m]];
@@ -1254,6 +1259,13 @@ __global__ void __launch_bounds__(256) block_scores_runs_kernel(ScoreRuns g, con
     const int z = blockIdx.y, t0 = g.first[z];
     block_scores_quad_body(g.pooled[z], g.dead[z], q_idx + (size_t) t0 * IDX_HEADS * IDX_DIM, steps + (size_t) t0 * kStepCount, g.n[z], max_blocks,
                            out + (size_t) t0 * max_blocks);
+}
+struct ScorePages { const int32_t* pt[kScoreRowsMax]; };
+__global__ void __launch_bounds__(256) block_scores_paged_kernel(ScoreRuns g, ScorePages pg, const float* __restrict__ q_idx,
+                                                                 const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
+    const int z = blockIdx.y, t0 = g.first[z];
+    block_scores_quad_body<true>(g.pooled[z], g.dead[z], q_idx + (size_t) t0 * IDX_HEADS * IDX_DIM, steps + (size_t) t0 * kStepCount, g.n[z],
+                                 max_blocks, out + (size_t) t0 * max_blocks, pg.pt[z]);
 }
 #endif
 
@@ -1827,7 +1839,7 @@ bool scores_early_exit() {
 
 #if __has_include("strata/core/geometry_selected.hpp")
 bool qsa_block_scores_window(const float* const* pooled, const float* const* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                             int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+                             int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, const int32_t* const* pages) {
     if (nq <= 0) return true;
     if (nq > kScoreRowsMax || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     ScoreRowKeys keys{};
@@ -1835,10 +1847,20 @@ bool qsa_block_scores_window(const float* const* pooled, const float* const* dea
     static const bool runs_on = [] { const char* v = std::getenv("STRATA_MS_SCORES_RUNS"); return !(v && v[0] == '0'); }();
     static const unsigned rgrid = [] { const char* v = std::getenv("STRATA_MS_SCORES_RUNS_GRID"); const int g = v ? std::atoi(v) : 0; return g > 0 ? (unsigned) g : 256u; }();
     ScoreRuns rn{};
+    ScorePages pg{};
     int nr = 0;
     for (int64_t z = 0; z < nq; ++z) {
-        if (nr > 0 && rn.pooled[nr - 1] == pooled[z] && rn.n[nr - 1] < MQ) { ++rn.n[nr - 1]; continue; }
+        // (keys in the pool's arena: every slot has the same base, its page table tells them apart)
+        const bool same = nr > 0 && (pages != nullptr ? pg.pt[nr - 1] == pages[z] : rn.pooled[nr - 1] == pooled[z]);
+        if (same && rn.n[nr - 1] < MQ) { ++rn.n[nr - 1]; continue; }
+        if (pages != nullptr) pg.pt[nr] = pages[z];
         rn.pooled[nr] = pooled[z]; rn.dead[nr] = dead[z]; rn.first[nr] = (uint8_t) z; rn.n[nr++] = 1;
+    }
+    if (pages != nullptr) {
+        block_scores_paged_kernel<<<dim3(rgrid, (unsigned) nr), 256, 0, (cudaStream_t) stream>>>(rn, pg, q_idx, steps, max_blocks, scores);
+        const cudaError_t er = cudaGetLastError();
+        if (er != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_window paged: %s\n", cudaGetErrorString(er)); std::exit(1); }
+        return true;
     }
     if (runs_on && nr < nq) {
         block_scores_runs_kernel<<<dim3(rgrid, (unsigned) nr), 256, 0, (cudaStream_t) stream>>>(rn, q_idx, steps, max_blocks, scores);

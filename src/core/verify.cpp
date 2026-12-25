@@ -123,6 +123,17 @@ static constexpr int kRsRows = 8;
 namespace strata::core {
 #if __has_include("strata/core/geometry_selected.hpp")
 namespace {
+strata::kernels::QsaIndexerBuffers indexer_of(const strata::core::QsaState& st) {
+    strata::kernels::QsaIndexerBuffers b;
+    b.tail = st.idx_tail; b.dead = st.idx_dead; b.pooled = st.idx_pooled; b.block_pos = st.idx_block_pos;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (st.kv_pages != nullptr) b.key_page = st.page_table;
+#endif
+    return b;
+}
+}  // namespace
+
+namespace {
 /// [claude 12-22] the position table of the current device (mrope.hpp) while this lives: `tab` + `cells`; a null `tab` changes nothing
 struct RopeTabAs {
     const int32_t* was = strata::kernels::mrope_table();
@@ -2589,14 +2600,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const QsaIndexerBuffers ib = indexer_of(st);
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
                                                         n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), ns);
                     } else {
                         for (int t = tb; t < te; ++t) {
                             const QsaState& sx = slot_ss(t).qsa_states[qi];
-                            const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            const QsaIndexerBuffers ib = indexer_of(sx);
 #if __has_include("strata/core/geometry_selected.hpp")
                             const RopeTabAs own(batch_rec_ ? slot_rope_tab_ : nullptr, batch_rec_ ? rope0(brow_[t]) : 0);
 #endif
@@ -2709,7 +2720,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.kv_heads = (int) s.n_head_kv; a.head_dim = (int) s.head_dim; a.page_size = (int) s.page_size; a.host = st.host;
                     a.raw = idx_raw + tb * ID; a.pos_dev = step_ + tb * kStepCount + kStepPos; a.pos_stride = kStepCount; a.n_steps = (int) n;
                     a.gamma = (const float*) wikn->data; a.eps = EPS;
-                    a.ib = strata::kernels::QsaIndexerBuffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    a.ib = indexer_of(st);
                     a.max_cells = (int) st.max_cells;
                     if (grp == 0) { a.snap = tail_snap_ + (size_t) qi * TS; a.snap_n = (int) TS; }
                     return a;
@@ -2755,7 +2766,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         a.raw = idx_raw + t * ID; a.pos_dev = step_ + t * kStepCount + kStepPos; a.pos_stride = kStepCount;
                         a.n_steps = e - t;
                         a.gamma = (const float*) wikn->data; a.eps = EPS;
-                        a.ib = strata::kernels::QsaIndexerBuffers{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                        a.ib = indexer_of(sx);
                         a.max_cells = (int) sx.max_cells;
                         if (!keep_rows) { a.snap = tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS; a.snap_n = (int) TS; }
                         first[ns] = t - tb;
@@ -2960,6 +2971,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // slots path's 8-row launches above that)
                 static const int attn_rows_max = [] { const char* v = std::getenv("STRATA_BATCH_ATTN_ROWS32"); return v && v[0] == '0' ? 16 : strata::kernels::kAttnRowsMax; }();
                 bool rows_ok = batch_rec_ && attn_rows && te - tb <= attn_rows_max;
+                // [claude 12-24] rows whose slots keep their block keys in the shared K/V pool: one launch, a slot's keys read once for its rows
+                const auto st_paged = [](const QsaState& x) { return x.kv_pages != nullptr; };
+                const auto paged_scores = [&](int t0, int m) {
+                    const float *kp[strata::kernels::kScoreRowsMax], *kd[strata::kernels::kScoreRowsMax];
+                    const int32_t* pg[strata::kernels::kScoreRowsMax];
+                    for (int i = 0; i < m; ++i) {
+                        const QsaState& x = slot_ss(t0 + i).qsa_states[qi];
+                        kp[i] = x.idx_pooled; kd[i] = x.idx_dead; pg[i] = x.page_table;
+                    }
+                    if (!qsa_block_scores_window(kp, kd, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
+                                                 scores_ + (size_t) t0 * max_blocks_, cs, pg))
+                        throw std::runtime_error("verify: the shared pool's block keys cannot be scored");
+                    return true;
+                };
 #else
                 bool rows_ok = batch_rec_ && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
 #endif
@@ -3006,7 +3031,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     static const bool scores_window = [] { const char* v = std::getenv("STRATA_MS_SCORES_WINDOW"); return !(v && v[0] == '0'); }();
                     const bool fit = b_fit_ && sr_n == 0;
                     bool scored = fit;
-                    if (!fit && slotquad && scores_window && n_rows > 1 && n_rows <= strata::kernels::kScoreRowsMax) {
+                    if (!fit && st_paged(slot_ss(tb).qsa_states[qi])) scored = paged_scores(tb, n_rows);   // the keys lie in the shared pool
+                    if (!scored && slotquad && scores_window && n_rows > 1 && n_rows <= strata::kernels::kScoreRowsMax) {
                         const float *kp[strata::kernels::kScoreRowsMax], *kd[strata::kernels::kScoreRowsMax];
                         bool own = true;
                         for (int t = tb; t < te; ++t) {
@@ -3031,7 +3057,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     // the block scores' multi kernel takes 8 rows: 9..16-row windows score in 8-row launches (each row
                     // its own keys, bit-identical), then one top-k and one attention launch for every row
-                    for (int t0 = tb; !slotquad && !fit && t0 < te; t0 += 8) {
+                    for (int t0 = tb; !slotquad && !scored && t0 < te; t0 += 8) {
                         const int m = std::min(te - t0, 8);
                         strata::kernels::QsaScoreRows sr;
                         sr.n = m;
@@ -3102,6 +3128,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             px.p[i] = qsa_attn_pools(sx);
                         }
                         // a launcher that would not run the per-row call's kernel launches nothing: per-row calls
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (st_paged(slot_ss(t0).qsa_states[qi])) (void) paged_scores(t0, m);
+                        else
+#endif
                         if (!qsa_block_scores_slots(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
                                                     max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, cs))
                             for (int t = t0; t < t0 + m; ++t)
@@ -3122,6 +3152,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else if (batch_rec_) {   // each row selects and attends over its own slot's K/V
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (st_paged(sx)) (void) paged_scores(t, 1);
+                        else
+#endif
                         qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,
                                          max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
                         qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_ + t * kStepCount, 1, max_blocks_, cap_, s,
@@ -4468,7 +4502,7 @@ bool Verifier::capture_commit(std::string& err) {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
-                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                const QsaIndexerBuffers ib = indexer_of(st);
                 if (!g_no_batch_kv) {
                     native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qsa_index * MT * ID, commit_ + 2, 1, (int) MT, 0,
                                                     (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs_);
@@ -6152,7 +6186,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     QsaIndexerLayers& il = ils[k];
                     il.gamma[nq] = (const float*) wikn->data;
                     il.tail_src[nq] = tail_snap_b_ + ((size_t) row * nQ + qi) * TS;
-                    il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled; il.block_pos[nq] = st.idx_block_pos;
+                    il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled; il.block_pos[nq] = st.idx_block_pos; il.key_page[nq] = st.kv_pages != nullptr ? st.page_table : nullptr;
                 }
                 ++nq;
                 ++qi;
@@ -6237,7 +6271,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                     copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
                                      TS, cs_);
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const QsaIndexerBuffers ib = indexer_of(st);
 #if __has_include("strata/core/geometry_selected.hpp")
                     const RopeTabAs own(slot_rope_tab_, rope0(rows[first]));
 #endif

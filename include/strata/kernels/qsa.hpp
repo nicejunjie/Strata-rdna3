@@ -217,6 +217,11 @@ struct QsaIndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] set: `pooled` is the shared K/V pool's key arena and block b's key lies in row key_page[b]; only completed blocks are there (the
+    /// spare is `dead` alone)
+    const int32_t* key_page = nullptr;
+#endif
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and

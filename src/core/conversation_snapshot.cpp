@@ -267,10 +267,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
 #if __has_include("strata/core/geometry_selected.hpp")
-        if (i < 4 && (from.kv_pages != nullptr || to.kv_pages != nullptr)) {   // run by run: pages in order on both sides
-            const int64_t np = lf.cells / lf.page_size;
-            const size_t pb = sizes[i] / (size_t) np;
-            if (!src[i] || !dst[i] || pb * (size_t) np != sizes[i]) { error = "conversation snapshot: bad paged copy"; return false; }
+        if (from.kv_pages != nullptr || to.kv_pages != nullptr) {   // run by run: pages in order on both sides
+            // the keys (i = 4): the completed blocks; the spare row behind them is `dead`, and only a state with its own array has that row
+            const int64_t np = i < 4 ? lf.cells / lf.page_size : lf.pooled_rows - 1;
+            const size_t pb = i < 4 ? sizes[i] / (size_t) np : (size_t) g.idx_key_dim * sizeof(float);
+            if (i == 4 && to.kv_pages == nullptr && src[i] && dst[i] && from.idx_dead != nullptr) {
+                const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(dst[i]) + (size_t) np * pb, from.idx_dead, pb, queued);
+                if (e != cudaSuccess) { error = std::string("conversation snapshot paged copy: ") + cudaGetErrorString(e); return false; }
+            }
+            if (!src[i] || !dst[i] || (i < 4 && pb * (size_t) np != sizes[i])) { error = "conversation snapshot: bad paged copy"; return false; }
             auto at = [](const QsaState& st, int64_t q) { return st.kv_pages != nullptr ? (int64_t) st.kv_pages[q] : q; };
             for (int64_t q = 0; q < np;) {
                 int64_t n = 1;
@@ -302,6 +307,8 @@ bool conversation_index_copy(const QsaState& from, const QsaState& to, const Mod
         !layout(to, g, upto, true, lt, error) || !valid(to, lt, upto, error)) return false;
     if (from.kv_mode != 0 || to.kv_mode != 0 || lf.pooled != lt.pooled) { error = "conversation snapshot: index copy between different layouts"; return false; }
     if (lf.pooled == 0) return true;
+    if (from.kv_pages != nullptr && to.kv_pages != nullptr) return true;   // the keys went with their cells
+    if (from.kv_pages != nullptr || to.kv_pages != nullptr) { error = "conversation snapshot: index copy between different layouts"; return false; }
     const cudaError_t e = conversation_detail::copy_nonblocking(pools(to)[4], pools(from)[4], lf.pooled, true);
     if (e != cudaSuccess) { error = std::string("conversation snapshot index copy: ") + cudaGetErrorString(e); return false; }
     return true;

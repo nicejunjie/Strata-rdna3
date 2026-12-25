@@ -48,8 +48,9 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-24] the single-query scores of up to 32 rows, each with its own slot's keys, in one launch: bit for bit the one-row calls.
 inline constexpr int kScoreRowsMax = 32;
+/// pages: the keys lie in the shared K/V pool's key arena (`pooled`), block b of row z in arena row pages[z][b]; null: `pooled` is the slot's own array.
 bool qsa_block_scores_window(const float* const* pooled, const float* const* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                             int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+                             int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, const int32_t* const* pages = nullptr);
 #endif
 /// QSAROWS (docs/QSAROWS.md): block_scores_multi_kernel's scores for a call of up to 4 queries, bit for bit, with the
 /// queries in registers and the four heads reduce-scattered (six shuffles instead of twenty a block and query).

@@ -333,6 +333,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error, S)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (st.kv_pages == nullptr)   // (a shared pool's keys: completed blocks only)
+#endif
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error, S)) return false;
         }
     }
@@ -393,6 +396,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (b.kv_pages == nullptr)   // (a shared pool's keys: completed blocks only)
+#endif
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }
     }

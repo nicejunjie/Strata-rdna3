@@ -1228,8 +1228,9 @@ size_t g_kvs_layer = 0;
 bool kv_shared_usable() { return g_kv_int8 && !g_kv_q4 && !g_kv_hybrid; }
 uint64_t kv_shared_cell_bytes(const ModelGeometry& g, int64_t n_layers) {
     const QsaShapes s = qsa_shapes(g);
-    return (uint64_t) n_layers * (kv_pool_bytes(s, 1, false, true) - 64) / (uint64_t) s.page_size;
+    return (uint64_t) n_layers * (kv_pool_bytes(s, 1, false, true) - 64 + (uint64_t) s.idx_dim * 4) / (uint64_t) s.page_size;   // + the block key
 }
+constexpr int64_t kKvsArrays = 5;   // a layer: K, V, their scales, and the block keys (a block is a page)
 static uint64_t kv_shared_chunks(const KvSharedPool& pool, int64_t pages) {
     const uint64_t G = vmm_granularity();
     uint64_t n = 0;
@@ -1241,9 +1242,9 @@ static bool kv_lane_check(const KvSharedPool& pool, const QsaState* lane, int64_
     std::vector<uint8_t> was, pat, got;
     for (int64_t j = 0; j < n_layers; ++j)
         for (int a = 0; a < 2; ++a) {
-            const uint64_t per = pool.arrays[(size_t) (4 * j + a)].second;
+            const uint64_t per = pool.arrays[(size_t) (kKvsArrays * j + a)].second;
             uint8_t* const solo = (uint8_t*) (a == 0 ? lane[j].k_q : lane[j].v_q);
-            uint8_t* const shared = pool.range->base() + pool.arrays[(size_t) (4 * j + a)].first + (uint64_t) pool.lane_page * per;
+            uint8_t* const shared = pool.range->base() + pool.arrays[(size_t) (kKvsArrays * j + a)].first + (uint64_t) pool.lane_page * per;
             was.resize((size_t) per); pat.resize((size_t) per); got.resize((size_t) per);
             for (const int64_t p : {(int64_t) 0, pool.lane_pages / 2, pool.lane_pages - 1})
                 for (int way = 0; way < 2; ++way) {
@@ -1268,11 +1269,11 @@ bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages,
     const QsaShapes s = qsa_shapes(g);
     const uint64_t rows = (uint64_t) s.page_size * s.n_head_kv, sc = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP), G = vmm_granularity();
     pool = KvSharedPool{};
-    if (G == 0 || pages < 1 || max_pages < pages) return false;
+    if (G == 0 || pages < 1 || max_pages < pages || s.page_size != s.idx_block) return false;   // (a page = a block: its key is found through the page table)
     pool.max_pages = max_pages;
     uint64_t at = 0;
     for (int64_t j = 0; j < n_layers; ++j)
-        for (const uint64_t per : {rows * s.head_dim, rows * s.head_dim, rows * sc * 2, rows * sc * 2}) {   // each array from a chunk of its own on
+        for (const uint64_t per : {rows * s.head_dim, rows * s.head_dim, rows * sc * 2, rows * sc * 2, (uint64_t) s.idx_dim * 4}) {   // each array from a chunk of its own on
             pool.arrays.emplace_back(at, per);
             at += (per * (uint64_t) max_pages + G - 1) / G * G;
         }
@@ -1280,9 +1281,10 @@ bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages,
     pool.range = std::shared_ptr<VmmRange>(new VmmRange, [theirs](VmmRange* r) { for (const int64_t c : *theirs) (void) r->unmap(c); delete r; });
     if (!pool.range->reserve(at)) { pool = KvSharedPool{}; return false; }
     uint8_t* const b = pool.range->base();
-    for (size_t a = 0; a < pool.arrays.size(); a += 4)
+    for (size_t a = 0; a < pool.arrays.size(); a += kKvsArrays)
         pool.layers.push_back({(int8_t*) (b + pool.arrays[a].first), (int8_t*) (b + pool.arrays[a + 1].first),
-                               (uint16_t*) (b + pool.arrays[a + 2].first), (uint16_t*) (b + pool.arrays[a + 3].first)});
+                               (uint16_t*) (b + pool.arrays[a + 2].first), (uint16_t*) (b + pool.arrays[a + 3].first),
+                               (float*) (b + pool.arrays[a + 4].first)});
     if (lane != nullptr && lane_cells > 0) {
         const uint64_t per0 = pool.arrays[0].second;
         const int64_t n = (int64_t) ((uint64_t) (lane_cells / s.page_size) * per0 / G);   // whole chunks of every K / V array
@@ -1292,8 +1294,8 @@ bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages,
             ok = e >= 0 && (size_t) e < g_pools.size() && !g_pools[(size_t) e]->alias && g_pools[(size_t) e]->off.size() >= 2;
             for (size_t a = 0; ok && a < 2; ++a) {
                 const ElasticPool& sp = *g_pools[(size_t) e];
-                const int64_t c0 = (int64_t) (sp.off[a] / G), at0 = (int64_t) (pool.arrays[(size_t) (4 * j) + a].first / G) + 1;
-                ok = pool.arrays[(size_t) (4 * j) + a].second == per0 && sp.per_slot[a] == per0 && live_chunks(sp, a) >= n;
+                const int64_t c0 = (int64_t) (sp.off[a] / G), at0 = (int64_t) (pool.arrays[(size_t) (kKvsArrays * j) + a].first / G) + 1;
+                ok = pool.arrays[(size_t) (kKvsArrays * j) + a].second == per0 && sp.per_slot[a] == per0 && live_chunks(sp, a) >= n;
                 for (int64_t c = 0; ok && c < n; ++c) {
                     const VmmChunk h = sp.range.handle(c0 + c);
                     if (h == 0 || !pool.range->map_range(at0 + c, at0 + c + 1, [h] { return h; })) { ok = false; break; }
@@ -1389,16 +1391,16 @@ uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit) {
     return n;
 }
 bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out) {
-    const size_t L = pool.arrays.size() / 4;
-    const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[4].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
+    const size_t L = pool.arrays.size() / kKvsArrays;
+    const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
     if (L == 0 || pool.range == nullptr) return false;
     for (int i = 0; i < n; ++i) {
         if (runs[i] < 0 || ((int64_t) runs[i] + 1) * unit > pool.pages) return false;
         if (!out && cudaMemcpyAsync(stage + (uint64_t) i * R, at[i], R, cudaMemcpyHostToDevice, nullptr) != cudaSuccess) return false;
     }
     for (int i = 0; i < n; ++i) {
-        uint64_t in = 0;   // the four arrays of a layer, one after the other
-        for (size_t a = 0; a < 4; ++a) {
+        uint64_t in = 0;   // a layer's arrays, one after the other
+        for (size_t a = 0; a < kKvsArrays; ++a) {
             const uint64_t w = pool.arrays[a].second * (uint64_t) unit;
             if (w % 16 != 0) return false;
             strata::kernels::kv_run_pack(pool.range->base() + pool.arrays[a].first + (uint64_t) runs[i] * w, pitch, stage + (uint64_t) i * R + in, one, w, (int) L, out);
@@ -1427,6 +1429,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) s.idx_dim * 4;                                             // dead
 #if STRATA_ELASTIC_IDX
     const bool idx_elastic = g_kv_elastic && p.mode == 0 && p.pooled_rows == p.pages + 2 && s.page_size == s.idx_block;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (g_kvs_pool == nullptr)   // (a shared pool holds the keys too)
+#endif
     if (!idx_elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;          // pooled
     n += 16;                                                                   // block_pos
     if (with_rope && !idx_elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
@@ -1464,6 +1469,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 #if STRATA_ELASTIC_IDX
     bool idx_elastic = false;
     float* idx_pooled_at = nullptr;
+    float* kvs_keys = nullptr;   // the shared pool's key arena
     float* rope_cos_at = nullptr;
     float* rope_sin_at = nullptr;
 #if STRATA_QSA_DPF_LAYOUT
@@ -1612,7 +1618,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else if (g_kvs_pool != nullptr) {
         if (!st.kv_int8 || p.mode != 0 || g_kvs_layer >= g_kvs_pool->layers.size()) return 0;
         const KvSharedPool::Layer& l = g_kvs_pool->layers[g_kvs_layer++];
-        st.k_q = l.k_q; st.v_q = l.v_q; st.k_scale = l.k_scale; st.v_scale = l.v_scale;
+        st.k_q = l.k_q; st.v_q = l.v_q; st.k_scale = l.k_scale; st.v_scale = l.v_scale; kvs_keys = l.key;
         st.kv_pages = g_kvs_table;
 #endif
     } else if (st.kv_hybrid) {
@@ -1650,7 +1656,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
 #if STRATA_ELASTIC_IDX
-    st.idx_pooled = idx_elastic ? idx_pooled_at : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    st.idx_pooled = kvs_keys != nullptr ? kvs_keys : idx_elastic ? idx_pooled_at : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
 #if STRATA_QSA_DPF_LAYOUT
     st.idx_shadow = idx_elastic ? shadow_at : nullptr;
 #endif
@@ -1809,6 +1815,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
                 return;
             }
     }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (st.kv_pages != nullptr) return;   // the shared pool's keys: not this state's to clear
 #endif
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
 }

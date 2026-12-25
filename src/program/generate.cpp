@@ -412,6 +412,7 @@ static int64_t g_ms_solo_cap = 0;
 // [claude 12-22] SHARED K/V POOL (docs/MULTISTREAM-DESIGN.md 3.3, first version; STRATA_KV_POOL=1, tensor-parallel --batch): the slots own no K/V cells.
 // Seats: the first few slots index a whole --batch-context, the others an eighth (the indexer's arrays are not paged yet)
 static std::vector<int64_t> g_ms_seat_ctx;
+static int64_t g_kvp_longs = 0, g_kvp_host_most = 0;   // [claude 12-24] whole contexts the shared pool is to hold; cells parked streams may take in host RAM
 static int64_t slot_ctx_of(int b) { return b >= 0 && (size_t) b < g_ms_seat_ctx.size() ? g_ms_seat_ctx[(size_t) b] : g_ms_slot_ctx; }
 #define STRATA_SLOT_CTX_OF(b) slot_ctx_of(b)
 static int64_t g_kvp_cells = 0;   // the pool's cells (0: off)
@@ -7194,8 +7195,11 @@ int main(int argc, char** argv) {
                 else for (int r = 0; r < 2; ++r) { const strata::core::OnDevice on_r(tp_dev[r]); strata::core::kv_shared_close(kvp_mem[r]); }
                 if (g_kvp_cells > 0) {
                     g_ms_slot_ctx = ctx;
-                    const int64_t brief = std::min<int64_t>(ctx, std::max<int64_t>(8 * RC, ctx / 8 / RC * RC));
-                    for (int b = 0; b < fit; ++b) g_ms_seat_ctx.push_back(b < longs ? ctx : brief);
+                    // [claude 12-24] a seat has no length of its own: its cells AND its block keys are the pool's, a seat holds only their table, so any mix of
+                    // short and long requests that fits the pool runs (four seats of a whole context and brief others held 8 streams of 64K to four at a time)
+                    g_kvp_longs = longs;
+                    g_kvp_host_most = longs * ctx + (fit - longs) * std::min<int64_t>(ctx, std::max<int64_t>(8 * RC, ctx / 8 / RC * RC));
+                    for (int b = 0; b < fit; ++b) g_ms_seat_ctx.push_back(ctx);
                     g_kvp_cell_bytes = std::max(strata::core::kv_shared_cell_bytes(tp_g[0], nq), strata::core::kv_shared_cell_bytes(tp_g[1], nq));
                     kvp_table.resize((size_t) fit);
                     for (int b = 0; b < fit; ++b) {
@@ -7203,8 +7207,8 @@ int main(int argc, char** argv) {
                         for (size_t q = 0; q < kvp_table[(size_t) b].size(); ++q) kvp_table[(size_t) b][q] = (int32_t) ((int64_t) q % kvp_rp);
                     }
                     std::fprintf(stderr, "strata generate: shared K/V pool: %lld cells to begin with (at most %lld) for %d slots (%.2f GiB a card, %llu B a "
-                                         "cell), %lld seats of %lld cells and %lld of %lld%s\n", (long long) ctx, (long long) cells, fit, (double) kvp_mem[0].bytes / 1073741824.0,
-                                 (unsigned long long) g_kvp_cell_bytes, (long long) longs, (long long) ctx, (long long) (fit - longs), (long long) brief,
+                                         "cell), seats of up to %lld cells each%s\n", (long long) ctx, (long long) cells, fit, (double) kvp_mem[0].bytes / 1073741824.0,
+                                 (unsigned long long) g_kvp_cell_bytes, (long long) ctx,
                                  poison ? "; runs shuffled, cells poisoned (test)" : "");
                 } else std::fprintf(stderr, "strata generate: shared K/V pool: %lld cells do not fit; every slot keeps its own K/V\n", (long long) ctx);
             }
@@ -16392,8 +16396,8 @@ int main(int argc, char** argv) {
             // hold every long seat's whole context; short seats are given back, the last first, until it does (or none is left)
             {
                 const size_t have = bslot_ss[0].size();
-                size_t longs = 0, n = have;
-                while (longs < have && slot_ctx_of((int) longs) >= g_ms_slot_ctx) ++longs;
+                const size_t longs = std::min<size_t>(have, (size_t) std::max<int64_t>(g_kvp_longs, 1));   // the whole contexts the pool is to hold at once
+                size_t n = have;
                 const int64_t want = std::min<int64_t>(g_kvp_most, (int64_t) longs * g_ms_slot_ctx);
                 uint64_t back[2] = {0, 0};
                 uint64_t ring = 0;
@@ -16437,7 +16441,7 @@ int main(int argc, char** argv) {
             // (pinned now, once; without it the streams' maxima must fit the VRAM pool, and nobody is ever parked)
             int64_t host_runs = 0;
             {
-                for (const int64_t c : g_ms_seat_ctx) host_runs += KvRunLedger::runs_for(c);
+                host_runs = KvRunLedger::runs_for(g_kvp_host_most);
                 const uint64_t av = strata::core::available_host_bytes().value_or(0), keep = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
                 uint64_t both = 0;
                 for (int r = 0; r < 2; ++r) both += kvp_run_bytes[r] = strata::core::kv_shared_run_bytes(kvp_mem[r], kvp_rp);
