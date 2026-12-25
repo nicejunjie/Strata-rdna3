@@ -177,7 +177,7 @@ for `MADV_HUGEPAGE` on top (a fragmented machine spent minutes compacting memory
 that request on any setting.
 
 **Setup says the engine does not match GitHub's checksum.**
-Setup checks the downloaded ready-made engine against the SHA-256 GitHub publishes. On a mismatch the file is corrupt or was changed on the way, so setup deletes it and stops; run setup again to download it afresh. If GitHub gives no checksum (offline, rate limited, your own mirror), setup warns and installs anyway. `STRATA_SKIP_SHA256=1` skips the check, only if you insist.
+Setup checks the downloaded ready-made engine against the SHA-256 GitHub publishes. On a mismatch the file is corrupt or was changed on the way, so setup deletes it and stops; run setup again to download it afresh. If GitHub gives no checksum (offline, rate limited, another mirror), setup stops too: run it again later. `STRATA_SKIP_SHA256=1` skips the check, only if you insist. An engine from a folder of your own (`--prebuilt FOLDER`) is installed with a warning.
 
 ## While it answers
 

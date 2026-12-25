@@ -5011,6 +5011,10 @@ def engine_digest(asset: str, base: str) -> tuple[int, str] | None:
     return None
 
 
+class NoPublishedHash(UnverifiedEngine):
+    """Nothing says the download is wrong; there is only nothing to check it against."""
+
+
 def drop_download(z: Path) -> None:
     """The archive and its finish mark. A refused engine is not left where a later run would reuse it."""
     z.unlink(missing_ok=True)
@@ -5035,8 +5039,8 @@ def verify_engine_archive(z: Path, asset: str, base: str) -> None:
     - a local folder (`--prebuilt D:/mirror`): nothing published to check against.  This warns and goes
       ahead - it is the user's own file, the same trust decision as `--gguf-dir`, and there is nothing an
       API could say about it;
-    - any other remote mirror: nothing published to check against either, but a network is in the middle,
-      so it warns and installs anyway (no digest is never a reason to refuse).
+    - anything that comes over a network without a digest (GitHub cannot be asked: offline, rate limited; another
+      mirror): refused.  STRATA_SKIP_SHA256=1 installs it all the same, and only the user sets that.
 
     What a digest from the API does NOT cover, stated plainly: it proves the bytes are the ones GitHub
     published for that asset, so it catches a corrupted transfer, a mirror or proxy that substituted the
@@ -5058,9 +5062,13 @@ def verify_engine_archive(z: Path, asset: str, base: str) -> None:
         return
     want = engine_digest(asset, base)          # one API call: this is a rate-limited API
     if not want:
-        # no published digest (offline, rate limit, a mirror or folder): install anyway, never refuse
-        warn(f"could not get a SHA-256 for {asset} from GitHub (offline, rate limited, or not a release "
-             f"URL), so it was NOT verified. Installing it as it is.")
+        if not is_local(base):
+            drop_download(z)
+            raise NoPublishedHash(f"could not get a SHA-256 for {asset} from GitHub (offline, rate limited, or not a "
+                                  f"release URL), so it cannot be verified")
+        # a folder the user named: their own file
+        warn(f"{asset} comes from your own folder, there is no published SHA-256 for it, so it was NOT verified. "
+             f"Installing it as it is.")
         return
     size, sha = want
     have = z.stat().st_size if z.exists() else -1
@@ -5089,13 +5097,17 @@ def engine_refused(asset: str, e: Exception, updating: bool) -> None:
     starting over a hash is worse than keeping what is there - which is the whole reason that call site
     catches what the download can throw.
     """
+    if not updating and isinstance(e, NoPublishedHash):
+        fail(f"the downloaded Strata engine was not installed: {e}",
+             "run setup again when GitHub answers (a rate limit ends within the hour). If you trust where the file "
+             "comes from, set STRATA_SKIP_SHA256=1 and run setup again: it is then installed unchecked")
     if not updating:
         fail(f"the downloaded Strata engine does not match GitHub's checksum: {e}",
              "the bad download has been deleted (corrupt or tampered), so the next run fetches the "
              "published file again. Set STRATA_SKIP_SHA256=1 only if you insist on installing it anyway")
         return
     warn(f"keeping the engine that is installed: {e}")
-    say("       Nothing was replaced. The bad download was deleted; run setup again to fetch it afresh.")
+    say("       Nothing was replaced. The download was deleted; run setup again to fetch it afresh.")
 
 
 def prebuilt_bases(url_base) -> list[str]:

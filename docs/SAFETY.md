@@ -132,8 +132,9 @@ size stops it before the download starts.
   (`setup.py`: `REPO_PINS`, `download`, `verify_sha256`; `tools/mtp_fetch.py`; `apps/host/server/image-models.mjs`.)
 
 **Engine in the source route.** `setup.py` checks the engine zip against the SHA-256 that GitHub's API publishes for that
-release file. If GitHub cannot say (offline, rate limit), setup warns and installs anyway. `STRATA_SKIP_SHA256=1` switches the
-check off, and it is never on by default.
+release file. If GitHub cannot say (offline, rate limit) or the file comes from another mirror, setup stops; an update keeps the engine
+that is installed. A folder you name yourself (`--prebuilt FOLDER`) is taken with a warning. `STRATA_SKIP_SHA256=1` switches
+the check off, and it is never on by default.
 
 **The one-line install** (`curl ... | sh`, `irm ... | iex`) checks the Terminal archive's SHA-256 and the signed feed with the
 Terminal it just unpacked. The checksum and the key come from the same release as the archive, so the first install trusts
