@@ -1294,9 +1294,6 @@ struct Prefill::Impl {
     float *rw_h = nullptr, *rsum_h = nullptr, *rsum_dev = nullptr;
     size_t rw_n = 0, rsum_n = 0, rsum_dev_n = 0;
     std::vector<uint8_t> rflag_p, rflag_h;
-    // [claude 12-24] the routed walk's small pieces (a layer's routing to the host, its flags to both cards) through mapped memory and a kernel each
-    int32_t* rids_m = nullptr; size_t rids_n = 0;
-    uint8_t* rflags_m = nullptr; size_t rflags_n = 0;   // [n] this card's, [n] the helper's
     std::vector<float> rrows;   // the routed walk's CPU rows (unweighted, one per routed pair)
     // [claude] STRATA_FUSED_ASYNC (default on): the CPU's sums go to coherent mapped host memory (rsum_m) and a flag
     // (rflag_m) the device waits for in the add kernel, so the host does not wait for the CPU at the combine; the
@@ -4797,25 +4794,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else m.rsum_dev_n = tn;
                 }
             }
-            // [claude 12-24] by the copy engine they queue behind the experts another prompt streams through this card: a layer waited ~2 ms for them, 35 ms a
-            // stage when two prompts are read at once (d1070).  STRATA_PF_SMALL_KERNEL=0: the copy engine
-            static const bool small_k = [] { const char* v = std::getenv("STRATA_PF_SMALL_KERNEL"); return !(v && v[0] == '0'); }();
-            const size_t fl_n = (size_t) g.n_layers * (size_t) E;
-            if (small_k && E % 4 == 0) {
-                if (m.rids_n < tk) {
-                    if (m.rids_m) cudaFreeHost(m.rids_m);
-                    m.rids_m = nullptr; m.rids_n = 0;
-                    if (r_coherent_alloc((void**) &m.rids_m, tk * 4)) m.rids_n = tk; else { (void) cudaGetLastError(); m.rids_m = nullptr; }
-                }
-                if (m.rflags_n < fl_n) {
-                    if (m.rflags_m) cudaFreeHost(m.rflags_m);
-                    m.rflags_m = nullptr; m.rflags_n = 0;
-                    if (r_coherent_alloc((void**) &m.rflags_m, 2 * fl_n)) m.rflags_n = fl_n; else { (void) cudaGetLastError(); m.rflags_m = nullptr; }
-                }
-            }
-            const bool small_now = small_k && E % 4 == 0 && m.rids_n >= tk && m.rflags_n >= fl_n;
-            if (small_now) copy_words(m.rids_m, m.ids, (int64_t) tk, m.cs);
-            else cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
+            cudaMemcpyAsync(m.ids_host.data(), m.ids, tk * 4, cudaMemcpyDeviceToHost, m.cs);
             if (cpu_on) {
                 cudaMemcpyAsync(m.rw_h, m.w, tk * 4, cudaMemcpyDeviceToHost, m.cs);
                 cudaMemcpyAsync(m.cpu_x, m.mixed, tn * 4, cudaMemcpyDeviceToHost, m.cs);
@@ -4824,7 +4803,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the routed walk's download: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (small_now) std::memcpy(m.ids_host.data(), m.rids_m, tk * 4);
             const int32_t* ids = m.ids_host.data();
             std::vector<int32_t> cnt((size_t) E, 0);
             for (size_t i = 0; i < tk; ++i) {
@@ -4913,20 +4891,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.rflag_h[i] = P.ps_flag[i] ? 1 : 0;
                 m.rflag_p[i] = (P.ps_flag[i] || on_cpu[(size_t) e]) ? 1 : 0;
             }
-            uint8_t* const fm_p = small_now ? m.rflags_m + (size_t) l * E : nullptr;   // (a layer's bytes are its own until the next prompt)
-            uint8_t* const fm_h = small_now ? m.rflags_m + m.rflags_n + (size_t) l * E : nullptr;
-            if (small_now) {
-                std::memcpy(fm_p, m.rflag_p.data() + (size_t) l * E, (size_t) E);
-                std::memcpy(fm_h, m.rflag_h.data() + (size_t) l * E, (size_t) E);
-                copy_words(P.flag_p + (size_t) l * NE, fm_p, E / 4, m.cs);
-            } else
             cudaMemcpyAsync(P.flag_p + (size_t) l * NE, m.rflag_p.data() + (size_t) l * E, (size_t) E, cudaMemcpyHostToDevice, m.cs);
             {
                 int pd = 0;
                 cudaGetDevice(&pd);
                 cudaSetDevice(P.dev);
-                if (small_now) copy_words(P.flag_h + (size_t) l * NE, fm_h, E / 4, P.s);
-                else
                 cudaMemcpyAsync(P.flag_h + (size_t) l * NE, m.rflag_h.data() + (size_t) l * E, (size_t) E, cudaMemcpyHostToDevice, P.s);
                 p_issue_until(P.pk + (size_t) P.RP);
                 cudaSetDevice(pd);
@@ -8239,12 +8208,12 @@ bool Prefill::ahead_ready(int64_t n) const {
 }
 
 bool Prefill::run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
-    held_.on = false;   // [claude 12-24] a prompt read ahead before and left behind gives way (its rows are written over; it refused, and no read-ahead ran again)
+    if (held_.on) { err = "prefill: a prompt is already read ahead"; return false; }
     held_tokens_.assign(tokens, tokens + n);
     hold_ = true;
     const bool ok = run_impl(held_tokens_.data(), n, pos0, err);
     hold_ = false;
-    if (!ok) { held_.on = false; (void) cudaGetLastError(); }   // (optional work: an error left set ends the engine at the next check; a sticky one stays)
+    if (!ok) held_.on = false;
     else if (!held_.on || held_.T != n) { held_.on = false; err = "prefill: a read-ahead must be one chunk"; return false; }
     return ok;
 }
@@ -8301,7 +8270,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     for (Prefill* p = this; p != nullptr; p = p->next_) p->impl_->pool_refresh();   // [claude] q4pf2: the decode table may have moved
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
-    held_.on = false;   // [claude 12-24] this read takes the stage's session and hand-off rows: what was held is gone
     // STRATA_TEST_READ_HOLD=1 (test only): every prompt that could be read ahead goes through the two halves
     static const bool hold_test = [] { const char* v = std::getenv("STRATA_TEST_READ_HOLD"); return v != nullptr && v[0] == '1'; }();
     if (hold_test && ahead_ready(n)) {

@@ -3898,10 +3898,6 @@ __global__ void f16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __
     dst[2 * i + 1] = make_float4(c.x, c.y, e.x, e.y);
 }
 // [claude] the layer split's fused-path help: the routed pairs one card computes, the other's sums
-__global__ void copy_words_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = src[i];
-}
 __global__ void help_remap_kernel(const int32_t* __restrict__ ids, const uint8_t* __restrict__ flag, int want,
                                   int32_t* __restrict__ out, int64_t n, int ne) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -3961,11 +3957,6 @@ void ids_spread(int32_t* ids, int64_t n, int ne, const uint8_t* flag, int want, 
     if (n <= 0) return;
     ids_spread_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(ids, n, ne, flag, want);
     check("ids_spread");
-}
-void copy_words(void* dst, const void* src, int64_t n, void* stream) {
-    if (n <= 0) return;
-    copy_words_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>((const uint32_t*) src, (uint32_t*) dst, n);
-    check("copy_words");
 }
 void help_remap(const int32_t* ids, const uint8_t* flag, int want, int32_t* out, int64_t n, int ne, void* stream) {
     if (n <= 0) return;
