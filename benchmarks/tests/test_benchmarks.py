@@ -21,6 +21,35 @@ def frozen_files(family, text):
     return sorted((prompts.FROZEN / family / text).glob('*-r*.json'))
 
 
+class FailedLoad(unittest.TestCase):
+    def test_a_load_that_fails_leaves_no_process(self):
+        import subprocess
+        from unittest import mock
+        from strata_benchmarks import runner
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder, 'src')
+            (src / 'serve').mkdir(parents=True)
+            # a server whose engine is a process of its own, and which never answers
+            (src / 'serve/server.py').write_text('import subprocess, sys\np = subprocess.Popen(["sleep", "300"])\n'
+                                                 f'open({str(Path(folder, "engine"))!r}, "w").write(str(p.pid))\n'
+                                                 'if "9" in sys.argv: sys.exit(1)\np.wait()\n')
+            for port, error in ((1, KeyboardInterrupt), (9, RuntimeError)):          # stopped while it loads; the server ends
+                Path(folder, 'engine').unlink(missing_ok=True)
+                server = runner.Server({'args': []}, port, folder, sys.executable, src)
+
+                def wait(_s):
+                    while not Path(folder, 'engine').exists() or not Path(folder, 'engine').read_text():
+                        subprocess.run(['sleep', '0.05'])
+                    if port == 1:
+                        raise KeyboardInterrupt
+                    server.proc.wait(10)
+                with mock.patch.object(runner.time, 'sleep', wait), self.assertRaises(error):
+                    server.__enter__()
+                subprocess.run(['sleep', '0.3'])
+                stat = Path('/proc', Path(folder, 'engine').read_text(), 'stat')
+                self.assertTrue(not stat.exists() or stat.read_text().rsplit(')', 1)[1].split()[0] == 'Z')
+
+
 class FrozenPrompts(unittest.TestCase):
     def test_sets_complete_and_self_consistent(self):
         for family, lengths in context_sweep.LENGTHS.items():
