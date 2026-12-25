@@ -688,7 +688,12 @@ BATCH_FIT_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expand
 def batch_fit_key(exe, args, env) -> str:
     import hashlib
     keep = {k: v for k, v in (env or {}).items() if k.startswith("STRATA_") and not k.startswith("STRATA_DEBUG") or k in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
-    return hashlib.sha256(json.dumps([str(exe), [str(a) for a in args], sorted(keep.items())]).encode()).hexdigest()[:24]
+    try:                                        # another build of the engine at the same path is measured again
+        st = os.stat(exe)
+        build = [st.st_size, st.st_mtime_ns]
+    except (OSError, TypeError, ValueError):
+        build = []
+    return hashlib.sha256(json.dumps([str(exe), build, [str(a) for a in args], sorted(keep.items())]).encode()).hexdigest()[:24]
 
 
 def batch_fit_load() -> dict:
@@ -1491,15 +1496,20 @@ class StrataEngine:
                 args2 = list(args)
                 r = env2.get("STRATA_MS_SLOT_RESIDENT")
                 key = getattr(self, "_fit_key0", None) or batch_fit_key(exe, args, env)
+                # an engine that stopped says nothing about what fits: this start goes on with less, the next one asks for all of it again
+                # (a crash was once remembered as "one request at a time", and a repaired engine never got its slots back)
+                measured = self.alive()
                 if self._may_stream() and (r is None or (r.isdigit() and int(r) > 8192)):
                     r2 = 32768 if r is None else max(8192, int(r) // 2)
                     env2["STRATA_MS_SLOT_RESIDENT"] = str(r2)
-                    batch_fit_remember(key, -r2)
+                    if measured:
+                        batch_fit_remember(key, -r2)
                     what = f"the slots' K/V streamed past {r2} cells"
                 else:
                     i = args2.index("--batch")
                     fit = int(args2[i + 1]) // 2
-                    batch_fit_remember(key, fit)
+                    if measured:
+                        batch_fit_remember(key, fit)
                     if fit > 1:
                         args2[i + 1] = str(fit)
                     else:
