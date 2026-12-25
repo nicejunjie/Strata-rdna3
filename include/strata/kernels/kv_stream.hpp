@@ -27,6 +27,12 @@
 
 namespace strata::kernels {
 
+/// [claude 12-25] the slots a resolve of `rows` queries needs whatever they select: each names whole indexer blocks and the open tail.
+/// With fewer, a block may find no slot and its cells are left out of the attention, so a caller never resolves more rows than fit.
+inline int64_t kv_slots_for_rows(int64_t rows, const QsaShapes& s) {
+    return rows * ((qsa_selection_width(kTopkMaxCells, s) + s.page_size - 1) / s.page_size);
+}
+
 /// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, identity layout
 /// `[block][kv_head][page_size][head_dim]`. All null when the layer is fully resident.
 struct KvHostPools {

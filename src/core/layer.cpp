@@ -34,6 +34,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
@@ -1215,7 +1216,14 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
-int64_t qsa_kv_resident_min() { return 20480; }
+int64_t qsa_kv_resident_min() {
+#if __has_include("strata/core/geometry_selected.hpp")
+    const QsaShapes s = strata::kernels::qsa_real_shapes();   // [claude 12-25] windows of kVerifyPolicyT rows of one conversation
+    return std::max<int64_t>(20480, strata::kernels::kv_slots_for_rows(strata::kernels::kVerifyPolicyT, s) * s.page_size);
+#else
+    return 20480;
+#endif
+}
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -1953,11 +1961,15 @@ bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells) {
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 #endif
-void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
+bool qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
-    if (st.kv_mode != 1) return;
+    if (st.kv_mode != 1) return true;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (strata::kernels::kv_slots_for_rows(n_q, qsa_shapes(g)) > st.map.n_slots) return false;
+#endif
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
+    return true;
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -1970,7 +1982,8 @@ bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* n
     strata::kernels::KvHostPools hosts[strata::kernels::kKvResolveMaxMaps];
     const int fmt = qsa_kv_format(*sts[0]);
     for (int i = 0; i < n; ++i) {
-        if (sts[i]->kv_mode != 1 || qsa_kv_format(*sts[i]) != fmt) return false;
+        if (sts[i]->kv_mode != 1 || qsa_kv_format(*sts[i]) != fmt ||
+            strata::kernels::kv_slots_for_rows(nq[i], qsa_shapes(g)) > sts[i]->map.n_slots) return false;
         maps[i] = sts[i]->map;
         pools[i] = qsa_attn_pools(*sts[i]);
         hosts[i] = sts[i]->host;
