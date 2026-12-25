@@ -23772,6 +23772,10 @@ int main(int argc, char** argv) {
                 }
 #if __has_include("strata/core/geometry_selected.hpp")
                 tr("part rebalanced+lent", at, to);
+                if (tp_on && o.batch > 0 && park_window && !park_window()) {   // (the last part's slots came back and this one's went out: 100 ms and more)
+                    std::printf("ERR a batch window failed\n");
+                    return 1;
+                }
 #endif
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
