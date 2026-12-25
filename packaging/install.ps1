@@ -6,8 +6,9 @@
 #   1. finds out which computer this is (Windows, processor, graphics card);
 #   2. downloads the Terminal archive named in the release folder's install-manifest.txt and checks its SHA-256 against it;
 #   3. unpacks it into  %LOCALAPPDATA%\Strata\terminal\<version>  (no administrator rights);
-#   4. checks the release's signed feed with the Terminal it just unpacked (`strata update --check`); if that fails it removes what it
-#      unpacked and stops;
+#   4. has the Terminal it just unpacked check the folder's signed update feed (`strata update --check`); if that fails it removes what it
+#      unpacked and stops. This says that later engines and updates from the folder can be verified. It does NOT verify the Terminal: that is
+#      the program doing the check, and step 2's manifest is not signed. Whoever controls the folder controls what is installed here;
 #   5. adds  %LOCALAPPDATA%\Strata\terminal\current\bin  to your user PATH and prints:  Installed. Run: strata launch
 #
 # The engine and the model are not part of this: `strata launch` fetches the engine for your graphics card the first time you choose
@@ -64,7 +65,7 @@ try {
     catch { Die "the download failed ($($_.Exception.Message)). Check your internet connection and run this again; nothing was installed." }
     $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
     if ($got -ne $want) { Die "the download does not match the release's checksum (got $got, wanted $want). It was not installed; try again." }
-    Write-Host '  Checksum ok.'
+    Write-Host '  Checksum ok: the download is the one this folder names.'
 
     $dest = Join-Path $data "terminal\$version"
     $incoming = "$dest.incoming"
@@ -110,7 +111,7 @@ try {
         try { Invoke-WebRequest -UseBasicParsing -Uri "$feed/test-trust.json" -OutFile $trust } catch { Remove-Item -Recurse -Force $incoming; Die 'the test feed has no test-trust.json' }
         $env:STRATA_UPDATE_TRUSTED_KEYS = $trust
     }
-    Write-Host "Checking the release's signature..."
+    Write-Host "Checking the folder's signed update feed with the Terminal just unpacked..."
     $strata = Join-Path $incoming 'bin\strata.cmd'
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'      # a native program's stderr note must not stop the script
     $out = & $strata update --check --no-engine --feed $feed 2>&1 | Out-String
@@ -121,7 +122,8 @@ try {
         Remove-Item -Recurse -Force $incoming
         Die "the release folder's signed feed could not be verified, so nothing was installed. The reason is printed above; if it names a newer feed already accepted here, use the newest release folder, or follow the step it gives. If you trust this source and see no such reason, ask its owner to publish a signed feed."
     }
-    Write-Host '  Signature ok.'
+    Write-Host '  Update feed ok: signed with a key this Terminal knows, so it can verify the engine and later updates.'
+    Write-Host "  The Terminal itself was checked only against this folder's own checksum, which is not signed: trust it as far as you trust $feed"
 
     if (Test-Path $dest) {
         try { Remove-Item -Recurse -Force $dest }

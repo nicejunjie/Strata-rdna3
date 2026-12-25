@@ -115,7 +115,8 @@ class Feed(unittest.TestCase):
                 r = subprocess.run(["sh", str(feed / "install.sh")], capture_output=True, text=True, env=env, timeout=240)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("Checksum ok", r.stdout)
-                self.assertIn("Signature ok", r.stdout)
+                self.assertIn("Update feed ok", r.stdout)
+                self.assertIn("which is not signed", r.stdout)       # the Terminal was not verified by a signature, and it says so
                 self.assertIn("Installed. Run:", r.stdout)
                 self.assertTrue((home / ".local" / "bin" / "strata").exists())
                 v = subprocess.run([str(home / ".local" / "bin" / "strata"), "--version"], capture_output=True, text=True, env=env, timeout=60)
@@ -181,7 +182,8 @@ class Feed(unittest.TestCase):
                 r = subprocess.run(["sh", str(release / "install.sh")], capture_output=True, text=True, env=env, timeout=240)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("Checksum ok", r.stdout)
-                self.assertIn("Signature ok", r.stdout)
+                self.assertIn("Update feed ok", r.stdout)
+                self.assertIn("which is not signed", r.stdout)       # the Terminal was not verified by a signature, and it says so
                 self.assertTrue((home / ".local" / "bin" / "strata").exists())
             finally:
                 server.shutdown()
