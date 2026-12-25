@@ -22133,10 +22133,21 @@ int main(int argc, char** argv) {
 #else
                 const bool keeps_parts = o.prompt_cache > 0;
 #endif
+                // the rest after q is read the way this part is (the bits): more than a chunk of it, or on both cards what that path takes
+                auto rest_reads_alike = [&](int64_t q) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (seg_cur.path == strata::program::segment_plan::Path::TP) {
+                        namespace spn = strata::program::segment_plan;
+                        return b0 - q > std::max<int64_t>(2048, o.short_read) && q % std::max<int64_t>(seg_facts.idx_block, 1) == 0 &&
+                               spn::tpp_takes(b0 - q, spn::bfresh_req(seg_facts), seg_facts.cap, legacy_thresholds());
+                    }
+#endif
+                    return b0 - q > std::max<int64_t>(C_read, o.short_read);
+                };
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && keeps_parts &&
-                                     b0 - q > std::max<int64_t>(C_read, o.short_read);
+                                     rest_reads_alike(q);
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -22253,12 +22264,11 @@ int main(int argc, char** argv) {
                             }
                             return want_yield >= 0;
                         };
-                        auto worth = [&](int64_t at) { return b0 - at > std::max<int64_t>(C_read, o.short_read); };   // (give_way's own rule)
                         while (q < p_end) {
                             const bool beside = batch_on();
                             const int64_t r = beside ? std::min(p_end, q + strata::program::segment_plan::tp_read_step(p_end - q, tp_pc)) : p_end;
                             const auto tq = Clock::now();
-                            if (!beside) sp.tp_stop = [&, q](int64_t c0) { return worth(q + c0) && look(false); };
+                            if (!beside) sp.tp_stop = [&, q](int64_t c0) { return rest_reads_alike(q + c0) && look(false); };
                             const bool ran = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + q, r - q, q, seg_cur.read_chunk, kDpMinLast, te);
                             sp.tp_stop = nullptr;
                             if (!ran) {
@@ -22270,7 +22280,7 @@ int main(int argc, char** argv) {
                             q = !beside && sp.stopped_at() >= 0 ? q + sp.stopped_at() : r;
                             if (q >= p_end) break;
                             seg_ran = strata::program::segment_plan::Path::TP;
-                            if (look(true) && worth(q) && give_way(want_yield, q, e)) return false;
+                            if (look(true) && give_way(want_yield, q, e)) return false;
                             want_yield = -1;
                             if (tp_share <= 0.0 || !batch_on()) continue;
                             const double budget = tp_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
