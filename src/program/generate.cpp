@@ -282,6 +282,28 @@ struct WinEvt {
     static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_UNEVEN"); return !(e && e[0] == '0'); }();
     return on && A >= 2 && A <= 4 && A <= batch_draft_slots() && rows / A >= 3;
 }
+// [claude 12-25] 2 and 3 streams: how many of its drafts a stream may have checked (ascending, then 0); it takes the one that is worth most, by the
+// drafter's probabilities.  Few steps, so few window layouts.  STRATA_BATCH_STEPS2 / STRATA_BATCH_STEPS3="2,4,7"; "0": equal shares as before
+[[maybe_unused]] static const int* batch_steps(int A) {
+    struct S { int v[2][8] = {}; };
+    static const S st = [] {
+        S t;
+        const char* const name[2] = {"STRATA_BATCH_STEPS2", "STRATA_BATCH_STEPS3"};
+        const char* const def[2] = {"0", "0"};
+        for (int i = 0; i < 2; ++i) {
+            const char* e = std::getenv(name[i]);
+            if (!(e && *e)) e = def[i];
+            for (int n = 0; n < 7 && *e;) {
+                const int x = std::atoi(e);
+                if (x > (n > 0 ? t.v[i][n - 1] : 0) && x < 8) t.v[i][n++] = x;
+                while (*e && *e != ',') ++e;
+                if (*e) ++e;
+            }
+        }
+        return t;
+    }();
+    return A == 2 || A == 3 ? st.v[A - 2] : nullptr;
+}
 #endif
 [[maybe_unused]] static int batch_rows_for(int A) {
     static const bool fixed = [] { const char* e = std::getenv("STRATA_BATCH_ROWS"); return e && *e; }();
@@ -298,6 +320,11 @@ struct WinEvt {
     // C5 656 -> 674, C6 657 (no drafts) -> 704, C8 746 -> 752; C2 keeps 8 rows (12: 473 -> 439).  d870 .. d874, replies identical
     // [claude 12-24] and again with launch tapes (rows cost less still): 4 rows a stream at 3 and 4 streams (C4 757 -> 769 tok/s, 5 rows 695), 16 rows
     // from 5 to 8, above 8 streams the whole window (one draft each).  d989
+    if (const int* st = batch_steps(A); st != nullptr && st[0] > 0) {
+        int most = 0;
+        for (; *st > 0; ++st) most = *st;
+        return std::min(batch_rows_max(), (1 + most) * A);
+    }
     if (A >= 3 && A <= 4) return std::min(batch_rows_max(), 4 * A);
     if (A == 5) return std::min(batch_rows_max(), 15);
     if (A > 5 && A <= batch_draft_slots()) return A > 8 ? batch_rows_max() : std::min(batch_rows_max(), 16);
@@ -18289,8 +18316,21 @@ int main(int argc, char** argv) {
                     // stay the same.  STRATA_BATCH_UNEVEN=0: equal shares; STRATA_BATCH_ROW_WORTH: tokens a row must bring
                     if (batch_uneven(A, W)) {
                         static const double worth = [] { const char* e = std::getenv("STRATA_BATCH_ROW_WORTH"); return e && e[0] ? std::atof(e) : 0.3; }();
+                        const int* const steps = batch_steps(A);
                         for (int a = 0; a < A; ++a) {
                             if (extra[a] < 2 || bs[(size_t) active[a]].lk > 0) continue;
+                            if (steps != nullptr && steps[0] > 0) {   // the step with the most expected tokens above what its rows cost
+                                const int most = extra[a];
+                                double p = 1.0, sum = 0.0, best = -1e9;
+                                int n = 0, take = most;
+                                for (const int* t = steps; *t > 0 && n < most; ++t) {
+                                    const int k = std::min(*t, most);
+                                    for (; n < k; ++n) sum += p *= (double) bs[(size_t) active[a]].d2p[(size_t) n];
+                                    if (sum - worth * k > best) { best = sum - worth * k; take = k; }
+                                }
+                                extra[a] = take;
+                                continue;
+                            }
                             double p = (double) bs[(size_t) active[a]].d2p[0], sum = 0.0;
                             for (int q = 1; q < extra[a]; ++q) sum += p *= (double) bs[(size_t) active[a]].d2p[(size_t) q];
                             if (sum < worth * (extra[a] - 1)) extra[a] = 1;
