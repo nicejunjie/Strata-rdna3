@@ -1052,6 +1052,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 if (host_only) continue;
                 // the indexer: replicated (both cards select identically)
                 const uint64_t ID = (uint64_t) g.idx_key_dim, TS = (uint64_t) (sf.idx_block - 1) * ID;
+                flat_keys_only(F, "tp state copy"); flat_keys_only(H, "tp state copy");
                 const uint64_t prow = std::min<uint64_t>((uint64_t) F.idx_pooled_rows, (uint64_t) (cells / sf.idx_block) + 2);
                 auto flat = [&](const void* f, const void* h, uint64_t bytes) -> bool {
                     if (f == nullptr || h == nullptr || bytes == 0) return true;

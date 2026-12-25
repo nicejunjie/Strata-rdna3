@@ -40,6 +40,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
+#include <stdexcept>
 #include <cstdio>
 #include <functional>
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -293,6 +294,15 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
 };
+/// [claude 12-24] code that reads or writes block keys in order (row = block) calls this first: a state of the shared K/V pool finds them through its
+/// page table, and row `block` there is another stream's.  Ends the call instead of touching it.
+inline void flat_keys_only(const QsaState& st, const char* where) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (st.kv_pages != nullptr) throw std::logic_error(std::string(where) + ": block keys in order asked of a state of the shared K/V pool");
+#else
+    (void) st; (void) where;
+#endif
+}
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table

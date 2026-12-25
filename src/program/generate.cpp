@@ -7162,6 +7162,7 @@ int main(int argc, char** argv) {
                 const bool poison = num("STRATA_KV_POOL_SCRAMBLE", 0) != 0;
                 const int64_t nq = tp_g[0].n_qsa_layers();
                 kvp_rp = RC / page;
+                if (kvp_rp % 8 != 0) throw std::runtime_error("the shared K/V pool: a run must be a multiple of 8 pages (the key scorer looks one page up for eight blocks)");
                 // addresses for `cells`, memory for one whole context: the rest once everything else is loaded, from the VRAM then measured (kvp_fill)
                 bool ok = true;
                 // [claude 12-23] STRATA_KV_POOL_LANE=1 (step 2 of docs/MULTISTREAM-SOLO-POOL.md): the solo TP session's first cells are pool memory too

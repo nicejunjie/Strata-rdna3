@@ -1070,14 +1070,7 @@ __global__ void kv_ring_kernel(const float* __restrict__ kin, const float* __res
     vring[at] = vin[((size_t) r * heads + h) * HD + d];
 }
 
-// silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 threads
-__global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
-    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
-    if (blk * 32 >= I) return;
-    const size_t i = (size_t) b * I + blk * 32 + lane;
-    const float g = gate[i];
-    quant_block(g / (1.0f + __expf(-g)) * up[i], blk, b, I, xq, xd);
-}
+// silu(gate) * up then the planar quantization: grid (ceil(I / 32 / W / 8), rows), 256 threads
 /// W: 32-blocks a wave takes, one after the other: fewer waves, each of which starts with an invalidation in the own-dispatch window
 template <int W>
 __global__ void swiglu_quant_w_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) { STRATA_KACQ();
@@ -1494,11 +1487,11 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 }
 
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
-    static const int w = [] { const char* e = std::getenv("STRATA_DF2_ACT_W"); return e ? std::atoi(e) : 1; }();
-    if (w == 4) swiglu_quant_w_kernel<4><<<dim3((I / 128 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
-    else if (w == 2) swiglu_quant_w_kernel<2><<<dim3((I / 64 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
-    else
-    swiglu_quant_kernel<<<dim3((I / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
+    // [claude 12-24] two blocks a wave; four where two would launch exactly 3,072 waves: a launch that fills the card's wave slots once (96 WGP x 32) takes
+    // 12 us, every other size 3.0 to 6 (harness ms-20261214/harness/actw2.cpp: 6,144 values, one block a wave: 12 rows 3.3, 16 rows 12.1, 20 rows 3.8 us)
+    const int g2 = (I / 64 + 7) / 8 * rows;
+    if (g2 * 8 == 3072) swiglu_quant_w_kernel<4><<<dim3((I / 128 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
+    else swiglu_quant_w_kernel<2><<<dim3((I / 64 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
     check("swiglu_quant");
 }
 

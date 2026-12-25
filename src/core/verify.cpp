@@ -2630,6 +2630,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                 };
                 auto idx_select = [&](cudaStream_t ns) {
+                    flat_keys_only(st, "solo selection");
 #if STRATA_QSA_DPF_LAYOUT
                     // [claude lctx-20261211] DPF: the long windows' selection through the int8 shadow (the same ids)
                     if (dpf_list_ != nullptr && long_ && !batch_rec_ && G == 1 && st.idx_shadow != nullptr &&
@@ -4469,6 +4470,9 @@ bool Verifier::capture_commit(std::string& err) {
                 il.gamma[nq] = (const float*) wikn->data;
                 il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
                 il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (st.kv_pages != nullptr) il.key_page[nq] = st.page_table;
+#endif
                 il.block_pos[nq] = st.idx_block_pos;
                 ++nq;
                 ++qi;

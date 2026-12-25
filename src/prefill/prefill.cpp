@@ -5583,6 +5583,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
+                    strata::core::flat_keys_only(st, "prefill");
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
@@ -5760,6 +5761,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
+                    strata::core::flat_keys_only(st, "prefill");
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
@@ -8411,6 +8413,7 @@ bool Prefill::dp_publish(int64_t l, int64_t k, int64_t p0, int64_t T, std::strin
         const core::QsaState& a = dp_qsa_of(*m.ss, dp_foreign_, qi);
         core::QsaState& b = dp_qsa_of(*pm.ss, dp_peer_->dp_foreign_, qi);
         const int64_t D = g.idx_key_dim, blk = s.idx_block;
+        strata::core::flat_keys_only(a, "prefill (chunk copy)"); strata::core::flat_keys_only(b, "prefill (chunk copy)");
         const int64_t r0 = std::min<int64_t>(p0 / blk, a.idx_pooled_rows);
         const int64_t r1 = std::min<int64_t>((p0 + T) / blk + 2, a.idx_pooled_rows);
         if (r1 > r0) cp(b.idx_pooled + r0 * D, a.idx_pooled + r0 * D, (size_t) ((r1 - r0) * D) * 4);
@@ -8564,6 +8567,7 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         for (int64_t q = F->qsa_ord0; q < F->qsa_ord0 + F->qsa_alloc; ++q) {
             core::QsaState& f = F->qsa_states[q];
             const core::QsaState& o = O.qsa_states[q];
+            strata::core::flat_keys_only(f, "prefill (state copy)"); strata::core::flat_keys_only(o, "prefill (state copy)");
             const int64_t rows = std::min<int64_t>(f.idx_pooled_rows, pos0 / blk + 2);
             cp(f.idx_pooled, o.idx_pooled, (size_t) (rows * Di) * 4);
             cp(f.idx_tail, o.idx_tail, (size_t) ((blk - 1) * Di) * 4);
@@ -9010,6 +9014,7 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         for (int64_t q = F->qsa_ord0; q < F->qsa_ord0 + F->qsa_alloc; ++q) {
             core::QsaState& f = F->qsa_states[q];
             const core::QsaState& o = O.qsa_states[q];
+            strata::core::flat_keys_only(f, "prefill (state copy)"); strata::core::flat_keys_only(o, "prefill (state copy)");
             const int64_t rows = std::min<int64_t>(f.idx_pooled_rows, pos0 / blk + 2);
             cp(f.idx_pooled, o.idx_pooled, (size_t) (rows * Di) * 4);
             cp(f.idx_tail, o.idx_tail, (size_t) ((blk - 1) * Di) * 4);
