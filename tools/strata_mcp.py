@@ -1027,6 +1027,17 @@ class Strata:
         vendor = hw.get("engine_vendor")
         return [g for g in hw.get("gpus", []) if g.get("usable") and (not vendor or not g.get("vendor") or g.get("vendor") == vendor)]
 
+    def context_for_cards(self, usable: list) -> int:
+        """The recommended context for the cards a start uses, before the RAM rules (strata_control/gpu_fit.py: setup's rule too)."""
+        vram = max((g["vram_gb"] for g in usable), default=12)
+        try:
+            if str(self.src) not in sys.path:
+                sys.path.insert(0, str(self.src))
+            from strata_control import gpu_fit
+        except ImportError:                             # this Strata folder does not carry it
+            return 32768 if vram < 14 else 65536 if vram < 20 else 131072
+        return gpu_fit.context_for(gpu_fit.context_card_gb(usable) or vram)
+
     # ---- a Mac (Apple Silicon): unified memory, the Metal engine.  The rules are strata_control/mac_fit.py's (the same module
     # metal/setup_mac.py uses), so the app, the Terminal and a Mac that builds the engine itself judge a model the same way.
     def mac(self):
@@ -1186,7 +1197,7 @@ class Strata:
             return {"family": None, "model": None, "why": f"{ram:.0f} GB of RAM: Strata needs 32 GB or more "
                                                           "(the smallest model, the Coder, keeps ~23 GB of experts in "
                                                           "RAM)"}
-        ctx = 32768 if vram < 14 else 65536 if vram < 20 else 131072
+        ctx = self.context_for_cards(usable)
         # #3425: the tiers count RAM + VRAM together, but the desktop keeps about 10 GB of the RAM and the card keeps ~6 GB for
         # its dense weights, so a PC at the floor of its tier reads part of the experts from the SSD at every answer.  Said
         # plainly beside the pick (the same arithmetic as the app's "This computer" card); the pick itself stays the owner's tier.
@@ -2157,7 +2168,7 @@ class Tools:
         if context is None:
             usable = s.engine_gpus(hw)
             vram = max((g["vram_gb"] for g in usable), default=12)
-            context = 32768 if vram < 14 else 65536 if vram < 20 else 131072
+            context = s.context_for_cards(usable)
             if md.get("budget") and (not hasattr(s.setup_module(), "unsloth_budget") or
                                                 s.setup_module().unsloth_budget(model, hw.get("ram_gb") or 0.0)):
                 context = 8192 if vram < 14 else 32768

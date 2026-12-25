@@ -413,7 +413,12 @@ std::string q8g_load_table(const std::string& path, bool check_format) {
             void* mi = ::mmap(nullptr, ib, PROT_READ, MAP_SHARED, fi, 0);
             if (mi != MAP_FAILED) {
                 const uint32_t* x = (const uint32_t*) mi;
-                if (x[0] == 0 && x[kIdxN - 1] == (uint32_t) g_tab.n) { g_tab.idx = x; g_tab.idx_mapped = true; }
+                // of THIS table: every 4099th bucket starts where the table says (another table can have as many records)
+                bool fits = x[0] == 0 && x[kIdxN - 1] == (uint32_t) g_tab.n;
+                for (size_t b = 1; fits && b + 1 < kIdxN; b += 4099)
+                    fits = x[b] <= g_tab.n && (x[b] == g_tab.n || (rec_key(x[b]) >> kIdxShift) >= b) &&
+                           (x[b] == 0 || (rec_key(x[b] - 1) >> kIdxShift) < b);
+                if (fits) { g_tab.idx = x; g_tab.idx_mapped = true; }
                 else ::munmap(mi, ib);
             }
         }

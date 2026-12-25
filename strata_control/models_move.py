@@ -365,6 +365,11 @@ def config_files(install: Path | None) -> list[Path]:
     return [p for p in Path(install).glob("strata-*.json") if not p.name.endswith(".shared-settings.json")]
 
 
+def _set_aside(dst: Path) -> Path:
+    """Where the new folder's own file goes when the move brings another one with the same name."""
+    return Path(str(dst) + ".strata-old")
+
+
 def _prune(folder: Path, stop_at: Path) -> None:
     """Remove empty folders from ``folder`` upward, never ``stop_at`` itself."""
     p = folder
@@ -413,7 +418,10 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
     except Exception:
         token = None
     state = {"state": "running", "from": str(old), "to": str(new), "started": now(), "bytes": total, "pid": os.getpid(), "token": token,
-             "files": sorted({e.rel for e in entries} | set(before.get("files") or []))}
+             "files": sorted({e.rel for e in entries} | set(before.get("files") or [])),
+             # what the new folder had before the move wrote anything: never deleted, and put back by leave()
+             "theirs": sorted(set(before.get("theirs") or []) if before else {e.rel for e in entries if (new / e.rel).exists()})}
+    theirs = set(state["theirs"])
     _save_state(old, new, **state)
     done_bytes = 0
     files_moved = 0
@@ -448,7 +456,21 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                 done_bytes += e.size
                 left[e.group] -= 1
             else:
-                if same:
+                already = False
+                if e.rel in theirs and dst.exists() and not _set_aside(dst).exists():
+                    already = dst.stat().st_size == e.size and _sha256_of(dst, stop) == _sha256_of(src, stop)
+                    if not already:                        # another file with this name: it stays, beside ours
+                        try:
+                            os.replace(dst, _set_aside(dst))
+                        except OSError as err:
+                            raise MoveError("io", f"Strata could not keep the {dst.name} that is in the new folder.", f"{type(err).__name__}: {err}") from err
+                if already:
+                    done_bytes += e.size
+                    try:
+                        os.remove(src)
+                    except OSError as err:
+                        raise MoveError("io", f"{src.name} is in the new folder already, but Strata could not remove the old copy.", f"{type(err).__name__}: {err}") from err
+                elif same:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         if dst.exists():
@@ -531,21 +553,34 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
         raise
 
 
+def _put_back(aside: Path, dst: Path, theirs: bool) -> None:
+    if theirs and aside.exists() and not dst.exists():
+        try:
+            os.replace(aside, dst)
+        except OSError as e:
+            raise MoveError("io", f"Strata could not give {dst.name} its name back.", f"{type(e).__name__}: {e}") from e
+
+
 def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
     """'Leave it': give up an unfinished move and keep the old folder as the complete one.
 
-    Only the files the move itself listed are touched.  A copy in the new folder whose original is still in the old one is removed; a file
+    Only the files the move itself listed are touched, and of those the ones the new folder had before the move (``theirs``) stay in it, or
+    come back to their name.  A copy in the new folder whose original is still in the old one is removed; a file
     that exists only in the new folder (its original went after a checked copy) is put back in the old folder, so nothing is lost.
     ``.part`` files are removed and the run configs point at the old folder again.  Returns ``{removed, restored, bytes_removed}``.
     """
     old, new = Path(old), Path(new)
     st = _read_state(old) or _read_state(new)
     rels = [r for r in (st.get("files") or []) if isinstance(r, str) and r and ".." not in Path(r).parts and not Path(r).is_absolute()]
+    theirs = {r for r in (st.get("theirs") or []) if isinstance(r, str)}
     removed = restored = bytes_removed = 0
     for rel in rels:
         src, dst = old / rel, new / rel
         _quiet_remove(Path(str(dst) + ".part"))
-        if not dst.exists():
+        aside = _set_aside(dst)
+        own = rel in theirs and not aside.exists()         # the file with this name was there before the move
+        if not dst.exists() or (own and src.exists()):
+            _put_back(aside, dst, rel in theirs)
             continue
         try:
             size = dst.stat().st_size
@@ -555,7 +590,9 @@ def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
                 bytes_removed += size
             else:
                 src.parent.mkdir(parents=True, exist_ok=True)
-                if same_drive(old, new):
+                if own:
+                    _copy_verified(dst, src, size, lambda: False, lambda n: None)
+                elif same_drive(old, new):
                     os.replace(dst, src)
                 else:
                     _copy_verified(dst, src, size, lambda: False, lambda n: None)
@@ -563,6 +600,7 @@ def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
                 restored += 1
         except OSError as e:
             raise MoveError("io", f"Strata could not clean up {dst.name}.", f"{type(e).__name__}: {e}") from e
+        _put_back(aside, dst, rel in theirs)
         _prune(dst.parent, new)
     for cfg in (configs or []):
         try:

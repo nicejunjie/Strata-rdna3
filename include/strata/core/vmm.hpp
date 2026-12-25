@@ -21,7 +21,7 @@ VmmChunk vmm_chunk_new();
 void vmm_chunk_free(VmmChunk h);
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude] q4ctx-20261208: reserves `bytes` of addresses once, at start-up before any host-to-device copy, from which every
-/// later VmmRange takes its addresses (never handed back).  HIP: a range reserved later can land on the addresses of a
+/// later VmmRange takes its addresses (and gives them back: address_book.hpp).  HIP: a range reserved later can land on the addresses of a
 /// freed pageable host buffer that was a copy source, and the GPU then faults in chunks mapped there ("page not present",
 /// the TP pair's elastic K/V).  False: not reserved (the ranges reserve their own addresses, as before).
 bool vmm_reserve_arena(uint64_t bytes);

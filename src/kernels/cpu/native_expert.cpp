@@ -29,7 +29,10 @@
 namespace strata::kernels::cpu {
 namespace {
 
-const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
+// (an id ggml does not know - a damaged pack - would index past its table)
+const ggml_type_traits_cpu* traits(int type) {
+    return type >= 0 && type < (int) GGML_TYPE_COUNT ? ggml_get_type_traits_cpu((ggml_type) type) : nullptr;
+}
 
 // Do the trellis rows take Strata's own kernels (tq_cpu.hpp)?  Always, unless STRATA_NO_TQ_KERNELS=1 asks for ggml-cpu's
 // vec_dot AND this ggml has the type (the agentionai fork; an upstream ggml does not, and must never be asked about it).

@@ -425,7 +425,13 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // fewer experts than the canonical geometry the caller passes, which is a compile-time
                 // default, so the header wins.
                 const size_t at = line.find("(n_expert ");
-                if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                if (at != std::string::npos) {
+                    L.n_expert = std::atoll(line.c_str() + at + 10);
+                    if (L.n_expert < 1 || L.n_expert > n_expert) {
+                        err = "native_experts.txt says " + std::to_string(L.n_expert) + " experts a layer; the model has at most " + std::to_string(n_expert);
+                        return false;
+                    }
+                }
             }
             continue;
         }

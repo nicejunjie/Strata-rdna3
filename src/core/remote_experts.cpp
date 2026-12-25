@@ -1,4 +1,5 @@
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/bounded_wait.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
@@ -374,8 +375,15 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     }();
     if (spin) {
         cudaError_t e;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!wait_bounded([&] { e = cudaStreamQuery(stream_); return e != cudaErrorNotReady; }, [] {}, gpu_stall_s())) {
+            err = "remote experts: CUDA" + std::to_string(device_) + " did not finish within " + std::to_string((int) gpu_stall_s()) + " s";
+            return false;
+        }
+#else
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
         }
+#endif
         if (!check(e, "finish", err, device_)) return false;
     } else if (!check(cudaStreamSynchronize(stream_), "finish", err, device_)) {
         return false;

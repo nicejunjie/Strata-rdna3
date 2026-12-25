@@ -165,6 +165,8 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+
+#include "strata/core/address_book.hpp"
 #endif
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
@@ -288,7 +290,8 @@ void vmm_chunk_free(VmmChunk h) {
 namespace {
 struct VaArena {
     std::mutex m;
-    uint64_t base = 0, size = 0, next = 0;
+    uint64_t base = 0;
+    AddressBook book;
 };
 VaArena& va_arena() {
     static VaArena& v = *new VaArena;   // never destroyed (the ranges release from static destructors)
@@ -296,7 +299,7 @@ VaArena& va_arena() {
 }
 bool in_arena(uint64_t p) {
     const VaArena& v = va_arena();
-    return v.base != 0 && p >= v.base && p < v.base + v.size;
+    return v.base != 0 && p >= v.base && p < v.base + v.book.size();
 }
 }  // namespace
 bool vmm_reserve_arena(uint64_t bytes) {
@@ -308,8 +311,7 @@ bool vmm_reserve_arena(uint64_t bytes) {
     void* p = nullptr;
     if (hipMemAddressReserve(&p, (size_t) n, 0, nullptr, 0) != hipSuccess || p == nullptr) { (void) hipGetLastError(); return false; }
     v.base = (uint64_t) (uintptr_t) p;
-    v.size = n;
-    v.next = 0;
+    v.book.reset(n);
     return true;
 }
 #endif
@@ -324,13 +326,11 @@ bool VmmRange::reserve(uint64_t bytes) {
     {   // from the start-up arena while it lasts (vmm_reserve_arena)
         VaArena& v = va_arena();
         std::lock_guard<std::mutex> lk(v.m);
-        if (v.base != 0 && v.next + n * a.gran <= v.size) {
-            p = (void*) (uintptr_t) (v.base + v.next);
-            v.next += n * a.gran;
-        }
+        if (v.base != 0)
+            if (const uint64_t at = v.book.take(n * a.gran); at != AddressBook::kNone) p = (void*) (uintptr_t) (v.base + at);
         if (vmm_trace())
             std::fprintf(stderr, "strata vmm: reserve %.3f GiB %s (arena %.1f of %.1f GiB used)\n", (double) (n * a.gran) / 1073741824.0,
-                         p != nullptr ? "from the arena" : "OUTSIDE the arena", (double) v.next / 1073741824.0, (double) v.size / 1073741824.0);
+                         p != nullptr ? "from the arena" : "OUTSIDE the arena", (double) v.book.used() / 1073741824.0, (double) v.book.size() / 1073741824.0);
         // [claude] q4ctx safety (12-08 host-memory corruption): once the arena exists, a range reserved later outside it can
         // land on the addresses of a freed pageable host buffer that was a copy source (vmm.hpp) - the GPU's stale view of
         // that buffer and the new chunks share addresses.  Refused (the caller reports an allocation failure) unless
@@ -338,7 +338,7 @@ bool VmmRange::reserve(uint64_t bytes) {
         if (p == nullptr && v.base != 0) {
             static const bool fallback = [] { const char* e = std::getenv("STRATA_VMM_ARENA_FALLBACK"); return e != nullptr && e[0] == '1'; }();
             std::fprintf(stderr, "strata vmm: ERROR the address arena is full (%.1f of %.1f GiB used, %.3f GiB asked): %s\n",
-                         (double) v.next / 1073741824.0, (double) v.size / 1073741824.0, (double) (n * a.gran) / 1073741824.0,
+                         (double) v.book.used() / 1073741824.0, (double) v.book.size() / 1073741824.0, (double) (n * a.gran) / 1073741824.0,
                          fallback ? "reserved outside it (STRATA_VMM_ARENA_FALLBACK=1)" : "refused");
             if (!fallback) return false;
         }
@@ -356,10 +356,19 @@ void VmmRange::release() {
     if (base_ == 0) return;
     const Api& a = api();
     for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
+    const uint64_t bytes = (uint64_t) h_.size() * a.gran;
+    if (const int64_t left = mapped_count(); left > 0) {   // a chunk that did not unmap: nothing else may be put at its addresses
+        std::fprintf(stderr, "strata: HIP virtual memory: %lld chunks did not unmap; their range of %.3f GiB of addresses is not used again\n",
+                     (long long) left, (double) bytes / 1073741824.0);
+    } else
 #if STRATA_VMM_PER_DEVICE
-    if (!in_arena(base_))   // the arena's addresses are never handed back
+    if (in_arena(base_)) {   // back to the arena, for the next range (never to the driver: see reserve)
+        VaArena& v = va_arena();
+        std::lock_guard<std::mutex> lk(v.m);
+        v.book.give(base_ - v.base, bytes);
+    } else
 #endif
-    (void) hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    (void) hipMemAddressFree((void*) (uintptr_t) base_, (size_t) bytes);
     base_ = 0;
     h_.clear();
 }
@@ -429,7 +438,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     vmm_check_idle("unmap");
 #endif
     const VmmChunk h = h_[(size_t) i];
-    if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) { (void) hipGetLastError(); return 0; }
+    if (const hipError_t e = hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran); e != hipSuccess) { fail("hipMemUnmap", e); return 0; }
     h_[(size_t) i] = 0;
     return h;
 }

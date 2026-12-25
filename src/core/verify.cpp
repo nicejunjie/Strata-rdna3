@@ -5782,7 +5782,7 @@ void Verifier::megakernel_off() {
         v->mk_in_graph_ = false;
         for (auto* arr : {v->exec_, v->exec_nr_, v->exec_l_, v->exec_nr_l_})
             for (int t = 0; t <= strata::kernels::kVerifyMaxT; ++t)
-                if (arr[t] != nullptr) { graph_nodes_.erase(arr[t]); (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
+                if (arr[t] != nullptr) { v->graph_nodes_.erase(arr[t]); (void) cudaGraphExecDestroy(arr[t]); arr[t] = nullptr; }
 #if __has_include("strata/core/geometry_selected.hpp")
         v->hs_drop_alt();
 #endif

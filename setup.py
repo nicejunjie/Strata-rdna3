@@ -3965,6 +3965,10 @@ def amd_gpus(sysfs="/sys"):
             g["pci_id"] = int((dev / "device").read_text().strip(), 16)
         except (OSError, ValueError):
             pass
+        try:
+            g["bus"] = dev.resolve(strict=True).name   # the PCI address: which of two cards of one name
+        except OSError:
+            pass
         found.append(amd_apply_uma(g, gtt))            # Strix Halo: unified memory (carve-out + shared)
     return found
 
@@ -3993,6 +3997,27 @@ def amd_gpus_win() -> list[dict]:
             amd_apply_uma(g)
             g["vram_gb"] = max(g["vram_gb"], reported)
     return hip
+
+
+def amd_choose_together(a, usable) -> list:
+    """Two or more AMD cards can share the model (Linux): asked, as with NVIDIA cards (choose_gpus) and as `strata launch` recommends.
+    [] keeps the one card; --yes and --check keep it too and say how to use all of them."""
+    from strata_control import gpu_roles
+    if WIN or len(usable) < 2:
+        return []
+    cards = [{**g, "usable": True, "vendor": "amd"} for g in usable]
+    roles = gpu_roles.recommend(cards, "amd")["roles"]
+    on = gpu_roles.order(roles, cards)[::-1]           # Main first, as --gpus takes them
+    if len(on) < 2:
+        return []
+    names = " + ".join(f"GPU {i} ({next(g['name'] for g in usable if g['index'] == i)})" for i in on)
+    text = ",".join(str(i) for i in on)
+    if a.yes or a.check:
+        say(f"  One card is used. {names} can hold the model together: --gpus {text}")
+        return []
+    if ask(f"Use {names} together? (the model's layers are split across them)", ["y", "n"], "y", False) != "y":
+        return []
+    return amd_parse_gpus(text, usable)
 
 
 def amd_parse_gpus(text, amd) -> list:
@@ -6670,14 +6695,20 @@ def hardware_key(cfg: dict) -> str:
     if isinstance(sel, str):
         sel = gpu_sel(sel)
     if cfg.get("backend") == "hip":
-        gl = hip_config_cards(sel)
+        gl, here = hip_config_cards(sel), amd_gpus()
     else:
-        gl = [gpu_info(i) or {} for i in sel] if isinstance(sel, list) else [gpu_info(sel) or {}]
+        gl, here = [gpu_info(i) or {} for i in sel] if isinstance(sel, list) else [gpu_info(sel) or {}], gpus()
+    # a card with a twin that is not in use is named by its slot too: two cards of one name can sit on links of another width
+    same = lambda a, b: (a.get("arch"), round(a.get("vram_gb", 0), 1)) == (b.get("arch"), round(b.get("vram_gb", 0), 1))  # noqa: E731
+    twins = any(sum(same(x, y) for y in here) > sum(same(x, y) for y in gl) for x in gl if x)
     g = {"name": " + ".join(x.get("name", "?") for x in gl), "vram_gb": sum(x.get("vram_gb", 0) for x in gl)}
     a = cfg.get("args", [])
     ctx = a[a.index("--max-context") + 1] if "--max-context" in a else "?"
+    kv = a[a.index("--kv") + 1] if "--kv" in a[:-1] else "int8"
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",
-                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
+                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"]
+                    + ([f"kv {kv}"] if kv != "int8" else [])
+                    + (["slot " + "+".join(str(x.get("bus") or x.get("index")) for x in gl)] if twins else []))
 
 
 def calibrate_config(cfg_path: Path) -> bool:
@@ -8801,7 +8832,8 @@ def main() -> int:
             chosen = [gpu]
         else:
             gpu = min(usable, key=amd_rank)            # a discrete card before an APU, then the most memory
-            chosen = [gpu]
+            chosen = amd_choose_together(a, usable) or [gpu]
+            gpu = chosen[0]
             if len(usable) > 1 and any(g.get("uma") for g in usable) != all(g.get("uma") for g in usable):
                 others = [g for g in usable if g is not gpu]
                 say(f"  Using GPU {gpu['index']} ({gpu['name']}); setup recommends the card with its own memory over "
@@ -9090,7 +9122,8 @@ def main() -> int:
         say(f"  Its license: {MODELS[model]['license']}")
     tag = fam["tag"] + model                           # names of the pack, config and start script
     small = min(x["vram_gb"] for x in chosen)         # each card keeps its layers' KV of the whole context
-    rec_ctx = 32768 if small < 14 else 65536 if small < 20 else 131072
+    from strata_control import gpu_fit
+    rec_ctx = gpu_fit.context_for(small)
     if budget is not None:                             # UD-Q4_K_XL: every GB of KV is a GB fewer of cached experts
         rec_ctx = 8192 if small < 14 else 32768
     # #406: the RAM rule is part of the recommendation (the smaller of the two), no longer a cap over the user's choice
@@ -9654,7 +9687,7 @@ def main() -> int:
         else:
             table = hipblaslt_table(gpu["arch"], lib_dirs, meta.get("hipblaslt_version"), [eng / "tuning"])
             if table:
-                cfg["env"] = {"STRATA_HIPBLASLT_TUNING": str(table)}
+                cfg.setdefault("env", {})["STRATA_HIPBLASLT_TUNING"] = str(table)
         if GFX1103_OPT_IN and gfx_arch_is(gpu["arch"], "gfx1103") and not WIN:
             # the 780M's KFD queues are evicted (a GPU reset) while transparent huge pages move the pinned expert arena
             cfg.setdefault("env", {})["STRATA_NO_ARENA_THP"] = "1"

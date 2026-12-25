@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -139,6 +140,42 @@ class File(unittest.TestCase):
 
 
 @unittest.skipIf(os.name == "nt", "the fake engine is a script with a #! line")
+class CardsAndFiles(unittest.TestCase):
+    """Both sections said "none found" on a PC with two cards when the server ran from a copy of serve/ alone (no rdna3 package beside it)."""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gone = unittest.mock.patch.dict(sys.modules, {"rdna3": None, "rdna3.doctor": None})     # as in such a copy
+        gone.start()
+        self.addCleanup(gone.stop)
+
+    def test_two_cards(self):
+        for bdf, vendor, cls in (("0000:03:00.0", "0x1002", "0x030000"), ("0000:07:00.0", "0x1002", "0x030000"),
+                                 ("0000:03:00.1", "0x1002", "0x040300"), ("0000:09:00.0", "0x144d", "0x010802")):
+            d = self.tmp / "pci" / bdf
+            d.mkdir(parents=True)
+            for n, v in (("vendor", vendor), ("class", cls), ("current_link_speed", "16.0 GT/s PCIe"), ("mem_info_vram_total", str(24 << 30)),
+                         ("mem_info_vram_used", "0")):
+                (d / n).write_text(v + "\n")
+        with unittest.mock.patch.object(dr, "PCI", self.tmp / "pci"):
+            cards = [x for x in dr.gpu_facts() if x.startswith("card ")]
+        self.assertEqual(len(cards), 2, cards)
+        self.assertIn("pci 0000:03:00.0", cards[0])
+        self.assertIn("VRAM 24576 MiB, 24576 MiB free", cards[1])
+
+    def test_the_files_of_a_start(self):
+        pack = self.tmp / "pack"
+        pack.mkdir()
+        (pack / "pack.json").write_text("{}")
+        for n in ("model.gguf", "dense-00001-of-00002.gguf", "dense-00002-of-00002.gguf", "dense-00001-of-00003.gguf"):
+            (self.tmp / n).write_bytes(b"GGUF")
+        out = dr.model_facts(["--serve", "--pack", str(pack), "--native", str(self.tmp / "model.gguf"), "--native-dense-gguf",
+                              "dense-00001-of-00002.gguf", "--mtp", "gone.gguf", "--max-context", "4096"], str(self.tmp))
+        names = [x.split(":")[0] for x in out if not x.startswith("  ")]
+        self.assertEqual(names, ["model.gguf", "dense-00001-of-00002.gguf", "dense-00002-of-00002.gguf", "pack.json", "gone.gguf"])
+        self.assertIn("gone.gguf: No such file or directory", out)
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

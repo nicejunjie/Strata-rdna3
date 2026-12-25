@@ -76,12 +76,19 @@ class Server:
         with (self.out / 'server.log').open('w') as log:
             self.proc = subprocess.Popen([self.python, str(self.src / 'serve/server.py'), '--engine', 'strata', '--config', str(path), '--port', str(self.port)],
                                          cwd=str(self.src), stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            return self._loaded()
+        except BaseException:   # `with` does not call __exit__ when __enter__ raises: the engine would keep the card
+            self.__exit__()
+            raise
+
+    def _loaded(self, limit_s=900):
         base = f'http://127.0.0.1:{self.port}'
         t0 = time.time()
         while True:
             if self.proc.poll() is not None:
                 raise RuntimeError('server exited during load (see server.log)')
-            if time.time() - t0 > 900:
+            if time.time() - t0 > limit_s:
                 raise TimeoutError('server load')
             try:
                 h = json.load(urllib.request.urlopen(base + '/health', timeout=5))
@@ -94,7 +101,12 @@ class Server:
         return base
 
     def __exit__(self, *exc):
-        if self.proc and self.proc.poll() is None:
+        if self.proc and self.proc.poll() is not None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)   # the server is gone: whatever is left of its group (the engine) goes too
+            except (ProcessLookupError, PermissionError):
+                pass
+        elif self.proc:
             os.killpg(self.proc.pid, signal.SIGTERM)
             try:
                 self.proc.wait(60)

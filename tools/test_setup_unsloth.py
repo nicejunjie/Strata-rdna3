@@ -286,6 +286,34 @@ class Main(Base):
         self.assertNotIn("has not been run on AMD cards yet", out)
         self.assertIn("RAM budget: 40 GiB of UD-Q4_K_XL's experts", out)
 
+    def test_two_amd_cards_are_offered_together(self):
+        two = [{"index": i, "name": "AMD Radeon RX 7900 XT", "vram_gb": 19.98, "arch": "gfx1100", "driver": "amdgpu", "vendor": "amd"} for i in (0, 1)]
+        engines = (mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"),
+                   mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"),
+                   mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "is_mac", lambda: False, create=True))
+        argv = ["--context", "8192", "--backend", "hip", "--vision", "no"]
+        with contextlib.ExitStack() as st:
+            for e in engines:
+                st.enter_context(e)
+            for answers, gpu in (({}, [0, 1]), ({"together?": "n"}, 0), (None, 0)):
+                code, out, cfg = self.main(argv, amd=two, ram=251.0, answers=answers)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(sorted(cfg["gpu"]) if isinstance(gpu, list) else cfg.get("gpu"), gpu, answers)
+                self.assertEqual(sum("together?" in q for q in self.asked), 0 if answers is None else 1)
+                if answers is None:
+                    self.assertRegex(out, "--gpus (0,1|1,0)")
+
+    def test_the_hipblaslt_table_keeps_the_models_own_switches(self):
+        xtx = [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100", "driver": "amdgpu"}]
+        with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"), \
+                mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"), \
+                mock.patch.object(setup, "unsloth_default_env", lambda *a: {"STRATA_MMQ_KQ": "1"}), \
+                mock.patch.object(setup, "hipblaslt_table", lambda *a: Path("/t/gfx1100.txt")):
+            code, out, cfg = self.main(["--context", "8192", "--backend", "hip", "--vision", "no"], amd=xtx)
+        self.assertEqual(code, 0, out)
+        self.assertEqual({k: cfg["env"].get(k) for k in ("STRATA_MMQ_KQ", "STRATA_HIPBLASLT_TUNING")},
+                         {"STRATA_MMQ_KQ": "1", "STRATA_HIPBLASLT_TUNING": str(Path("/t/gfx1100.txt"))})
+
     def test_resumed_download_needs_room_for_the_rest_only(self):
         """#425: the disk check counts the finished shards and .part files already there (sizes scaled down: a
         2 MB "model" with 1.5 MB on the disk, 8 GB of other room needed, 8.001 GB free)."""

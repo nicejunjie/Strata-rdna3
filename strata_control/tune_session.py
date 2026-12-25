@@ -285,7 +285,8 @@ class WorkerEngine:
     """One running worker and the requests that measure it."""
 
     def __init__(self, session: "WorkerSession", proc: subprocess.Popen, port: int, key: str, log_files: list[Path],
-                 load_s: float, vram_before: int | None, log: Callable[[str], None]) -> None:
+                 load_s: float, vram_before: int | None, log: Callable[[str], None],
+                 cards: list[int] | None = None) -> None:
         self.s = session
         self.proc = proc
         self.port = port
@@ -293,6 +294,7 @@ class WorkerEngine:
         self.log_files = log_files
         self.load_s = load_s
         self.vram_before = vram_before
+        self.cards = cards                               # the cards the model runs on: a desktop on another one is not its memory
         self.log = log
         self.model = "strata-local"
         self.min_avail: float | None = None
@@ -398,7 +400,7 @@ class WorkerEngine:
         if spec.long_tokens:
             res.pp_long_tok_s = self.prompt_once(spec.long_tokens)["rate"]
         res.rss_peak_mib = tune_engine_peak(self.proc.pid)
-        used = tune_machine.gpu_used_mib()
+        used = tune_machine.gpu_used_mib(self.cards)
         if used is not None:
             res.vram_used_mib = used
             if self.vram_before is not None:
@@ -473,7 +475,8 @@ class WorkerSession:
                     spawn_env.pop(k, None)
             spawn_env["PYTHONUNBUFFERED"] = "1"
             spawn_env["STRATA_NO_PRESET"] = "1"          # measure the configuration as given, not a saved tuning on top
-            before = tune_machine.gpu_used_mib()
+            cards = [c["index"] for c in tune_machine.cards_of(cfg)]
+            before = tune_machine.gpu_used_mib(cards)
             wl = open(worker_log, "w")
             argv = [self.python, "-m", "serve.server", "--engine", "strata", "--config", str(cfg_path),
                     "--host", "127.0.0.1", "--port", str(port)]
@@ -505,7 +508,7 @@ class WorkerSession:
                         time.sleep(0.5)
                 if not ready:
                     raise StartFailed("TIMEOUT", f"the engine was not ready within {int(self.boot_timeout_s)} s")
-                eng = WorkerEngine(self, proc, port, key, [engine_log, worker_log], time.time() - t0, before, self.log)
+                eng = WorkerEngine(self, proc, port, key, [engine_log, worker_log], time.time() - t0, before, self.log, cards)
                 yield eng
             finally:
                 try:

@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from strata_control import presets
@@ -29,6 +30,85 @@ RESULT = {"outcome": "improved", "seconds": 1100, "settings": {"args": {"--host-
           "answers": {"class": "exact", "fields": []}, "base": {"decode_tok_s": 60.0, "pp_tok_s": 1500.0},
           "chosen": {"decode_tok_s": 65.0, "pp_tok_s": 1500.0, "rss_peak_mib": 12000, "vram_used_mib": 9000},
           "gain_pct": 8.3, "pairs": 2, "faster_pairs": 2, "noise": {"aa_gap": 0.004}}
+
+
+def fake_sysfs(root, cards):
+    """KFD nodes and render devices of ``cards`` = (gfx_target_version, VRAM MiB, bus), a CPU node first."""
+    nodes = Path(root) / "class/kfd/kfd/topology/nodes"
+    (nodes / "0").mkdir(parents=True)
+    (nodes / "0/properties").write_text("simd_count 0\ngfx_target_version 0\n")
+    for k, (ver, vram, bus) in enumerate(cards):
+        dev = Path(root) / "devices" / bus
+        dev.mkdir(parents=True)
+        (dev / "mem_info_vram_total").write_text(f"{vram * 2**20}\n")
+        (dev / "mem_info_vram_used").write_text("0\n")
+        (dev / "product_name").write_text("Radeon\n")
+        render = Path(root) / f"class/drm/renderD{128 + k}"
+        render.mkdir(parents=True)
+        (render / "device").symlink_to(dev)
+        (nodes / str(k + 1)).mkdir()
+        (nodes / str(k + 1) / "properties").write_text(f"simd_count 96\ngfx_target_version {ver}\ndrm_render_minor {128 + k}\n")
+
+
+class CardsTest(unittest.TestCase):
+    """10-control 1, 3 and 5: a tuning belongs to the cards it was made on."""
+
+    IGPU, XTX0, XTX1 = (100306, 512, "0000:0e:00.0"), (110000, 24560, "0000:03:00.0"), (110000, 24560, "0000:08:00.0")
+
+    def cards(self, *cards):
+        from strata_control import tune_machine
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake_sysfs(tmp.name, cards)
+        return tune_machine.amd_cards(tmp.name)
+
+    def test_integrated_graphics_is_numbered_and_not_counted(self):
+        from strata_control import autotune, tune_machine
+        cards = self.cards(self.IGPU, self.XTX0)
+        self.assertEqual([(c["index"], c["arch"], c["integrated"]) for c in cards], [(0, "gfx1036", True), (1, "gfx1100", False)])
+        self.assertEqual([c["index"] for c in tune_machine.cards_of({}, cards)], [1])
+        system = {"gpus": cards, "memory": {"total_mib": 65536}, "cpu": {}}
+        for cfg in ({"args": []}, {"args": [], "gpu": 1}, {"args": [], "gpu": "1"}):
+            ctx = autotune.context_from_config(cfg, engine_backend="hip", opts=autotune.Options(), system=system)
+            self.assertEqual((ctx.vram_mib, ctx.gpu_count, ctx.arch), (24560, 1, "gfx1100"))
+
+    def test_another_card_or_two_cards_is_another_place(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"STRATA_PRESET_DIR": str(Path(folder) / "p")}), \
+                mock.patch("strata_control.tune_machine.gpus", return_value=self.cards(self.XTX0, self.XTX1)), \
+                mock.patch("strata_control.tune_machine.model_identity", return_value={"sha256_shard1": "m"}):
+            one = dict(CFG, gpu=0)
+            presets.create(RESULT, choices=presets.choices_from_config(one), identity=presets.current_identity(one))
+            self.assertTrue(presets.overlay(one)[1]["applied"])
+            for other in (1, [0, 1]):
+                cfg, info = presets.overlay(dict(CFG, gpu=other))
+                self.assertFalse(info["applied"], other)
+                self.assertNotIn("--host-core", cfg["args"])
+
+    def test_one_card_keeps_the_place_it_had(self):
+        with mock.patch("strata_control.tune_machine.gpus", return_value=self.cards(self.IGPU, self.XTX0)):
+            self.assertNotIn("run_on", presets.current_identity(dict(CFG, gpu=1))["hardware"]["hard"])
+
+    def test_a_setting_its_card_must_not_have_is_not_applied(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"STRATA_PRESET_DIR": str(Path(folder) / "p")}):
+            rule = {"flag": "--host-core", "when": ("vram_le_8g",), "reason": "small card"}
+            presets.create(RESULT, choices=presets.choices_from_config(CFG), identity=identity())
+            with mock.patch("strata_control.tune_knobs.NEVER", [rule]), \
+                    mock.patch("strata_control.tune_machine.gpus", return_value=self.cards((110200, 8176, "0000:03:00.0"))):
+                self.assertIn("small card", presets.overlay(CFG, now=identity())[1].get("why_not", ""))
+
+    def test_a_new_build_of_the_engine_is_noticed(self):
+        from strata_control import tune_machine
+        p = {"identity": identity(), "created_epoch": time.time()}
+        now = identity()
+        now["engine"]["sha256"] = "e2"
+        self.assertEqual(presets.staleness(p, now)["state"], "soft")
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder, "strata")
+            seen = set()
+            for build in (b"one", b"two"):
+                exe.write_bytes(build)
+                seen.add(tune_machine.engine_identity(exe)["sha256"])
+            self.assertEqual(len(seen - {None}), 2)
 
 
 class StoreTest(unittest.TestCase):

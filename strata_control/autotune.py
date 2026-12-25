@@ -852,10 +852,8 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
                         family: str | None = None) -> tune_knobs.Context:
     args = split_args(cfg.get("args") or [])
     system = system or {"memory": tune_machine.memory(), "gpus": tune_machine.gpus(), "cpu": tune_machine.cpu()}
-    gpu_cfg = cfg.get("gpu")
-    wanted = gpu_cfg if isinstance(gpu_cfg, list) else ([gpu_cfg] if isinstance(gpu_cfg, int) else None)
     cards = system.get("gpus") or []
-    used = [g for g in cards if not wanted or g.get("index") in wanted] or cards
+    used = tune_machine.cards_of(cfg, cards)
     ctx_tokens = 32768
     for i, a in enumerate(args):
         if a == "--max-context" and i + 1 < len(args) and str(args[i + 1]).isdigit():
@@ -864,8 +862,8 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     cpu = system.get("cpu") or {}
     backend = engine_backend or ("cuda" if any(g.get("vendor") == "nvidia" for g in cards) else
                                  "hip" if any(g.get("vendor") == "amd" for g in cards) else "cpu")
-    arch = None
-    if backend == "hip":
+    arch = next((g["arch"] for g in used if g.get("arch")), None)
+    if backend == "hip" and arch is None:
         try:
             archs = engine_component.hip_archs_present()
             arch = archs[0] if archs else None

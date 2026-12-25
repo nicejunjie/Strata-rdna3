@@ -421,6 +421,9 @@ def driver_facts(lib_dirs=()) -> list[str]:
     return out
 
 
+PCI = Path("/sys/bus/pci/devices")
+
+
 def _kfd_nodes() -> list[dict]:
     nodes = []
     base = Path("/sys/class/kfd/kfd/topology/nodes")
@@ -435,18 +438,23 @@ def _kfd_nodes() -> list[dict]:
     return nodes
 
 
+def _amd_cards() -> list[dict]:
+    """The AMD display devices of the PCI list.  (Not taken from rdna3/doctor.py: the server also runs from a copy of this folder alone.)"""
+    cards = []
+    for d in sorted(PCI.glob("*")):
+        if _read(d / "vendor") == "0x1002" and _read(d / "class").startswith("0x03"):
+            cards.append(dict(bdf=d.name, **{k: _read(d / f) or "?" for k, f in (
+                ("speed", "current_link_speed"), ("width", "current_link_width"), ("max_speed", "max_link_speed"), ("max_width", "max_link_width"))}))
+    return cards
+
+
 def gpu_facts() -> list[str]:
     """Every AMD card as the kernel sees it (sysfs: no GPU call). NVIDIA cards: nvidia-smi, when it is there."""
     out = []
     kfd = {n["bdf"]: n for n in _kfd_nodes()}
-    if os.path.isdir("/sys/bus/pci/devices"):
-        try:
-            from rdna3 import doctor
-            cards = doctor.amd_gpus()
-        except Exception:                        # noqa: BLE001
-            cards = []
-        for i, c in enumerate(cards):
-            dev = Path("/sys/bus/pci/devices") / c["bdf"]
+    if PCI.is_dir():
+        for i, c in enumerate(_amd_cards()):
+            dev = PCI / c["bdf"]
             k = kfd.get(c["bdf"], {})
             v = int(k.get("gfx_target_version", 0) or 0)
             gfx = f"gfx{v // 10000}{v // 100 % 100}{v % 100:x}" if v else "gfx ?"
@@ -526,13 +534,33 @@ def env_facts(env: dict, base: dict | None = None, cfg: dict | None = None) -> l
     return out or ["no switch is set"]
 
 
+def _model_files(args: list[str], cwd: Path) -> list[Path]:
+    """The files the engine's options name: every part of a split GGUF, every file of the pack's folder.  A named file that is not there stays in
+    the list: the report says so."""
+    def value(flag):
+        return next((args[i + 1] for i in range(len(args) - 1) if args[i] == flag), None)
+    files: list[Path] = []
+    for flag in ("--native", "--native-dense-gguf", "--ple-gguf"):
+        if v := value(flag):
+            p = cwd / v                          # (an absolute path stays as it is)
+            m = re.fullmatch(r"(.*)-\d{5}-of-(\d{5})\.gguf", p.name)
+            parts = sorted(q for q in p.parent.glob("*.gguf") if m and re.fullmatch(re.escape(m[1]) + r"-\d{5}-of-" + m[2] + r"\.gguf", q.name))
+            files += parts or [p]
+    for flag in ("--pack", "--mtp"):
+        if v := value(flag):
+            p = cwd / v
+            files += sorted(f for f in p.iterdir() if f.is_file()) if p.is_dir() else [p]
+    seen, out = set(), []
+    for f in files:
+        if (r := f.resolve()) not in seen:
+            seen.add(r)
+            out.append(f)
+    return out
+
+
 def model_facts(args: list, cwd=None, extra=()) -> list[str]:
     out = []
-    try:
-        from rdna3 import doctor
-        files = doctor.model_files([str(a) for a in args], Path(cwd or "."))
-    except Exception:                            # noqa: BLE001
-        files = []
+    files = _model_files([str(a) for a in args], Path(cwd or "."))
     for f in [*files, *(Path(x) for x in extra if x)]:
         try:
             out.append(f"{f.name}: {f.stat().st_size} bytes")

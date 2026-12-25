@@ -35,6 +35,11 @@ DEFAULT_PORT = 8080
 PARALLEL_BY_VRAM = ((32.0, 4), (24.0, 3), (20.0, 2), (0.0, 1))
 
 
+#: The most the largest engine build takes (include/strata/kernels/verify_kernels.hpp kVerifyMaxT); a build or a card that runs fewer
+#: says so when it starts and uses what it can.
+MAX_PARALLEL = 32
+
+
 def fit_parallel(vram_gb: float | None) -> int:
     """12 GB -> 1, 20 -> 2, 24 -> 3, 32 and more -> 4 (each step starts at the listed size)."""
     gb = float(vram_gb or 0.0)
@@ -195,9 +200,9 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     out: list[Notice] = []
     if s.parallel is None:
         return out
-    if not 1 <= int(s.parallel) <= 8:
-        out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to 8).",
-                          "Pick a number from 1 to 8."))
+    if not 1 <= int(s.parallel) <= MAX_PARALLEL:
+        out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {MAX_PARALLEL}).",
+                          f"Pick a number from 1 to {MAX_PARALLEL}."))
         return out
     fitted = fit_parallel(vram_gb) if fitted is None else fitted
     if vram_gb and s.parallel > fitted:

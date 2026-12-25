@@ -849,6 +849,14 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
             raise TestStartFailed(component.version, "no installed model to test with")
         return binary_smoke(component)
     from strata_control import profiles, runtime
+    try:                                                 # the user's own start is told to wait instead of loading a second model beside this one
+        lease = runtime.acquire_activity_lease(shared=False)
+    except OSError:
+        lease = None
+    except profiles.ProfileError as exc:
+        if "lease" in str(exc):                          # a server came up since the last look
+            raise Busy([{"profile": "a running Strata server", "state": "serving"}]) from None
+        lease = None
     sandbox = Path(tempfile.mkdtemp(prefix="t-", dir=stage_root))
     try:
         cfg = json.loads(source.read_text(encoding="utf-8-sig"))
@@ -893,6 +901,8 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                 except Exception:                       # noqa: BLE001 - stopping a sandbox is best effort
                     pass
     finally:
+        if lease is not None:
+            os.close(lease)
         shutil.rmtree(longpath.long_path(sandbox), ignore_errors=True)
 
 

@@ -180,7 +180,7 @@ def acquire_activity_lease(*, shared: bool) -> int:
         if not stat.S_ISREG(details.st_mode) or not _is_private(details, directory / ".activity.lock"):
             raise ProfileError("runtime activity lock must be owner-only", 5)
         if not _lock_file(descriptor, exclusive=not shared):
-            raise ProfileError("a managed runtime or calibration owns the local engine lease", 6)
+            raise ProfileError("a managed runtime, a calibration or the test start of an update owns the local engine lease", 6)
         return descriptor
     except BaseException:
         if "descriptor" in locals():

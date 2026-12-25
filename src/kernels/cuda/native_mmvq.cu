@@ -35,6 +35,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "s26_tsum.cuh"
+#include "prod.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
 #endif
@@ -214,11 +215,11 @@ __device__ __forceinline__ float q5_q8_dot_impl(
         const int v1i = vl1i | vh1i;
         const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d = __fmaf_rn(d8[i], (float) (dot1 * sc[i]), sumf_d);
+        sumf_m = __fmaf_rn(d8[i], (float) (dot2 * m[i]), sumf_m);
     }
     const float2 dm5f = __half22float2(dm5);
-    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+    return __fmaf_rn(dm5f.x, sumf_d, -(dm5f.y * sumf_m));
 }
 
 __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
@@ -305,7 +306,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.
 // The weight block is only 2-byte aligned, so qs is intentionally loaded as
 // int16_t, unlike the naturally 4-byte aligned activation codes.
-__device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
+__device__ __forceinline__ Prod q2_q8_dot(const Q20Block* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const float d2 = w->d;
     const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + iqs * 4;
@@ -325,7 +326,7 @@ __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
         sumi = STRATA_DP4A(v, qy, sumi);
     }
     const float d8 = __low2float(chunk->ds);
-    return d2 * d8 * sumi;
+    return Prod{d2 * d8, (float) sumi};
 }
 
 // Q2_0 generic MMVQ: QK=64, QI=2, VDR=1, 64 blocks per iteration.
@@ -377,7 +378,7 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     return value;
 }
 
-__device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
+__device__ __forceinline__ Prod q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const uint8_t* __restrict__ scales,
                                               int scale_offset, float d3,
                                               const float* __restrict__ d8) {
@@ -395,12 +396,12 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
         const int vil = (vl >> (2 * i)) & 0x03030303;
         const int vih = ((vh >> i) << 2) & 0x04040404;
         const int vi = __vsubss4(vil, vih);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf = __fmaf_rn(d8[i], (float) (STRATA_DP4A(vi, u[i], 0) * sc), sumf);
     }
-    return d3 * sumf;
+    return Prod{d3, sumf};
 }
 
-__device__ __forceinline__ float q3_q8_dot(const Q3KBlock* __restrict__ w,
+__device__ __forceinline__ auto q3_q8_dot(const Q3KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 8);
     const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
@@ -491,7 +492,7 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 // Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock,
 // computes integer dot products, applies signed scale in the integer domain,
 // then multiplies the two half scales and integer sum in the original order.
-__device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
+__device__ __forceinline__ Prod iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
                                               const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -507,7 +508,7 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
                    (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
     sumi *= ls - 32;
     const float d = __half2float(w->d) * __low2float(x[iqs / 4].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
 // IQ4_XS generic MMVQ: QK=256, QI=32, VDR=4,16 blocks per iteration.
@@ -562,11 +563,11 @@ __device__ __forceinline__ float q4_q8_dot_impl(
         const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
         const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d = __fmaf_rn(d8[i], (float) (dot1 * sc[i]), sumf_d);
+        sumf_m = __fmaf_rn(d8[i], (float) (dot2 * m[i]), sumf_m);
     }
     const float2 dm4f = __half22float2(dm4);
-    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+    return __fmaf_rn(dm4f.x, sumf_d, -(dm4f.y * sumf_m));
 }
 
 __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
@@ -648,7 +649,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
-__device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
+__device__ __forceinline__ Prod q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const int8_t* __restrict__ scales,
                                               float d, const float* __restrict__ d8) {
     float sumf = 0.0f;
@@ -658,12 +659,12 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf = __fmaf_rn(d8[i], (float) (STRATA_DP4A(vi, u[i], 0) * sc), sumf);
     }
-    return d * sumf;
+    return Prod{d, sumf};
 }
 
-__device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
+__device__ __forceinline__ auto q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
@@ -722,7 +723,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
-__device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const Q40Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -735,10 +736,10 @@ __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
     }
     const float2 ds = __half22float2(x->ds);
     const float d = w->d;
-    return d * (sumi * ds.x - 4 * ds.y);
+    return Prod{d, sumi * ds.x - 4 * ds.y};
 }
 
-__device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const Q50Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -760,10 +761,10 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
     }
     const float2 ds = __half22float2(x->ds);
     const float d = w->d;
-    return d * (sumi * ds.x - 8 * ds.y);
+    return Prod{d, sumi * ds.x - 8 * ds.y};
 }
 
-__device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const Q80Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -774,10 +775,10 @@ __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
     }
     const float d0 = w->d;
     const float d1 = __low2float(x->ds);
-    return d0 * d1 * float(sumi);
+    return Prod{d0 * d1, float(sumi)};
 }
 
-__device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const IQ4NLBlock* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
     int sumi = 0;
@@ -788,7 +789,7 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
         sumi = STRATA_DP4A(v.y, q8[i + 4], sumi);
     }
     const float d = __half2float(w->d) * __low2float(x->ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
@@ -948,7 +949,7 @@ struct Q20Traits {
         }
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         const Q81Block* chunk = x + iqs;
         const int* q8 = reinterpret_cast<const int*>(chunk->qs);
         int sumi = 0;
@@ -958,7 +959,7 @@ struct Q20Traits {
             sumi = STRATA_DP4A(q8[j * 2 + 1], r.qy[j], sumi);
         }
         const float d8 = __low2float(chunk->ds);
-        return r.d2 * d8 * sumi;
+        return Prod{r.d2 * d8, (float) sumi};
     }
 };
 struct Q3KTraits {
@@ -976,7 +977,7 @@ struct Q3KTraits {
         r.scales = w->scales;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static auto apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int u[4];
         float d8[4];
 #pragma unroll
@@ -1003,7 +1004,7 @@ struct Q6KTraits {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static auto apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int u[2];
         float d8[2];
 #pragma unroll
@@ -1027,7 +1028,7 @@ struct IQ4XSTraits {
         r.dw = __half2float(w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1038,7 +1039,7 @@ struct IQ4XSTraits {
         }
         sumi *= r.ls - 32;
         const float d = r.dw * __low2float(x[iqs / 4].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 // The four 32-element formats: `load` decodes the two 32-bit weight chunks and block scale once per (row, block),
@@ -1063,7 +1064,7 @@ struct SmallTraits<Q40Block, 4> {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1071,7 +1072,7 @@ struct SmallTraits<Q40Block, 4> {
             sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
         }
         const float2 ds = __half22float2(x->ds);
-        return r.d * (sumi * ds.x - 4 * ds.y);
+        return Prod{r.d, sumi * ds.x - 4 * ds.y};
     }
 };
 
@@ -1104,7 +1105,7 @@ struct SmallTraits<Q50Block, 4> {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1112,7 +1113,7 @@ struct SmallTraits<Q50Block, 4> {
             sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
         }
         const float2 ds = __half22float2(x->ds);
-        return r.d * (sumi * ds.x - 8 * ds.y);
+        return Prod{r.d, sumi * ds.x - 8 * ds.y};
     }
 };
 
@@ -1129,7 +1130,7 @@ struct SmallTraits<Q80Block, 8> {
         r.d0 = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1137,7 +1138,7 @@ struct SmallTraits<Q80Block, 8> {
             sumi = STRATA_DP4A(r.v[i], u, sumi);
         }
         const float d1 = __low2float(x->ds);
-        return r.d0 * d1 * float(sumi);
+        return Prod{r.d0 * d1, float(sumi)};
     }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
     __device__ static int dot(const W& r, const Q81Block* __restrict__ x, int iqs) {
@@ -1196,7 +1197,7 @@ struct Q80SplitF {
         r.dh = *reinterpret_cast<const unsigned short*>(&w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static auto apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         typename Base::W b;
         b.v[0] = r.v[0];
         b.v[1] = r.v[1];
@@ -1281,7 +1282,7 @@ struct SmallTraits<IQ4NLBlock, 4> {
         r.dw = __half2float(w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
         int sumi = 0;
 #pragma unroll
@@ -1290,7 +1291,7 @@ struct SmallTraits<IQ4NLBlock, 4> {
             sumi = STRATA_DP4A(r.v[i].y, q8[i + 4], sumi);
         }
         const float d = r.dw * __low2float(x->ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 
@@ -1483,16 +1484,16 @@ template<> struct B6X<Q6KTraits> {
         r.d = t.d;
         return r;
     }
-    __device__ static float dot(const W& w, const X& x) {   // q6_q8_dot_impl, the scales already in registers
+    __device__ static Prod dot(const W& w, const X& x) {   // q6_q8_dot_impl, the scales already in registers
         float sumf = 0.0f;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
             const int vi = __vsubss4(vil | vih, 0x20202020);
-            sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
+            sumf = __fmaf_rn(x.d8[i], (float) (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]), sumf);
         }
-        return w.d * sumf;
+        return Prod{w.d, sumf};
     }
 };
 template<typename T, int KIND> struct B6XK {   // Q4_K (KIND 4) and Q5_K (KIND 5): the same activation fragment
@@ -1536,7 +1537,7 @@ template<> struct B6X<IQ4XSTraits> {
         return r;
     }
     __device__ static W wload(const IQ4XSBlock* __restrict__ w, int iqs) { return IQ4XSTraits::load(w, iqs); }
-    __device__ static float dot(const W& w, const X& x) {   // IQ4XSTraits::apply
+    __device__ static Prod dot(const W& w, const X& x) {   // IQ4XSTraits::apply
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1545,7 +1546,7 @@ template<> struct B6X<IQ4XSTraits> {
         }
         sumi *= w.ls - 32;
         const float d = w.dw * x.dx;
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 
@@ -1871,7 +1872,7 @@ struct IlQ3K {
         for (int c = 0; c < NC; ++c) {
             float sumf = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) sumf += d8[i][c] * (STRATA_DP4A(vi[i], u[i][c], 0) * sc[i]);
+            for (int i = 0; i < 4; ++i) sumf = __fmaf_rn(d8[i][c], (float) (STRATA_DP4A(vi[i], u[i][c], 0) * sc[i]), sumf);
             out[c] = r.d * sumf;
         }
     }

@@ -41,6 +41,7 @@
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/request_switches.hpp"
+#include "strata/core/stop_lines.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -13653,6 +13654,7 @@ int main(int argc, char** argv) {
         // then on the stages are not A's), and B's own request finds its first half done (`on`; `use`: this request is it)
         struct ReadAhead {
             bool on = false, moved = false, use = false;
+            bool cvec = true;            // the control vector's setting it was read with
             std::vector<int32_t> ids;
             int64_t m = 0;               // its tokens [0, m) went through the first stage
             int64_t first = -1;          // this request's read may be followed by a read-ahead when it ends here: the windows read the rest, on the pair
@@ -14920,6 +14922,7 @@ int main(int argc, char** argv) {
                              std::vector<LateRow> rows; int64_t due = 0; int64_t pending = 0; cudaStream_t stream = nullptr;
                              uint64_t id = 0; strata::core::SdmaCopier* sd = nullptr; strata::core::SdmaCopier::Done done;
                              bool bad = false; bool head = false;
+                             bool lost = false;      // [claude 12-25] a copy of it was never issued: the join copies the part again
                              bool sd_lost = false; };   // [claude] R2-L1: its SDMA wait failed / timed out: the signal is not destroyed
         // STRATA_REFILL_SDMA=1: the refill copies go to the card's SDMA engine through HSA (strata/core/sdma_copy.hpp) instead
         // of hipMemcpyAsync, which ran them as copy kernels beside the decode windows' kernels here (every stage of a window
@@ -14975,7 +14978,7 @@ int main(int argc, char** argv) {
                 if (wait) { if (cudaEventSynchronize(t.ev) != cudaSuccess) return false; }
                 else if (cudaEventQuery(t.ev) != cudaSuccess) return false;
             }
-            return true;
+            return !wait || !t.lost;   // (every other copy is in: the join asks again with wait, and copies the part again)
         };
         // [claude] R2-L1: a part that did not land is copied again, synchronously on its HIP stream (the experts' arena source
         // is stable; a recycled stage buffer was copied and fenced on that stream when it was issued).  true: every row is in.
@@ -15022,6 +15025,8 @@ int main(int argc, char** argv) {
             return cudaEventCreateWithFlags(&t.ev, cudaEventDisableTiming) == cudaSuccess && cudaEventRecord(t.ev, t.stream) == cudaSuccess;
         };
         // issue up to `budget` bytes of queued copies (budget < 0: all of them)
+        // STRATA_REFILL_FAULT_TEST=2 (tests only): the first paced copy is not issued
+        static bool late_fault2 = [] { const char* v = std::getenv("STRATA_REFILL_FAULT_TEST"); return v != nullptr && v[0] == '2'; }();
         auto late_pump = [&](int64_t budget) {
             int64_t sent = 0;
             while (!late_q.empty() && (budget < 0 || sent < budget)) {
@@ -15031,8 +15036,10 @@ int main(int argc, char** argv) {
                 for (LateTranche& x : late) if (x.id == c.tranche) { tp = &x; break; }
                 if (tp == nullptr) continue;
                 LateTranche& t = *tp;
-                if (!late_copy(t, c.dst, c.src, c.nb))
+                if (std::exchange(late_fault2, false) || !late_copy(t, c.dst, c.src, c.nb)) {
+                    t.lost = true;
                     std::fprintf(stderr, "strata serve: a paced refill copy failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                }
                 sent += (int64_t) c.nb;
                 if (--t.pending == 0 && !late_close(t)) {
                     t.bad = true;
@@ -15969,7 +15976,7 @@ int main(int argc, char** argv) {
         struct StdinShared {
             std::atomic<bool> stop_req{false};
 #if __has_include("strata/core/geometry_selected.hpp")
-            std::atomic<bool> stop_own{false};   // [claude 12-22] a STOP came after the last GEN / BGEN line: it is that request's, not a stale one
+            strata::core::StopLines stops{stop_req};   // [claude 12-25] whose a STOP is: the request it names, or the last line's
 #endif
             std::mutex mu;
             std::condition_variable cv;
@@ -16019,8 +16026,7 @@ int main(int argc, char** argv) {
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (l.rfind("GEN", 0) == 0 || l.rfind("BGEN", 0) == 0) st->stop_own.store(false);
-                if (l == "STOP") st->stop_own.store(true);
+                if (st->stops.read(l)) continue;
                 if (l.rfind("BAHEAD ", 0) == 0) { std::lock_guard<std::mutex> lk(st->mu); st->ahead = l.substr(7); continue; }
 #endif
                 if (l == "STOP") { st->stop_req.store(true); continue; }
@@ -16845,7 +16851,11 @@ int main(int argc, char** argv) {
         host_canary("READY");
 #endif
         char ready_buf[64];
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb stopn\n", (long long) o.max_context);   // "stopn": STOP <n> ends the request sent with req=<n>
+#else
         std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP
+#endif
         // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
         // staged limit configured at start (3072 keyless); production sizes it with its key (8705).  Once the planner has applied
         // its limit, the start-up loan and the prompt path's layout are sized again exactly as start-up does it (the last
@@ -18297,8 +18307,11 @@ int main(int argc, char** argv) {
             WinEvt::get().host_done();
             WinEvt::get().rec(0, (tp_on ? tpv[1] : ver).device(), (tp_on ? tpv[1] : ver).stream());
             if (g_tap_src_pending) {   // [claude 12-19] the last window's slot tap copies have read its taps
-                if (cudaEventSynchronize(g_tap_src_ev) != cudaSuccess) { err = "the slot tap copies failed"; }
                 g_tap_src_pending = false;
+                if (cudaEventSynchronize(g_tap_src_ev) != cudaSuccess) {
+                    std::printf("ERR the slot tap copies failed\n");
+                    return false;
+                }
             }
             if (!stage_slot_hist(rows, S, tok, [&](int b) -> const std::vector<int32_t>& { return bs[(size_t) b].ids; })) {
                 std::printf("ERR the slots' penalty histories did not reach the card\n");
@@ -18674,6 +18687,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d2(slot_df2[0]->device());
                     if (g_tap_src_ev == nullptr) cudaEventCreateWithFlags(&g_tap_src_ev, cudaEventDisableTiming);
                     if (g_tap_src_ev != nullptr && cudaEventRecord(g_tap_src_ev, tapq) == cudaSuccess) g_tap_src_pending = true;
+                    else cudaStreamSynchronize(tapq);   // (no event: waited for here)
                 }
                 for (const CtxDefer& cd : ctx_defer) {   // [claude 12-19] the deferred passes, then the spare row to row 0 (all on tapq)
                     BSlot& sl = bs[(size_t) cd.b];
@@ -18700,6 +18714,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d2(slot_df2[0]->device());
                     if (g_tap_src_ev == nullptr) cudaEventCreateWithFlags(&g_tap_src_ev, cudaEventDisableTiming);
                     if (g_tap_src_ev != nullptr && cudaEventRecord(g_tap_src_ev, tapq) == cudaSuccess) g_tap_src_pending = true;
+                    else cudaStreamSynchronize(tapq);   // (no event: waited for here)
                 }
                 if (nd > 0 && tap_copies && tapq != nullptr && dl[0]->stream() != tapq) {   // [claude 12-15] the rounds read the staged taps
                     const strata::core::OnDevice on_d2(dl[0]->device());
@@ -18795,9 +18810,9 @@ int main(int argc, char** argv) {
                     if (!hy_ok) std::fprintf(stderr, "strata batch: the batched MTP drafter: %s\n", he.c_str());
                     if (bmtp->stuck()) { std::printf("ERR %s\n", he.c_str()); leave_if_hung(); }
                 };
-                if (hyb) strata::core::Dflash2Drafter::first_drafts = [&](int n, int32_t* f) {
-                    hy_wait();
-                    for (int i = 0; hy_ok && i < n && i < nd; ++i) f[i] = hy_t[i];
+                if (hyb) strata::core::Dflash2Drafter::first_drafts = [&](int from, int n, int32_t* f) {
+                    if (!hy_got) hy_wait();   // (a round in chunks asks once a chunk)
+                    for (int i = 0; hy_ok && i < n && from + i < nd; ++i) f[i] = hy_t[from + i];
                 };
                 // [claude 12-25] the first card is done with its drafts before the second reaches its head: half of that head there, behind them in its
                 // own queue.  STRATA_BATCH_DF2_HPEER=0: the head on the second card alone
@@ -19270,7 +19285,7 @@ int main(int argc, char** argv) {
                 }
                 if (leave) break;
                 int b = 0; int64_t now = 0, most = 0;
-                const int r = in_shared->stop_own.load() || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)), kvp_now() - kvp_held_t);
+                const int r = in_shared->stops.stopped(kvp_held) || !kvp_ask(kvp_held, b, now, most) ? -2 : kvp_admit(b, now, std::min(most, slot_ctx_of(b)), kvp_now() - kvp_held_t);
                 if (r == -1) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 if (r == -2 || (r == 0 && !batch_on())) {
                     std::printf("ERR %s\n", r == -2 ? "cancelled while it waited for the K/V pool" : "the request is larger than the K/V pool");
@@ -19437,7 +19452,7 @@ int main(int argc, char** argv) {
                 }
             }
 #if __has_include("strata/core/geometry_selected.hpp")
-            stop_req.store(g_kvp_cells > 0 && in_shared->stop_own.load());   // (one behind this request's own line is not: it may have waited for the pool)
+            in_shared->stops.begin(line, g_kvp_cells > 0);   // (one behind this request's own line is not: it may have waited for the pool)
 #else
             stop_req.store(false);   // a STOP that arrived between requests is stale
 #endif
@@ -19781,6 +19796,13 @@ int main(int argc, char** argv) {
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (!req_env.empty() && o.batch > 0) {   // the switches are the engine's, not a stream's: they would change the replies that are running
+                std::printf("ERR bad request: strata_tune env= is not possible with parallel requests (--batch)\n");
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             {   // [claude] per-request A/B: this request's switches, before anything of it reads one
                 // (every GEN/GENI starts from the start-up values)
                 std::string said;
@@ -19936,6 +19958,17 @@ int main(int argc, char** argv) {
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-25] the control vector is one switch for every row of a window: a request that wants it the other way
+            // than the streams that are decoding would change their replies (and theirs its own)
+            if (strata::kernels::cvec().loaded() &&
+                std::any_of(bs.begin(), bs.end(), [&](const BSlot& s) { return s.active && s.cvec != (req_cvec != 0); })) {
+                std::printf("ERR bad request: the running streams use the control vector the other way (cvec=%d); try again when they have ended\n",
+                            req_cvec != 0 ? 0 : 1);
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -20053,7 +20086,7 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(c.dev);
                         ok = (i == 0 ? sp : stages[0]->sp).kv_stage_reserve(0, se) && ok;
                         if (c.stage) {   // [claude] q4ctx safety: its chunks go, its addresses stay (the next switch maps them again:
-                            // the start-up address arena never takes a range back, so a new range per switch used it up)
+                            // a new range per switch would only cost time)
                             for (int64_t k = 0; k < c.stage->chunks(); ++k)
                                 if (const strata::core::VmmChunk h = c.stage->unmap(k)) c.spare.push_back(h);
                         }
@@ -20708,7 +20741,7 @@ int main(int argc, char** argv) {
             if (resume == 0) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 static const bool ra_drop = [] { const char* v = std::getenv("STRATA_TEST_AHEAD_DROP"); return v != nullptr && v[0] == '1'; }();   // test only: every second one
-                ra.use = ra.on && admit_slot >= 0 && req_imgs.empty() && ra.ids.size() == cur.size() && std::equal(cur.begin(), cur.end(), ra.ids.begin()) &&
+                ra.use = ra.on && ra.cvec == want_cvec && admit_slot >= 0 && req_imgs.empty() && ra.ids.size() == cur.size() && std::equal(cur.begin(), cur.end(), ra.ids.begin()) &&
                          sp.ahead_held() && !(ra_drop && (ra.done + ra.dropped) % 2 == 1);
                 if (ra.on && !ra.use) { ++ra.dropped; sp.ahead_drop(); }
                 ra.on = false;
@@ -21121,7 +21154,7 @@ int main(int argc, char** argv) {
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
                         if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
-                        host_res[(size_t) i] = slot;
+                        tbl_of(p)[(size_t) i] = slot;
                         continue;
                     }
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
@@ -21946,6 +21979,7 @@ int main(int argc, char** argv) {
                     const std::vector<int64_t> nx64(nx.begin(), nx.end());
                     ra.on = sp.run_ahead(nx64.data(), m, 0, ae);
                     if (!ra.on) { ++ra.dropped; std::fprintf(stderr, "strata batch: read-ahead: %s\n", ae.c_str()); return; }
+                    ra.cvec = want_cvec;
                     ra.ids = std::move(nx);
                     ra.m = m;
                     static int said = 0;
@@ -24490,8 +24524,11 @@ int main(int argc, char** argv) {
                     strata::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
                                                   hist_n, hist_stage.data());
                     const strata::core::OnDevice on_h(hist_dev);
-                    cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice);
+                    if (cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        std::printf("ERR the penalty history did not reach the card\n");
+                        return 1;
+                    }
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&

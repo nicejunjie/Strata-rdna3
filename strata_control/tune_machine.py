@@ -74,6 +74,70 @@ def _run(argv: list[str], timeout: float = 10.0) -> str | None:
         return None
 
 
+# The Radeons inside a processor that no Strata engine runs on (setup.py AMD_ARCHS; gfx1151, Strix Halo, does).  They are listed, because
+# HIP numbers them too, and never counted as a card of the model while there is another one.
+INTEGRATED = {"gfx902", "gfx909", "gfx90c", "gfx1033", "gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1152", "gfx1153"}
+
+
+def amd_cards(sysfs: str = "/sys") -> list[dict[str, Any]]:
+    """The AMD cards in HIP's order: the GPU nodes of the kernel's KFD topology (as setup.py amd_gpus, serve/telemetry.py). Without a
+    readable topology (a container) the display devices in their own order."""
+    found: list[tuple[Path, str | None]] = []
+    base = Path(sysfs) / "class/kfd/kfd/topology/nodes"
+    try:
+        nodes = sorted((p for p in base.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+    except OSError:
+        nodes = []
+    for node in nodes:
+        try:
+            props = dict(line.partition(" ")[::2] for line in (node / "properties").read_text().splitlines())
+            ver = int(props.get("gfx_target_version") or 0)
+            if ver and int(props.get("simd_count") or 0):
+                found.append((Path(sysfs) / f"class/drm/renderD{props.get('drm_render_minor', '').strip()}/device",
+                              f"gfx{ver // 10000}{ver // 100 % 100:x}{ver % 100:x}"))
+        except (OSError, ValueError):
+            continue
+    if not found:
+        found = [(card / "device", None) for card in sorted((Path(sysfs) / "class/drm").glob("card[0-9]*"))]
+    out: list[dict[str, Any]] = []
+    for dev, arch in found:
+        def text(name: str) -> str | None:
+            try:
+                return (dev / name).read_text().strip()
+            except OSError:
+                return None
+        if arch is None and (text("vendor") != "0x1002" or not text("mem_info_vram_total")):
+            continue
+        index = len(out)
+        total, used = text("mem_info_vram_total"), text("mem_info_vram_used")
+        try:
+            bus = dev.resolve(strict=True).name
+        except OSError:
+            bus = None
+        out.append({"vendor": "amd", "index": index, "name": text("product_name") or f"AMD GPU {index}",
+                    "vram_total_mib": int(total) // MIB if (total or "").isdigit() else None,
+                    "vram_used_mib": int(used) // MIB if (used or "").isdigit() else None, "driver": None,
+                    "arch": arch, "bus": bus, "integrated": arch in INTEGRATED})
+    return out
+
+
+def cards_of(cfg: dict[str, Any], cards: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """The cards a run configuration's model runs on, in its order: the ones it names ("gpu_roles", "gpu"), else the engine's own choice,
+    which is one card."""
+    from strata_control import gpu_roles
+    cards = gpus() if cards is None else cards
+    g = cfg.get("gpu")
+    try:
+        named = [int(str(x).strip()) for x in (g if isinstance(g, (list, tuple)) else str("" if g is None else g).split(",")) if str(x).strip()]
+        if not named:
+            named = gpu_roles.engine_order(gpu_roles.saved_roles(cfg)[0] or {})
+    except (TypeError, ValueError):
+        named = []
+    by_index = {c.get("index"): c for c in cards}
+    used = [by_index[i] for i in named if i in by_index]
+    return used or [c for c in cards if not c.get("integrated")][:1] or cards[:1]
+
+
 def gpus() -> list[dict[str, Any]]:
     """Graphics cards with their memory: ``name``, ``vram_total_mib``, ``vram_used_mib`` (None when unreadable),
     ``driver``, ``vendor``. NVIDIA through nvidia-smi, AMD through the kernel's sysfs files; Intel and Apple report
@@ -93,27 +157,7 @@ def gpus() -> list[dict[str, Any]]:
                 except ValueError:
                     continue
     if not out and sys.platform.startswith("linux"):
-        base = Path("/sys/class/drm")
-        if base.is_dir():
-            index = 0
-            for card in sorted(base.glob("card[0-9]*")):
-                dev = card / "device"
-                try:
-                    vendor = (dev / "vendor").read_text().strip()
-                    total = int((dev / "mem_info_vram_total").read_text()) // MIB
-                    used = int((dev / "mem_info_vram_used").read_text()) // MIB
-                except (OSError, ValueError):
-                    continue
-                if vendor != "0x1002":
-                    continue
-                name = None
-                try:
-                    name = (dev / "product_name").read_text().strip()
-                except OSError:
-                    pass
-                out.append({"vendor": "amd", "index": index, "name": name or f"AMD GPU {index}",
-                            "vram_total_mib": total, "vram_used_mib": used, "driver": None})
-                index += 1
+        out = amd_cards()
     return out
 
 
@@ -261,14 +305,19 @@ def _round_down(value: int | None, step: int) -> int | None:
     return None if value is None else value - value % step
 
 
-def hardware_identity(*, pcie: str | None = None) -> dict[str, Any]:
-    """Hardware in two parts. ``hard``: a change means the stored settings may not even start (graphics card,
+def hardware_identity(*, pcie: str | None = None, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Hardware in two parts, and in a PC with several cards the ones the run configuration ``cfg`` uses (``hard.run_on``: another
+    card, or another number of cards, is other hardware; two cards of one name can sit in slots of another width). ``hard``: a change means the stored settings may not even start (graphics card,
     memory sizes, processor). ``soft``: a change deserves a short re-check (graphics driver)."""
     cards = gpus()
     mem = memory()
     c = cpu()
+    several = cfg is not None and sum(not g.get("integrated") for g in cards) > 1
+    run_on = {"run_on": [{"name": g["name"], "vram_mib": g["vram_total_mib"], "slot": g.get("bus") or g.get("index")}
+                         for g in cards_of(cfg, cards)]} if several and cfg is not None else {}
     return {
         "hard": {
+            **run_on,
             "gpus": [{"name": g["name"], "vram_mib": g["vram_total_mib"]} for g in cards],
             "cpu": c["model"], "logical": c["logical"], "physical": c["physical"], "hybrid": c["hybrid"],
             "ram_gib": _round_down((mem["total_mib"] or 0) // 1024 or None, 2),
@@ -291,6 +340,12 @@ def engine_identity(exe: str | os.PathLike[str]) -> dict[str, Any]:
     for entry in manifest.get("files") or []:
         if entry.get("path") == manifest.get("entrypoint", Path(exe).name):
             sha = entry.get("sha256")
+    if sha is None:                                       # built on this PC: no manifest, the file itself tells one build from the next
+        try:
+            with open(exe, "rb") as f:
+                sha = hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            pass
     return {"version": manifest.get("version"), "backend": manifest.get("backend"),
             "build_id": manifest.get("build_id"), "sha256": sha,
             "tuning_epoch": int(manifest.get("tuning_epoch") or 0), "path": str(exe)}

@@ -189,6 +189,13 @@ def _validate_settings(settings: object) -> dict[str, str]:
     return out
 
 
+def _validate_env(env: object) -> dict[str, str]:
+    """The engine variables a measurement may choose (tools/calibrate.py ENV_KEYS), as "0" or "1"."""
+    if not isinstance(env, dict) or set(env) - set(_full_folder("tools.calibrate").ENV_KEYS) or any(v not in ("0", "1") for v in env.values()):
+        raise ProfileError("calibration report has unsupported engine variables", 5)
+    return dict(env)
+
+
 def _port_active(cfg: dict) -> bool:
     port = cfg.get("port", 8095)
     if type(port) is not int or not 1 <= port <= 65535:
@@ -323,6 +330,8 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
               "report_id": uuid.uuid4().hex, "created_at": time.time(), "source_config": str(path),
               "identity": identity, "applicable": unchanged, "settings": settings,
               "measurements": result["report"]}
+    if "env" in result:                               # (a report without it says nothing about the variables)
+        report["env"] = _validate_env(result["env"])
     if job_id is not None:
         if not re.fullmatch(r"[0-9a-f]{32}", job_id):
             raise ProfileError("calibration job ID is invalid", 5)
@@ -355,6 +364,8 @@ def load_report(path: Path) -> dict:
             not re.fullmatch(r"[0-9a-f]{32}", str(report.get("report_id", ""))):
         raise ProfileError("unsupported calibration report", 5)
     _validate_settings(report.get("settings"))
+    if "env" in report:
+        _validate_env(report["env"])
     if report.get("body_sha256") != _body_sha256(report):
         raise ProfileError("calibration report contents changed after measurement", 5)
     return report
@@ -382,6 +393,7 @@ def review(ref: str, report_path: Path) -> dict:
     return {"schema_version": 1, "report_id": report.get("report_id"), "profile": profile["id"] if profile else None,
             "source_config": str(path), "applicable": not reasons, "reasons": reasons,
             "settings": report["settings"], "before_args": cfg["args"], "after_args": after,
+            "before_env": cfg.get("env") or {}, "after_env": cal.apply_env(cfg.get("env"), report["env"]) if "env" in report else cfg.get("env") or {},
             "measurements": report["measurements"], "model_integrity": "metadata_only_unverified"}
 
 
@@ -443,7 +455,7 @@ def _settings_candidate(hardware_key: str, result: dict) -> tuple[Path, bytes | 
     if not isinstance(cal, dict):
         raise ProfileError("setup calibration store is invalid; config unchanged", 5)
     cal[hardware_key] = {"settings": result["settings"], "tok_s": result["measurements"].get("tok_s"),
-                         "date": time.strftime("%Y-%m-%d")}
+                         "date": time.strftime("%Y-%m-%d"), **({"env": result["env"]} if "env" in result else {})}
     try:
         proposed = (json.dumps(settings, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError):
@@ -552,6 +564,8 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
         raise ProfileError("run config changed before calibration apply", 6)
     candidate = copy.deepcopy(cfg)
     candidate["args"] = preview["after_args"]
+    if preview["after_env"] or "env" in candidate:
+        candidate["env"] = preview["after_env"]
     smoke_candidate = _runtime_cfg(candidate, profile)
     candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
     if len(source) > MAX_REPORT_BYTES or len(candidate_bytes) > MAX_REPORT_BYTES:

@@ -245,7 +245,7 @@ def auto(a: argparse.Namespace) -> int:
         pass
     if result.outcome in ("improved", "default_confirmed") and not a.no_save:
         try:
-            saved = presets.create(out, choices=choices, identity=identity, name=a.name, mode=a.mode)
+            saved = presets.create(out, choices=choices, identity=identity, name=a.name, mode=a.mode, ctx=ctx)
         except presets.PresetError as e:
             result.notes.append(str(e))
     out["preset"] = ({"id": saved["id"], "name": saved["name"]} if saved else None)
@@ -322,7 +322,7 @@ def presets_command(a: argparse.Namespace) -> int:
             if a.config:
                 _path, cfg = _load_target(a.config)
                 ident = presets.current_identity(cfg)
-                slot = presets.slot_key(presets.choices_from_config(cfg), (ident.get("model") or {}).get("sha256_shard1"))
+                slot = presets.slot_key(presets.choices_from_config(cfg), ident)
             else:
                 slot = a.preset
             back = presets.undo(slot)
@@ -383,7 +383,7 @@ def _off(a: argparse.Namespace, machine: bool) -> int:
     from strata_control import presets
     _path, cfg = _load_target(a.target)
     ident = presets.current_identity(cfg)
-    slot = presets.slot_key(presets.choices_from_config(cfg), (ident.get("model") or {}).get("sha256_shard1"))
+    slot = presets.slot_key(presets.choices_from_config(cfg), ident)
     presets.deactivate_slot(slot)
     return _print({"active": None}, machine, "Back to the standard settings. Your tuning is kept and can be switched on again.")
 
@@ -393,7 +393,7 @@ def _status(a: argparse.Namespace, machine: bool) -> int:
     _path, cfg = _load_target(a.target)
     ident = presets.current_identity(cfg)
     choices = presets.choices_from_config(cfg)
-    slot = presets.slot_key(choices, (ident.get("model") or {}).get("sha256_shard1"))
+    slot = presets.slot_key(choices, ident)
     idx = presets._index().get(slot) or {}
     items = [p for p in presets.list_presets() if p.get("slot") == slot]
     active = next((p for p in items if p["id"] == idx.get("active")), None)
@@ -418,8 +418,9 @@ def _recheck(a: argparse.Namespace, machine: bool) -> int:
     stale = presets.staleness(preset, ident)
     if stale["state"] == "hard":
         return _fail("this PC changed too much for a re-check (" + "; ".join(stale["reasons"]) + "): tune again with strata tune auto", 5, machine)
-    engine_changed = int((preset.get("identity", {}).get("engine") or {}).get("tuning_epoch") or 0) != \
-        int((ident.get("engine") or {}).get("tuning_epoch") or 0)
+    was, is_now = preset.get("identity", {}).get("engine") or {}, ident.get("engine") or {}
+    engine_changed = int(was.get("tuning_epoch") or 0) != int(is_now.get("tuning_epoch") or 0) or \
+        (not is_now.get("version") and was.get("sha256") != is_now.get("sha256"))       # a local build has no epoch to tell it
     opts = autotune.Options(use=(preset.get("choices") or {}).get("use", "chat"))
     ctx = autotune.context_from_config(cfg, engine_backend=(ident.get("engine") or {}).get("backend"), opts=opts,
                                        engine_flags=tuning.engine_flag_inventory(Path(exe)))

@@ -45,6 +45,21 @@ SECOND_MODEL_SENTENCE = ("Running two models at the same time, one on each make 
                          "Strata runs one model at a time on the cards of one make.")
 
 
+def context_for(vram_gb: float) -> int:
+    """The recommended context for a card of this size, before the RAM rules: setup, `strata launch` and the MCP server's one rule.  The
+    size is rounded first, as every list shows it: an RX 7900 XT reports 19.98 GB and is a 20 GB card."""
+    gb = round(float(vram_gb or 0), 1)
+    return 32768 if gb < 14 else 65536 if gb < 20 else 131072
+
+
+def context_card_gb(cards: list[dict], vendor: str | None = None) -> float:
+    """The card that decides the context: of the cards a start uses (the recommended roles: Main and Helpers) the one with the least
+    memory, because each keeps its layers' conversation memory for the whole context.  0 when there is none."""
+    from strata_control import gpu_roles
+    roles = gpu_roles.recommend(cards, vendor)["roles"]
+    return min((float(c.get("vram_gb") or 0) for c in gpu_roles.rows(cards, vendor) if roles.get(gpu_roles._idx(c)) in ("main", "helper")), default=0.0)
+
+
 def vendor_of_backend(backend: str | None) -> str | None:
     return BACKEND_VENDOR.get(str(backend or "").lower())
 
