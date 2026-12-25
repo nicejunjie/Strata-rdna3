@@ -7,6 +7,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/window_facts.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/mrope.hpp"
 #endif
@@ -6473,6 +6474,9 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     static const bool fit_skip = [] { const char* v = std::getenv("STRATA_MS_FIT_SKIP"); return !(v && v[0] == '0'); }();
     b_fit_ = fit_skip;
     { const auto qs = shapes_of(g); for (int t = 0; t < S; ++t) b_fit_ = b_fit_ && pos[t] + 1 <= qs.idx_top_k + qs.idx_block - 1; }
+    b_facts_ = kFactsSeed;
+    for (int t = 0; t < S; ++t)
+        if (t == 0 || rows[t] != rows[t - 1]) b_facts_ = session_facts(b_facts_, *slots_[(size_t) rows[t]]);
 #endif
     const auto key = bkey(rows, S, hbase);
     bool evicted = false;

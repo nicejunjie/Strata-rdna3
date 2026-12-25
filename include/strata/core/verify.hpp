@@ -559,6 +559,7 @@ private:
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
 #if __has_include("strata/core/geometry_selected.hpp")
     bool b_deep_ = false;                  ///< [claude 12-22] the batch window has a row at or past kTopkSmallCells (set by stage_batch; part of bkey)
+    uint64_t b_facts_ = 0;                 ///< [claude 12-24] what the capture reads of the rows' slot states besides their positions (window_facts.hpp; part of bkey)
     bool b_fit_ = false;                   ///< [claude 12-24] every row of the batch window fits the selection width: the selection is 0, 1, 2, ..., no scores needed (part of bkey)
     int fit_sel_from_ = -1, fit_sel_to_ = -1;   ///< the rows whose identity selection this capture has already launched (one a window, not one a layer)
 #endif
@@ -585,6 +586,8 @@ private:
         k.push_back(tp_ && hs_avail_ && hs_mode_ ? 1 : 0);   // [claude 12-15] a TP batch window's head mode (run_slot_rows_tp)
         k.push_back(b_deep_ ? 1 : 0);   // [claude 12-22] a row past the small top-k kernel's reach
         k.push_back(b_fit_ ? 1 : 0);
+        k.push_back((int) (uint32_t) b_facts_);
+        k.push_back((int) (uint32_t) (b_facts_ >> 32));
 #endif
         return k;
     }
