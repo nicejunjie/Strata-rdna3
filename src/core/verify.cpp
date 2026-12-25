@@ -1872,6 +1872,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
+    bool down_beside = false;   // [claude 12-25] (route_both) the shared expert's down projection was the last launch: the experts may run beside it
     auto pre = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
@@ -3359,7 +3360,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // leaves the critical card's path (both cards routed before: the same kernel on the same bits, so the ids are the same).
         const bool my_shexp_q = !tp_ || tp_shexp_split() || (tp_shexp_mode() == 1) == (tpl_.rank == 1);
         const bool rshare = tp_ && !tp_shexp_split() && tp_route_share_on();
-        const bool rs_recv = rshare && my_shexp_q, rs_send = rshare && !my_shexp_q;
+        // [claude 12-25] STRATA_TP_ROUTE_BOTH=k: from k rows on (to 16) both cards route, the same kernels on the same bits, and nothing
+        // crosses the bus: on the card with the shared expert the router's projection runs beside gate / up, top-k and plan beside the
+        // SwiGLU, and the down projection beside the experts.  0: rank 0 routes and sends
+        static const int route_both_min = [] { const char* e = std::getenv("STRATA_TP_ROUTE_BOTH"); return e ? std::atoi(e) : 0; }();
+        const bool route_both = rshare && route_both_min > 0 && n >= std::max(2, route_both_min) && n <= 16 && tp_gpu_only_ && dec_batch && batch_rec_ &&
+                                !kFlashNextShape && NE == 256 && K == 8 && n * K <= q4_plan_most() && !rs_on_ && !prof_on_ && !sh_fork &&
+                                w_router != nullptr;
+        const bool rs_recv = rshare && my_shexp_q && !route_both, rs_send = rshare && !my_shexp_q && !route_both;
+        int pair_done = 0;
+        auto route_part = [&](int part) {
+            if (part == 0) bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE, N, NE, n, cs);
+            else router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+        };
         float* const rs_buf = w_ + tb * K;
         const int64_t rs_n = (int64_t) ((reinterpret_cast<const float*>(ids_) + (size_t) te * K) - rs_buf);
         bool rs_fused = false;   // [claude 12-18] the routing send is attached to the plan's launch
@@ -3407,6 +3420,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 nsw.beside_arg = &rs_take;
                 nsw.beside_done = &rs_got;
                 if (rs_fuse_plan && xfuse_comb && rows_combine) nsw.gate_left = &gate_left;
+            }
+            if (route_both && my_shexp_q) {
+                nsw.pair = [](void* a, int part) { (*static_cast<decltype(route_part)*>(a))(part); };
+                nsw.pair_arg = &route_part;
+                nsw.pair_done = &pair_done;
+                if (xfuse_comb && rows_combine) nsw.gate_left = &gate_left;
             }
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
@@ -3468,6 +3487,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!rs_got) rs_take();
             else if (!rs_planned) strata::kernels::own_dispatch_mark(cs);   // the plan (the next launch) beside the shared expert's sigmoid x rows
             q4p_done = rs_planned;
+        } else if (route_both && my_shexp_q) {
+            if (!shexp_run()) return false;
+            sh_done = true;
+            if (pair_done == 0) { route_part(0); route_part(1); }   // (the shared expert took its two launches)
+            static const bool down_on = [] { const char* e = std::getenv("STRATA_TP_DOWN_BESIDE"); return !(e && e[0] == '0'); }();
+            down_beside = down_on && pair_done == 3 && gate_left && qdedup;   // (nothing but the experts' launch follows)
         } else
 #endif
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
@@ -3728,6 +3753,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
             stamp(l, 19, grp);
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (down_beside && nomemset == 1) strata::kernels::own_dispatch_mark(cs);   // (it reads the plan, two launches back, and writes its own rows)
+            down_beside = false;
+#endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out);   // (STRATA_TEST_NOEXP=1: skipped inside)
             stamp(l, 20, grp);
             if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)

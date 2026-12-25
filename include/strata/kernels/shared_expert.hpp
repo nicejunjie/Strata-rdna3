@@ -44,6 +44,11 @@ struct NativeSharedWeights {
     void (*beside)(void*) = nullptr;
     void* beside_arg = nullptr;
     bool* beside_done = nullptr;
+    // [claude 12-25] two launches of the caller's, the second after the first: beside gate / up, and beside the SwiGLU.  Taken only by the
+    // five launches at 2..16 rows with the scalar gate early; each sets its bit (1, 2) of *pair_done
+    void (*pair)(void*, int) = nullptr;
+    void* pair_arg = nullptr;
+    int* pair_done = nullptr;
     // [claude 12-24] set: at 2+ rows on the separate launches the gate's sigmoid x rows is left to the caller's combine (then *gate_left)
     bool* gate_left = nullptr;
 #endif

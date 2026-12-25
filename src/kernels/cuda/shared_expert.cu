@@ -386,7 +386,15 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // [claude 12-24] the scalar gate's projection beside them: it reads x and its weight only
     static const bool batch_g = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     const bool g_early = !gate_deferred && native_bf16 && batch_g && n_tok > 1;
-    if (g_early) {
+    if (g_early && nw.pair != nullptr && nw.pair_done != nullptr && fused_swiglu_q81_enabled()) {
+        own_dispatch_mark(cs);
+        nw.pair(nw.pair_arg, 0);
+        nw.pair(nw.pair_arg, 1);     // (waits for everything above; the scalar gate and the SwiGLU run beside it)
+        own_dispatch_mark(cs);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+        own_dispatch_mark(cs);
+        *nw.pair_done = 3;
+    } else if (g_early) {
         own_dispatch_mark(cs);
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
     }
