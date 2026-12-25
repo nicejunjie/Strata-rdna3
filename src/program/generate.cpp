@@ -16471,7 +16471,8 @@ int main(int argc, char** argv) {
         if (g_kvp_cells > 0) {
             using strata::core::KvRunLedger;
             const int64_t RC = KvRunLedger::kRunCells, page = RC / kvp_rp;
-            constexpr uint64_t leave = strata::core::Verifier::kGraphFloorBytes + strata::core::Verifier::kBatchGraphsBytes;
+            constexpr uint64_t leave0 = strata::core::Verifier::kGraphFloorBytes + strata::core::Verifier::kBatchGraphsBytes;
+            uint64_t leave = leave0;
             {   // [claude 12-24] STRATA_BATCH_GRAPHS=N (measurement): how many window layouts are kept
                 static const size_t keep = [] { const char* e = std::getenv("STRATA_BATCH_GRAPHS"); return e && std::atoi(e) > 0 ? (size_t) std::atoi(e) : (size_t) strata::core::Verifier::kBatchGraphs; }();
                 for (auto& v : tpv) v.set_batch_graph_limit(keep);
@@ -16486,6 +16487,20 @@ int main(int argc, char** argv) {
                 }
                 return c;
             };
+            // [claude 12-25] three quarters of the longest contexts are enough of a pool (STRATA_KV_POOL_ENOUGH: percent).  What goes before its last quarter:
+            // the buffers a short prompt is read into (own_short below: taken at the first request, `after` is its rule), without which prompts are read into
+            // the pool's free end and the next prompt cannot be read ahead; a pool that left nothing also had the driver page the drafter out (Q4_K_M:
+            // 4 MiB free, drafts 0.95 -> 1.3 ms a window).  STRATA_KV_POOL_READ_BUFFERS=0: the pool takes them, as before
+            static const int64_t enough = [] { const char* e = std::getenv("STRATA_KV_POOL_ENOUGH"); const int v = e ? std::atoi(e) : 0; return (int64_t) (v > 0 && v <= 100 ? v : 75); }();
+            const int64_t kvp_want = std::min<int64_t>(g_kvp_most, (int64_t) std::min<size_t>(bslot_ss[0].size(), (size_t) std::max<int64_t>(g_kvp_longs, 1)) * g_ms_slot_ctx);
+            if (const char* v = std::getenv("STRATA_KV_POOL_READ_BUFFERS"); !(v && v[0] == '0')) {
+                const uint64_t none[2] = {0, 0}, need = strata::prefill::Prefill::bytes_needed(g, ss, 2048, true);
+                leave = leave0 + need + need / 4 + (256ull << 20);
+                const int64_t with = reach(none);
+                if (need == 0 || with < kvp_want / 100 * enough) leave = leave0;
+                std::fprintf(stderr, "strata serve: shared K/V pool: %.0f MiB a card %s for the buffers short prompts are read into (%lld cells would be left)\n",
+                             (double) (need + need / 4 + (256ull << 20)) / 1048576.0, leave == leave0 ? "are not kept" : "stay free", (long long) with);
+            }
             // [claude 12-23] every seat has been made and everything is loaded, so what a seat takes is known, not guessed.  The pool comes first: it is to
             // hold every long seat's whole context; short seats are given back, the last first, until it does (or none is left)
             {
@@ -16505,9 +16520,8 @@ int main(int argc, char** argv) {
                         seat_b[r].push_back(strata::core::session_bytes(tp_g[r], slot_ctx_of((int) b), K, 0, g.n_layers, stage_rope(tp_dev[r])));
                         strata::core::kv_shared_bind(nullptr, nullptr, 0);
                     }
-                // [claude 12-25] three quarters of that is enough: a seat is worth 1 stream of 16 and gives back less than 1 % of the pool (Q4_K_M ended at 10
-                // seats for the pool's last 4 %); streams whose contexts do not fit together change places through host RAM.  STRATA_KV_POOL_ENOUGH: percent
-                static const int64_t enough = [] { const char* e = std::getenv("STRATA_KV_POOL_ENOUGH"); const int v = e ? std::atoi(e) : 0; return (int64_t) (v > 0 && v <= 100 ? v : 75); }();
+                // [claude 12-25] not for the pool's last quarter: a seat is worth 1 stream of 16 and gives back less than 1 % of the pool (Q4_K_M ended at 10
+                // seats for the last 4 %); streams whose contexts do not fit together change places through host RAM
                 while (n > std::max<size_t>(longs, 2) && reach(back) < want / 100 * enough) {
                     --n;
                     back[0] += seat_b[0][n];
