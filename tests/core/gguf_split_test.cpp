@@ -215,6 +215,23 @@ int main(int argc, char** argv) {
         } catch (...) {}
         check(truncated && first_ok, "a truncated shard: its last tensor is out of bounds, the others are not");
     }
+    {   // numbers no file can mean: a message, whatever they are
+        TempDir d;
+        const std::vector<std::string> paths = write_model(d.path, same);
+        auto patched = [&](size_t at, uint64_t value) {
+            const fs::path p = d.path / "bad.gguf";
+            fs::copy_file(paths[1], p, fs::copy_options::overwrite_existing);
+            std::FILE* f = std::fopen(p.string().c_str(), "r+b");
+            std::fseek(f, (long) at, SEEK_SET);
+            std::fwrite(&value, 8, 1, f);
+            std::fclose(f);
+            try { strata::GgufFile g(p.string()); } catch (const std::runtime_error& e) { return std::string(e.what()); } catch (...) { return std::string("?"); }
+            return std::string();
+        };
+        check(patched(8, ~0ull).find("more than the file can hold") != std::string::npos, "a tensor count of 2^64 - 1 is refused with a message");
+        check(patched(8, 1000000).find("more than the file can hold") != std::string::npos, "a tensor count larger than the file is refused with a message");
+        check(patched(24, ~0ull - 4).find("unexpected end of file") != std::string::npos, "a string length near 2^64 is refused with a message");
+    }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -1124,6 +1124,15 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     st.bytes = 0;
     for (uint64_t b : layer_bytes) st.bytes += b;
     if (threads < 1) threads = 1;
+    bool sound = chunk > 0 && layer_bytes.size() == layer_off.size();
+    for (size_t l = 0; sound && pad != nullptr && l < layer_bytes.size(); ++l)
+        sound = l < pad->blob.size() && l < pad->stride.size() && l < pad->dst_off.size() && (layer_bytes[l] == 0 || pad->blob[l] > 0);
+    if (!sound) {
+        st.seconds = -1.0;
+        st.ok = false;
+        st.error = "the pack's layer table has a size of 0";
+        return st;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> layer_hash((size_t) layers, 1469598103934665603ull);

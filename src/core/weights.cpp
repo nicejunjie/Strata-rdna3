@@ -239,6 +239,20 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         return false;
     }
 
+    // Every number below comes from a text file: a wrong one must be a message, not a write past the arena.
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const IndexRow& r = rows[i];
+        if (skipped[i] || (r.code_bits != 0 && r.dst_bytes == 0)) continue;      // (a shape only: refused below by name)
+        const bool planes = r.codes_bytes != 0;
+        const bool same_size = r.raw16 || (r.kind != WeightKind::Bf16InF32 && r.kind != WeightKind::F16InF32);
+        if (r.dst_bytes > pool || r.dst_off > pool - r.dst_bytes || (!planes && same_size && r.src_bytes != r.dst_bytes) ||
+            (planes && (r.codes_bytes > r.dst_bytes || r.scales_bytes > r.dst_bytes || r.offset_bytes > r.dst_bytes))) {
+            err = "index.txt: " + r.name + " does not fit its place (" + std::to_string(r.src_bytes) + " bytes into " + std::to_string(r.dst_bytes) +
+                  " at " + std::to_string(r.dst_off) + " of " + std::to_string(pool) + "): the pack is damaged, make it again";
+            return false;
+        }
+    }
+
     // Two pinned staging buffers, both reused.  Pinned because a 5 GB pageable upload spends its time in the
     // driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor.
     //

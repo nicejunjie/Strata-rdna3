@@ -55,6 +55,8 @@ int main() {
         check(c.slot_tail(0, 1024, 1) == nullptr, "uniform: a full slot has no room");
         check(c.slot_tail(3, 512, 136) == c.device_slot(3) + 512, "uniform: a smaller blob's slack");
         check(c.slot_tail(-1, 10, 10) == nullptr && c.slot_tail(6, 10, 10) == nullptr, "uniform: a bad slot is null");
+        check(c.copy_bytes(0, 0, err) == 1024 && c.copy_bytes(5, 1000, err) == 1000, "uniform: what a fill copies");
+        check(c.copy_bytes(0, 1025, err) == 0 && c.copy_bytes(6, 1, err) == 0, "uniform: too large, or no such slot");
         c.close();
         check(c.slot_guard() == 0 && c.slot_tail(0, 10, 10) == nullptr, "uniform: closed");
     }
