@@ -400,7 +400,10 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = a.dev; }
     hipMemAccessDesc dl[8];
     int nd = 0;
+    // [claude 12-24] STRATA_VMM_PEER=0: this card only.  Every other card is an import of each 2 MiB chunk: ~0.3 ms, on some kernels 20 (minutes a start)
+    static const bool peers = [] { const char* e = std::getenv("STRATA_VMM_PEER"); return !(e && e[0] == '0'); }();
     for (int d = 0; d < a.n_dev && nd < 8; ++d) {
+        if (d != cur && !peers) continue;
         int can = d == cur ? 1 : 0;
         if (d != cur && hipDeviceCanAccessPeer(&can, d, cur) != hipSuccess) { (void) hipGetLastError(); can = 0; }
         if (!can) continue;
