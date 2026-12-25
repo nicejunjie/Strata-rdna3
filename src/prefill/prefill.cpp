@@ -989,8 +989,9 @@ struct Stager {
                     from = jb.from;
                     rl[nr] = jb.l; re[nr] = jb.e; rd[nr] = buf[i % kRing]; ++nr;
                 }
-                const bool good = nr == 0 || (!stager_fault() && from->copy_blobs(rl, re, rd, nr));
-                if (!good) std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d: this read fails\n", re[0], rl[0]);
+                const bool good = !stager_fault() && (nr == 0 || from->copy_blobs(rl, re, rd, nr));
+                if (!good && nr > 0) std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d: this read fails\n", re[0], rl[0]);
+                else if (!good) std::fprintf(stderr, "prefill: expert copies %d..%d are taken as failed (STRATA_TEST_STAGER_FAIL): this read fails\n", j, j + k - 1);
                 for (int i = j; i < j + k; ++i) ready[(size_t) i].store(good ? 1 : 2, std::memory_order_release);   // 2: no bytes (wait says so)
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -1029,7 +1030,8 @@ struct Stager {
         if (r == 2) throw std::runtime_error("prefill: an expert's bytes could not be read");
         return buf[j % kRing];
     }
-    /// STRATA_TEST_STAGER_FAIL=N (tests): the N-th batch of copies fails as an unreadable file does
+    /// STRATA_TEST_STAGER_FAIL=N (tests): the N-th batch of copies fails as an unreadable file does (only experts out of the card's cache whose host bytes
+    /// are not pinned come here: the file tier, --mmap-experts, or an arena pinned in part, STRATA_ARENA_PIN_GIB)
     static bool stager_fault() {
         static const int at = [] { const char* e = std::getenv("STRATA_TEST_STAGER_FAIL"); return e ? std::atoi(e) : 0; }();
         static std::atomic<int> seen{0};
