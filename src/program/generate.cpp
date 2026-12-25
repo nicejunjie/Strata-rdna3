@@ -17592,6 +17592,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
 #if __has_include("strata/core/geometry_selected.hpp")
             int64_t partial_tp_chunk = 0, partial_tp_end = -1;   ///< a read on both cards: its chunk and its segment's end
+            int64_t asked = 0;             ///< [claude 12-25] the prompt tokens read for its request (without what a conversation kept)
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude ms-20261214] G4b: its DFlash2 drafter holds its conversation's rows (copy_to_slot), and its next drafts
@@ -18202,20 +18203,23 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude 12-25] the running replies' time beside prompt reads (docs: the request scheduler).  read_slice_ms: how long a reply may stand
         // still before a read stops for it, between two layers (Prefill::tp_pause) or before the next request is taken; 0: only between chunks.
-        // The windows then get reply_share() x the time that went by: STRATA_READ_REPLY_SHARE, or unset: the replies running / twice the
-        // requests to be read (the one being read and those the server holds that a free slot could take), 1/8 .. 2: few replies do not hold up a
-        // long queue in badly filled windows, many get most of the time.  (The factor: simulated over 24 loads at four rates; at 1 chats gain
+        // The windows then get reply_share() x the time that went by: STRATA_READ_REPLY_SHARE, or unset: the replies running
+        // that had at most half as much to read as this request / twice the requests to be read (the one being read and those the server holds that a free slot could take), 1/8 .. 2: few replies do not hold up a
+        // long queue in badly filled windows, many get most of the time.  Requests of a size gain nothing from
+        // going one before the other and lose the full windows: 16 prompts of 8K at once took 18 % longer when all replies counted.  (The factor: simulated over 24 loads at four rates; at 1 chats gain
         // 1 s at most and 32K prompts lose 2 to 3)
         static const double read_slice_ms = [] { const char* v = std::getenv("STRATA_READ_SLICE_MS"); return v ? std::max(0.0, std::atof(v)) : 0.0; }();
         static const double read_share_set = [] { const char* v = std::getenv("STRATA_READ_REPLY_SHARE"); return v ? std::clamp(std::atof(v), 0.0, 2.0) : -1.0; }();
         Clock::time_point last_win = Clock::now();   // the last window's end, and whether replies went on after it
         bool last_win_live = false;
+        int64_t reading = 0;                         // the prompt tokens this request (or the last one) has to have read, all its parts
         auto since_win = [&] { return last_win_live ? std::chrono::duration<double, std::milli>(Clock::now() - last_win).count() : 0.0; };
         auto reply_share = [&]() -> double {
             if (read_share_set >= 0.0) return read_share_set;
             int run = 0;
-            for (const BSlot& x : bs) run += x.active ? 1 : 0;
-            return std::clamp(0.5 * run / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
+            int before = 0;
+            for (const BSlot& x : bs) { run += x.active ? 1 : 0; before += x.active && 2 * x.asked <= reading ? 1 : 0; }
+            return std::clamp(0.5 * before / (1 + std::min(in_shared->queued.load(), std::max(0, (int) bs.size() - run - 1))), 0.125, 2.0);
         };
 #endif
         auto batch_step = [&](bool concurrent_read = false) -> bool {
@@ -20502,6 +20506,9 @@ int main(int argc, char** argv) {
             // --prefill-pipe: the plan of the segment a read goes on in (a BYIELD park, a periodic checkpoint), and
             // where it goes on; read_part reads the rest of that segment in its chunks
             ConvCheckpoint::PromptPlan resume_plan;
+#if __has_include("strata/core/geometry_selected.hpp")
+            int64_t part_asked = 0;
+#endif
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
 #if __has_include("strata/core/geometry_selected.hpp")
             int64_t resume_tp_chunk = 0, resume_tp_at = -1, resume_tp_end = -1;   // the same for a read on both cards (Prefill::run_tp)
@@ -20700,6 +20707,9 @@ int main(int argc, char** argv) {
                         resume_plan_end = resume_plan.to;
                         for (const ConvCheckpoint& c : bs[(size_t) slot_source].checks) checks.push_back(c);
                         bs[(size_t) slot_source].partial = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                        part_asked = bs[(size_t) slot_source].asked;   // (what its parts so far read)
+#endif
                         bs[(size_t) slot_source].partial_plan = {};
 #if __has_include("strata/core/geometry_selected.hpp")
                         resume_tp_chunk = bs[(size_t) slot_source].partial_tp_chunk;
@@ -20997,6 +21007,9 @@ int main(int argc, char** argv) {
             tp_clean_cells = -1;
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+#if __has_include("strata/core/geometry_selected.hpp")
+            reading = std::max<int64_t>(0, (int64_t) ids.size() - (part_asked > 0 && resume > 0 ? resume - part_asked : read_from));
+#endif
             conversations.limit_reuse(read_from);
 #if __has_include("strata/core/geometry_selected.hpp")
             tp_clean_turn = false;
@@ -22257,6 +22270,7 @@ int main(int argc, char** argv) {
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
 #if __has_include("strata/core/geometry_selected.hpp")
                         if (seg_ran == strata::program::segment_plan::Path::TP) { sl.partial_tp_chunk = seg_cur.read_chunk; sl.partial_tp_end = b0; }
+                        sl.asked = std::max<int64_t>(0, reading - ((int64_t) ids.size() - q));   // read so far, all its parts
 #endif
                         sl.cvec = cvec_cached;
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
@@ -25392,6 +25406,9 @@ int main(int argc, char** argv) {
 #endif
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    sl.asked = reading;
+#endif
                     sl.x = x;
                     sl.p = p;
                     sl.produced = 1;
