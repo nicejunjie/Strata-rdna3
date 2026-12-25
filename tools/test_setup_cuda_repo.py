@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -49,6 +50,10 @@ class AptRepo(unittest.TestCase):
         self.assertEqual(nvcc, "/usr/local/cuda-13.1/bin/nvcc")
         self.assertIn("repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb", download.call_args[0][0])
         self.assertEqual(installed[-2:], ["cuda-toolkit-13-0", "cuda-toolkit-13-1"])
+        deb = download.call_args[0][1]                                 # what root installs: from a folder of its own, gone afterwards
+        self.assertNotEqual(deb.parent, Path(tempfile.gettempdir()))
+        self.assertFalse(deb.parent.exists())
+        self.assertIn(str(deb), installed)
 
     def test_ubuntu_still_installs_exactly_13_0(self):
         installed = []
