@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import random as _random
 
+try:
+    from serve.admission import left
+except ImportError:          # beside it (admission_test.py)
+    from admission import left
+
 LONG = 32768
-
-
-def _left(a) -> int:
-    return a.plen if a.left is None else a.left
 
 
 def fifo(_setting):
@@ -27,12 +28,12 @@ def fifo(_setting):
 
 def radiance(setting):
     wait = 120.0 if setting is None else setting
-    return lambda a, now: ((-a.priority, 0, a.since, a.order) if now - a.since >= wait else (-a.priority, 1, _left(a), a.order))
+    return lambda a, now: ((-a.priority, 0, a.since, a.order) if now - a.since >= wait else (-a.priority, 1, left(a), a.order))
 
 
 def strata(setting):
     step = 60.0 if setting is None else setting
-    return lambda a, now: (a.since + step * (min(2.0, _left(a) / LONG) - a.priority), a.order)
+    return lambda a, now: (a.since + step * (min(2.0, left(a) / LONG) - a.priority), a.order)
 
 
 def random(setting):

@@ -40,6 +40,12 @@ class Ask:
     passes: int = 0             # younger requests admitted before it
     priority: int = 0           # the client's (serve/schedule.py); higher goes first
     left: int | None = None     # prompt tokens really left to read, when known (a kept conversation); else plen
+    match: dict = field(default_factory=dict, repr=False)   # slot -> (the tokens it held, how many of them are this prompt's start)
+
+
+def left(a: Ask) -> int:
+    """Prompt tokens the engine will read for it."""
+    return a.plen if a.left is None else a.left
 
 
 @dataclass
@@ -112,7 +118,7 @@ def turns(asks: list[Ask], epoch: int, read: int) -> tuple[list[Ask], list[Ask],
     keeps at least half of the reading, and several short ones wait for one of its chunks, not for one each.  `epoch`, `read`: the server's
     counts of admissions and of the prompt tokens they had."""
     gave = [a for a in asks if a.after is not None]
-    now = [a for a in asks if a.after is None and all(epoch <= g.after or a.plen <= g.credit - (read - g.base) for g in gave)]
+    now = [a for a in asks if a.after is None and all(epoch <= g.after or left(a) <= g.credit - (read - g.base) for g in gave)]
     return now, gave, [a for a in asks if a.after is None and a not in now]
 
 

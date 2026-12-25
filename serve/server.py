@@ -2418,7 +2418,7 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         with self.slot_cv:
             self.ctl_epoch += 1
-            self.ctl_tokens = getattr(self, "ctl_tokens", 0) + int(plen)
+            self.ctl_tokens = getattr(self, "ctl_tokens", 0) + int(plen if ask is None else admission.left(ask))
             if ask is not None:
                 admission.admitted(ask, self.asks)
             self.slot_cv.notify_all()
@@ -2449,6 +2449,8 @@ class StrataEngine:
         asks = [a for a in self.asks if a.own] if getattr(self, "starting", False) else list(self.asks)
         if getattr(self, "solo_wanted", 0) > 0:         # a request that needs the slots empty waits: no new one goes in
             asks = [a for a in asks if a.anywhere]
+        for a in asks:
+            a.left = self._left_to_read(a)
         for some in admission.turns(asks, self.ctl_epoch, getattr(self, "ctl_tokens", 0)):
             a = admission.pick(some, seats, self.slot_busy, streams, int((self.info or {}).get("kv_pool_cells") or 0),
                                time.monotonic(), max(4, self.batch), ADMIT_MAX_WAIT_S or 1e9,
@@ -2546,7 +2548,7 @@ class StrataEngine:
         with self.slot_cv:
             if self._fair():                            # [claude 12-23] ... and that can go in: giving way to one without a seat gains nothing
                 a = self._next_ask()
-                return a is not None and a.plen * 2 <= plen
+                return a is not None and admission.left(a) * 2 <= plen
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
     def generate_batched(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event, embeddings: str | None = None):
@@ -3133,6 +3135,35 @@ class StrataEngine:
     SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
+    def _held_prefix(self, prompt: list[int], h: list[int]) -> int:
+        # what of `prompt` the slot's cache serves: the slot's whole held stream (the prompt and what it decoded)
+        # when this prompt continues it, else its turn checkpoint - the engine takes one at the last <|im_start|> of
+        # a prompt (the next request of the chat renders the history again, but not the reply it decoded or the
+        # assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
+        # too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another
+        # slot and the request in that slot had overwritten the chat whose cache the next one needed)
+        if not h:
+            return 0
+        if len(h) < len(prompt) and same_start(prompt, h, len(h)):
+            return len(h)
+        k = last_index(h, self.TURN_ID)
+        return k if 0 < k < len(prompt) and same_start(prompt, h, k) else 0
+
+    def _left_to_read(self, a) -> int:
+        """[claude 12-25] what the engine will read of a waiting prompt: all but the start an idle slot holds (the next turn of a chat or an agent is
+        20,000 tokens long and reads 86).  Each held conversation is compared once with each waiting prompt.  The caller holds slot_cv."""
+        if not a.ids or a.anywhere:
+            return a.plen
+        best = 0
+        for b, h in enumerate(self.slot_held):
+            if self.slot_busy[b] or not h:
+                continue
+            seen = a.match.get(b)
+            if seen is None or seen[0] is not h:
+                seen = a.match[b] = (h, self._held_prefix(a.ids, h))
+            best = max(best, seen[1])
+        return a.plen - best
+
     def pick_slot(self, prompt: list[int], need: int = 0) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
@@ -3154,21 +3185,7 @@ class StrataEngine:
                 g0 = b - b % gs
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
             return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
-        def held_prefix(b):
-            # what of `prompt` the slot's cache serves: the slot's whole held stream (the prompt and what it decoded)
-            # when this prompt continues it, else its turn checkpoint - the engine takes one at the last <|im_start|> of
-            # a prompt (the next request of the chat renders the history again, but not the reply it decoded or the
-            # assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
-            # too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another
-            # slot and the request in that slot had overwritten the chat whose cache the next one needed)
-            h = self.slot_held[b]
-            if not h:
-                return 0
-            if len(h) < len(prompt) and same_start(prompt, h, len(h)):
-                return len(h)
-            k = last_index(h, self.TURN_ID)
-            return k if 0 < k < len(prompt) and same_start(prompt, h, k) else 0
-        prefix = {b: held_prefix(b) for b in free}
+        prefix = {b: self._held_prefix(prompt, self.slot_held[b]) for b in free}
         best = max(free, key=prefix.get)
         # without --batch-groups a held prefix of any length is taken, as before
         if prefix[best] >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):

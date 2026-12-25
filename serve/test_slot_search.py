@@ -25,6 +25,27 @@ class Search(unittest.TestCase):
             k = rng.randint(1, min(len(h), len(p)))
             self.assertEqual(server.same_start(p, h, k), p[:k] == h[:k])
 
+    def test_a_next_turn_waits_as_what_it_has_left_to_read(self):
+        """An agent's next turn: 20,000 tokens long, 86 of them new.  It goes before a new prompt of 5,000 that came first."""
+        from serve import admission, schedule
+        e = test_parallel.PickSlot().engine(3)
+        chat = [T, 3, 5] * 7000 + [T, 9]
+        e.slot_held = [chat, [], [T, 4]]
+        turn, new = chat + [7] * 86, [T, 8] * 2500
+        a, b = admission.Ask(plen=len(turn), ids=turn, since=5.0), admission.Ask(plen=len(new), ids=new, since=0.0)
+        for x in (a, b):
+            x.left = e._left_to_read(x)
+        self.assertEqual((a.left, b.left), (86, 5000))
+        self.assertIs(min((a, b), key=lambda x: schedule.policy("strata")(x, 6.0)), a)
+        self.assertIs(min((a, b), key=lambda x: schedule.policy("fifo")(x, 6.0)), b)
+        with mock.patch.object(e, "_held_prefix", side_effect=AssertionError("compared twice")):
+            self.assertEqual(e._left_to_read(a), 86)                   # (nothing changed: nothing is compared again)
+        e.slot_busy[0] = True
+        self.assertEqual(e._left_to_read(a), len(turn))                # its conversation's slot serves another request
+        e.slot_busy[0], e.slot_held[0] = False, [T, 1]
+        self.assertEqual(e._left_to_read(a), len(turn))                # ... or holds another conversation by now
+        self.assertEqual(e._left_to_read(admission.Ask(plen=9, ids=None)), 9)
+
     def test_a_pick_copies_no_conversation_that_differs(self):
         """16 slots of 256K tokens each: every copy of one is a millisecond in which nobody else gets a slot."""
         copied = []
