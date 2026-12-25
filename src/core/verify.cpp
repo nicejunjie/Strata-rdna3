@@ -2362,6 +2362,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // gdn_ab_multi: harness convgroups); STRATA_BATCH_CONVAB=0: the per-slot launches
                     static const bool convab_b_env = [] { const char* e = std::getenv("STRATA_BATCH_CONVAB"); return !(e && e[0] == '0'); }();
                     bool fuse_ab_b = false;
+                    // [claude 12-25] the convolutions in the step's own launch (gdn_conv_step_lazy; STRATA_GDN_CONV_STEP=0: a launch of their own): held
+                    // back here, launched there - or just before the step where that one is another
+                    static const bool conv_step_on = [] { const char* e = std::getenv("STRATA_GDN_CONV_STEP"); return !(e && e[0] == '0'); }();
+                    bool conv_held = false;
+                    strata::kernels::GdnConvGroups conv_cg;
                     if (batch_rec_ && convab_b_env && fuse_convab_on() && !br && !sidem && tb == 0 && n <= 32) {   // [claude 12-15] also profiled (the conv stamp then holds conv + ab)
                         strata::kernels::GdnConvGroups cg;
                         bool fits = true;
@@ -2382,6 +2387,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const bool ab_beside = ab_beside_env && !prof_on_ && !side_proj && (int64_t) N == 2048;
                             for (int part = ab_beside ? 1 : 0; part >= 0; part = part == 1 ? 2 : -1) {
                             if (part == 1) strata::kernels::own_dispatch_mark(cs);
+                            if (part == 2 && conv_step_on && !keep_rows && te == T) { conv_held = true; conv_cg = cg; break; }
                             strata::kernels::gdn_conv_ab_groups(cg, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows,
                                                                 xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                                                 (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs, part);
@@ -2455,6 +2461,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if __has_include("strata/core/geometry_selected.hpp")
                     int gdn_ns = 0;   // [claude 12-15] the groups launch's limit is 8 slots (runs of rows), not 8 rows
                     for (int t = tb; t < te; ++t) gdn_ns += t == tb || brow_[t] != brow_[t - 1];
+                    // the held convolutions as a launch of their own: before any step that reads h
+                    auto conv_now = [&] {
+                        if (!conv_held) return;
+                        conv_held = false;
+                        strata::kernels::gdn_conv_ab_groups(conv_cg, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows,
+                                                            xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                                            (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs, 2);
+                    };
+                    if (!(batch_rec_ && gdn_groups_on && gdn_ns <= strata::kernels::kGdnSlotsMax)) conv_now();
                     if (batch_rec_ && gdn_groups_on && gdn_ns <= strata::kernels::kGdnSlotsMax) {
 #else
                     if (batch_rec_ && gdn_groups_on && te - tb <= 8) {
@@ -2506,7 +2521,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             strata::kernels::gdn_step_norm_groups_lazy(gg, gp, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs,
                                                                        gdn_grp_q ? (void*) ((uint8_t*) xq_ - (size_t) tb * (size_t) (ZV / 32) * 36u) : nullptr);
                             rec_lazy_ = true;
-                        } else if (lazy_m && strata::kernels::gdn_step_norm_groups_lazy_multi(gg, gp, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                        } else if (lazy_m && conv_held && strata::kernels::gdn_conv_step_lazy(conv_cg, qkv, (const float*) wc->data, EPS, gg, gp, (int) C, gate, beta, z_,
+                                                       (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs,
+                                                       gdn_grp_q ? (void*) ((uint8_t*) xq_ - (size_t) tb * (size_t) (ZV / 32) * 36u) : nullptr)) {
+                            conv_held = false;
+                            rec_lazy_ = true;
+                            rec_lazy_multi_ = true;
+                        } else if (conv_now(), lazy_m && strata::kernels::gdn_step_norm_groups_lazy_multi(gg, gp, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                                                                                (int) HV, cs, gdn_grp_q ? (void*) ((uint8_t*) xq_ - (size_t) tb * (size_t) (ZV / 32) * 36u) : nullptr)) {
                             rec_lazy_ = true;
                             rec_lazy_multi_ = true;

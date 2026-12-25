@@ -107,6 +107,10 @@ void gdn_step_norm_groups_lazy(const GdnGroups& groups, const GdnPendRef& pend, 
 inline constexpr int gdn_lazy_multi_rows() { return kGdnPend; }
 bool gdn_step_norm_groups_lazy_multi(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
                                      const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out);
+/// The convolutions (gdn_conv_ab_groups part 2) and that step in one launch, h not written.  false: not taken (nothing launched)
+bool gdn_conv_step_lazy(const GdnConvGroups& conv, const float* qkv, const float* conv_w, float conv_eps, const GdnGroups& groups, const GdnPendRef& pend,
+                        int conv_channels, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                        void* stream, void* xq_out);
 void gdn_lazy_keep(const GdnCommitSlots& g, const GdnPendRef& pend, int64_t pend_stride, int h_v, int n_layers, void* stream);
 /// a slot's pending updates written into its state (n_layers layers, strides in floats); nothing pending: no change
 void gdn_lazy_settle(float* state, int64_t state_stride, float* pend, int64_t pend_stride, int h_v, int n_layers, void* stream);

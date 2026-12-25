@@ -2527,6 +2527,20 @@ bool gdn_step_norm_groups_lazy_multi(const GdnGroups& groups, const GdnPendRef& 
     check("gdn_step_norm_groups_lazy_multi");
     return true;
 }
+bool gdn_conv_step_lazy(const GdnConvGroups& conv, const float* qkv, const float* conv_w, float conv_eps, const GdnGroups& groups, const GdnPendRef& pend,
+                        int conv_channels, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                        void* stream, void* xq_out) {
+    bool ok = groups.n >= 1 && groups.n <= kGdnSlotsMax && conv.n == groups.n && qkv && conv_w && gate && beta && z && gamma && y && h_k > 0 &&
+              h_v % h_k == 0 && conv_channels == S * (2 * h_k + h_v);
+    for (int i = 0; ok && i < groups.n; ++i)
+        ok = groups.state[i] && pend.pend[i] && conv.hist[i] && conv.first[i] == groups.first[i] && groups.ntok[i] >= 1 && groups.ntok[i] <= gdn_lazy_multi_rows();
+    if (!ok) return false;
+    const dim3 g((unsigned) h_v, (unsigned) groups.n), b(S, RG);
+    if (xq_out) gdn_conv_step_lazy_kernel<true><<<g, b, 0, (cudaStream_t) stream>>>(conv, qkv, conv_w, conv_eps, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, static_cast<GdnQ81*>(xq_out), groups, pend);
+    else gdn_conv_step_lazy_kernel<false><<<g, b, 0, (cudaStream_t) stream>>>(conv, qkv, conv_w, conv_eps, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, groups, pend);
+    check("gdn_conv_step_lazy");
+    return true;
+}
 void gdn_lazy_keep(const GdnCommitSlots& g, const GdnPendRef& pend, int64_t pend_stride, int h_v, int n_layers, void* stream) {
     if (g.n < 1 || g.n > kGdnSlotsMax || h_v < 1 || h_v > 1024 || n_layers < 1) { strata::kernels::launch_failed("gdn_lazy_keep: invalid arguments\n"); }
     gdn_lazy_keep_kernel<<<(unsigned) (n_layers * g.n), (unsigned) h_v, 0, (cudaStream_t) stream>>>(g, pend, (long long) pend_stride, h_v);
