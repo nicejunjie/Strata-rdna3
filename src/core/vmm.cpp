@@ -423,6 +423,24 @@ bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying) {
             if (ms > 20.0 || vmm_trace())
                 std::fprintf(stderr, "strata vmm: %lld chunks opened to CUDA%d in %.1f ms%s\n", (long long) given, dev, ms,
                              copying ? " for a copy" : "");
+            // the start's measurement can miss it (the same machine takes 0.3 ms at one start and 150 at the next), and many calls of 15 ms
+            // each add up as well: from here on through the buffer
+            static double all_ms = 0, said_ms = 0;   // (under the ranges' lock)
+            static int64_t all_n = 0;
+            all_ms += ms;
+            all_n += given;
+            if (all_ms - said_ms > 500.0) {
+                std::fprintf(stderr, "strata vmm: %.1f s so far spent on opening %lld chunks to the other card\n", all_ms / 1000.0, (long long) all_n);
+                said_ms = all_ms;
+            }
+            static const bool may = [] { const char* e = std::getenv("STRATA_PEER_WIRE"); return !(e && e[0] == '0'); }();
+            if (may && all_ms > 40.0 && all_ms / (double) all_n > 2.0 && !g_peers_slow.load() && r->dev_ >= 0) {
+                const int two[2] = {r->dev_, dev};
+                peer_wire_ready(two, 2);
+                g_peers_slow = true;
+                std::fprintf(stderr, "strata vmm: opening memory to the other card is slow (%.0f ms for %lld chunks): copies between the cards go through a "
+                                     "buffer both reach from here on\n", all_ms, (long long) all_n);
+            }
         }
         return true;
     }

@@ -85,7 +85,7 @@ constexpr size_t kWirePiece = 16u << 20;
 constexpr int kWireSlots = 8;
 struct Wire {   // a card's buffer that every card reaches, and a stream of its own for the half of a copy the asking stream's card cannot do
     std::mutex mu;
-    uint8_t* buf = nullptr;
+    std::atomic<uint8_t*> buf{nullptr};
     hipStream_t q = nullptr;
     // (an event is recorded on the card it was made on only: one of each for every card)
     struct Slot { std::mutex mu; hipEvent_t in[8] = {}, out[8] = {}; hipEvent_t last = nullptr; } slot[kWireSlots];
@@ -105,7 +105,7 @@ hipError_t wire_piece(Wire& w, int wc, const Block& b, hipStream_t q, int qc, bo
     std::lock_guard<std::mutex> own(s.mu);
     hipError_t e;
     if (s.last != nullptr && (e = hipEventSynchronize(s.last)) != hipSuccess) return e;
-    uint8_t* const at = w.buf + (size_t) k * kWirePiece;
+    uint8_t* const at = w.buf.load() + (size_t) k * kWirePiece;
     const Block pack{at, b.w, b.s, b.sp, b.w, b.h}, unpack{b.d, b.dp, at, b.w, b.w, b.h};
     const hipEvent_t q0 = s.out[qc], q1 = s.in[qc], w0 = s.in[wc], w1 = s.out[wc];   // recorded on the asking stream's card, on the buffer's
     std::lock_guard<std::mutex> lk(w.mu);   // the card's stream takes one piece's calls together
@@ -142,7 +142,7 @@ int cross(const Block& b, hipStream_t q, int dd, int sd, hipError_t& err) {
         if (!d_far && !s_far) return DIRECT;
         Wire* const w = wire_of(d_far ? od : os);
         hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
-        if (d_far != s_far && w != nullptr && w->buf != nullptr && (b.h == 1 || b.w <= kWirePiece) &&
+        if (d_far != s_far && w != nullptr && w->buf.load() != nullptr && (b.h == 1 || b.w <= kWirePiece) &&
             (q == nullptr || __real_hipStreamIsCapturing(q, &cap) == hipSuccess) && cap == hipStreamCaptureStatusNone) {
             const size_t rows = b.h == 1 ? 1 : kWirePiece / b.w;
             for (size_t r = 0; r < b.h; r += rows)
@@ -167,7 +167,7 @@ void peer_wire_ready(const int* cards, int n) {
     (void) hipGetDevice(&was);
     for (int i = 0; i < n; ++i) {
         Wire* const w = wire_of(cards[i]);
-        if (w == nullptr || w->buf != nullptr || hipSetDevice(cards[i]) != hipSuccess) continue;
+        if (w == nullptr || w->buf.load() != nullptr || hipSetDevice(cards[i]) != hipSuccess) continue;
         void* p = nullptr;
         bool ok = hipStreamCreateWithFlags(&w->q, hipStreamNonBlocking) == hipSuccess;
         for (int c = 0; ok && c < n; ++c) {
