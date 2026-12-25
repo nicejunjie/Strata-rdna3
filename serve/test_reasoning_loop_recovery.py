@@ -86,10 +86,10 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = True
         sampler = {'temperature': 1.0, 'top_p': .95, 'top_k': 20, 'presence_penalty': 1.5, 'seed': 2}
+        given = dict(sampler)
         list(service.run(self.ids, True, [], 40000, sampler, threading.Event()))
-        self.assertEqual(len(engine.sampling_objects), 2)
-        self.assertIs(engine.sampling_objects[0], engine.sampling_objects[1])
-        self.assertIs(engine.sampling_objects[1], sampler)
+        self.assertEqual(engine.sampling_calls, [given, given])
+        self.assertEqual(sampler, given)                 # and the request's own is not written to
 
     def test_a_lower_top_p_and_top_k_are_never_raised_or_lowered(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Verified.\n</think>\nComplete solution.'])
