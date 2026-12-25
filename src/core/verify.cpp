@@ -121,7 +121,6 @@ static constexpr int kRsRows = strata::kernels::kVerifyMaxT;   // [claude 12-15]
 static constexpr int kRsRows = 8;
 #endif
 namespace strata::core {
-#if __has_include("strata/core/geometry_selected.hpp")
 namespace {
 strata::kernels::QsaIndexerBuffers indexer_of(const strata::core::QsaState& st) {
     strata::kernels::QsaIndexerBuffers b;
@@ -133,6 +132,7 @@ strata::kernels::QsaIndexerBuffers indexer_of(const strata::core::QsaState& st) 
 }
 }  // namespace
 
+#if __has_include("strata/core/geometry_selected.hpp")
 namespace {
 /// [claude 12-22] the position table of the current device (mrope.hpp) while this lives: `tab` + `cells`; a null `tab` changes nothing
 struct RopeTabAs {
