@@ -1483,6 +1483,7 @@ class StrataEngine:
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
+        self._resumed_at = 0                            # where the read on the control lines began (RESUME): what lies before was not read by it
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         # [claude 12-25] --batch: how long the engine has said nothing, one for all its requests (_hears)
         self.quiet = {"lock": threading.Lock(), "seen": self.pumped, "heard": time.monotonic(), "read": 0.0, "stall": {}}
@@ -2137,6 +2138,7 @@ class StrataEngine:
             elif line.startswith("RESUME "):             # the reused tokens: the first chunk starts after them
                 f = line.split()
                 read_to = int(f[1]) if len(f) > 1 and f[1].isdigit() else read_to
+                self._resumed_at = read_to
             elif line.startswith("DONE"):
                 self._reading(0.0)
                 self._parse_done(line)
@@ -2641,6 +2643,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused, failed, faults = 0, 0, 0, 0, 0
+        goes_on = ""                                    # " goes_on=1": the next admission goes on with its own read that gave way
         gave_at = 0                                     # tokens its prompt read had done when it last gave way
 
         def mine():
@@ -2721,6 +2724,7 @@ class StrataEngine:
                         started()
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
+                    self._resumed_at = 0
                     self._ctl_erred = False
                     def others():
                         with self.slot_cv:
@@ -2841,11 +2845,14 @@ class StrataEngine:
                                     return
                                 took()
                     if self._yielded is not None:           # it gave way: the others waiting then go first
-                        turn_read = max(1, self._yielded[1] - gave_at)     # what this turn read
+                        turn_read = max(1, self._yielded[1] - self._resumed_at)     # what this turn read
+                        # no further than last time: what it had read was lost while it waited (its K/V made room for others).
+                        # It then reads to the end in one go, or it would read the same part for ever
+                        yields = 1 << 30 if gave_at and self._yielded[1] <= gave_at else yields + 1
+                        goes_on = " goes_on=1"
                         gave_at = self._yielded[1]
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
-                        yields += 1
                         self.ctl.release()
                         side.holding = False
                         with self.slot_cv:
@@ -2862,7 +2869,8 @@ class StrataEngine:
                     while not lines.empty():
                         lines.get_nowait()
                     room = self._room_in(slot, len(prompt), left, embeddings)   # (0: the engine's own check answers)
-                    head = f"BGENI {slot} {room}{leg_keys()} {embeddings}" if embeddings else f"BGEN {slot} {room}{read_before()}{leg_keys()}"
+                    head = f"BGENI {slot} {room}{leg_keys()} {embeddings}" if embeddings else f"BGEN {slot} {room}{goes_on}{read_before()}{leg_keys()}"
+                    goes_on = ""
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": time.time(), "first_token": None}
@@ -2897,6 +2905,7 @@ class StrataEngine:
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
+                    self._resumed_at = 0
                     self._ctl_erred = False
                     asked = 0                               # 0: not asked; n: n progress lines had come when it was
                     self.progress, seen, pps = None, None, 0

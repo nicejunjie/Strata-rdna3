@@ -18234,6 +18234,7 @@ int main(int argc, char** argv) {
         static const double read_weight = o.schedule.weight;
         Clock::time_point last_win = Clock::now();   // the last window's end, and whether replies went on after it
         bool last_win_live = false;
+        bool goes_on = false;                        // the request on the line now goes on with a read that gave way (goes_on=1)
         int64_t read_before = 0;                     // what the request on the line now had read before it came to its slot (read_before=N)
         int64_t reading = 0;                         // the prompt tokens this request (or the last one) has to have read, all its parts
         auto since_win = [&] { return last_win_live ? std::chrono::duration<double, std::milli>(Clock::now() - last_win).count() : 0.0; };
@@ -19892,6 +19893,7 @@ int main(int argc, char** argv) {
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
 #if __has_include("strata/core/geometry_selected.hpp")
             read_before = 0;
+            goes_on = false;
 #endif
             int req_penalty_last_n = 0;
             std::string req_bias_text;
@@ -19961,6 +19963,7 @@ int main(int argc, char** argv) {
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "min_p") req_min_p = fv;
 #if __has_include("strata/core/geometry_selected.hpp")
+                    else if (key == "goes_on") goes_on = fv != 0;   // the same request again, after its read gave way
                     else if (key == "read_before") read_before = (int64_t) fv;   // [claude 12-25] what this request read on the solo path before
 #endif
                     else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
@@ -20560,7 +20563,13 @@ int main(int argc, char** argv) {
 #endif
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
 #if __has_include("strata/core/geometry_selected.hpp")
-            const bool own_part = admit_slot >= 0 && admit_slot < (int) bs.size() && bs[(size_t) admit_slot].partial;   // [claude 12-25] its own read, which gave way
+            if (admit_slot >= 0 && admit_slot < (int) bs.size() && bs[(size_t) admit_slot].partial && !goes_on) {
+                // another request left this part read (its client went while it waited to go on): not this one's to go on with
+                BSlot& left = bs[(size_t) admit_slot];
+                left.partial = false; left.partial_plan = {}; left.partial_tp_chunk = 0; left.asked = 0;
+                if (o.prompt_cache <= 0) { left.cached = false; left.ids.clear(); left.checks.clear(); }
+            }
+            const bool own_part = goes_on && admit_slot >= 0 && admit_slot < (int) bs.size() && bs[(size_t) admit_slot].partial;   // [claude 12-25] its own read, which gave way
 #else
             const bool own_part = false;
 #endif
@@ -22429,6 +22438,10 @@ int main(int argc, char** argv) {
                     }
                     struct PauseOff { strata::prefill::Prefill& p; ~PauseOff() { p.tp_pause_due = nullptr; p.tp_pause = nullptr; } } pause_off{sp};
                     // whole read chunks a piece: the same chunk boundaries as one run (the reply is the solo read's, bitwise)
+                    // The chunk is evened out over the whole read here, once: a reply that ends or starts meanwhile, a give-way and
+                    // the read going on after one all keep it
+                    if (!(resume_tp_chunk > 0 && a0 == resume_tp_at && b0 == resume_tp_end))
+                        seg_cur.read_chunk = strata::program::segment_plan::tp_even_chunk(tn, std::max<int64_t>(seg_cur.read_chunk, 1));
                     const int64_t rc = std::max<int64_t>(seg_cur.read_chunk, 1), tp_pc = (tp_piece + rc - 1) / rc * rc;
                     if (tp_piece > 0 && o.batch > 0 && tn > tp_pc) {
                         const int64_t p_end = a0 + head + tn;
@@ -22459,7 +22472,7 @@ int main(int argc, char** argv) {
                             const int64_t r = beside ? std::min(p_end, q + strata::program::segment_plan::tp_read_step(p_end - q, tp_pc)) : p_end;
                             const auto tq = Clock::now();
                             if (!beside) sp.tp_stop = [&, q](int64_t c0) { return rest_reads_alike(q + c0) && look(false); };
-                            const bool ran = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + q, r - q, q, seg_cur.read_chunk, kDpMinLast, te);
+                            const bool ran = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + q, r - q, q, seg_cur.read_chunk, kDpMinLast, te, true);
                             sp.tp_stop = nullptr;
                             if (!ran) {
                                 if (q == a0 + head) { tp_read_ok = false; break; }   // the first piece declined: the usual paths read it
@@ -22488,7 +22501,7 @@ int main(int argc, char** argv) {
                                          (long long) n_pieces, (long long) tp_pc, dec_ms);
                     } else
                         tp_read_ok = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
-                                                                      seg_cur.read_chunk, kDpMinLast, te);
+                                                                      seg_cur.read_chunk, kDpMinLast, te, true);
 #else
                     const bool tp_read_ok = strata::prefill::Prefill::run_tp(sp, stages[0]->sp, ids.data() + a0 + head, tn, a0 + head,
                                                                              seg_cur.read_chunk, kDpMinLast, te);

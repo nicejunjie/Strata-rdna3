@@ -99,6 +99,8 @@ class ParallelServiceYield(tp.FakeEngineCase):
         bg.start()
         time.sleep(0.05)
         long_q, short_q = "long " * 600, "short"
+        sent, send = [], self.engine._send
+        self.engine._send = lambda line: (sent.append(" goes_on=1 " in line) if line.startswith("BGEN") and len(line) > 2600 else None, send(line))[1]
         res = self.race(long_q, short_q)
         bg.join(30)
         self.assertEqual(res[long_q][0], "ok, done.")
@@ -109,6 +111,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         yields = [x.split()[1:] for x in log if x.startswith("YIELD ")]
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
+        self.assertEqual(sent[:2], [False, True])                      # only the admission after a give-way goes on with a part
 
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""

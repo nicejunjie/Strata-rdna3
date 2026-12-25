@@ -102,6 +102,19 @@ inline int64_t tpp_chunk_floor(int64_t c, int64_t n, int64_t cap) {
 /// [claude 12-25] the tokens a TP read takes next: `step` of the `left` ones, or kTpMinTail fewer where a chunk under kTpMinTail
 /// would stay behind (each card's half of a chunk needs 128 rows: Prefill::run_tp fails such a read).  Every other length: `step`
 constexpr int64_t kTpMinTail = 256;
+/// The chunk Prefill::run_tp cuts a read of `n` tokens into, from the largest allowed one: even chunks.  A read that is run in
+/// parts (beside replies, or after giving way) takes it ONCE, for the whole read: evened out again over what is left, the
+/// chunks would be others than the same request's alone (other bits).
+inline int64_t tp_even_chunk(int64_t n, int64_t C) {
+    const int64_t k = std::max<int64_t>(1, (n + C - 1) / C);
+    const int64_t Cb = std::min(C, ((n + k - 1) / k + 255) / 256 * 256);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-20] q6pipe: a short part keeps a 1024-token chunk, as the plan sized it (tpp_chunk_floor); one-chunk parts only
+    return n <= Cb ? std::max(Cb, std::min<int64_t>(C, 1024)) : Cb;
+#else
+    return Cb;
+#endif
+}
 inline int64_t tp_read_step(int64_t left, int64_t step) {
     const int64_t rest = left - step;
     return rest > 0 && rest < kTpMinTail && step >= 2 * kTpMinTail ? step - kTpMinTail : step;

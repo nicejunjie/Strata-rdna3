@@ -381,8 +381,9 @@ public:
     /// Chunks of up to `chunk` tokens (and the layouts').  The drafter's GPU (b) reports at least the prompt's last
     /// `min_last` positions through its on_chunk.  false with err "prefill TP: ..." before anything ran: not applicable
     /// (the caller reads the prompt another way).
+    /// `exact`: chunks of `chunk` as it is (a part of a read whose chunk was evened out over the whole: segment_plan::tp_even_chunk).
     static bool run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
-                       int64_t min_last, std::string& err);
+                       int64_t min_last, std::string& err, bool exact = false);
     /// [claude 12-21] the TP read's exchange stream and its events, made now (run_tp made them at the first read: a first
     /// read at 256K with streamed batch slots came after the K/V switch had taken the VRAM, and hipStreamCreate
     /// crashed inside the runtime, SIGSEGV).  Called once at serve start-up, on the card's device.
