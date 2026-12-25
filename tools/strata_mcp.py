@@ -590,13 +590,23 @@ class Strata:
             return Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "Strata" / "settings.json"
         return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "strata" / "settings.json"
 
-    def data_dir(self) -> Path:
+    def settings(self) -> dict:
         try:
             s = json.loads(self.settings_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             s = {}
-        d = s.get("data_dir") if isinstance(s, dict) else None
+        return s if isinstance(s, dict) else {}
+
+    def data_dir(self) -> Path:
+        d = self.settings().get("data_dir")
         return Path(d) if d else self.root.parent / "Strata-data"
+
+    def other_folders(self) -> list[Path]:
+        """The other Strata folders on this PC: they can share this one's data folder (setup.other_installs)."""
+        settings, setup = self.settings(), self.setup_module()
+        cands = [p for p in settings.get("installs") or [] if isinstance(p, str)]
+        cands += setup.other_installs(settings) if hasattr(setup, "other_installs") else []
+        return [p for p in dict.fromkeys(norm(c) for c in cands) if p != norm(self.root) and p.is_dir()]
 
     def allowed_roots(self) -> list[Path]:
         return [norm(self.root), norm(self.data_dir())]
@@ -632,8 +642,8 @@ class Strata:
         self.children = [p for p in self.children if p.poll() is None]
 
     # ---- what is installed
-    def configs(self) -> list[Path]:
-        return sorted((p for p in self.root.glob("strata-*.json") if not p.name.endswith(".shared-settings.json")),
+    def configs(self, folder: Path | None = None) -> list[Path]:
+        return sorted((p for p in (folder or self.root).glob("strata-*.json") if not p.name.endswith(".shared-settings.json")),
                       key=lambda p: p.stat().st_mtime, reverse=True)   # #346: the Chat settings file is no config
 
     @staticmethod
@@ -678,10 +688,13 @@ class Strata:
     DIR_FLAGS = ("--pack", "--mtp")
 
     def model_paths(self, cfg: dict) -> tuple[list, list]:
-        """(the GGUF files, the folders) a run config names: --native/--ple-gguf/... and --pack/--mtp, plus any other .gguf."""
+        """(the GGUF files, the folders) a run config names: --native/--ple-gguf/... and --pack/--mtp, plus any other .gguf.  Of a
+        GGUF in parts, of which it names the first, every part."""
         a = [x for x in (cfg.get("args") or []) if isinstance(x, str)]
         files = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.FILE_FLAGS]
         files += [Path(x) for x in a if x.lower().endswith(".gguf")]
+        for m in [m for m in (SHARD_NAME.match(str(f)) for f in files) if m]:
+            files += [Path(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
         dirs = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.DIR_FLAGS]
         seen, once = set(), []
         for f in files:                                 # one file named by several flags is still one file
@@ -731,10 +744,6 @@ class Strata:
         vis = cfg.get("vision")
         if isinstance(vis, dict) and isinstance(vis.get("mmproj"), str):
             paths.append(Path(vis["mmproj"]))
-        for f in list(paths):                           # the other parts of a multi-part file
-            m = SHARD_NAME.match(str(f))
-            if m:
-                paths += [Path(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
         for d in dirs:
             for base, _sub, names in os.walk(d):
                 paths += [Path(base) / n for n in names]
@@ -768,11 +777,12 @@ class Strata:
 
     def removal_plan(self, config: Path) -> dict:
         """What deleting this model removes and what it keeps. A file or folder another installed model's config still names
-        (the shared MTP draft, a shared PLE shard) is kept; so is anything outside Strata's own folders."""
+        (the shared MTP draft, a shared PLE shard) is kept, in this Strata folder or another one that uses the same data folder; so is
+        anything outside Strata's own folders."""
         cfg = self.read_config(config)
         files, dirs = self.model_paths(cfg)
         used_files, used_dirs = set(), set()
-        for other in self.configs():
+        for other in [c for folder in (self.root, *self.other_folders()) for c in self.configs(folder)]:
             if norm(other) == norm(config):
                 continue
             f, d = self.model_paths(self.read_config(other))
@@ -2005,6 +2015,10 @@ class Tools:
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended") and tracked.get("model") == plan["model"]:
                 raise ToolError("this model is running: stop it first")
+            cfg = s.read_config(config)                 # started by its run script, or by another program
+            name, port = cfg.get("model_name"), cfg.get("port", DEFAULT_PORT)
+            if name and (s.probe(int(port), deep=False) or {}).get("model") == name:
+                raise ToolError(f"this model is running on port {port}: stop it first")
             failed = []
             # The plan can list a folder and files inside it, or a file that is already gone (an earlier delete, a file moved by hand):
             # a path that is not there is already removed, not an error. Only what is still there afterwards counts as a failure.
@@ -2020,7 +2034,6 @@ class Tools:
                 except OSError as e:
                     if p.exists() or p.is_symlink():
                         failed.append(f"{p.name}: {e}")
-            files, dirs = s.model_paths(s.read_config(config)) if config.exists() else ([], [])
             for p in {x.parent for x in [Path(i["path"]) for i in plan["remove"]] if x.suffix == ".gguf"}:
                 try:
                     p.rmdir()                           # the model's own folder, when nothing else is in it

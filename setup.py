@@ -6071,6 +6071,24 @@ def same_folder(a: Path, b: Path) -> bool:
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+def other_configs_text(settings: dict) -> str:
+    """Every value of the other Strata folders' run configs, one a line, for a look whether one names a file."""
+    def values(v):
+        if isinstance(v, (dict, list)):
+            for x in v.values() if isinstance(v, dict) else v:
+                yield from values(x)
+        elif isinstance(v, str):
+            yield os.path.normcase(v)
+    lines = []
+    for folder in other_installs(settings):
+        for c in model_config_files(folder):
+            try:
+                lines += values(json.loads(c.read_text(encoding="utf-8-sig")))
+            except (OSError, ValueError):
+                pass
+    return "\n".join(lines)
+
+
 def data_folder(requested: str | None, move: bool = False, yes: bool = True, set_default: bool = False) -> tuple:
     """(the data folder, folders that still hold model files and are used where they are).
 
@@ -6079,7 +6097,8 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
     or when nobody can answer), or move them in (`move`, --move-data, or the answer "move").  Only a move, or
     --set-default-data-dir, or a PC with no model files anywhere, changes the remembered data folder.  Without
     --data-dir the model files of this folder and of earlier Strata folders on the same drive are gathered into the
-    remembered data folder and their configs point there (that is the data folder's own job)."""
+    remembered data folder and their configs point there (that is the data folder's own job) - but for files that a run
+    config of another Strata folder names: that folder still runs from them, so they stay unless `move` says otherwise."""
     settings = load_settings()
     remembered = Path(settings["data_dir"]) if settings.get("data_dir") else home().parent / "Strata-data"
     dest = Path(requested).expanduser().resolve() if requested else remembered
@@ -6129,12 +6148,17 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
         if not held:
             move = True                                 # nothing to lose track of: the new folder becomes the default
     seen = set()
+    running_from = "" if move else other_configs_text(settings)
     for folder in sources:
         key = os.path.normcase(str(folder))
         if key in seen:
             continue
         seen.add(key)
         if same_folder(folder, dest) or not has_data(folder):
+            continue
+        if any(os.path.normcase(str(folder / d) + os.sep) in running_from for d in DATA_ITEMS):
+            elsewhere.append(folder)
+            say(f"  Models in {folder} stay there: another Strata folder runs from them (--move-data moves them to {dest}).")
             continue
         if not same_drive(folder, dest):
             elsewhere.append(folder)                    # another drive: used where it is (no 70 GB copy)
