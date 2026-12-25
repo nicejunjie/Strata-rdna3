@@ -14921,6 +14921,7 @@ int main(int argc, char** argv) {
                              std::vector<LateRow> rows; int64_t due = 0; int64_t pending = 0; cudaStream_t stream = nullptr;
                              uint64_t id = 0; strata::core::SdmaCopier* sd = nullptr; strata::core::SdmaCopier::Done done;
                              bool bad = false; bool head = false;
+                             bool lost = false;      // [claude 12-25] a copy of it was never issued: the join copies the part again
                              bool sd_lost = false; };   // [claude] R2-L1: its SDMA wait failed / timed out: the signal is not destroyed
         // STRATA_REFILL_SDMA=1: the refill copies go to the card's SDMA engine through HSA (strata/core/sdma_copy.hpp) instead
         // of hipMemcpyAsync, which ran them as copy kernels beside the decode windows' kernels here (every stage of a window
@@ -14976,7 +14977,7 @@ int main(int argc, char** argv) {
                 if (wait) { if (cudaEventSynchronize(t.ev) != cudaSuccess) return false; }
                 else if (cudaEventQuery(t.ev) != cudaSuccess) return false;
             }
-            return true;
+            return !wait || !t.lost;   // (every other copy is in: the join asks again with wait, and copies the part again)
         };
         // [claude] R2-L1: a part that did not land is copied again, synchronously on its HIP stream (the experts' arena source
         // is stable; a recycled stage buffer was copied and fenced on that stream when it was issued).  true: every row is in.
@@ -15023,6 +15024,8 @@ int main(int argc, char** argv) {
             return cudaEventCreateWithFlags(&t.ev, cudaEventDisableTiming) == cudaSuccess && cudaEventRecord(t.ev, t.stream) == cudaSuccess;
         };
         // issue up to `budget` bytes of queued copies (budget < 0: all of them)
+        // STRATA_REFILL_FAULT_TEST=2 (tests only): the first paced copy is not issued
+        static bool late_fault2 = [] { const char* v = std::getenv("STRATA_REFILL_FAULT_TEST"); return v != nullptr && v[0] == '2'; }();
         auto late_pump = [&](int64_t budget) {
             int64_t sent = 0;
             while (!late_q.empty() && (budget < 0 || sent < budget)) {
@@ -15032,8 +15035,10 @@ int main(int argc, char** argv) {
                 for (LateTranche& x : late) if (x.id == c.tranche) { tp = &x; break; }
                 if (tp == nullptr) continue;
                 LateTranche& t = *tp;
-                if (!late_copy(t, c.dst, c.src, c.nb))
+                if (std::exchange(late_fault2, false) || !late_copy(t, c.dst, c.src, c.nb)) {
+                    t.lost = true;
                     std::fprintf(stderr, "strata serve: a paced refill copy failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                }
                 sent += (int64_t) c.nb;
                 if (--t.pending == 0 && !late_close(t)) {
                     t.bad = true;
