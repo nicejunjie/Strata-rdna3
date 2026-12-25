@@ -87,7 +87,8 @@ struct Wire {   // a card's buffer that every card reaches, and a stream of its 
     std::mutex mu;
     uint8_t* buf = nullptr;
     hipStream_t q = nullptr;
-    struct Slot { std::mutex mu; hipEvent_t in = nullptr, out = nullptr; bool used = false; } slot[kWireSlots];
+    // (an event is recorded on the card it was made on only: one of each for every card)
+    struct Slot { std::mutex mu; hipEvent_t in[8] = {}, out[8] = {}; hipEvent_t last = nullptr; } slot[kWireSlots];
     std::atomic<unsigned> next{0};
 };
 Wire* wire_of(int c) { static Wire* const w = new Wire[8]; return c >= 0 && c < 8 ? &w[c] : nullptr; }
@@ -98,32 +99,35 @@ hipError_t put(const Block& b, hipStream_t q) {
 }
 // One piece through card `c`'s buffer, in the order of `q`: `pull` - c holds the source: its stream packs, q unpacks; else c holds the
 // destination: q packs, its stream unpacks and q waits.  A failure leaves nothing half done that a second try would not write again.
-hipError_t wire_piece(Wire& w, const Block& b, hipStream_t q, bool pull) {
+hipError_t wire_piece(Wire& w, int wc, const Block& b, hipStream_t q, int qc, bool pull) {
     const unsigned k = w.next.fetch_add(1) % kWireSlots;
     Wire::Slot& s = w.slot[k];
     std::lock_guard<std::mutex> own(s.mu);
     hipError_t e;
-    if (s.used && (e = hipEventSynchronize(s.out)) != hipSuccess) return e;
+    if (s.last != nullptr && (e = hipEventSynchronize(s.last)) != hipSuccess) return e;
     uint8_t* const at = w.buf + (size_t) k * kWirePiece;
     const Block pack{at, b.w, b.s, b.sp, b.w, b.h}, unpack{b.d, b.dp, at, b.w, b.w, b.h};
-    s.used = true;
+    const hipEvent_t q0 = s.out[qc], q1 = s.in[qc], w0 = s.in[wc], w1 = s.out[wc];   // recorded on the asking stream's card, on the buffer's
     std::lock_guard<std::mutex> lk(w.mu);   // the card's stream takes one piece's calls together
     if (pull) {
-        if ((e = __real_hipEventRecord(s.out, q)) != hipSuccess || (e = __real_hipStreamWaitEvent(w.q, s.out, 0)) != hipSuccess || (e = put(pack, w.q)) != hipSuccess ||
-            (e = __real_hipEventRecord(s.in, w.q)) != hipSuccess || (e = __real_hipStreamWaitEvent(q, s.in, 0)) != hipSuccess || (e = put(unpack, q)) != hipSuccess) {
-            (void) __real_hipEventRecord(s.out, w.q);
-            return e;
-        }
-        return __real_hipEventRecord(s.out, q);
-    }
-    if ((e = put(pack, q)) != hipSuccess || (e = __real_hipEventRecord(s.in, q)) != hipSuccess || (e = __real_hipStreamWaitEvent(w.q, s.in, 0)) != hipSuccess) {
-        (void) __real_hipEventRecord(s.out, q);
+        s.last = w0;
+        if ((e = __real_hipEventRecord(q1, q)) != hipSuccess || (e = __real_hipStreamWaitEvent(w.q, q1, 0)) != hipSuccess) return e;
+        e = put(pack, w.q);
+        if (const hipError_t r = __real_hipEventRecord(w0, w.q); e == hipSuccess) e = r;
+        if (e != hipSuccess || (e = __real_hipStreamWaitEvent(q, w0, 0)) != hipSuccess) return e;
+        e = put(unpack, q);
+        if (const hipError_t r = __real_hipEventRecord(q0, q); e == hipSuccess) e = r;
+        s.last = q0;
         return e;
     }
+    s.last = q1;
+    e = put(pack, q);
+    if (const hipError_t r = __real_hipEventRecord(q1, q); e == hipSuccess) e = r;
+    if (e != hipSuccess || (e = __real_hipStreamWaitEvent(w.q, q1, 0)) != hipSuccess) return e;
     e = put(unpack, w.q);
-    const hipError_t r = __real_hipEventRecord(s.out, w.q);
-    if (e != hipSuccess || (e = r) != hipSuccess) return e;
-    return __real_hipStreamWaitEvent(q, s.out, 0);
+    if (const hipError_t r = __real_hipEventRecord(w1, w.q); e == hipSuccess) e = r;
+    s.last = w1;
+    return e != hipSuccess ? e : __real_hipStreamWaitEvent(q, w1, 0);
 }
 enum { DIRECT, WIRED, FAILED };
 /// Before a copy on `q`: DIRECT - every card it needs reaches both sides (chunks are opened for it where that is cheap); WIRED - done here.
@@ -145,7 +149,7 @@ int cross(const Block& b, hipStream_t q, int dd, int sd, hipError_t& err) {
                 for (size_t x = 0; x < b.w; x += b.h == 1 ? kWirePiece : b.w) {
                     const size_t bytes = b.h == 1 ? std::min(kWirePiece, b.w - x) : b.w, n = std::min(rows, b.h - r);
                     const Block p{(uint8_t*) b.d + r * b.dp + x, b.dp, (const uint8_t*) b.s + r * b.sp + x, b.sp, bytes, n};
-                    if ((err = wire_piece(*w, p, q, s_far)) != hipSuccess) return FAILED;
+                    if ((err = wire_piece(*w, d_far ? od : os, p, q, (int) on, s_far)) != hipSuccess) return FAILED;
                 }
             return WIRED;
         }
@@ -166,8 +170,12 @@ void peer_wire_ready(const int* cards, int n) {
         if (w == nullptr || w->buf != nullptr || hipSetDevice(cards[i]) != hipSuccess) continue;
         void* p = nullptr;
         bool ok = hipStreamCreateWithFlags(&w->q, hipStreamNonBlocking) == hipSuccess;
-        for (auto& s : w->slot)
-            ok = ok && hipEventCreateWithFlags(&s.in, hipEventDisableTiming) == hipSuccess && hipEventCreateWithFlags(&s.out, hipEventDisableTiming) == hipSuccess;
+        for (int c = 0; ok && c < n; ++c) {
+            if (cards[c] < 0 || cards[c] >= 8 || hipSetDevice(cards[c]) != hipSuccess) { ok = false; break; }
+            for (auto& s : w->slot)
+                ok = ok && hipEventCreateWithFlags(&s.in[cards[c]], hipEventDisableTiming) == hipSuccess && hipEventCreateWithFlags(&s.out[cards[c]], hipEventDisableTiming) == hipSuccess;
+        }
+        ok = ok && hipSetDevice(cards[i]) == hipSuccess;
         ok = ok && hipMalloc(&p, kWirePiece * kWireSlots) == hipSuccess;
         if (ok) w->buf = (uint8_t*) p;
         else (void) hipGetLastError();   // no buffer: the chunks are opened as elsewhere
