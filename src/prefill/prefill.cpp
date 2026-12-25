@@ -8275,12 +8275,12 @@ bool Prefill::ahead_ready(int64_t n) const {
 }
 
 bool Prefill::run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
-    if (held_.on) { err = "prefill: a prompt is already read ahead"; return false; }
+    held_.on = false;   // [claude 12-24] a prompt read ahead before and left behind gives way (its rows are written over; it refused, and no read-ahead ran again)
     held_tokens_.assign(tokens, tokens + n);
     hold_ = true;
     const bool ok = run_impl(held_tokens_.data(), n, pos0, err);
     hold_ = false;
-    if (!ok) held_.on = false;
+    if (!ok) { held_.on = false; (void) cudaGetLastError(); }   // (optional work: an error left set ends the engine at the next check; a sticky one stays)
     else if (!held_.on || held_.T != n) { held_.on = false; err = "prefill: a read-ahead must be one chunk"; return false; }
     return ok;
 }
@@ -8337,6 +8337,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     for (Prefill* p = this; p != nullptr; p = p->next_) p->impl_->pool_refresh();   // [claude] q4pf2: the decode table may have moved
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
+    held_.on = false;   // [claude 12-24] this read takes the stage's session and hand-off rows: what was held is gone
     // STRATA_TEST_READ_HOLD=1 (test only): every prompt that could be read ahead goes through the two halves
     static const bool hold_test = [] { const char* v = std::getenv("STRATA_TEST_READ_HOLD"); return v != nullptr && v[0] == '1'; }();
     if (hold_test && ahead_ready(n)) {
