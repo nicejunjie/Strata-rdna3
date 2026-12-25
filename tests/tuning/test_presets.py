@@ -84,6 +84,24 @@ class CardsTest(unittest.TestCase):
                 self.assertFalse(info["applied"], other)
                 self.assertNotIn("--host-core", cfg["args"])
 
+    def test_one_saved_before_the_cards_counted_says_why_it_is_not_applied(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"STRATA_PRESET_DIR": str(Path(folder) / "p")}), \
+                mock.patch("strata_control.tune_machine.gpus", return_value=self.cards(self.XTX0, self.XTX1)), \
+                mock.patch("strata_control.tune_machine.model_identity", return_value={"sha256_shard1": "m"}):
+            cfg = dict(CFG, gpu=0)
+            choices, now = presets.choices_from_config(cfg), presets.current_identity(cfg)
+            before = copy.deepcopy(now)
+            del before["hardware"]["hard"]["run_on"]
+            old = presets.create(RESULT, choices=choices, identity=before)
+            info = presets.overlay(cfg)[1]
+            self.assertFalse(info["applied"])
+            self.assertIn("before Strata noted which graphics cards", info["why_not"])
+            self.assertEqual(presets.slot_in_use(choices, now), old["slot"])
+            new = presets.create(RESULT, choices=choices, identity=now)            # tuned again: one is active, and it is applied
+            self.assertEqual([p["id"] for p in presets.list_presets() if p["active"]], [new["id"]])
+            self.assertTrue(presets.overlay(cfg)[1]["applied"])
+            self.assertEqual(presets.slot_in_use(choices, now), new["slot"])
+
     def test_one_card_keeps_the_place_it_had(self):
         with mock.patch("strata_control.tune_machine.gpus", return_value=self.cards(self.IGPU, self.XTX0)):
             self.assertNotIn("run_on", presets.current_identity(dict(CFG, gpu=1))["hardware"]["hard"])

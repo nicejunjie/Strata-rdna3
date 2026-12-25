@@ -322,7 +322,7 @@ def presets_command(a: argparse.Namespace) -> int:
             if a.config:
                 _path, cfg = _load_target(a.config)
                 ident = presets.current_identity(cfg)
-                slot = presets.slot_key(presets.choices_from_config(cfg), ident)
+                slot = presets.slot_in_use(presets.choices_from_config(cfg), ident)
             else:
                 slot = a.preset
             back = presets.undo(slot)
@@ -383,7 +383,7 @@ def _off(a: argparse.Namespace, machine: bool) -> int:
     from strata_control import presets
     _path, cfg = _load_target(a.target)
     ident = presets.current_identity(cfg)
-    slot = presets.slot_key(presets.choices_from_config(cfg), ident)
+    slot = presets.slot_in_use(presets.choices_from_config(cfg), ident)
     presets.deactivate_slot(slot)
     return _print({"active": None}, machine, "Back to the standard settings. Your tuning is kept and can be switched on again.")
 
@@ -393,7 +393,7 @@ def _status(a: argparse.Namespace, machine: bool) -> int:
     _path, cfg = _load_target(a.target)
     ident = presets.current_identity(cfg)
     choices = presets.choices_from_config(cfg)
-    slot = presets.slot_key(choices, ident)
+    slot = presets.slot_in_use(choices, ident)
     idx = presets._index().get(slot) or {}
     items = [p for p in presets.list_presets() if p.get("slot") == slot]
     active = next((p for p in items if p["id"] == idx.get("active")), None)
