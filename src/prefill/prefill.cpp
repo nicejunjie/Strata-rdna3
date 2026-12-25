@@ -3717,8 +3717,15 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
         // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
-        static uint16_t* scratch = nullptr;
-        static int64_t cap = 0;
+        struct Codes { uint16_t* scratch = nullptr; int64_t cap = 0; };
+        static std::mutex codes_mu;
+        static std::map<std::pair<int, void*>, Codes> codes;   // [claude 12-25] one a card and queue (one for all was read by another card's queue, and freed under it)
+        int cdev = 0;
+        (void) cudaGetDevice(&cdev);
+        Codes* cd = nullptr;
+        { const std::lock_guard<std::mutex> lk(codes_mu); cd = &codes[{cdev, stream != nullptr ? stream : gm.stream()}]; }
+        uint16_t*& scratch = cd->scratch;
+        int64_t& cap = cd->cap;
         if (w->elements > cap) {
             if (scratch) cudaFree(scratch);
             if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
