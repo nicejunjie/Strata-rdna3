@@ -258,6 +258,34 @@ class Chart(unittest.TestCase):
             self.assertTrue(hit.endswith(',3,False,2,1,0'))
             self.assertTrue(rows[1].endswith(',3,True,3,0,0'))
             self.assertEqual(chart.footer_retrieval(cells), 'retrieval 35/36 (refusals 1, retrieval errors 0)')
+            svg = (Path(d) / 'o/c.svg').read_text()
+            self.assertIn('all exact-length', svg)
+            self.assertNotIn('DFlash2', svg)                                   # nothing says this sweep ran it
+            self.assertIn('(pooled 60%)', chart.acceptance_text(cells, 'code', ls))
+            # what the footer says comes from the results: the drafter that ran, a request read at another length, the day it was measured
+            for key in ('1gpu', 'tp'):
+                (Path(d) / f'{key}-english' / 'engine.log').write_text('engine started: --mtp x --spec 3\n')
+            f = Path(d) / 'tp-code' / 'n1024-r0.json'
+            f.write_text(json.dumps(dict(json.loads(f.read_text()), exact_input_pass=False)))
+            cells, meta = chart.load(d)
+            self.assertEqual(chart.drafter_text(meta), 'MTP (3 draft tokens)')
+            self.assertEqual(chart.length_note(cells), '1 NOT read at the exact length')
+            with self.assertRaises(SystemExit):
+                protocol.measured([meta])
+            self.assertEqual(protocol.measured([dict(measured='2026-12-01'), dict(measured='2026-12-03')]), '2026-12-03')
+
+    def test_a_failed_exactness_check_is_on_the_chart(self):
+        try:
+            from strata_benchmarks import chart_multistream
+        except ImportError:
+            self.skipTest('matplotlib missing')
+        with tempfile.TemporaryDirectory() as d:
+            ms = Path(d) / 'ms.json'
+            for same, word in (('4/4', 'identical to the same prompt'), ('3/4', 'NOT identical: only 3 of 4')):
+                ms.write_text(json.dumps(dict(max_tokens=256, summary=dict(solo_serial_tps=100.0, solo_n=4, C4=dict(agg_tps=250.0, x_solo=2.5, identical=same)))))
+                code = chart_multistream.main(['--run', f'{ms}=Q4', '--out', d, '--title', 't', '--date', '2026-12-01'])
+                self.assertEqual(code, 0 if same == '4/4' else 1)
+                self.assertIn(word, (Path(d) / 'multistream.svg').read_text())
 
 
 if __name__ == '__main__':

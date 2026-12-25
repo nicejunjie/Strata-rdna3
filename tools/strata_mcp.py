@@ -695,7 +695,7 @@ class Strata:
         files += [Path(x) for x in a if x.lower().endswith(".gguf")]
         for m in [m for m in (SHARD_NAME.match(str(f)) for f in files) if m]:
             files += [Path(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
-        dirs = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.DIR_FLAGS]
+        dirs = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.DIR_FLAGS and not a[i + 1].isdigit()]      # (`--mtp 2`: layers)
         seen, once = set(), []
         for f in files:                                 # one file named by several flags is still one file
             if norm(f) not in seen:
@@ -2168,7 +2168,8 @@ class Tools:
         if context is None:
             usable = s.engine_gpus(hw)
             vram = max((g["vram_gb"] for g in usable), default=12)
-            context = s.context_for_cards(usable)
+            own = (getattr(s.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
+            context = s.setup_module().own_path_context(own, vram) if own else s.context_for_cards(usable)      # setup's own rule for each
             if md.get("budget") and (not hasattr(s.setup_module(), "unsloth_budget") or
                                                 s.setup_module().unsloth_budget(model, hw.get("ram_gb") or 0.0)):
                 context = 8192 if vram < 14 else 32768

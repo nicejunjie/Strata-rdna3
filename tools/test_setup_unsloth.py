@@ -893,5 +893,20 @@ class BigFiles(Base):
             self.assertEqual(self.downloads, [])
 
 
+class DiskNeeds(unittest.TestCase):
+    def test_each_drive_needs_what_is_written_there(self):
+        import types
+        drives = {"/": 1, "/data": 2, "/big": 3}
+
+        def fake(self, **_k):
+            if str(self) not in drives:
+                raise FileNotFoundError(str(self))
+            return types.SimpleNamespace(st_dev=drives[str(self)], st_mode=0o040755)
+        with mock.patch.object(Path, "stat", fake), mock.patch.object(Path, "exists", lambda self, **_k: str(self) in drives):
+            got = setup.disk_needs([(Path("/big/models/q4"), 80.0), (Path("/big/models"), 1), (Path("/data/packs/q4"), 60), (Path("/data/mtp"), 5.2)])
+            self.assertEqual([(str(p), round(gb, 1)) for p, gb in got], [("/big/models/q4", 81.0), ("/data/packs/q4", 65.2)])
+            self.assertEqual(setup.disk_needs([(Path("/big/x"), 0), (Path("/data/y"), 3)]), [(Path("/data/y"), 3.0)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -396,6 +396,9 @@ class Catalog:
         vram = max((float(g.get("vram_gb") or 0) for g in usable), default=12.0)
         from strata_control import gpu_fit
         rec = gpu_fit.context_for(gpu_fit.context_card_gb(usable) or vram)
+        own = (getattr(self.strata.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
+        if own:
+            rec = self.strata.setup_module().own_path_context(own, vram)
         if usable and all(g.get("vendor") == "intel" for g in usable):
             rec = 8192 if vram < 10 else 16384 if vram < 20 else 32768       # an Arc keeps the session and the experts in the same memory
         mod = self.strata.setup_module()

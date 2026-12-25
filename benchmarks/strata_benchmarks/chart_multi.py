@@ -9,35 +9,17 @@ quantizations compare by eye.  Style rules as `chart`: the quant name on top of 
 import argparse
 import textwrap
 from pathlib import Path
-from . import chart as ch, chart_style as st
+from . import chart as ch, chart_style as st, protocol
 from .chart_style import BG, FG, MUTED, BLUE, GREEN, plt, Line2D
 
 GPUS = ch.GPUS
-
-
-def drafter(folder):
-    """[claude 12-21] the drafter a sweep folder really ran: the engine's own start line in engine.log (the server rewrites the
-    config's args - a profile's drafting key replaced --mtp --spec 3 with DFlash2 spec 8), else meta.json's args."""
-    a = []
-    log = Path(folder) / 'engine.log'
-    if log.exists():
-        for line in log.read_text(errors='replace').splitlines():
-            if 'engine started:' in line:
-                a = line.split('engine started:', 1)[1].split(); break
-    if not a:
-        c = __import__('json').loads((Path(folder) / 'meta.json').read_text()).get('config') or {}
-        a = (c.get('args') or []) + (c.get('user_args') or [])
-    val = lambda k: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else None
-    spec, d = val('--spec'), val('--draft')
-    name = 'DFlash2' if d == 'dflash2' else 'MTP' if '--mtp' in a else (d or 'none')
-    return f'{name} ({spec} draft tokens)' if spec else name
 
 
 def drafting(rows):
     per = []
     for _, _, _, meta in rows:
         root = meta.get('_root')
-        per.append(tuple(drafter(Path(root) / f'{k}-english') for k, *_ in GPUS) if root else None)
+        per.append(tuple(ch.drafter(Path(root) / f'{k}-english') for k, *_ in GPUS) if root else None)
     if not per or None in per:
         return 'see release notes'
     one = lambda t: t[0] if len(set(t)) == 1 else ', '.join(f'{n} GPU{"s" if n > 1 else ""} {d}' for (_, n, *_), d in zip(GPUS, t))
@@ -55,7 +37,7 @@ def render(rows, out, name, title, subtitle, hardware, notes_extra, date):
     tr = sorted({c['trials'] for c in allc}, reverse=True)
     out_tokens = rows[0][3]['output_tokens']
     rel = ' · '.join(f'{label}: {release}' for label, release, _, _ in rows)
-    retr = ' · '.join(f'{label} {ch.footer_retrieval(cells)}' for label, _, cells, _ in rows)
+    retr = ' · '.join(f'{label} {ch.length_note(cells)}, {ch.footer_retrieval(cells)}' for label, _, cells, _ in rows)
     thing = 'audit reference numbers' if rows[0][3].get('prompt_set') == 'v2' else 'codes'   # [claude 12-20] the footer names the prompt set's task
     notes = [f'Strata-rdna3 · {rel} · all experts computed (no expert skipping) · INT8 KV · no prompt cache · medians of {tr[0]} trials · '
              f'band: trial range · {out_tokens} output tokens · speculative drafting: {drafting(rows)}',
@@ -101,8 +83,7 @@ def render(rows, out, name, title, subtitle, hardware, notes_extra, date):
                 for gk, g, color, _ in GPUS:
                     ax.fill_between(lengths, [cells[(key, gk)][n]['dmin'] for n in lengths], [cells[(key, gk)][n]['dmax'] for n in lengths],
                                     color=color, alpha=.18, lw=0)
-                acc = [cells[(key, gk)][n]['acceptance'] for gk, *_ in GPUS for n in lengths]
-                fig.text((x0 + w) / W, y + ph + .14 / H * 2.2, f'draft acceptance {min(acc):.0f}–{max(acc):.0f}% (mean {sum(acc) / len(acc):.0f}%)',
+                fig.text((x0 + w) / W, y + ph + .14 / H * 2.2, ch.acceptance_text(cells, key, lengths),
                          size=12, color=MUTED, weight='bold', ha='right')
             for gk, g, color, marker in GPUS:
                 ax.plot(lengths, ser[g], color=color, lw=2.6, marker=marker, ms=5)
@@ -125,19 +106,19 @@ def main(rest):
     ap.add_argument('--out', type=Path, required=True); ap.add_argument('--name', default='context-sweep-multi')
     ap.add_argument('--title', required=True); ap.add_argument('--subtitle', default=None)
     ap.add_argument('--hardware', default='2× / 1× RX 7900 XTX · 24 GiB/card · Ryzen 9 9950X3D2 · 128 GB DDR5-6000 (2×64 GB) · PCIe 4.0 x8')
-    ap.add_argument('--date', default=__import__('datetime').date.today().isoformat())
+    ap.add_argument('--date', help='measurement date (default: the newest in the results; needed when they have none)')
     ap.add_argument('--note', action='append', default=[], help='one more footer paragraph (wrapped)')
     a = ap.parse_args(rest)
     rows = []
     for spec in a.row:
         parts = spec.split('=')
-        cells, meta = ch.load(parts[0]); meta = dict(meta, _root=parts[0])
+        cells, meta = ch.load(parts[0])
         rows.append((parts[1] if len(parts) > 1 and parts[1] else (meta.get('quant') or meta['model']),
                      parts[2] if len(parts) > 2 else 'unknown', cells, meta))
     lengths = sorted(set.intersection(*(set(c[('english', '1gpu')]) for _, _, c, _ in rows)))
     sub = a.subtitle or (f'Prefill and decode, {ch.klabel(lengths[0])} to {ch.klabel(lengths[-1])} tokens of input · '
                          'decode with speculative drafting: English prose vs Python code')
-    files, _ = render(rows, a.out, a.name, a.title, sub, a.hardware, a.note, a.date)
+    files, _ = render(rows, a.out, a.name, a.title, sub, a.hardware, a.note, protocol.measured([m for *_, m in rows], a.date))
     for f in files:
         print(f)
 

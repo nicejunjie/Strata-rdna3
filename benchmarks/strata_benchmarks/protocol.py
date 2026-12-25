@@ -1,4 +1,5 @@
 """Provenance block recorded in every result JSON: protocol id, tool git sha, prompt/corpus sha256, engine sha256, config."""
+import datetime
 import hashlib
 import subprocess
 from pathlib import Path
@@ -53,9 +54,18 @@ def tree_sha256(folder):
 
 def meta(suite, protocol, *, family, engine=None, config=None, inputs_sha256=None, **extra):
     exe = Path(engine) if engine else None
-    return dict(protocol=protocol, suite=suite, family=family, tool_git_sha=tool_git_sha(), tool_pinned_source=pinned_source(),
+    return dict(measured=datetime.date.today().isoformat(), protocol=protocol, suite=suite, family=family, tool_git_sha=tool_git_sha(), tool_pinned_source=pinned_source(),
                 inputs_sha256=inputs_sha256, engine=str(exe) if exe else None,
                 engine_sha256=sha256_file(exe) if exe and exe.exists() else None, config=config, **extra)
+
+
+def measured(metas, date=None):
+    """The date a chart is stamped with: `date` when given, else the newest one in the results.  Results without one (before it was
+    recorded) need it given: today is when the chart is drawn, not when it was measured."""
+    dates = [m.get('measured') for m in metas]
+    if not date and not all(dates):
+        raise SystemExit('these results do not say when they were measured: give --date YYYY-MM-DD')
+    return date or max(dates)
 
 
 def validate(m):

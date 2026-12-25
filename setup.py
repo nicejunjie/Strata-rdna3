@@ -2121,6 +2121,23 @@ def find_tool(name):
     return None
 
 
+def disk_needs(parts) -> list:
+    """[(folder, GB)] of what a step writes -> the same with the folders of one drive added up under the first of them: a pack folder on
+    the system drive needs its room there, also when the model files go to another drive."""
+    out: dict = {}
+    for folder, gb in parts:
+        probe = Path(folder)
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            drive = probe.stat().st_dev
+        except OSError:
+            drive = str(probe)
+        first, sofar = out.get(drive, (Path(folder), 0.0))
+        out[drive] = (first, sofar + gb)
+    return [v for v in out.values() if v[1] > 0]
+
+
 def free_gb(path):
     path.mkdir(parents=True, exist_ok=True)
     return shutil.disk_usage(path).free / 1e9
@@ -9318,18 +9335,22 @@ def main() -> int:
         not prepared_done(model, models_dir) else 0.0
     margin = 2 if mtp_have else 8                      # working room: a guess, not bytes that will be written
     mtp_fetch = 5.2 if (not mtp_have and not ready and a.mtp != "off") else 0.0      # the draft layer's tensors step 6 fetches (strata_control.discovery.MTP_FETCH_GB)
-    real = to_fetch + prep_gb + mtp_fetch + \
-        (40 if q2_avx and not pack_bin else 0) + (1 if vision != "none" else 0) + \
-        (MODELS[model]["arena_gb"] + 1 if low_ram and not q2_avx and not pack_bin else 0)
-    need = real + margin
-    free_now = free_gb(models_dir)
-    if free_now < real:
-        fail(f"not enough free disk space in {models_dir}: need ~{real:.0f} GB, {free_now:.0f} GB free" +
-             (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 and not have_model else ""),
-             ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
-    if free_now < need:
-        warn(f"little free disk space in {models_dir}: {free_now:.0f} GB free for about {real:.0f} GB of files. "
-             "Setup goes on and should fit; free up space if it stops")
+    pack_gb = 40 if q2_avx and not pack_bin else MODELS[model]["arena_gb"] + 1 if low_ram and not pack_bin else 0
+    drives = disk_needs([(models_dir, to_fetch + prep_gb), (Path(a.models_dir), 1 if vision != "none" else 0),
+                         (pack_now, pack_gb), (data / "mtp", mtp_fetch)])
+    for folder, real in drives:
+        probe = folder
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free_now, main_drive = free_gb(probe), folder == Path(models_dir)
+        if free_now < real:
+            fail(f"not enough free disk space in {folder}: need ~{real:.0f} GB, {free_now:.0f} GB free" +
+                 (f" ({on_disk:.0f} GB of the model is already there)" if main_drive and on_disk >= 1 and not have_model else ""),
+                 "use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive" if main_drive
+                 else "this is the pack or the draft layer, beside setup's own files: free up space there, or run setup from a folder on a bigger drive")
+        if free_now < real + margin:
+            warn(f"little free disk space in {folder}: {free_now:.0f} GB free for about {real:.0f} GB of files. "
+                 "Setup goes on and should fit; free up space if it stops")
 
     # ---- 3. python packages
     step(3, "Python packages")
