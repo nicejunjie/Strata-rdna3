@@ -9107,6 +9107,7 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         for (int j = 0; j < 2; ++j) {
             P[j]->impl_->host_res = sv[j].res; P[j]->stage_lb_ = sv[j].lb; P[j]->stage_le_ = sv[j].le;
             P[j]->next_ = sv[j].next; P[j]->on_stage_chunk = std::move(sv[j].osc); P[j]->tp_active_ = false;
+            P[j]->force_chunk(0, false, false);   // a read that declined did not take it: the next one plans its own chunks
         }
     };
     {
