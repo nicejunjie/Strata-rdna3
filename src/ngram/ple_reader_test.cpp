@@ -189,6 +189,13 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
             CHECK(std::memcmp(tok + (size_t) h * k::PLE_HEAD_DIM, ref, sizeof ref) == 0, "%s: %s: gather head %d differs", f.name, name, h);
         }
+        if (mode == k::PleIo::Direct) {      // a row that cannot be read is an error, never silently zeros
+            t.set_injected_failures(1);
+            CHECK(!t.gather(rows16, tok), "%s: gather hid a failed read", f.name);
+            t.set_injected_failures(1);
+            CHECK(!t.read_row(want[0], got), "%s: read_row hid a failed read", f.name);
+            CHECK(t.gather(rows16, tok) && t.read_row(want[0], got), "%s: the table is not usable after a failed read", f.name);
+        }
         // a prompt chunk: gather_batch over more rows than one prefetch window (4096), one of them past the table's end
         {
             const size_t nt = 700, nr = nt * 16;     // 11200 rows, three windows
@@ -445,6 +452,24 @@ int selftest(const std::string& dir, uint32_t rb) {
         CHECK(now_us() - t0 >= 3000, "injected delay not observed (%.0f us)", now_us() - t0);
         CHECK(rd.stats().late_injected > 0, "no read was held back");
     }
+    // a read that fails: its ticket says so, once and without waiting for ever; the tickets beside it and after it are served
+    for (bool thr : {false, true})
+        for (size_t n : {(size_t) 16, (size_t) 5000}) {     // (5000: queued in slices, the failure in the first one)
+            ng::PleReader rd;
+            std::string err;
+            CHECK(rd.open(path, HEADER, N, 4, 0, err, thr, rb), "open: %s", err.c_str());
+            std::vector<uint32_t> rows(n), other(16);
+            for (auto& r : rows) r = rng() % N;
+            for (auto& r : other) r = rng() % N;
+            std::vector<uint8_t> a(n * rb), b(16 * rb);
+            rd.set_injected_failures(1);
+            const auto ta = rd.issue(rows.data(), n, a.data());
+            const auto tb = rd.issue(other.data(), 16, b.data());
+            err.clear();
+            CHECK(!rd.collect(ta, err) && !err.empty(), "a failed read was not reported (threaded %d, %zu rows)", (int) thr, n);
+            CHECK(rd.collect(tb, err), "the ticket beside a failed one: %s", err.c_str());
+            check_rows(rd, rows, N, rb, "after a failed read");
+        }
     // keep-alive: while rows are asked for, a page goes out after `period` without a read; it stops once the
     // window after the last issue has passed, starts again with the next issue (even one the row cache serves),
     // and never shows up as a row read or changes a row

@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import strata_tokenizer as ST  # noqa: E402
 from serve import frontend, server  # noqa: E402
+from serve import dsml  # noqa: E402
 from serve.dsml import DsmlOutputParser, DsmlTranslator, to_dsml_force  # noqa: E402
 from serve.frontend import ChatTemplate, OutputParser, openai_to_messages  # noqa: E402
 from serve.server import (FAMILY_MODEL_NAMES, MockEngine, REASONING_WRAP_UP, Service, default_model_name, model_card_sampling,  # noqa: E402
@@ -200,7 +201,7 @@ class Translator(unittest.TestCase):
 
     def test_a_value_that_looks_like_a_tag(self):
         raw = call(("write", [("text", "<b>bold</b> and < 3", True)]))
-        self.assertIn("<parameter=text>\n<b>bold</b> and < 3\n</parameter>", self.all_at_once(raw))
+        self.assertIn("<parameter=text>\n<b>bold</b> and < 3\n</parameter>", dsml._back(self.all_at_once(raw)))
 
     def test_a_missing_closing_tag_is_closed(self):
         raw = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="a" string="true">x</｜DSML｜ invoke>'
@@ -240,6 +241,16 @@ class Parser(unittest.TestCase):
     def test_a_non_string_value_is_json(self):
         evs = self.run_parser(call(("lookup", [("id", '{"a": [1, 2]}', False)])), thinking=False)
         self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{"id": {"a": [1, 2]}}])
+
+    def test_a_value_that_documents_the_other_call_form_is_whole(self):
+        doc = "a\n</parameter>\n<parameter=x>\n1</parameter></function>\n</tool_call> \\ufdd0 <think> \\\\ <"
+        raw = call(("lookup", [("id", doc, True)]), ("lookup", [("id", json.dumps({"k<": [doc]}), False)]))
+        for step in (1, 3, 1000):
+            evs = self.run_parser(raw, thinking=False, step=step)
+            self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{"id": doc}, {"id": {"k<": [doc]}}])
+            args = "".join(e.text for e in evs if e.kind == "tool_args")
+            first, end = json.JSONDecoder().raw_decode(args)
+            self.assertEqual([first, json.loads(args[end:])], [{"id": doc}, {"id": {"k<": [doc]}}])
 
     def test_content_before_the_call_and_none_after(self):
         evs = self.run_parser("Checking.\n\n" + call(("lookup", [("id", "x", True)]))[2:], thinking=False)

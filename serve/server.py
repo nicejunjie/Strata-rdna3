@@ -7442,7 +7442,10 @@ def parse_body(body) -> object:
     def number(text):
         x = float(text)
         return x if math.isfinite(x) else no("a number too large for a float")
-    return json.loads(body, parse_constant=no, parse_float=number)
+    try:
+        return json.loads(body, parse_constant=no, parse_float=number)
+    except RecursionError:
+        raise ValueError("the JSON is nested too deeply") from None
 
 
 def for_the_log(e: Exception) -> str:
@@ -8245,7 +8248,7 @@ def make_handler(svc: Service):
                 ra = getattr(e, "retry_after", None)       # #1997 / #1994: a refusal that is worth retrying
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}},
                            headers={"Retry-After": int(ra)} if ra else None)
-            except (TypeError, KeyError, AttributeError, IndexError, UnicodeError, OverflowError) as e:
+            except (TypeError, KeyError, AttributeError, IndexError, UnicodeError, OverflowError, RecursionError) as e:
                 # a body that is JSON but the wrong shape ("messages": 5, a content part that is a number): a 400 that
                 # says so, with the traceback in the log, instead of a dropped connection - unless the answer began
                 if getattr(self, "answer_started", False):
@@ -9741,6 +9744,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 x.strip() == "--api-key=" for i, x in enumerate(supplied_args)):
         print("[strata] an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
         return 2
+    # Read once: the engine, the tools' servers and every other program started from here do not get them.
+    os.environ.pop("STRATA_API_KEY", None)
+    raw_telemetry_key = os.environ.pop("STRATA_TELEMETRY_KEY", None) or cfg.get("telemetry_read_key", "")
     raw_key = a.api_key or cfg.get("api_key", "")
     no_key_chosen = bool(getattr(a, "no_api_key", False)) or explicit_no_key(raw_key)
     if explicit_no_key(raw_key):
@@ -9954,7 +9960,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
     svc.api_key = preflight_api_key
     try:
-        svc.telemetry_key = api_key_of(os.environ.get("STRATA_TELEMETRY_KEY") or cfg.get("telemetry_read_key", ""))
+        svc.telemetry_key = api_key_of(raw_telemetry_key)
     except ValueError as e:
         print(f"[strata] invalid telemetry_read_key: {e}", file=sys.stderr)
         return 2
@@ -10128,23 +10134,28 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         print("\n[strata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
     finally:
         cancelled = 0
-        if a.shutdown_timeout is not None:
-            pending = svc.begin_drain()
-            notify_lifecycle("draining", {"instance_id": svc.instance_id,
-                                          "pending_requests": pending,
-                                          "deadline_s": a.shutdown_timeout})
-            if pending:
-                print(f"[strata] draining {pending} inference call(s) for up to {a.shutdown_timeout:g} s ...",
-                      flush=True)
-            pending = svc.wait_for_drain(a.shutdown_timeout)
-            if pending:
-                cancelled = svc.cancel_owned_requests()
-                print(f"[strata] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
-                svc.wait_for_drain(5)
-                drained = False
         closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
+            if a.shutdown_timeout is not None:
+                try:
+                    pending = svc.begin_drain()
+                    notify_lifecycle("draining", {"instance_id": svc.instance_id,
+                                                  "pending_requests": pending,
+                                                  "deadline_s": a.shutdown_timeout})
+                    if pending:
+                        print(f"[strata] draining {pending} inference call(s) for up to {a.shutdown_timeout:g} s ...",
+                              flush=True)
+                    pending = svc.wait_for_drain(a.shutdown_timeout)
+                    if pending:
+                        drained = False
+                        cancelled = svc.cancel_owned_requests()
+                        print(f"[strata] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
+                        svc.wait_for_drain(5)
+                except KeyboardInterrupt:               # asked again: no more waiting for the requests, but the engine still ends cleanly
+                    drained = False
+                    cancelled = cancelled or svc.cancel_owned_requests()
+                    print(f"[strata] asked to stop again: cancelling {cancelled} owned request(s) ...", flush=True)
             for close in filter(None, closers):
                 try:
                     close()

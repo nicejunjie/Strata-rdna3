@@ -36,6 +36,20 @@ _INVOKE = re.compile(r'<｜DSML｜\s*invoke\s+name\s*=\s*"([^"]*)"\s*>')
 _INVOKE_END = re.compile(r"</｜DSML｜\s*invoke\s*>")
 _PARAM = re.compile(r'<｜DSML｜\s*parameter\s+name\s*=\s*"([^"]*)"(?:\s+string\s*=\s*"(true|false)")?\s*>')
 _PARAM_END = re.compile(r"</｜DSML｜\s*parameter\s*>")
+_LT = "\ufdd0"                  # stands for "<" inside a value on its way through OutputParser (a code point no text may contain)
+_LT_JSON = re.compile(r"(?<!\\)((?:\\\\)*)\\ufdd0")      # ... as json.dumps writes it
+
+
+def _back(v):
+    if isinstance(v, str):
+        return v.replace(_LT, "<")
+    if isinstance(v, dict):
+        return {_back(k): _back(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_back(x) for x in v]
+    return v
+
+
 # a tag cut short is held while it can still become one of those: "<", "<｜DS", '<｜DSML｜ invoke name="get_we'
 _PARTIAL = re.compile(r"^</?(?:｜(?:D(?:S(?:M(?:L(?:｜[^<>]*)?)?)?)?)?)?$")
 
@@ -94,6 +108,8 @@ class DsmlTranslator:
         return "".join(out)
 
     def _text(self, text: str, out: list[str]) -> None:
+        if self.state == "param":               # a value is text, whatever it says: `</parameter>` and `</function>` in it end nothing
+            text = text.replace("<", _LT)
         if self.state in ("calls", "invoke"):
             if text.strip() == "":
                 return                          # the layout between tags
@@ -169,6 +185,7 @@ class DsmlOutputParser(OutputParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.dsml = DsmlTranslator(self._on_param)
+        self._declared = dict(self.schemas)
         # The 2-bit sets often write the whole answer after <think> and stop (EOS) without </think>: everything would be reasoning and
         # the reply empty (P2003 install test, 4 of 4 prompts).  The reasoning text is kept here; finish() hands it over as the answer
         # when the turn ended on a stop with no answer and no call.
@@ -177,6 +194,11 @@ class DsmlOutputParser(OutputParser):
 
     def _watch(self, evs):
         for ev in evs:
+            ev.text = _back(ev.text)
+            if ev.kind == "tool_args":
+                ev.text = _LT_JSON.sub(r"\1<", ev.text)
+            if ev.call is not None:
+                ev.call.arguments = _back(ev.call.arguments)
             if ev.kind == "reasoning":
                 self._reasoning.append(ev.text)
             elif ev.kind in ("tool_start", "tool_call") or (ev.kind == "content" and ev.text.strip()):
@@ -185,19 +207,21 @@ class DsmlOutputParser(OutputParser):
 
     def _on_param(self, tool, name, is_string) -> None:
         """string="true": the value is a string whatever it looks like ("123", "true"), as the template wrote it."""
-        if not is_string:
-            return
         spec = self.schemas.get(tool)
         if spec is None:
             return
+        own = ((self._declared[tool].get("parameters") or {}).get("properties") or {}).get(name)
+        want = {**(own or {}), "type": "string"} if is_string else own          # (an earlier call may have had a string here)
         params = dict(spec.get("parameters") or {})
         props = dict(params.get("properties") or {})
-        if (props.get(name) or {}).get("type") != "string":
-            props[name] = {**(props.get(name) or {}), "type": "string"}
+        if props.get(name) != want:
+            props.pop(name, None)
+            if want is not None:
+                props[name] = want
             params["properties"] = props
             self.schemas[tool] = {**spec, "parameters": params}
         if self.scall is not None and self.scall.name == tool:
-            self.sdeclared[name] = "string"
+            self.sdeclared[name] = (want or {}).get("type")
 
     def feed(self, delta: str):
         return self._watch(super().feed(self.dsml.feed(delta)))

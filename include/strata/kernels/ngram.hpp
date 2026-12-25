@@ -200,6 +200,7 @@ public:
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);
+    void set_injected_failures(int reads);
 
     /// Maps the ORIGINAL second GGUF shard read-only.  The tensor's data does NOT start at file offset 0:
     /// the manifest's `shard2_tensor.offset` is relative to the GGUF's DATA SECTION, and the header before it
@@ -218,10 +219,12 @@ public:
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
     /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain
     /// n_embd-wide vector for the block that consumes it.
-    void gather(const uint32_t* rows16, float* out2560) const;
+    /// False: a row could not be read, `out` holds zeros and must not be used.
+    bool gather(const uint32_t* rows16, float* out2560) const;
 
     /// One row -> 160 floats, for diagnostics and for the parity test's oracle comparison.
-    void read_row(uint32_t row, float* out160) const;
+    /// False as `gather` (a row past the table's end is zeros and true).
+    bool read_row(uint32_t row, float* out160) const;
 
     /// Bytes actually touched since `open`, for the "how often is it not ready" measurement P2.S4 asks for.
     uint64_t bytes_read() const;

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import stat
 from pathlib import Path
 
 from strata_control import user_args
@@ -176,12 +176,21 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
 def save(path: str | Path, cfg: dict) -> Path:
     """The config written whole (a temporary file moved over the old one), the earlier one kept as <name>.bak."""
     path = Path(path)
-    bak = path.with_name(path.name + ".bak")
-    shutil.copyfile(path, bak)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    bak, tmp = path.with_name(path.name + ".bak"), path.with_name(path.name + ".tmp")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    _write_as(bak, path.read_bytes(), mode)
+    _write_as(tmp, json.dumps(cfg, indent=1).encode("utf-8"), mode)
     _atomic_mod.replace(tmp, path)
     return bak
+
+
+def _write_as(path: Path, data: bytes, mode: int) -> None:
+    """Nobody can read it who could not read the config: that may hold a key."""
+    path.unlink(missing_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
+        f.write(data)
+    if os.name != "nt":
+        os.chmod(path, mode)
 
 
 def load(path: str | Path) -> dict:

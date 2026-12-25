@@ -189,6 +189,10 @@ public:
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 
+    /// What a fill of `slot` with a blob of `bytes` copies (0 = all of a uniform slot), or 0 with `err`: a slot that does not exist, or a blob
+    /// larger than this slot (slots differ in size: it would run into the next one).
+    size_t copy_bytes(int32_t slot, int64_t bytes, std::string& err) const;
+
     /// Copies `(layer, expert)`'s blob from `host_blob` into `slot` on `stream`.  Asynchronous: the caller
     /// orders it.  Returns false if the indices are out of range rather than reading past the arena.
     /// `bytes` (plan v0.3 P6): the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
