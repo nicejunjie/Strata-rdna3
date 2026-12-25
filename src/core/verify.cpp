@@ -1730,6 +1730,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // [claude 12-16] C4: the combine's fused all-reduce has no column limit (grid.y = rows); only the mapped GEMVs' does
     const bool xfuse_comb = xfuse && tp_ && !noxchg && (T <= 8 || !xfuse_comb8_env());
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] a block's sum over both cards is taken in by the mixer read that follows (gr_receive_attach): this card only sends its
+    // half, the read loads its weights while the peer's half is on its way.  9..32 rows (STRATA_TP_RX_MIN); the wait keeps its place in the order, so the
+    // inbox rotation stays as it was.  STRATA_TP_RX=0: the all-reduce ends before the read starts
+    static const bool rx_env = [] { const char* e = std::getenv("STRATA_TP_RX"); return !(e && e[0] == '0'); }();
+    static const int rx_env_min = [] { const char* e = std::getenv("STRATA_TP_RX_MIN"); return e ? std::max(1, std::atoi(e)) : 9; }();   // 5..8 rows: no gain at 4 streams, 2 streams 1 % slower (the narrow read is faster there)
+    const int rx_min = batch_rec_ ? rx_env_min : 9;
+    const bool rx_on = rx_env && tp_ && !noxchg && G == 1 && T >= rx_min && T <= 32 && tp_slots == (uint32_t) strata::core::kTpSlots;
+    auto tp_sum = [&](float* buf, int64_t n_) {
+        if (!rx_on) { tp_xchg(buf, n_, 0); return; }
+        const int blocks = tp_exchange_blocks(n_);
+        const strata::kernels::TpXArgs a = tp_xargs(blocks, 0);
+        tp_exchange(buf, a.peer_inbox, a.my_inbox, a.peer_flag, a.my_flag, a.epoch_d, a.k, a.pub, a.cnt, n_, a.rank, 1, cs, a.vram);
+        strata::kernels::gr_receive_attach(buf, n_, a);
+    };
+    strata::kernels::gr_receive_drop();   // (a build that failed half way)
+#endif
     // the ring a layer's group rings on the host: counted from this card's first OWNED layer under TP
     auto ringof = [&](int64_t l, int grp) { return (uint32_t) ((l - (tp_ ? tp_lb_ : lb_)) * G + grp + 1); };
     bool inputs_pending = false;
@@ -1802,6 +1819,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // already applied it)
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            strata::kernels::gr_receive_settle(cs);
+#endif
             if (grp == 0) {
                 if (tp_) tp_wait_epoch(m_ple_flag_, tp_epoch_d_, 1, cs);   // the rows gathered once, for both cards
                 else if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
@@ -2459,11 +2479,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                     if (xfuse_on && (wout->map_pitch > 0 || outx_ok(wout, (int) ZV))) {   // [claude] q4tp2: the all-reduce fused into the mapped GEMV
 #endif
-                        const strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
+                        strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
+                        if (rx_on) xa.mode = 1;   // [claude 12-24] (the mixer read receives)
                         strata::kernels::q80_mmvq_mapped_xchg(wout->native_data, outx_mat(wout, (int) ZV), xq_, bo_ + tb * N, (int) ZV, (int) N, n, xa, cs);
+                        if (rx_on) strata::kernels::gr_receive_attach(bo_ + tb * N, (long long) n * N, xa);
                     } else {
                         mm(wout, bo_ + tb * N, (int) ZV, (int) N);
-                        if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);
+                        if (tp_) tp_sum(bo_ + tb * N, (int64_t) n * N);
                     }
 #else
                     mm(wout, bo_ + tb * N, (int) ZV, (int) N);
@@ -3180,11 +3202,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 if (xfuse_on && (wo->map_pitch > 0 || outx_ok(wo, (int) (NH * HD)))) {   // [claude] q4tp2: the all-reduce fused into the mapped GEMV
 #endif
-                    const strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
+                    strata::kernels::TpXArgs xa = tp_xargs(strata::kernels::q80_mmvq_mapped_xchg_blocks((int) N), 0);
+                        if (rx_on) xa.mode = 1;   // [claude 12-24] (the mixer read receives)
                     strata::kernels::q80_mmvq_mapped_xchg(wo->native_data, outx_mat(wo, (int) (NH * HD)), xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, xa, cs);
+                        if (rx_on) strata::kernels::gr_receive_attach(bo_ + tb * N, (long long) n * N, xa);
                 } else {
                     mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
-                    if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, 0);
+                    if (tp_) tp_sum(bo_ + tb * N, (int64_t) n * N);
                 }
 #else
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
@@ -3616,8 +3640,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              strata::kernels::TpXArgs{}, cs, true, !rx_plain) : -1;
             if (rx_blocks > 0) {   // [claude] q4tp2: the all-reduce fused into the combine (STRATA_TP_NOMEMSET=1's)
                 try {
+                    strata::kernels::TpXArgs xa = tp_xargs(rx_blocks, 0);
+                    if (rx_on) xa.mode = 1;
                     native_moe_combine_rows_xchg(parts_out, p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, rx_sg, bo_ + tb * N, N, K, n,
-                                                 tp_xargs(rx_blocks, 0), cs, false, !rx_plain);
+                                                 xa, cs, false, !rx_plain);
+                    if (rx_on) strata::kernels::gr_receive_attach(bo_ + tb * N, (long long) n * N, xa);
                 } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
             } else if (xfuse_comb && nomemset == 0) {   // [claude] q4tp2: the all-reduce fused into the combine
                 try {
@@ -3777,6 +3804,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (tp_) tp_xchg(bo_ + tb * N, (int64_t) n * N, tp_mode_ == 2 ? 0 : 1);   // TP: the block output to / with the other card
         }   // tp_own
         stamp(l, 24, grp);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (l == le_ - 1 || cvec().covers(l) || (tap_on_ && !tap_block_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0))
+            strata::kernels::gr_receive_settle(cs);   // the next reader of the block's sum is not a mixer read
+#endif
         if (tap_on_ && !tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch

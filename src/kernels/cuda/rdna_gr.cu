@@ -9,6 +9,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/dp4a.hpp"   // strata_spin_pause
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdio>
@@ -56,6 +57,28 @@ struct RdnaGr { FusedGrArgs a[kFusedGrMaxT]; float* part; float* ss; unsigned* b
 constexpr int kGrWideT = 16;
 struct RdnaGrWide { FusedGrArgs a[kGrWideT]; float* part; float* ss; unsigned* bar = nullptr; };
 struct RdnaGrOnce { FusedGrArgs a[kGrWideT]; float* fold; unsigned* bar; int n; };   // rdna_gr_once.cuh
+// [claude 12-24] gr_receive_attach: bo_prev holds this card's half of the sum, `in` the peer's (rows of N), once its flag is up
+struct GrNoRecv { static constexpr bool on = false; };
+struct GrRecv { static constexpr bool on = true; const float* in; const uint32_t* flag; const uint32_t* epoch_d; uint32_t k; int rank; bool vram; };
+thread_local GrRecv t_recv{};
+thread_local float* t_recv_mine = nullptr;      // set: a receive is attached
+thread_local long long t_recv_n = 0;
+__device__ __forceinline__ void gr_recv_wait(const GrRecv& r) {
+    if (threadIdx.x == 0) {
+        const uint32_t want = *r.epoch_d + r.k;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (r.vram) { while (__hip_atomic_load(r.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
+        else
+#endif
+        while (*(const volatile uint32_t*) r.flag < want) strata_spin_pause();
+    }
+    __syncthreads();
+    __threadfence_system();   // every wave's acquire (else stale lines of the reused inbox)
+}
+__device__ __forceinline__ float gr_recv_add(float mine, float peer, int rank) { return rank == 0 ? mine + peer : peer + mine; }
+__device__ __forceinline__ float4 gr_recv_add(const float4 a, const float4 b, int rank) {
+    return make_float4(gr_recv_add(a.x, b.x, rank), gr_recv_add(a.y, b.y, rank), gr_recv_add(a.z, b.z, rank), gr_recv_add(a.w, b.w, rank));
+}
 float* g_gr_fold[64] = {};
 float* g_gr_fold32[64] = {};   // rdna_gr_once32.cuh
 template <int T> using GrArgT = typename std::conditional<(T > kFusedGrMaxT), RdnaGrWide, RdnaGr>::type;
@@ -1892,6 +1915,23 @@ static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) {
 static thread_local bool g_wide_q8 = false;
 bool rdna_gr_wide_q8() { return g_wide_q8; }
 const void* rdna_gr_barrier_words(int dev) { return dev >= 0 && dev < 64 ? g_gr_bar[dev] : nullptr; }
+void gr_receive_attach(float* mine, long long n, const TpXArgs& tx) {
+    t_recv = GrRecv{tx.my_inbox, tx.my_flag, tx.epoch_d, tx.k, tx.rank, tx.vram};
+    t_recv_mine = mine; t_recv_n = n;
+}
+void gr_receive_drop() { t_recv_mine = nullptr; }
+bool gr_receive_pending() { return t_recv_mine != nullptr; }
+void gr_receive_settle(void* stream) {
+    if (t_recv_mine == nullptr) return;
+    tp_exchange(t_recv_mine, nullptr, t_recv.in, nullptr, t_recv.flag, t_recv.epoch_d, t_recv.k, 0, reinterpret_cast<unsigned*>(t_recv_mine) /* unused */, t_recv_n, t_recv.rank, 3, stream, t_recv.vram);
+    t_recv_mine = nullptr;
+}
+// whether the attached receive is exactly these rows' bo_prev
+static bool gr_receive_takes(const FusedGrArgs* a, int n_tok, void*) {
+    if (t_recv_mine == nullptr || t_recv_n != (long long) n_tok * N) return false;
+    for (int t = 0; t < n_tok; ++t) if (!a[t].apply || a[t].bo_prev != t_recv_mine + (size_t) t * N) return false;
+    return true;
+}
 // [claude 12-24] STRATA_GR_ONCE32 (default on): a 17..32-row window's hc read in ONE rdna_gr_once32 launch (rdna_gr_once.cuh's
 // conditions).  false = not taken.  The rows' q8_1 images are written when row 0 names one (rdna_gr_wide_q8()).
 bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
@@ -1907,7 +1947,7 @@ bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
     if (!on || n_tok <= kGrWideT || n_tok > kOnce32T || a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr) return false;
-    if (!GR_ROOM(ONCE32_GRID, rdna_gr_once32)) return false;   // (two rdna_gr_once launches)
+    if (!GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrNoRecv>)) return false;   // (two rdna_gr_once launches)
     if (g_gr_fold32[dev] == nullptr) return false;   // (rdna_r8_scratch_init: only where windows pass 16 rows)
     RdnaGrOnce32 m{};
     for (int t = 0; t < kOnce32T; ++t) {
@@ -1923,7 +1963,13 @@ bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
     m.w_norm = a[0].w_norm; m.w_inject = a[0].w_inject; m.r8_down = a[0].r8_down; m.r8_up = a[0].r8_up;
     m.fold = g_gr_fold32[dev]; m.bar = g_gr_bar[dev]; m.n = n_tok; m.eps = a[0].eps; m.q8 = a[0].q8_mixed != nullptr ? 1 : 0;
     g_wide_q8 = m.q8 != 0;
-    rdna_gr_once32<<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m);
+    if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrRecv>)) {
+        rdna_gr_once32<GrRecv><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, t_recv);
+        t_recv_mine = nullptr;
+        return true;
+    }
+    gr_receive_settle(stream);
+    rdna_gr_once32<GrNoRecv><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, GrNoRecv{});
     return true;
 }
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {
@@ -1949,8 +1995,8 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     const bool odd = odd16 && n_tok % 2 == 1;
     // [claude 12-24] STRATA_GR_ONCE (default on): rdna_gr_once for 9..16 rows (one kernel, the count an argument)
     static const bool once = [] { const char* v = std::getenv("STRATA_GR_ONCE"); return !(v && v[0] == '0'); }();
-    if (once && half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && scratch != nullptr &&
-        a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(ONCE_GRID, rdna_gr_once)) {
+    if (once && half16 && half && a8 && inj_up && fused && gr2 && only == 0 && (n_tok > kFusedGrMaxT || t_recv_mine != nullptr) && n_tok <= 16 && scratch != nullptr &&
+        a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(ONCE_GRID, rdna_gr_once<GrNoRecv>)) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr && g_gr_fold[dev] != nullptr) {
             RdnaGrOnce m{};
@@ -1958,7 +2004,13 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
             m.n = n_tok; m.fold = g_gr_fold[dev]; m.bar = g_gr_bar[dev];
             cudaStream_t st = (cudaStream_t) stream;
             g_wide_q8 = a[0].q8_mixed != nullptr;
-            rdna_gr_once<<<ONCE_GRID, TH, 0, st>>>(m);
+            if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE_GRID, rdna_gr_once<GrRecv>)) {
+                rdna_gr_once<GrRecv><<<ONCE_GRID, TH, 0, st>>>(m, t_recv);
+                t_recv_mine = nullptr;
+                return true;
+            }
+            gr_receive_settle(stream);
+            rdna_gr_once<GrNoRecv><<<ONCE_GRID, TH, 0, st>>>(m, GrNoRecv{});
             return true;
         }
     }

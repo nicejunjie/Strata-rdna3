@@ -19,7 +19,9 @@ struct RdnaGrOnce32 {
 };
 constexpr int kOnce32Fold = 32 * 32 * LR + 32 * 32 + 32 * 64 + 32 * 64 + 32 * 12;
 // m.fold (kOnce32Fold floats, its own per device): part [token][32 slices][LR], ip [token][8][4], sq [token][64 waves of 128 values], lq [token][LR int8], ls [token][8 scales + HC rs]
-__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_once32(RdnaGrOnce32 m) { STRATA_KACQ();
+// RX = GrRecv [claude 12-24]: as in rdna_gr_once.cuh, the peer's half of bo is waited for after the weights are asked for
+template <class RX>
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_once32(RdnaGrOnce32 m, RX rx) { STRATA_KACQ();
     static_assert(N == 2048 && HC == 4 && LR == 256 && TH == 256, "rdna_gr_once32: q4_lite's shape");
     GR2_STH(0);
     const int nt = m.n;   // the rows of this window, 17..32: the arguments of the rest repeat row 0, nothing is written for them
@@ -46,6 +48,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
             const float4 gn = *reinterpret_cast<const float4*>(m.w_norm + e0 + 4 * t);
+            if constexpr (RX::on) gr_recv_wait(rx);
 #pragma unroll 1
             for (int ps = 0; ps < 2; ++ps) {   // 8 tokens at a time, the weights read once
             const int to = ((b - 128) & 1) * 16 + ps * 8;
@@ -59,6 +62,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 sr[x] = *reinterpret_cast<const float4*>(aR[x] + e0 + 4 * t);
                 sg[x] = aI[x][c];
                 sb[x] = *reinterpret_cast<const float4*>(aB[x] + h * H + 4 * t);
+                if constexpr (RX::on) sb[x] = gr_recv_add(sb[x], *reinterpret_cast<const float4*>(rx.in + (size_t) (to + x < nt ? to + x : 0) * N + h * H + 4 * t), rx.rank);
             }
 #pragma unroll
             for (int it = 0; it < 4; ++it) {
@@ -107,7 +111,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
         for (int x = 0; x < 8; ++x) {
             sr[x] = *reinterpret_cast<const float4*>(aR[x] + e0 + el);
-            sb[x] = *reinterpret_cast<const float4*>(aB[x] + (e0 & (N - 1)) + el);
+            if constexpr (!RX::on) sb[x] = *reinterpret_cast<const float4*>(aB[x] + (e0 & (N - 1)) + el);
             sg[x] = aI[x][c];
         }
         {
@@ -119,6 +123,23 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
                 for (int p = 0; p < 2; ++p) wd4[j][p] = go_load(qd + row * D + e0 + 128 * kh + 32 * j + 16 * p);
             wds = *reinterpret_cast<const uint2*>(sd + row * (D / 32) + e0 / 32 + 4 * kh);
+        }
+        if constexpr (RX::on) {
+            gr_recv_wait(rx);
+#pragma unroll
+            for (int x = 0; x < 8; x += 4) {   // both halves, four rows at a time (registers)
+                int at = (e0 & (N - 1)) + el;
+                if (x > 0) asm volatile("" : "+v"(at) : "v"(sb[0].x), "v"(sb[0].w), "v"(sb[1].x), "v"(sb[1].w), "v"(sb[2].x), "v"(sb[2].w), "v"(sb[3].x), "v"(sb[3].w));
+                float4 mm[4], pp[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int k = kb + 4 * (x + u);
+                    mm[u] = *reinterpret_cast<const float4*>(aB[x + u] + at);
+                    pp[u] = *reinterpret_cast<const float4*>(rx.in + (size_t) (k < nt ? k : 0) * N + at);
+                }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) sb[x + u] = gr_recv_add(mm[u], pp[u], rx.rank);
+            }
         }
 #pragma unroll
         for (int x = 0; x < 8; ++x) {
@@ -248,6 +269,11 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             gu[s2] = pI[wuc];
 #pragma unroll
             for (int i = 0; i < 8; ++i) { rv[s2][i] = pR[ru + 2 * i]; bv[s2][i] = pB[rb + 2 * i]; }
+            if constexpr (RX::on) {
+                const float* q = rx.in + (size_t) (16 * s2 + jn < nt ? 16 * s2 + jn : 0) * N + rb;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) bv[s2][i] = gr_recv_add(bv[s2][i], q[2 * i], rx.rank);
+            }
         }
         const float* pw = m.w_norm;
 #pragma unroll

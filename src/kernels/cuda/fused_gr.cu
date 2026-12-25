@@ -2234,6 +2234,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
             return q8 && rdna_gr_wide_q8();
         }
+        gr_receive_settle(stream);   // [claude 12-24] (not taken in by the reads above)
         // [claude 12-23] 18..32 rows in two of the one-launch reads (9..16 rows each) instead of 3-4 slices of 8: each row's read as before
         static const bool wide2 = [] { const char* v = std::getenv("STRATA_GR_WIDE2"); return !(v && v[0] == '0'); }();
         if (wide2 && n_tok >= 18 && n_tok <= 32 && rdna_gr_enabled() && a[0].q8_down == nullptr) {
@@ -2253,6 +2254,19 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         }
         return false;
     }
+    if (gr_receive_pending() && n_tok >= 1 && xn_scratch != nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr) {   // [claude 12-24] a narrow window whose
+        // sum is still coming: the one-launch read takes it in (its count is an argument)
+        FusedGrArgs b[kFusedGrMaxT];
+        bool q8 = a[0].q8_cnt != nullptr;
+        for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
+        for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = q8 ? a[t].q8_mixed : nullptr; b[t].q8_cnt = nullptr; }
+        if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0, stream);
+        if (rdna_gr_read_wide(b, n_tok, xn_scratch, stream)) {
+            if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+            return q8 && rdna_gr_wide_q8();
+        }
+    }
+    gr_receive_settle(stream);
 #endif
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");

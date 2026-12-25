@@ -2382,7 +2382,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_exchange_kernel(float4* __restr
                                                                    uint32_t pub, unsigned* cnt, int rank, int n4) { STRATA_KACQ();
     const uint32_t want = *epoch_d + k;
     const int stride = gridDim.x * blockDim.x;
-    if (MODE != 2) {
+    if (MODE != 2 && MODE != 3) {
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) peer_inbox[i] = mine[i];
         __threadfence_system();
         __syncthreads();
@@ -2399,7 +2399,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_exchange_kernel(float4* __restr
             }
         }
     }
-    if (MODE != 0 && MODE != 2) return;
+    if (MODE == 1) return;
     if (threadIdx.x == 0) {
 #if defined(__HIP_PLATFORM_AMD__)
         if (VRAM) { while (__hip_atomic_load((const uint32_t*) my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) strata_spin_pause(); }
@@ -2446,7 +2446,7 @@ void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t
                  const uint32_t* epoch_d, uint32_t k, uint32_t pub, unsigned* cnt, int64_t n, int rank, int mode,
                  void* stream, bool vram) {
     if (mine == nullptr || epoch_d == nullptr || cnt == nullptr || n <= 0 || (n & 3) != 0 || ((uintptr_t) mine & 15) != 0 ||
-        (mode != 2 && (peer_inbox == nullptr || peer_flag == nullptr)) || (mode != 1 && (my_inbox == nullptr || my_flag == nullptr))) {
+        (mode < 2 && (peer_inbox == nullptr || peer_flag == nullptr)) || (mode != 1 && (my_inbox == nullptr || my_flag == nullptr))) {
         std::fprintf(stderr, "tp_exchange: invalid arguments\n");
         std::exit(1);
     }
@@ -2462,10 +2462,16 @@ void tp_exchange(float* mine, float* peer_inbox, const float* my_inbox, uint32_t
     if (vram) {
         if (mode == 0) tp_exchange_kernel<0, true><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
         else if (mode == 1) tp_exchange_kernel<1, true><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
+#if __has_include("strata/core/geometry_selected.hpp")
+        else if (mode == 3) tp_exchange_kernel<3, true><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
+#endif
         else tp_exchange_kernel<2, true><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
     } else {
         if (mode == 0) tp_exchange_kernel<0, false><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
         else if (mode == 1) tp_exchange_kernel<1, false><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
+#if __has_include("strata/core/geometry_selected.hpp")
+        else if (mode == 3) tp_exchange_kernel<3, false><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
+#endif
         else tp_exchange_kernel<2, false><<<grid, block, 0, cs>>>(m4, p4, i4, pf, mf, epoch_d, k, pub, cnt, rank, n4);
     }
     check("tp_exchange");

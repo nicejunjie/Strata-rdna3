@@ -19,7 +19,9 @@ __device__ __forceinline__ void go_scale(uint32_t h, int hi, float (&o)[8]) {   
 constexpr int kOnceFold = 16 * 32 * LR + 16 * 32 + 16 * 64 + 16 * 64 + 16 * 12;
 constexpr int ONCE_GRID = 160;   // 128 down blocks (32 slices of 256 values x 4 groups of 64 rows), 32 inject blocks (8 half streams x 4 tokens each)
 // m.fold (kOnceFold floats, its own per device): part [token][32 slices][LR], ip [token][8][4], sq [token][64 waves of 128 values], lq [token][LR int8], ls [token][8 scales + HC rs]
-__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_once(RdnaGrOnce m) { STRATA_KACQ();
+// RX = GrRecv [claude 12-24]: the blocks load their weights and own halves first, then wait for the peer's half of bo_prev and add it
+template <class RX>
+__global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_once(RdnaGrOnce m, RX rx) { STRATA_KACQ();
     static_assert(kGrWideT == 16 && N == 2048 && HC == 4 && LR == 256 && TH == 256, "rdna_gr_once: q4_lite's shape");
     GR2_STH(0);
     const int nt = m.n;   // the rows of this window, 9..16: the arguments of the rest repeat row 0, nothing is written for them
@@ -46,6 +48,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
+            if constexpr (RX::on) gr_recv_wait(rx);
 #pragma unroll 1
             for (int k0 = to; k0 < to + 4 && k0 < nt; k0 += 2) {
 #pragma unroll
@@ -55,7 +58,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                         const FusedGrArgs& a = m.a[k];
                         float4 r = *reinterpret_cast<const float4*>(a.R + e0 + 4 * t);
                         const float ip = (a.apply ? a.inj_prev : a.R)[c];
-                        const float4 bb = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
+                        float4 bb = *reinterpret_cast<const float4*>((a.apply ? a.bo_prev : a.R) + h * H + 4 * t);
+                        if constexpr (RX::on) bb = gr_recv_add(bb, *reinterpret_cast<const float4*>(rx.in + (size_t) k * N + h * H + 4 * t), rx.rank);
                         if (a.apply) {
                             const float gw = 2.0f * sigm(ip / (float) HC);
                             r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
@@ -98,7 +102,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
         for (int x = 0; x < 4; ++x) {
             sr[x] = *reinterpret_cast<const float4*>(aR[x] + e0 + el);
-            sb[x] = *reinterpret_cast<const float4*>(aB[x] + (e0 & (N - 1)) + el);
+            if constexpr (!RX::on) sb[x] = *reinterpret_cast<const float4*>(aB[x] + (e0 & (N - 1)) + el);
             sg[x] = aI[x][c];
         }
         {
@@ -110,6 +114,19 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
                 for (int p = 0; p < 2; ++p) wd4[j][p] = go_load(qd + row * D + e0 + 128 * kh + 32 * j + 16 * p);
             wds = *reinterpret_cast<const uint2*>(sd + row * (D / 32) + e0 / 32 + 4 * kh);
+        }
+        if constexpr (RX::on) {
+            gr_recv_wait(rx);
+#pragma unroll
+            for (int x = 0; x < 4; x += 2) {   // both halves, two rows at a time: four at once pass 144 registers (4 groups a WGP, GR_ROOM refuses)
+                int at = (e0 & (N - 1)) + el;
+                if (x > 0) asm volatile("" : "+v"(at) : "v"(sb[0].x), "v"(sb[0].w), "v"(sb[1].x), "v"(sb[1].w));   // not before the first two are added
+                const int k = __builtin_amdgcn_readfirstlane((wv >> 1) + 4 * x), k1 = k + 4;
+                const float4 m0 = *reinterpret_cast<const float4*>(aB[x] + at), m1 = *reinterpret_cast<const float4*>(aB[x + 1] + at);
+                const float4 p0 = *reinterpret_cast<const float4*>(rx.in + (size_t) (k < nt ? k : 0) * N + at);
+                const float4 p1 = *reinterpret_cast<const float4*>(rx.in + (size_t) (k1 < nt ? k1 : 0) * N + at);
+                sb[x] = gr_recv_add(m0, p0, rx.rank); sb[x + 1] = gr_recv_add(m1, p1, rx.rank);
+            }
         }
 #pragma unroll
         for (int x = 0; x < 4; ++x) {
@@ -232,7 +249,16 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         gu = (ap ? pI : pR)[wuc];
         const float* pw = m.a[0].w_norm;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { wn[i] = pw[ru + 2 * i]; rv[i] = pR[ru + 2 * i]; bv[i] = (ap ? pB + rb : pR + rb)[2 * i]; }
+        for (int i = 0; i < 8; ++i) bv[i] = (ap ? pB + rb : pR + rb)[2 * i];
+        int r2 = ru;
+        if constexpr (RX::on) {   // the sum first, the other rows after it: all four at once pass 144 registers
+            const float* q = rx.in + (size_t) (jn < nt ? jn : 0) * N + rb;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) bv[i] = gr_recv_add(bv[i], q[2 * i], rx.rank);
+            asm volatile("" : "+v"(r2) : "v"(bv[0]), "v"(bv[1]), "v"(bv[2]), "v"(bv[3]), "v"(bv[4]), "v"(bv[5]), "v"(bv[6]), "v"(bv[7]));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { wn[i] = pw[r2 + 2 * i]; rv[i] = pR[r2 + 2 * i]; }
     }
     grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x);
     

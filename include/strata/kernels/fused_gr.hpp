@@ -63,6 +63,19 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+struct TpXArgs;
+/// [claude 12-24] the next fused_gr_read_multi of this thread takes in an all-reduce this card has only sent (mode 1): `mine` holds its
+/// own sums of the rows' bo_prev (row t at bo_prev = mine + t * n_embd), n floats, tx the exchange (my_inbox, my_flag, epoch, rank).  The
+/// 9..16-row read loads its weights first, then waits for the peer and adds as it reads; every other form is preceded by a kernel that
+/// waits and adds.  The same bits as an all-reduce before it (`mine` itself may keep the partial sums).
+void gr_receive_attach(float* mine, long long n, const TpXArgs& tx);
+bool gr_receive_pending();
+void gr_receive_drop();
+/// wait and add now, when one is attached (a reader other than the mixer read comes next)
+void gr_receive_settle(void* stream);
+#endif
+
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
 /// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
