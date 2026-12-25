@@ -3,6 +3,7 @@
 #include "strata/core/mtp_batch.hpp"
 
 #include "strata/core/dflash2.hpp"
+#include "strata/core/bounded_wait.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/own_dispatch.hpp"
@@ -54,6 +55,7 @@ const char* const kTiled[6] = {"fc_embedding.weight", "fc_hidden.weight", "self_
 MtpBatch::~MtpBatch() { release(); }
 
 void MtpBatch::release() {
+    if (stuck_) return;   // its kernels still hold all of it, and a wait for them would not end: the process does
     if (cs_) cudaStreamSynchronize(cs_);
     delete od_;
     od_ = nullptr;
@@ -331,7 +333,7 @@ bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::st
         for (auto& p : execs_) if (p.second == e) return true;
         return false; });
     if (!own) oe = cudaGraphLaunch(it->second, cs_);
-    if (oe != cudaSuccess) { err = std::string("mtp batch: launch: ") + cudaGetErrorString(oe); return false; }
+    if (oe != cudaSuccess) { stuck_ = oe == cudaErrorLaunchTimeout; err = std::string("mtp batch: launch: ") + cudaGetErrorString(oe); return false; }
     (void) cudaStreamQuery(cs_);
     live_ = S;
     return true;
@@ -339,17 +341,28 @@ bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::st
 
 bool MtpBatch::finish(int32_t* out, float* prob, std::string& err) {
     const int S = live_;
-    if (S == 0) {
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp batch: the round failed"; return false; }
-        return true;
+    // the drafts, or the stream's end without them; never for ever: a grid barrier that is one group short does not end by itself
+    static int test_stuck = [] { const char* e = std::getenv("STRATA_TEST_MTP_STUCK"); return e ? std::atoi(e) : 0; }();   // TEST: the n-th round's end is not seen
+    const bool blind = test_stuck > 0 && --test_stuck == 0;
+    const auto have = [&] {
+        for (int i = S - 1; i >= 0; --i) if (((volatile int32_t*) h_out_)[i] < 0) return false;
+        return S > 0;
+    };
+    uint32_t looks = 0;
+    cudaError_t end = cudaErrorNotReady;
+    const bool came = wait_bounded([&] {
+        if (blind) return false;
+        if (have()) return true;
+        if ((++looks & (S > 0 ? 1023u : 15u)) == 0) end = cudaStreamQuery(cs_);
+        return end != cudaErrorNotReady;
+    }, [] { _mm_pause(); }, gpu_stall_s());
+    if (!came) {
+        stuck_ = true;
+        err = "mtp batch: the round did not end within " + std::to_string((int) gpu_stall_s()) + " s: the card hangs";
+        return false;
     }
-    for (uint32_t spins = 0; ((volatile int32_t*) h_out_)[S - 1] < 0;) {
-        _mm_pause();
-        if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
-    }
-    bool all = true;
-    for (int i = 0; i < S; ++i) all = all && ((volatile int32_t*) h_out_)[i] >= 0;
-    if (!all && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp batch: the round failed"; return false; }
+    if (end != cudaErrorNotReady && end != cudaSuccess) { err = std::string("mtp batch: the round failed: ") + cudaGetErrorString(end); return false; }
+    if (S == 0) return true;
     for (int i = 0; i < S; ++i) {
         out[i] = ((volatile int32_t*) h_out_)[i];
         if (prob) prob[i] = ((volatile float*) h_prob_)[i];

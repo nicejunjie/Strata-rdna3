@@ -7,6 +7,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/bounded_wait.hpp"
 #include "strata/core/window_facts.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/mrope.hpp"
@@ -5800,7 +5801,18 @@ bool Verifier::wait_commit(std::string& err) {
     if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-24] bounded: between two windows the engine's watchdog may not be watching (it is on while a window or a request runs)
+        cudaError_t se = cudaErrorNotReady;
+        uint32_t looks = 0;
+        if (!wait_bounded([&] { if ((looks++ & 15u) == 0) se = cudaEventQuery(commit_done_); return se != cudaErrorNotReady; }, [] { _mm_pause(); }, gpu_stall_s())) {
+            err = "verify: a batch window's commit did not end within " + std::to_string((int) gpu_stall_s()) + " s: the card hangs" +
+                  released_note(release_gpu_waits(2000));
+            return false;
+        }
+#else
         const cudaError_t se = cudaEventSynchronize(commit_done_);
+#endif
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
     Verifier* nx = tp_ ? (tpl_.rank == 0 ? tp_peer_ : nullptr) : next_;

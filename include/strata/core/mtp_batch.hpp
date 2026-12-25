@@ -42,6 +42,8 @@ public:
     /// round() in two halves: begin() returns once the round is launched, finish() with its S drafts.  One round at a time.
     bool begin(const float* hidden, const Row* rows, int T, int S, std::string& err);
     bool finish(int32_t* out, float* prob, std::string& err);
+    /// finish() gave up on a card that hangs (bounded_wait.hpp): the round runs on the windows' own queue, so no window comes back either
+    bool stuck() const { return stuck_; }
     cudaStream_t stream() const { return cs_; }
 private:
     bool record(int T, int S, int nv, const float* hidden, std::string& err);
@@ -53,6 +55,7 @@ private:
     uint64_t vram_ = 0;
     bool own_stream_ = false;
     int live_ = 0;   ///< the launched round's drafts
+    bool stuck_ = false;
     cudaStream_t cs_ = nullptr;
     OwnDispatch* od_ = nullptr;
     struct Key { int T, S, nv; const float* h; bool operator<(const Key& o) const { return T != o.T ? T < o.T : S != o.S ? S < o.S : nv != o.nv ? nv < o.nv : h < o.h; } };

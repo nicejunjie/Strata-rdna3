@@ -49,6 +49,7 @@
 #include "strata/kernels/kacq.cuh"   // STRATA_KACQ_MAGIC
 #include "strata/kernels/own_dispatch_mark.hpp"
 #include "strata/core/launch_list.hpp"
+#include "strata/core/bounded_wait.hpp"
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -214,9 +215,9 @@ public:
         const auto it = tapes_.find(token);
         if (it == tapes_.end() || !it->second.ready) return hipErrorInvalidResourceHandle;
         cudaError_t err = cudaSuccess;
-        const auto t0 = std::chrono::steady_clock::now();
+        StallClock still(gpu_stall_s());   // for as long as the ring moves (it was 5 s in all, and a slow card ended every stream)
         while (!replay(it->second, err))
-            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) return hipErrorLaunchFailure;
+            if (still.stuck(OwnDispatchHsa::get().load_read_index(q_))) return stalled("a full queue did not move");
         return err;
     }
     long long learned() const { return (long long) known_.size(); }
@@ -794,6 +795,10 @@ private:
         }
         return true;
     }
+    cudaError_t stalled(const char* what) const {
+        std::fprintf(stderr, "strata own-dispatch: card %d: %s for %.0f s: the card hangs\n", device_, what, gpu_stall_s());
+        return hipErrorLaunchTimeOut;
+    }
     bool replay(Tape& t, cudaError_t& err) {
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
         const uint64_t n = t.pk.size();
@@ -801,7 +806,11 @@ private:
         if (h.load_write_index(q_) + n + 64 > h.load_read_index(q_) + q_->size) return false;
         if (own_dispatch_prof() != nullptr) prof_window(t);
         const uint64_t w = h.add_write_index(q_, n);
-        while (w + n > h.load_read_index(q_) + q_->size) {}   // (another producer raced in: its packets drain on their own)
+        {   // (another producer raced in: its packets drain on their own)
+            StallClock still(gpu_stall_s());
+            for (uint64_t r; w + n > (r = h.load_read_index(q_)) + q_->size;)
+                if (still.stuck(r)) { err = stalled("a queue did not make room for packets already claimed"); return true; }
+        }
         auto* ring = (hsa_kernel_dispatch_packet_t*) q_->base_address;
         const uint64_t mask = q_->size - 1;
         for (uint64_t i = 0; i < n; ++i) {
