@@ -37,7 +37,11 @@ def main(argv):
             json.dump(argv, f)
     time.sleep(float(os.environ.get("FAKE_SD_SLEEP") or 0))
     print("[INFO ] loading tensors completed, taking 0.10s", flush=True)
+    if "--prompt-file" in a:
+        with open(a["--prompt-file"], encoding="utf-8", newline="") as f:
+            a["-p"] = f.read()
     if os.environ.get("FAKE_SD_FAIL"):
+        print(f"[ERROR] could not draw: {a['-p']}", flush=True)
         print("[ERROR] ggml_vulkan: ErrorDeviceLost", flush=True)
         return 1
     steps = int(a.get("--steps", 20))

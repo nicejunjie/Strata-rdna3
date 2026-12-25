@@ -28,6 +28,7 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import mmap
 import os
 import random
 import re
@@ -170,6 +171,30 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     return (files + work) >> 20
 
 
+def prompt_by_file(cmd: list[str], exe: str, prompt: str, work: Path) -> list[str]:
+    """The command with the prompt in a file of the job's folder (0700): a command line can be read by every user of the computer.  An sd-cli
+    from before --prompt-file keeps -p."""
+    try:
+        with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            known = m.find(b"--prompt-file") >= 0
+    except (OSError, ValueError):
+        known = False
+    if not known or "-p" not in cmd:
+        return cmd
+    path = work / "prompt.txt"
+    path.write_bytes(prompt.encode("utf-8", "replace"))
+    i = cmd.index("-p")
+    return [*cmd[:i], "--prompt-file", str(path), *cmd[i + 2:]]
+
+
+def without_prompt(text: str, prompt: str) -> str:
+    """A log's text for the console and the engine's log: a prompt sd-cli repeats does not go there."""
+    for part in sorted({prompt, prompt.strip(), *(x.strip() for x in prompt.splitlines())}, key=len, reverse=True):
+        if len(part) >= 4:
+            text = text.replace(part, "[prompt]")
+    return text
+
+
 TEMP_PREFIX = "strata-images-"
 # what a server leaves in the folder of its images while it works, named with its process id: a saved conversation and a job's folder
 WORK_NAME = re.compile(r"^(?:llm-session-(?:(\d+)-)?[0-9a-f]{12}\.bin|job-(?:(\d+)-)?[A-Za-z0-9_]{8})$")
@@ -282,8 +307,15 @@ class ImageGen:
         """Run sd-cli for `job` (parse_request's dict) -> (the PNG files' bytes in order, figures).  The caller holds
         the GPU turn.  ImageJobFailed when sd-cli fails, times out or is cancelled."""
         work = Path(tempfile.mkdtemp(prefix=f"job-{os.getpid()}-", dir=self.dir))
+        try:
+            return self._run(job, cancel, work)
+        finally:
+            self.progress = None
+            _remove(work)
+
+    def _run(self, job: dict, cancel: threading.Event | None, work: Path) -> tuple[list[bytes], dict]:
         pattern = str(work / "img_%d.png")
-        cmd = sd_cli_args(self.cfg, job, pattern)
+        cmd = prompt_by_file(sd_cli_args(self.cfg, job, pattern), str(self.cfg["exe"]), job["prompt"], work)
         timeout = float(self.cfg.get("timeout_s") or 3600)
         logf = work / "sd-cli.log"
         t0 = time.monotonic()
@@ -320,24 +352,16 @@ class ImageGen:
                     proc.wait(timeout=30)
                 reader.join(timeout=10)
         secs = time.monotonic() - t0
-        self.progress = None
         log = logf.read_text(encoding="utf-8", errors="replace")
         outs = [work / f"img_{i}.png" for i in range(job["n"])]
-        try:
-            if why or proc.returncode != 0 or not all(p.is_file() for p in outs):
-                self.totals["failed"] += 1
-                tail = "\n".join(log.strip().splitlines()[-12:])
-                what = why or (f"sd-cli exited with code {proc.returncode}" if proc.returncode
-                               else "sd-cli wrote no image")
-                self._say(f"image job failed: {what}\n{tail}")
-                raise ImageJobFailed(f"{what}; the end of its log:\n{tail}")
-            images = [p.read_bytes() for p in outs]
-        finally:
-            for p in work.iterdir():
-                with contextlib.suppress(OSError):
-                    p.unlink()
-            with contextlib.suppress(OSError):
-                work.rmdir()
+        if why or proc.returncode != 0 or not all(p.is_file() for p in outs):
+            self.totals["failed"] += 1
+            tail = "\n".join(log.strip().splitlines()[-12:])
+            what = why or (f"sd-cli exited with code {proc.returncode}" if proc.returncode
+                           else "sd-cli wrote no image")
+            self._say(f"image job failed: {what}\n{without_prompt(tail, job['prompt'])}")
+            raise ImageJobFailed(f"{what}; the end of its log:\n{tail}")
+        images = [p.read_bytes() for p in outs]
         figures = {"seconds": round(secs, 2), "steps": job["steps"], "n": job["n"],
                    "size": f"{job['width']}x{job['height']}", "seed": job["seed"],
                    "backend": self.cfg.get("backend"), "quant": self.cfg.get("quant")}

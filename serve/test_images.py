@@ -353,6 +353,33 @@ class OverHttp(unittest.TestCase):
         self.assertFalse(self.svc.status["busy"])
         self.assertFalse(self.svc.fifo.locked())
 
+    def test_the_prompt_is_not_on_the_command_line_nor_in_the_log(self):
+        seen = Path(self.tmp.name) / "args.json"
+        prompt = "a secret garden\nwith the name Q-Zebra \u00e9"
+        said = []
+        with mock.patch.dict(os.environ, {"FAKE_SD_ARGS": str(seen), "FAKE_SD_FAIL": "1"}), \
+                mock.patch.object(self.svc.images, "_say", said.append):
+            self.assertEqual(self.post({"prompt": prompt})[0], 500)
+        self.assertNotIn("Zebra", seen.read_text())
+        self.assertIn("[prompt]", said[0])
+        self.assertNotIn("Zebra", said[0])
+        code, body = self.post({"prompt": prompt, "seed": 3, "size": "512x512"})
+        self.assertEqual(code, 200)
+        sys.path.insert(0, str(FAKE.parent))
+        import fake_sd_cli
+        self.assertEqual(base64.b64decode(body["data"][0]["b64_json"]), fake_sd_cli.png(512, 512, 3, prompt))
+
+    def test_an_sd_cli_without_the_option_gets_the_prompt_as_before(self):
+        old = Path(self.tmp.name) / "old"
+        old.write_bytes(b"\x7fELF -p, --prompt")
+        cmd = [str(old), "-p", "x", "--steps", "8"]
+        self.assertEqual(images_api.prompt_by_file(cmd, str(old), "x", Path(self.tmp.name)), cmd)
+
+    def test_nothing_stays_when_sd_cli_does_not_start(self):
+        with mock.patch.object(images_api, "sd_cli_args", lambda cfg, job, out: ["/nonexistent/sd-cli", "-p", job["prompt"]]):
+            self.assertEqual(self.post({"prompt": "x"})[0], 500)
+        self.assertEqual(list(Path(self.svc.images.dir).iterdir()), [])
+
     def test_listed(self):
         code, data, _ = self.get("/v1/models")
         ids = [m["id"] for m in json.loads(data)["data"]]
