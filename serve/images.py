@@ -25,17 +25,21 @@ The config's "images" section (written by setup --images, tools/image/install.py
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import os
 import random
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
+
+from strata_control import procs
 
 # Qwen-Image-2.1-Turbo's own schedule (model_index.json "sample_sigmas") plus the terminal 0, as Unsloth's card passes
 # it to sd-cli; it is an 8-step schedule, so another step count leaves the schedule to sd.cpp
@@ -166,6 +170,45 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     return (files + work) >> 20
 
 
+TEMP_PREFIX = "strata-images-"
+# what a server leaves in the folder of its images while it works, named with its process id: a saved conversation and a job's folder
+WORK_NAME = re.compile(r"^(?:llm-session-(?:(\d+)-)?[0-9a-f]{12}\.bin|job-(?:(\d+)-)?[A-Za-z0-9_]{8})$")
+
+
+def _abandoned(path: Path, pid: str | None) -> bool:
+    """The server that wrote `path` is gone (no id: a version that did not write one, and it never came back to such a file)."""
+    if pid is None:
+        return True
+    if procs.start_token(int(pid)) is None:
+        return True
+    started = procs.started_epoch(int(pid))
+    with contextlib.suppress(OSError):
+        return started is not None and started > path.stat().st_mtime + 2       # the id is a younger process's now (in a container: ours)
+    return False
+
+
+def sweep(folder: Path) -> None:
+    """Remove what servers that ended without cleaning up left: they hold conversations.  Pictures of `folder` stay, whole
+    temporary folders of such servers go."""
+    for p in list(folder.iterdir()):
+        m = WORK_NAME.match(p.name)
+        if m and _abandoned(p, m.group(1) or m.group(2)):
+            _remove(p)
+    for p in Path(tempfile.gettempdir()).glob(TEMP_PREFIX + "*"):
+        m = re.match(r"(\d+)-", p.name[len(TEMP_PREFIX):])
+        own = not hasattr(os, "getuid") or p.lstat().st_uid == os.getuid()
+        if m and p != folder and own and p.is_dir() and not p.is_symlink() and _abandoned(p, m.group(1)):
+            _remove(p)
+
+
+def _remove(p: Path) -> None:
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            p.unlink()
+
+
 class ImageGen:
     """One sd-cli process per request, one request at a time (the service's turn, gpu_turn)."""
 
@@ -184,13 +227,30 @@ class ImageGen:
         self.model = self.cfg.get("model_name") or MODEL_NAME
         self.log = log
         out = self.cfg.get("out_dir")
-        self.dir = Path(out) if out else Path(tempfile.mkdtemp(prefix="strata-images-"))
+        self.dir = Path(out) if out else Path(tempfile.mkdtemp(prefix=f"{TEMP_PREFIX}{os.getpid()}-"))
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.own_dir = not out                     # a temporary folder: it goes with the server
+        self.sessions: set[str] = set()            # conversations on disk, waiting for the engine's next start
+        try:
+            sweep(self.dir)
+        except OSError:
+            pass
+        atexit.register(self.close)
         self.keep_files = int(self.cfg.get("keep_files") or 64)
         self.lock = threading.Lock()              # one sd-cli at a time even when the service's turn is not taken
         self.totals = {"images": 0, "jobs": 0, "seconds": 0.0, "failed": 0}
         self.last = None                           # the last job's figures (/v1/status)
         self.progress = None                       # (step, steps) of the running job
+
+    def close(self) -> None:
+        """The server ends: no conversation and no temporary folder stays."""
+        for path in list(self.sessions):
+            _remove(Path(path))
+        self.sessions.clear()
+        for path in self.dir.glob(f"job-{os.getpid()}-*"):
+            _remove(path)
+        if self.own_dir:
+            _remove(self.dir)
 
     def missing(self) -> list[str]:
         return [self.cfg[k] for k in ("exe", "diffusion_model", "vae", "llm") if not Path(self.cfg[k]).exists()]
@@ -221,7 +281,7 @@ class ImageGen:
     def run(self, job: dict, cancel: threading.Event | None = None) -> tuple[list[bytes], dict]:
         """Run sd-cli for `job` (parse_request's dict) -> (the PNG files' bytes in order, figures).  The caller holds
         the GPU turn.  ImageJobFailed when sd-cli fails, times out or is cancelled."""
-        work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
+        work = Path(tempfile.mkdtemp(prefix=f"job-{os.getpid()}-", dir=self.dir))
         pattern = str(work / "img_%d.png")
         cmd = sd_cli_args(self.cfg, job, pattern)
         timeout = float(self.cfg.get("timeout_s") or 3600)
@@ -401,7 +461,8 @@ def _make_room(svc, gen: ImageGen, policy: str, need: int):
     if policy == "unload":
         saved = None
         if hasattr(eng, "session_file") and not getattr(eng, "batch", 0):
-            path = str(gen.dir / f"llm-session-{secrets.token_hex(6)}.bin")
+            path = str(gen.dir / f"llm-session-{os.getpid()}-{secrets.token_hex(6)}.bin")
+            gen.sessions.add(path)              # from before the write: a stop in the middle removes it too
             try:
                 r = eng.session_file("save", path)
                 saved = path
@@ -449,3 +510,5 @@ def restore_session(svc) -> None:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
+        if svc.images is not None:
+            svc.images.sessions.discard(path)

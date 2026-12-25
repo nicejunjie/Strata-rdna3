@@ -6,6 +6,7 @@ over HTTP with a stand-in sd-cli (serve/fixtures/fake_sd_cli.py) and the mock en
 import base64
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -197,6 +198,52 @@ class Policy(unittest.TestCase):
                              ["save", "unload", "restart", "restore"])
             self.assertIsNone(svc.restore_after_load)
             self.assertEqual(list(Path(gen.dir).glob("llm-session-*")), [])
+
+    def test_no_conversation_stays_on_disk(self):
+        """A server that ends before the engine's next start: at its end, or (killed) at the next server's start."""
+        script = """
+import os, signal, sys
+from pathlib import Path
+from serve import images
+from serve.test_images import FakeEngine, Policy, image_cfg
+cfg = image_cfg(sys.argv[1], gpu_policy="unload")
+if sys.argv[2] == "temp":
+    del cfg["out_dir"]
+gen = images.ImageGen(cfg)
+gen.store(b"png")
+with images.gpu_turn(Policy().svc(FakeEngine()), gen, {"width": 512, "height": 512}):
+    (gen.dir / f"job-{os.getpid()}-abcdefgh").mkdir()
+print(gen.dir, len(list(gen.dir.glob("llm-session-*"))), flush=True)
+if sys.argv[3] == "kill":
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+        for where in ("out", "temp"):
+            for end in ("exit", "kill"):
+                with self.subTest(where=where, end=end), tempfile.TemporaryDirectory() as d:
+                    tmp = Path(d) / "tmp"
+                    tmp.mkdir()
+                    done = subprocess.run([sys.executable, "-c", script, d, where, end], cwd=ROOT, capture_output=True, text=True,
+                                          env={**os.environ, "TMPDIR": str(tmp), "TEMP": str(tmp), "TMP": str(tmp)}, timeout=60)
+                    said = done.stdout.strip().splitlines()[-1:] or [done.stderr]
+                    folder, saved = said[0].rsplit(" ", 1)
+                    self.assertEqual(saved, "1", done.stderr)
+                    if end == "kill":
+                        with mock.patch.object(tempfile, "tempdir", str(tmp)):
+                            images_api.ImageGen(image_cfg(d))
+                    self.assertEqual(list(Path(d).rglob("llm-session-*")) + list(tmp.iterdir()), [])
+                    self.assertEqual(Path(folder).is_dir(), where == "out")      # the pictures of a folder someone chose stay
+                    if where == "out":
+                        self.assertEqual(len(list(Path(folder).glob("*.png"))), 1)
+                        self.assertEqual(list(Path(folder).glob("job-*")), [])
+
+    def test_another_running_servers_files_stay(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "out"
+            out.mkdir()
+            other = out / f"llm-session-{os.getppid()}-0123456789ab.bin"
+            other.write_bytes(b"kv")
+            images_api.ImageGen(image_cfg(d))
+            self.assertTrue(other.exists())
 
     def test_eager_reload(self):
         with tempfile.TemporaryDirectory() as d:
