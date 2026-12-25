@@ -14139,6 +14139,8 @@ int main(int argc, char** argv) {
         // [claude 12-25] a park copies up to gigabytes while the replies stood still (90K tokens: 587 ms, a hundred parks in 90 s of mixed load): between
         // two pieces of it the running slots get a window (set where they are known; STRATA_PARK_WINDOWS=0: as before)
         std::function<bool()> park_window;
+        bool park_failed = false;   // a window in it failed: the engine ends, whatever became of the park
+        int park_src = -1;          // the slot the starting request copies from after the park: no window that could take its cells
 #endif
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
@@ -14243,7 +14245,10 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             bool window_ok = true;
             struct Between { ~Between() { strata::core::g_kv_save_between = nullptr; } } between;
-            if (park_window) strata::core::g_kv_save_between = [&] { if (window_ok) window_ok = park_window(); };
+            if (park_window) strata::core::g_kv_save_between = [&] {
+                if (window_ok && !(window_ok = park_window())) park_failed = true;
+                strata::core::progress_at("request: parking the previous conversation");
+            };
 #endif
             const auto t0 = Clock::now();
             try {
@@ -14327,6 +14332,9 @@ int main(int argc, char** argv) {
             try { return park_current_body(held); }
             catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (park_failed) { err = "a batch window failed"; return false; }
+#endif
                 return true;
             }
         };
@@ -19275,11 +19283,22 @@ int main(int argc, char** argv) {
         static const bool park_windows = [] { const char* v = std::getenv("STRATA_PARK_WINDOWS"); return v == nullptr || v[0] != '0'; }();
         if (park_windows && tp_on) park_window = [&]() -> bool {
             if (in_prompt_read || !batch_on() || since_win() < 30.0) return true;
+            if (park_src >= 0 && park_src != admit_slot) {
+                // the starting request's source is another slot: its cells stay only while no window has to take runs from anybody, that is while nobody
+                // waits outside the pool and every live slot finds a free run (a window needs one more at most); one that ended uncached goes at the next sync
+                if (!bs[(size_t) park_src].active && !bs[(size_t) park_src].cached) return true;
+                if (g_kvp_cells > 0) {
+                    for (const auto& x : kvp.s) if (x.at == KvAt::parked) return true;
+                    if ((int64_t) kvp.free_runs.size() < kvp.live()) return true;
+                }
+            }
             int dev = 0;
             if (cudaGetDevice(&dev) != cudaSuccess) return false;
             in_prompt_read = true;
             std::string we;
-            const bool ok = batch_step() && tpv[0].wait_commit(we);
+            bool ok = false;
+            try { ok = batch_step() && tpv[0].wait_commit(we); }
+            catch (const std::exception& x) { std::fprintf(stderr, "strata batch: a window beside a request's start failed: %s\n", x.what()); }
             in_prompt_read = false;
             return cudaSetDevice(dev) == cudaSuccess && ok;   // (false: the park fails and with it the engine, as a failed window between requests)
         };
@@ -20666,6 +20685,12 @@ int main(int argc, char** argv) {
                             slot_ck = &c;
                         }
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-25] windows run while the outgoing conversation is parked (park_window): a running source adds checkpoints meanwhile, so the
+            // chosen one is held here (its bytes are shared, not copied)
+            ConvCheckpoint slot_ck_held;
+            if (slot_ck != nullptr && slot_source != admit_slot) { slot_ck_held = *slot_ck; slot_ck = &slot_ck_held; }   // (its own slot is not running; the checkpoint is moved out of it below)
+#endif
             // #2228: a checkpoint or the live state whose TOKENS this prompt starts with, deeper than what is reused, but
             // whose pictures differ (a picture is its grid and the hash of its embeddings: an image encoded again with
             // other bits - another encoder start, a CPU encoder that is not bit-reproducible - no longer matches).  The
@@ -20721,6 +20746,9 @@ int main(int argc, char** argv) {
             if (parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
+#if __has_include("strata/core/geometry_selected.hpp")
+            park_src = slot_source;
+#endif
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
             if (incoming && incoming->stage_images.size() != stages.size()) {
@@ -20810,6 +20838,7 @@ int main(int argc, char** argv) {
             }
 #if __has_include("strata/core/geometry_selected.hpp")
             slot_keep = -1;
+            park_src = -1;
 #endif
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)

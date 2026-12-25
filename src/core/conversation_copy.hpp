@@ -23,6 +23,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strata::core::conversation_detail {
@@ -137,6 +138,16 @@ inline cudaError_t bounce_prepare() {
 /// [claude 12-25] A snapshot's memory is fresh, and one thread's page faults hold a memcpy into it at 2-4 GB/s (memory written before: 21): a chunk
 /// is split over this thread and three helpers (512 MiB fresh: 4.2 -> 16 GB/s).  The helpers wait on a condition between copies and live as long as the
 /// process; a second copy at the same time (another device's) does its own memcpy.  STRATA_SNAPSHOT_THREADS=1: one thread, as before.
+#if defined(__linux__)
+/// The CPUs init (the parent, a container, taskset) gave this process, as its first thread had them before any pin: read when the program is loaded.
+inline const std::pair<bool, cpu_set_t> g_starting_cpus = [] {
+    std::pair<bool, cpu_set_t> r;
+    CPU_ZERO(&r.second);
+    r.first = sched_getaffinity(0, sizeof r.second, &r.second) == 0;
+    return r;
+}();
+inline bool starting_cpus(cpu_set_t& out) { out = g_starting_cpus.second; return g_starting_cpus.first; }
+#endif
 struct CopyCrew {
     std::mutex use, mu;
     std::condition_variable work, done;
@@ -158,8 +169,7 @@ inline void crew_copy(void* dst, const void* src, size_t bytes) {
 #if defined(__linux__)
                 cpu_set_t all;   // (the host thread that starts it sits on one CPU)
                 CPU_ZERO(&all);
-                for (int i = 0; i < CPU_SETSIZE; ++i) CPU_SET(i, &all);
-                (void) sched_setaffinity(0, sizeof(all), &all);
+                if (starting_cpus(all)) (void) sched_setaffinity(0, sizeof(all), &all);
 #endif
                 unsigned seen = at;
                 std::unique_lock<std::mutex> lk(c.mu);
