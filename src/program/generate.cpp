@@ -20031,6 +20031,11 @@ int main(int argc, char** argv) {
                 tp_state_tp = false;
                 ra.moved = false;
             }
+            if (ra.use || (!ra.on && sp.ahead_held())) {   // [claude 12-24] left behind by a request that ended between its start and its read: it is nobody's
+                ra.use = false;
+                ++ra.dropped;
+                sp.ahead_drop();
+            }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
             if (o.prompt_cache <= 0 && live_promo && admit_slot >= 0 && want_cvec == cvec_cached && req_imgs.empty() &&
@@ -21763,13 +21768,12 @@ int main(int argc, char** argv) {
                     seg_ran = seg_cur.path;
                 }
 #if __has_include("strata/core/geometry_selected.hpp")
-                // read ahead by the pipeline, but this part goes another way (tensor parallel from some length on): from the start again
-                if (ra.use && (seg_cur.path == strata::program::segment_plan::Path::TP || seg_cur.path == strata::program::segment_plan::Path::DP)) {
+                if (ra.use && seg_cur.path != strata::program::segment_plan::Path::Pipe) {   // [claude 12-24] only the pipeline's run goes on from a held read: from the start here
                     ra.use = false;
                     ++ra.dropped;
                     sp.ahead_drop();
                     strata::core::session_zero(ss, g, nullptr, main_cs);
-                    cudaStreamSynchronize(main_stream);
+                    if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "the session did not start over"; return false; }
                     std::fprintf(stderr, "strata batch: the prompt read ahead to %lld is read again: its request is read by %s\n", (long long) ra.m,
                                  strata::program::segment_plan::path_name(seg_cur.path));
                 }
@@ -23116,10 +23120,14 @@ int main(int argc, char** argv) {
                 ++ra.dropped;
                 sp.ahead_drop();
             }
-            if (ra.use) {   // (never: every read of a fresh short prompt goes through the pipeline's run)
-                std::printf("ERR the prompt read ahead was not used by its request\n");
-                std::fflush(stdout);
-                return 1;
+            if (ra.use) {   // (never: every read of a fresh short prompt goes through the pipeline's run)  Read onto a session that already held it: this request fails, nothing else
+                ra.use = false;
+                ++ra.dropped;
+                sp.ahead_drop();
+                read_failed = true;
+                read_err = "the prompt read ahead was not used by its request";
+                pp_exact = false;
+                cancelled = true;
             }
 #endif
             if (!late_go && !refill(err)) {   // (STRATA_REFILL_DEFER: the loans go out after the first window)
