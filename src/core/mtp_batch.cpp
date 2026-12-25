@@ -4,6 +4,7 @@
 
 #include "strata/core/dflash2.hpp"
 #include "strata/core/bounded_wait.hpp"
+#include "strata/core/mixer_guard.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/own_dispatch.hpp"
@@ -328,6 +329,7 @@ bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::st
         std::fprintf(stderr, "strata mtp batch: %d rows, %d drafts, %d words: %zu launches\n", Tp, S, nv, nodes);
         it = execs_.emplace(key, x).first;
     }
+    STRATA_MIXER_LAUNCH(device_, cs_, "the batched MTP drafter's round");   // (debug builds)
     cudaError_t oe = cudaSuccess;
     const bool own = od_ != nullptr && od_->launch(it->second, 0, oe, [this](cudaGraphExec_t e) {
         for (auto& p : execs_) if (p.second == e) return true;

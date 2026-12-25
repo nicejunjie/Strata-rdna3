@@ -1,6 +1,9 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/mixer_guard.hpp"
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/core/mtp_batch.hpp"
 #endif
 #include "strata/core/pin_budget.hpp"
@@ -1600,6 +1603,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-20] mtpfast: a draft graph as own packets (own_dispatch.hpp) once its replay is verified, else hipGraphLaunch
 cudaError_t MtpDrafter::glaunch(cudaGraphExec_t x) {
+    STRATA_MIXER_LAUNCH(device_, cs_, "an MTP drafter's round");   // (debug builds)
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     // STRATA_MTP_OWN_DISPATCH=0: plain graph launches for the draft graphs (default: own packets)
     static const bool mtp_od = [] { const char* v = std::getenv("STRATA_MTP_OWN_DISPATCH"); return v == nullptr || v[0] != '0'; }();

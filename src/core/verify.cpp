@@ -8,6 +8,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/bounded_wait.hpp"
+#include "strata/core/mixer_guard.hpp"
 #include "strata/core/window_facts.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/mrope.hpp"
@@ -861,6 +862,7 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then,
     const cudaError_t prev = window_launched();   // (an earlier window's launch is always finished by now)
     if (prev != cudaSuccess) return prev;
 #if __has_include("strata/core/geometry_selected.hpp")
+    STRATA_MIXER_LAUNCH(device_, cs_, "a decode window", [this] { return launcher_ == nullptr || !launcher_->pending(); });   // (debug builds)
     if (!last_batch_ && ss_ != nullptr && ss_->gdn_lazy && ss_->gdn_lazy->dirty) gdn_settle(*ss_, ss_->gdn_lazy->stream != (void*) cs_);   // [claude 12-24] a solo window reads and writes the state itself
 #endif
 #if STRATA_QSA_DPF_LAYOUT
