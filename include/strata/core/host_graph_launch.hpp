@@ -99,7 +99,22 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (!worker_.joinable()) worker_ = std::thread([this] { loop(); });
-            job_ = Job{graph, then_graph, stream, device};
+            job_ = Job{graph, then_graph, stream, device, {}};
+            has_job_ = true;
+            error_ = cudaSuccess;
+            pending_.store(true, std::memory_order_release);
+        }
+        wake_.notify_one();
+        return cudaSuccess;
+    }
+    // `fn` (launches on `device`'s stream) on the worker, as a threaded launch(): the caller stays out of HIP until finish()
+    cudaError_t launch_fn(std::function<cudaError_t()> fn, int device) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!worker_.joinable()) worker_ = std::thread([this] { loop(); });
+            job_ = Job{};
+            job_.device = device;
+            job_.fn = std::move(fn);
             has_job_ = true;
             error_ = cudaSuccess;
             pending_.store(true, std::memory_order_release);
@@ -134,6 +149,7 @@ private:
         cudaGraphExec_t graph = nullptr, then_graph = nullptr;
         cudaStream_t stream = nullptr;
         int device = -1;
+        std::function<cudaError_t()> fn;   // set: this instead of the graphs
     };
     void loop() {
         int current = 0;
@@ -151,7 +167,7 @@ private:
                 selected = error == cudaSuccess;
                 current = job.device;
             }
-            if (error == cudaSuccess) error = cudaGraphLaunch(job.graph, job.stream);
+            if (error == cudaSuccess) error = job.fn ? job.fn() : cudaGraphLaunch(job.graph, job.stream);
             if (error == cudaSuccess && job.then_graph != nullptr) error = cudaGraphLaunch(job.then_graph, job.stream);
             lock.lock();
             error_ = error;

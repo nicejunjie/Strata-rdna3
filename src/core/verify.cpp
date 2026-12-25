@@ -912,7 +912,12 @@ cudaError_t Verifier::launch_window(cudaGraphExec_t graph, cudaGraphExec_t then,
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude] q4aql: the window's packets written into the stream's own HSA queue, without the packets' acquire fences
     // (the kernels acquire themselves) - own_dispatch.hpp.  Inline launches only; STRATA_OWN_DISPATCH=0: hipGraphLaunch.
-    if (is_launch_token(graph)) {   // [claude 12-24] a tape: always from this thread
+    if (is_launch_token(graph) && force_worker && od_ != nullptr)   // (a tape makes HIP calls too: hipStreamWaitValue64, hipStreamQuery)
+        return launcher_->launch_fn([this, graph, then] {
+            const cudaError_t te = od_->launch_tape(graph);
+            return te == cudaSuccess && then != nullptr ? commit_exec(then) : te;
+        }, device_);
+    if (is_launch_token(graph)) {   // [claude 12-24] a tape: from this thread
         cudaError_t te = od_ != nullptr ? od_->launch_tape(graph) : hipErrorInvalidResourceHandle;
         if (te == cudaSuccess && then != nullptr) te = commit_exec(then);
         return te;
