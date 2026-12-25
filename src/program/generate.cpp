@@ -19290,7 +19290,8 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         static const bool park_windows = [] { const char* v = std::getenv("STRATA_PARK_WINDOWS"); return v == nullptr || v[0] != '0'; }();
         if (park_windows && tp_on) park_window = [&]() -> bool {
-            if (in_prompt_read || !batch_on() || since_win() < 30.0) return true;
+            // (150 ms: a window every 30 ms made a refill of 0.2 s one of 1 s, and the requests behind it waited for that)
+            if (in_prompt_read || !batch_on() || since_win() < 150.0) return true;
             if (park_src >= 0 && park_src != admit_slot) {
                 // the starting request's source is another slot: its cells stay only while no window has to take runs from anybody, that is while nobody
                 // waits outside the pool and every live slot finds a free run (a window needs one more at most); one that ended uncached goes at the next sync
@@ -23682,6 +23683,13 @@ int main(int argc, char** argv) {
                 const bool win = windows_ok(at, to);
                 const bool late_now = win && late_w > 0 && o.batch == 0;
                 tr("part next", at, to);
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-25] a prompt's last parts are short (a few hundred tokens, then its last windows) and none of them stops for the replies: before each
+                if (tp_on && o.batch > 0 && park_window && !park_window()) {
+                    std::printf("ERR a batch window failed\n");
+                    return 1;
+                }
+#endif
                 // the state to the pair before the late copies go out: the hand-over syncs both devices, and would
                 // wait for the whole refill
                 // [claude] STRATA_REFILL_EARLY_TP=1 (with STRATA_REFILL_SDMA=1: copies on the SDMA engine's HSA queue,
