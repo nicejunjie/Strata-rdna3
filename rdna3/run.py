@@ -75,6 +75,8 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--no-vision", action="store_true", help="no image encoder (saves its RAM and start time)")
     ap.add_argument("--log", help="engine log file")
+    ap.add_argument("--debug", nargs="?", const="1", choices=["0", "1", "2"], metavar="LEVEL",
+                    help="write a report file to attach to a bug report (docs/TROUBLESHOOTING.md); 2 is slower")
     ap.add_argument("--print-config", action="store_true")
     a = ap.parse_args()
     cfg = config(a.setup, a.data, a.gpus, not a.no_vision)
@@ -88,7 +90,7 @@ def main():
     path.write_text(json.dumps(cfg, indent=1) + "\n")
     os.chdir(ROOT)
     argv = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(path),
-            "--host", a.host, "--port", str(a.port)]
+            "--host", a.host, "--port", str(a.port)] + ([f"--debug={a.debug}"] if a.debug is not None else [])
     os.execv(sys.executable, argv)
 
 
