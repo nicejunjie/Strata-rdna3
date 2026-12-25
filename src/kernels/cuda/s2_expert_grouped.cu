@@ -180,7 +180,7 @@ __global__ void swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
 }
 
 __global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, long long n_pairs,
-                                                   uint8_t* __restrict__ blocks, float* __restrict__ scales) {
+                                                   uint8_t* __restrict__ blocks, float* __restrict__ scales) { STRATA_KACQ();
     const long long n_blocks = n_pairs >> 5;
     const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (b >= n_blocks) return;
@@ -992,7 +992,7 @@ __global__ void __launch_bounds__(256) gu_grouped_t_kernel(const unsigned long l
                                                            const int32_t* __restrict__ ent_tok,
                                                            const uint8_t* __restrict__ x_q8_0,
                                                            const float* __restrict__ x_scales,
-                                                           float* __restrict__ gate_up, int cap_entries) {
+                                                           float* __restrict__ gate_up, int cap_entries) { STRATA_KACQ();
     constexpr int NC = H / 32;
     __shared__ int xs_w[8 * GMAX * NC];          // 20 KB: word j of entry k's chunk c at [j][k * NC + c]
     __shared__ int2 xs_dh[GMAX * NC];            // 5 KB: (dx as bits, hx)
@@ -1058,7 +1058,7 @@ __global__ void __launch_bounds__(256) down_grouped_t_kernel(const unsigned long
                                                              const int32_t* __restrict__ ent_dst,
                                                              const uint8_t* __restrict__ h_q8_0,
                                                              const float* __restrict__ h_scales,
-                                                             float* __restrict__ out) {
+                                                             float* __restrict__ out) { STRATA_KACQ();
     constexpr int NC = FF / 32;
     __shared__ int hs_w[8 * GMAX * NC];
     __shared__ int2 hs_dh[GMAX * NC];
@@ -1118,7 +1118,7 @@ namespace {
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
                                       long long blob, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
-                                      int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
+                                      int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) { STRATA_KACQ();
     __shared__ int e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
     const int i = threadIdx.x;
     const int e = i < n ? ids[i] : -1;

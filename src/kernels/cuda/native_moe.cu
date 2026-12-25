@@ -106,7 +106,7 @@ __global__ void combine_cpu_k10_vec4(const volatile float4* cpu4, const float4* 
                                      const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
                                      const float* __restrict__ weights, const float4* __restrict__ shared4,
                                      const float* __restrict__ sg, float4* __restrict__ output4, int64_t n4,
-                                     const volatile uint32_t* flag, uint32_t value) {
+                                     const volatile uint32_t* flag, uint32_t value) { STRATA_KACQ();
     const int64_t tk = blockIdx.y;
     __shared__ int hit[10];
     if (flag != nullptr && threadIdx.x == 0) {   // STRATA_WAIT_FUSE: the CPU-share wait in every block
@@ -159,7 +159,7 @@ __global__ void combine_cpu_k10_vec4(const volatile float4* cpu4, const float4* 
 __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
                                       const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
                                       const float* __restrict__ weights, const float4* __restrict__ shared4,
-                                      float4* __restrict__ output4, int64_t n4) {
+                                      float4* __restrict__ output4, int64_t n4) { STRATA_KACQ();
     const int64_t tk = blockIdx.y;
     __shared__ int hit_mask;
     if (threadIdx.x == 0) hit_mask = 0;
@@ -244,7 +244,7 @@ __global__ void combine_rows(const float* __restrict__ parts, const int32_t* __r
 }
 __global__ void combine_k10_vec4_rows(const float4* __restrict__ parts4, const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
                                       const float* __restrict__ weights, const float4* __restrict__ shared4,
-                                      float4* __restrict__ output4, int64_t n4) {
+                                      float4* __restrict__ output4, int64_t n4) { STRATA_KACQ();
     __shared__ int s_mask;
     const int64_t tk = blockIdx.y;
     const int mask = rows_mask(dst, count, 10, (int) tk, &s_mask);

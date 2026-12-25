@@ -30,11 +30,9 @@
 #include <string>
 #include <vector>
 
-#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/dflash2.hpp"   // [claude] q4dfuse: Df2Mat
 #include <memory>
 #include <mutex>
-#endif
 
 namespace strata::core {
 
@@ -222,20 +220,21 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
-#if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4lat: the prefix draft head (bind): the round reads the head's first n_dvocab_ rows unless a token at or past them
     // is in the last kHighWindow positions of the session, when it reads all n_full_ rows (exec_full_, the same round's graphs)
     static constexpr int64_t kHighWindow = 512;
-    static constexpr int32_t kSpecialFrom = 248044;   ///< Qwen4's control / added tokens (token_type != 1): the chat template's, not text
+    static constexpr int32_t kSpecialFrom = 248044;   ///< Qwen4 / Flash-Next control / added tokens (token_type != 1): the chat template's, not text
     bool high(int64_t tok) const { return tok >= n_dvocab_ && tok < kSpecialFrom; }
     int64_t n_full_ = 0;            ///< the whole head's rows when the prefix is in use (0: no prefix)
     int64_t last_high_ = -1;        ///< the last session position whose token is >= n_dvocab_
     bool use_full_ = false;         ///< recording / running the whole-head round
     cudaGraphExec_t exec_full_[kRows + 1] = {};
+#if __has_include("strata/core/geometry_selected.hpp")
     bool wide_ = false;                     ///< [claude 12-15] set_wide
     int wide_idx_ = 0;
     uint64_t wide_stride_ = 0;
     cudaGraphExec_t exec_post_ = nullptr;   ///< top-k + selector over this clone's logits (wide rounds)
+#endif
     // [claude 12-19] the draft head's context ring (STRATA_DF2_RING=R with a vocabulary file): the gathered head holds the file's
     // tokens + the control tokens (static) and R slots that take the tokens the session sees (prompt and replies), oldest out.
     // Shared by a drafter and its clones; the rows move in ring_flush, on the round's stream, before its graph.
@@ -257,7 +256,6 @@ private:
 public:
     int64_t full_rounds = 0;        ///< rounds that read the whole head
 private:
-#endif
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
@@ -268,6 +266,9 @@ private:
     const Dflash2Drafter* parent_ = nullptr;
 #endif
     bool timing_ = false;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+    class OwnDispatch* od_ = nullptr;      ///< [claude] q4aql: own-packet dispatch of the round graphs (own_dispatch.hpp); ~Dflash2Drafter deletes it
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4tp2: the draft head split (set_head_peer)
     bool hs_on_ = false;
@@ -280,7 +281,6 @@ private:
     int64_t hs_rows(int f) const { return f == 1 ? n_full_ : n_dvocab_; }
     cudaStream_t hs_cs_ = nullptr;          ///< the other card's stream
     cudaGraphExec_t hs_exec_[2] = {};       ///< the other card's part of a round, per set: wait, copy the q8_1 rows, its rows of the head, its partials, publish
-    class OwnDispatch* od_ = nullptr;      ///< [claude] q4aql: own-packet dispatch of the round graphs (own_dispatch.hpp); ~Dflash2Drafter deletes it
     uint8_t* hs_xq0_ = nullptr;             ///< (other card) the head's q8_1 rows
     float* hs_logits0_ = nullptr;           ///< (other card) [kDrafts][R - row0], the larger set's
     uint32_t* hs_scr0_ = nullptr;           ///< (other card) its partials, df2_topk's scratch layout
@@ -291,16 +291,11 @@ private:
     size_t hs_xq_bytes_ = 0;
     void hs_record_peer(cudaStream_t cs, int f);
     void hs_free();
-    // [claude] q4dfuse: the fused GEMM + elementwise launches (kernels/dflash2.hpp df2_gemm_*; STRATA_DF2_FUSE=0 turns them off)
-    bool fused_ = false;
-    int fmask_ = 0;
     bool shared_ = false;                   ///< [claude ms-20261214] a clone: blob_, dvocab_, dhead_ are the parent's
     /// draft() split for draft_many: stage the round (pre: graph, staging; false + err on failure), launch it on `cs`, read it back
     bool round_stage(const float* taps, int n_new, int64_t pos0, int32_t anchor, bool& eager, std::string& err);
     bool round_launch(cudaStream_t cs, int n_new, std::string& err);
     void round_finish(int n_new, int64_t pos0, int32_t* drafts, float* probs);
-    kernels::Df2Mat mat(const std::string& name, float* out) const;
-    uint8_t* xqp2_ = nullptr;               ///< the second planar activation buffer (a fused launch reads one and writes the other)
     // [claude 12-15] the batched round (draft_many, STRATA_DF2_BATCH): every wide slot's block rows through each GEMM once
     struct Batch;
     static Batch* batch_of(int device, bool create);
@@ -311,11 +306,16 @@ private:
     bool capture_ctx(int n, std::string& err);
     bool full_head_tail(cudaStream_t cs, std::string& err, bool do_head);
     static bool record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err);
-    float* xdp2_ = nullptr;
-    uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
     const Dflash2Drafter* hparent_ = nullptr;   ///< [claude 12-17] a clone's parent (its head split: the batched head's other half)
     static bool batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err);
 #endif
+    // [claude] q4dfuse: the fused GEMM + elementwise launches (kernels/dflash2.hpp df2_gemm_*; STRATA_DF2_FUSE=0 turns them off)
+    bool fused_ = false;
+    int fmask_ = 0;
+    kernels::Df2Mat mat(const std::string& name, float* out) const;
+    uint8_t* xqp2_ = nullptr;               ///< the second planar activation buffer (a fused launch reads one and writes the other)
+    float* xdp2_ = nullptr;
+    uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
 };
 
 }  // namespace strata::core

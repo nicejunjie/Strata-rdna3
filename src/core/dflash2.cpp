@@ -28,15 +28,12 @@
 #include <initializer_list>
 #include <stdexcept>
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4lat: the prefix draft head's whole-head rounds (exec_full_, n_full_ rows); the other shapes read exec_ / n_dvocab_
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
 #include "strata/core/own_dispatch.hpp"   // [claude] q4aql: the round graphs' own-packet dispatch
+#endif
+// [claude] q4lat: the prefix draft head's whole-head rounds (exec_full_, n_full_ rows)
 #define DF2_EXEC (use_full_ ? exec_full_ : exec_)
 #define DF2_HEAD_ROWS (use_full_ && n_full_ > 0 ? n_full_ : n_dvocab_)
-#else
-#define DF2_EXEC exec_
-#define DF2_HEAD_ROWS n_dvocab_
-#endif
 
 namespace strata::core {
 namespace {
@@ -69,16 +66,14 @@ Dflash2Drafter::~Dflash2Drafter() {
 #endif
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     delete od_;   // [claude] q4aql (the stream is synchronized)
     od_ = nullptr;
 #endif
     for (cudaGraphExec_t& e : exec_)
         if (e) cudaGraphExecDestroy(e);
-#if __has_include("strata/core/geometry_selected.hpp")
     for (cudaGraphExec_t& e : exec_full_)
         if (e) cudaGraphExecDestroy(e);
-#endif
     auto fr = [](void* p) { if (p) cudaFree(p); };
 #if __has_include("strata/core/geometry_selected.hpp")
     if (shared_) {   // [claude ms-20261214] a clone (clone_from): its staging, RoPE tables, host buffers, streams and events only
@@ -102,9 +97,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     fr(dvocab_); fr(dhead_);
-#if __has_include("strata/core/geometry_selected.hpp")
     fr(xqp2_); fr(xdp2_); fr(fcnt_);
-#endif
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
@@ -324,7 +317,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&part_, (size_t) kernels::kDf2MaxChunks * (size_t) std::max(NH_ * kRows, 8 * 32) * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
-#if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4dfuse: the fused launches (default on; STRATA_DF2_FUSE=0 off) need a second planar buffer and their counters
     {
         const char* fe = std::getenv("STRATA_DF2_FUSE");
@@ -337,7 +329,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
             if (ok) { cudaMemset(xqp2_, 0, (size_t) 5 * N_ * 8 + 4096); cudaMemset(xdp2_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4); cudaMemset(fcnt_, 0, 512 * 4); }
         }
     }
-#endif
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
@@ -414,7 +405,6 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         for (size_t i = 0; identity && i < vocab.size(); ++i) identity = vocab[i] == (int32_t) i;
         if (identity) vocab.clear();
     }
-#if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4lat: a vocabulary file that lists the head's first M rows in order is a prefix of the head: read in place
     // too (M rows, no gathered copy - the copy's VRAM pushed resident experts out).  The drafter only proposes; the
     // verify's output is unchanged.
@@ -424,23 +414,13 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         for (size_t i = 0; prefix && i < vocab.size(); ++i) prefix = vocab[i] == (int32_t) i;
         if (prefix) { head_rows = (int64_t) vocab.size(); vocab.clear(); }
     }
-    // The whole head (an identity vocabulary file, or none) drafts from its first kDf2HeadRows rows by default - the draft head's
-    // read was 0.71 ms of a 2.5 ms round - and a round reads the whole head while a text token at or past them (not a control token)
-    // is in the session's last kHighWindow positions (draft()).  Serve, 1 XTX: 46-prompt QA set 209.9 -> 221.6 tok/s, a Chinese set
-    // 176.8 -> 179.6, a 10-language set 157.9 -> 158.3 (every prompt within +-1); replies identical (the drafter only proposes).
-    // A fixed 131K / 200K prefix lost 11% / 4% on Spanish.  STRATA_DF2_HEAD_ROWS=M sets the prefix, 0 = the whole head always.
     int64_t full_rows = 0;
     if (vocab.empty() && head_rows == whole_rows) {
-        // [claude 12-19] 200K -> 131,072: draft 1.60 -> 1.40 ms/round on English/code (AMD-Engine prompts), Chinese 1.60 -> 1.56,
-        // 10 languages flat, replies identical (98,304 was 1.30 but Chinese 1.71: its whole-head rounds came more often)
         constexpr int64_t kDf2HeadRows = 131072;
         const char* hr = std::getenv("STRATA_DF2_HEAD_ROWS");
         const int64_t m = hr != nullptr ? std::atoll(hr) : kDf2HeadRows;
         if (m > 0 && m < head_rows) { full_rows = head_rows; head_rows = m; }
     }
-    // [claude 12-19] STRATA_DF2_RING=R (with a vocabulary file): the file's tokens + every control token stay; R more slots take the
-    // tokens the session sees (ring_note), so a reply's own rare words (names, identifiers, another language) can be drafted.
-    // The slots start with tokens outside the static set (distinct: a token is in the head at most once).
     int64_t ring_cap = 0, ring_static = 0;
     const void* const full_hw = hw;
     if (!vocab.empty()) {
@@ -458,7 +438,6 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             vocab.swap(v2);
         }
     }
-#endif
     if (!vocab.empty()) {
         int32_t* dv = nullptr;
         if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
@@ -474,15 +453,12 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-#if __has_include("strata/core/geometry_selected.hpp")
     if (full_rows > 0) {   // the whole-head rounds write the whole head's logits: the buffer holds them (bind_raw sizes it otherwise)
         if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) full_rows * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
         vram_ += (uint64_t) kDrafts * (uint64_t) full_rows * 4;
         n_full_ = full_rows;
     }
-#endif
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-#if __has_include("strata/core/geometry_selected.hpp")
     if (ring_cap > 0) {
         auto r = std::make_shared<Ring>();
         r->n_static = ring_static; r->cap = ring_cap; r->full = full_hw; r->row_bytes = row_bytes;
@@ -500,7 +476,6 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         std::fprintf(stderr, "strata dflash2: draft head ring: %lld static tokens + %lld ring slots (STRATA_DF2_RING)\n",
                      (long long) ring_static, (long long) ring_cap);
     }
-#endif
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
     return true;
@@ -519,12 +494,10 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     kernels::df2_gemm(mats, n, xq, xd, n_in, ncols, cs);
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 kernels::Df2Mat Dflash2Drafter::mat(const std::string& name, float* out) const {
     const Tensor& t = find(name);
     return kernels::Df2Mat{blob_ + t.off, out, (int) t.rows};
 }
-#endif
 
 #if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-18] the batch drafter's streams (slot clones, head split): the device's highest priority by default - C4 12.34 -> 12.28
@@ -555,7 +528,6 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
-#if __has_include("strata/core/geometry_selected.hpp")
             if (fused_ && (fmask_ & 8)) {   // [claude] q4dfuse: k / v and the ring write in one launch
                 df2_gemm_kv_ring(mat(kp, kc_), mat(vp, vc_), xqc_, xdc_, N_, n, f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l],
                                  kRing, eps_, fcnt_ + 256, cs);
@@ -563,7 +535,6 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
                 if (fork_) cudaEventRecord(ev_ctx_[l], cs);
                 continue;
             }
-#endif
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xqc_, xdc_);
             stamp("gemm:kp");
             df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs);
@@ -593,7 +564,6 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         stamp("embed_");
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
         stamp("df2_rms_quant");
-#if __has_include("strata/core/geometry_selected.hpp")
         // [claude] q4dfuse: 9 launches a layer instead of 14 (GEMM + its elementwise step fused, bitwise the same); the planar activations
         // alternate between xqp_ (A) and xqp2_ (B) so a fused launch never writes what its GEMM still reads
         for (int l = 0; fused_ && l < DF2_LAYERS(L_); ++l) {
@@ -635,9 +605,6 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             stamp("df2_conv_rms_quant");
         }
         for (int l = 0; !fused_ && l < DF2_LAYERS(L_); ++l) {
-#else
-        for (int l = 0; l < L_; ++l) {
-#endif
             const std::string p = "layers." + std::to_string(l) + ".";
             const float* base_a = f32(p + "attention_conv.base_kernel");
             const float* base_m = f32(p + "mlp_conv.base_kernel");
@@ -748,11 +715,11 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         err = std::string("dflash2: capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (own_dispatch_enabled()) {   // [claude] q4aql: the round graph's node count, and no tape left at this address
         size_t nodes = 0;
         if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
-        if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_);
+        if (od_ == nullptr) od_ = new OwnDispatch(device_, cs_, /*sync_on_capture=*/true);
         od_->note(DF2_EXEC[n], nodes);
     }
 #endif
@@ -770,14 +737,12 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     for (int i = 0; i < 8; ++i) h_meta_[i] = i;
     for (int n = 1; n <= kRows; ++n)
         if (!capture(n, taps, err)) return false;
-#if __has_include("strata/core/geometry_selected.hpp")
     if (n_full_ > 0) {
         use_full_ = true;
         for (int n = 1; n <= kRows; ++n)
             if (!capture(n, taps, err)) { use_full_ = false; return false; }
         use_full_ = false;
     }
-#endif
     graph_taps_ = taps;
     ms_capture = ms_since(t0);
     return true;
@@ -849,13 +814,11 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
-#if __has_include("strata/core/geometry_selected.hpp")
     // a token at or past the prefix (the anchor, or one of the session's last kHighWindow) - text that uses the head's later rows:
     // this round reads the whole head
     if (n_full_ > 0 && high(anchor)) last_high_ = pos0 + n_new;
     use_full_ = n_full_ > 0 && last_high_ >= 0 && last_high_ + kHighWindow > pos0 + n_new;
     if (use_full_) ++full_rounds;
-#endif
     if (!prof_ && !DF2_EXEC[n_new]) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
@@ -888,9 +851,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         return false;
     };
 #endif
-#if __has_include("strata/core/geometry_selected.hpp")
     if (ring_ && !ring_flush(cs_)) { err = "dflash2: the draft head ring's rows"; return false; }
-#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (timing_) cudaEventRecord(ev_a_, cs_);
     // [claude] df2q4 serve: the ring's rows of this session start at floor_ (begin_request), above where the window would start: the
@@ -918,11 +879,14 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         prof_collect();
     } else
     {
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     // [claude] q4aql: the round graph as own packets (own_dispatch.hpp); it waits on no host flag
     cudaError_t oe = cudaSuccess;
     if (od_ != nullptr && od_->launch(DF2_EXEC[n_new], 0, oe, [this](cudaGraphExec_t x) {
-            for (int i = 0; i <= kRows; ++i) if (exec_[i] == x || exec_full_[i] == x) return true;
+            for (int i = 0; i <= kRows; ++i) {
+                if (exec_[i] == x) return true;
+                if (exec_full_[i] == x) return true;
+            }
             return false; })) {
         if (oe != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(oe); return false; }
     } else
@@ -1006,7 +970,6 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     return true;
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 void Dflash2Drafter::ring_note(const int32_t* tok, int64_t n) {
     Ring& r = *ring_;
     std::lock_guard<std::mutex> lk(r.mu);
@@ -1044,22 +1007,17 @@ bool Dflash2Drafter::ring_flush(cudaStream_t s) {
     // the round's graph may go out as own packets on another queue (q4aql): the rows are in place before it starts
     return cudaEventRecord(r.done, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
 }
-#endif
 
 void Dflash2Drafter::note_rows(const int32_t* tok, int64_t n, int64_t pos0) {
     if (ring_pos_.size() != (size_t) kRing) ring_pos_.assign((size_t) kRing, -1);
     if (n <= 0 || pos0 < 0) return;
     if ((int64_t) seq_.size() < pos0 + n) seq_.resize((size_t) (pos0 + n), -1);   // (a gap below pos0 keeps its tokens or -1)
-#if __has_include("strata/core/geometry_selected.hpp")
     if (ring_) ring_note(tok, n);
-#endif
     for (int64_t i = 0; i < n; ++i) {
         const int64_t p = pos0 + i;
         seq_[(size_t) p] = tok[i];
         ring_pos_[(size_t) (p % kRing)] = p;
-#if __has_include("strata/core/geometry_selected.hpp")
         if (n_full_ > 0 && high(tok[i])) last_high_ = std::max(last_high_, p);
-#endif
     }
 }
 
@@ -1078,20 +1036,16 @@ int64_t Dflash2Drafter::begin_request(const int64_t* ids, int64_t n_ids, int64_t
     while (m < cmp && seq_[(size_t) m] == ids[m]) ++m;
     for (int64_t& rp : ring_pos_)
         if (rp >= m) rp = -1;   // built on other tokens (or about to be rewritten)
-#if __has_include("strata/core/geometry_selected.hpp")
     if (ring_ && n_ids > 0) {   // the prompt's tokens (its last ones last: they stay longest)
         std::vector<int32_t> t((size_t) n_ids);
         for (int64_t i = 0; i < n_ids; ++i) t[(size_t) i] = (int32_t) ids[i];
         ring_note(t.data(), n_ids);
     }
-#endif
     seq_.assign(ids, ids + n_ids);   // the target's session holds these tokens from here on (rows not written yet stay invalid in ring_pos_)
-#if __has_include("strata/core/geometry_selected.hpp")
     last_high_ = -1;
     if (n_full_ > 0)
         for (int64_t p = std::max<int64_t>(0, n_ids - kHighWindow); p < n_ids; ++p)
             if (high(ids[p])) last_high_ = p;
-#endif
     have_ctx_ = resume;
     check_ring_ = true;
     if (resume == 0) { floor_ = 0; return 0; }

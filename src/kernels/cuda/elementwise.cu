@@ -470,7 +470,7 @@ struct MappedCopies {
     MappedCopy c[8];
 };
 
-__global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
+__global__ void copy_from_mapped_multi_kernel(MappedCopies a) { STRATA_KACQ();
     const MappedCopy c = a.c[blockIdx.y];
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {

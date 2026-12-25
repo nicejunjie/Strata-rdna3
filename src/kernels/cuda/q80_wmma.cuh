@@ -109,8 +109,136 @@ __global__ void __launch_bounds__(256) kern(const Q80Block* __restrict__ w, Map 
     }
 #endif
 }
+template <int NC_MAX>
+__global__ void __launch_bounds__(256) kern_fast(const Q80Block* __restrict__ w, Map m, const Q81Block* __restrict__ x,
+                                                 float* __restrict__ y, int n_in, int n_out, int ncols) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    __shared__ float V[8][16][NC_MAX];
+    const int l = threadIdx.x & 31, b0 = threadIdx.x >> 5, r16 = l & 15, hi = l >> 4;
+    const bool valid_col = r16 < ncols;
+    const int row0 = (int) blockIdx.x * 16, bpr = n_in / 32;
+    const int row = row0 + r16 < n_out ? row0 + r16 : n_out - 1;
+    int pitch = bpr, prow = row;
+    if (m.pitch > 0) {
+        pitch = m.pitch;
+        int add = m.radd[0];
+#pragma unroll
+        for (int k = 1; k < 8; ++k) if (k < m.nr && row >= m.rlo[k]) add = m.radd[k];
+        prow = row + add;
+    }
+    const Q80Block* __restrict__ wrow = w + std::size_t(prow) * pitch;
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+#pragma unroll 2
+    for (int k = b0; k < bpr; k += 8) {
+        const Q80Block* wb = wrow + k + m.cadd + (k >> m.cshift) * m.cgap;
+        typedef i4 i4u __attribute__((aligned(2)));
+        const i4 A1 = *reinterpret_cast<const i4u*>(wb->qs);
+        const i4 A2 = *reinterpret_cast<const i4u*>(wb->qs + 16);
+        const float dme = __half2float(wb->d);
+        i4 B1 = i4{0, 0, 0, 0}, B2 = i4{0, 0, 0, 0};
+        float d1 = 0.0f;
+        if (valid_col) {
+            const Q81Block* xb = x + std::size_t(r16) * bpr + k;
+            const int* xq = reinterpret_cast<const int*>(xb->qs);
+            B1 = i4{xq[0], xq[1], xq[2], xq[3]};
+            B2 = i4{xq[4], xq[5], xq[6], xq[7]};
+            d1 = __low2float(xb->ds);
+        }
+        const i8 z = i8{0, 0, 0, 0, 0, 0, 0, 0};
+        const i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A2, true, B2,
+                     __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B1, z, false), false);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float d0 = __shfl(dme, 2 * i + hi, 32);
+            acc[i] = fmaf(d0 * d1, float(D[i]), acc[i]);
+        }
+    }
+    if (valid_col) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) V[b0][2 * i + hi][r16] = acc[i];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * ncols; e += 256) {
+        const int mr = e / ncols, c = e % ncols;
+        if (row0 + mr >= n_out) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) s += V[b][mr][c];
+        y[std::size_t(c) * n_out + row0 + mr] = s;
+    }
+#endif
+}
+
+template <int NC_MAX>
+__global__ void __launch_bounds__(256) kern_fast3(
+    const Q80Block* __restrict__ w1, float* __restrict__ y1, int n1,
+    const Q80Block* __restrict__ w2, float* __restrict__ y2, int n2,
+    const Q80Block* __restrict__ w3, float* __restrict__ y3, int n3,
+    const Q81Block* __restrict__ x, int n_in, int ncols) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    __shared__ float V[8][16][NC_MAX];
+    const int nb1 = n1 >> 4, nb2 = n2 >> 4;
+    const int bid = (int) blockIdx.x;
+    const Q80Block* __restrict__ w = w1;
+    float* __restrict__ y = y1;
+    int n_out = n1, row0 = bid * 16;
+    if (bid >= nb1 + nb2) { w = w3; y = y3; n_out = n3; row0 = (bid - nb1 - nb2) * 16; }
+    else if (bid >= nb1) { w = w2; y = y2; n_out = n2; row0 = (bid - nb1) * 16; }
+    const int l = threadIdx.x & 31, b0 = threadIdx.x >> 5, r16 = l & 15, hi = l >> 4;
+    const bool valid_col = r16 < ncols;
+    const int bpr = n_in / 32;
+    const Q80Block* __restrict__ wrow = w + std::size_t(row0 + r16) * bpr;
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+#pragma unroll 2
+    for (int k = b0; k < bpr; k += 8) {
+        const Q80Block* wb = wrow + k;
+        typedef i4 i4u __attribute__((aligned(2)));
+        const i4 A1 = *reinterpret_cast<const i4u*>(wb->qs);
+        const i4 A2 = *reinterpret_cast<const i4u*>(wb->qs + 16);
+        const float dme = __half2float(wb->d);
+        i4 B1 = i4{0, 0, 0, 0}, B2 = i4{0, 0, 0, 0};
+        float d1 = 0.0f;
+        if (valid_col) {
+            const Q81Block* xb = x + std::size_t(r16) * bpr + k;
+            const int* xq = reinterpret_cast<const int*>(xb->qs);
+            B1 = i4{xq[0], xq[1], xq[2], xq[3]};
+            B2 = i4{xq[4], xq[5], xq[6], xq[7]};
+            d1 = __low2float(xb->ds);
+        }
+        const i8 z = i8{0, 0, 0, 0, 0, 0, 0, 0};
+        const i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A2, true, B2,
+                     __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, A1, true, B1, z, false), false);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float d0 = __shfl(dme, 2 * i + hi, 32);
+            acc[i] = fmaf(d0 * d1, float(D[i]), acc[i]);
+        }
+    }
+    if (valid_col) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) V[b0][2 * i + hi][r16] = acc[i];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * ncols; e += 256) {
+        const int mr = e / ncols, c = e % ncols;
+        float s = 0.0f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) s += V[b][mr][c];
+        y[std::size_t(c) * n_out + row0 + mr] = s;
+    }
+#endif
+}
+
 inline int min_cols() {
-    static const int v = [] { const char* e = std::getenv("STRATA_Q80_WMMA_MIN"); return e ? std::atoi(e) : 5; }();
+    static const int v = [] { const char* e = std::getenv("STRATA_Q80_WMMA_MIN"); return e ? std::atoi(e) : 1; }();
+    return v;
+}
+inline bool fast_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_Q80_WMMA_FAST"); return !(e != nullptr && e[0] == '0'); }();
     return v;
 }
 inline bool on() {
@@ -137,12 +265,39 @@ inline bool launch(const void* w, const MM* mm, const void* xq, float* y, int n_
     const unsigned grid = unsigned(n_out / 16);
     const Q80Block* W = static_cast<const Q80Block*>(w);
     const Q81Block* X = static_cast<const Q81Block*>(xq);
+    const bool fast = fast_on();
     for (int c0 = 0; c0 < ncols; c0 += 16) {
         const int nc = ncols - c0 < 16 ? ncols - c0 : 16;
         const Q81Block* Xc = X + std::size_t(c0) * (n_in / 32);
         float* yc = y + std::size_t(c0) * n_out;
-        if (nc > 8) kern<2><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
-        else kern<1><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
+        if (fast) {
+            if (nc > 8) kern_fast<16><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
+            else kern_fast<8><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
+        } else {
+            if (nc > 8) kern<2><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
+            else kern<1><<<grid, 256, 0, s>>>(W, m, Xc, yc, n_in, n_out, nc);
+        }
+    }
+    return true;
+}
+inline bool launch3(const void* w1, float* y1, int n1, const void* w2, float* y2, int n2,
+                    const void* w3, float* y3, int n3, const void* xq, int n_in, int ncols, cudaStream_t s) {
+    if (!on() || !fast_on() || ncols < 1 || n_in <= 0 || n_in % 32 != 0 ||
+        n1 <= 0 || n2 <= 0 || n3 <= 0 || (n1 | n2 | n3) % 16 != 0)
+        return false;
+    const unsigned grid = unsigned((n1 + n2 + n3) / 16);
+    const Q80Block* W1 = static_cast<const Q80Block*>(w1);
+    const Q80Block* W2 = static_cast<const Q80Block*>(w2);
+    const Q80Block* W3 = static_cast<const Q80Block*>(w3);
+    const Q81Block* X = static_cast<const Q81Block*>(xq);
+    for (int c0 = 0; c0 < ncols; c0 += 16) {
+        const int nc = ncols - c0 < 16 ? ncols - c0 : 16;
+        const Q81Block* Xc = X + std::size_t(c0) * (n_in / 32);
+        float* yc1 = y1 + std::size_t(c0) * n1;
+        float* yc2 = y2 + std::size_t(c0) * n2;
+        float* yc3 = y3 + std::size_t(c0) * n3;
+        if (nc > 8) kern_fast3<16><<<grid, 256, 0, s>>>(W1, yc1, n1, W2, yc2, n2, W3, yc3, n3, Xc, n_in, nc);
+        else kern_fast3<8><<<grid, 256, 0, s>>>(W1, yc1, n1, W2, yc2, n2, W3, yc3, n3, Xc, n_in, nc);
     }
     return true;
 }

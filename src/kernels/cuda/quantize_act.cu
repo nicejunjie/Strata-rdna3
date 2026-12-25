@@ -26,6 +26,7 @@
 #include "strata/kernels/swiglu.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kacq.cuh"
 
 #include <cuda_runtime.h>
 
@@ -48,7 +49,7 @@ constexpr int QK8_0 = 32;
 
 
 __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
-                                     long long n_blocks) {
+                                     long long n_blocks) { STRATA_KACQ();
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     quantize_q8_0_block(x + b * QK8_0, blocks + b * 34);
@@ -77,7 +78,7 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
 /// path is the reference - C1 passes on it - so the hit path is brought to it, not the reverse.
 #if defined(__HIPCC__)   // AMD keeps the thread-a-block kernel
 __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
-                                            float* __restrict__ scales, long long n_blocks) {
+                                            float* __restrict__ scales, long long n_blocks) { STRATA_KACQ();
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     quantize_q8_0_scaled_block(x + b * QK8_0, blocks + b * 34, scales + b);
@@ -87,7 +88,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
 // A warp a block, lane i on value i: the block's |max| is a max over the same values (0 for none above it, as the
 // serial scan from 0 through fmaxf), so every byte is the per-thread loop's.
 __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
-                                            float* __restrict__ scales, long long n_blocks) {
+                                            float* __restrict__ scales, long long n_blocks) { STRATA_KACQ();
     const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int i = (int) (threadIdx.x & 31);
     if (b >= n_blocks) return;

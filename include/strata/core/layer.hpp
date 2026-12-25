@@ -420,7 +420,7 @@ bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* n
 #endif
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, int64_t dirty_cells = -1);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

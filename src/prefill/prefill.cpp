@@ -585,6 +585,18 @@ inline bool pf_hcdown() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] == '1'; }();
     return v;
 }
+inline int64_t pf_hcdown_min_t() {
+    static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 256; }();
+    return v;
+}
+inline int64_t pf_gemm_min_t() {
+    static const int64_t v = [] {
+        if (const char* e = std::getenv("STRATA_PF_GEMM_MIN_T")) return (int64_t) std::atoll(e);
+        if (const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T")) return (int64_t) std::atoll(e);
+        return (int64_t) 256;
+    }();
+    return v;
+}
 constexpr int64_t XN_PAD = 64;
 // S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
 // hipBLASLt's own k order (bitwise: strata_pf_hcdown_exact_bf16), xn16 written with token stride 10240 + 64 (the inject
@@ -1185,7 +1197,7 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
-    cudaStream_t cs = nullptr, copy = nullptr;
+    cudaStream_t cs = nullptr, copy = nullptr, copy2 = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
@@ -1694,6 +1706,7 @@ void Prefill::release() {
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->copy2) cudaStreamSynchronize(impl_->copy2);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->hist_dev) { cudaFree(impl_->hist_dev); impl_->hist_dev = nullptr; }   // [claude] route_hist
     if (impl_->tp_cs) { cudaStreamSynchronize(impl_->tp_cs); cudaStreamDestroy(impl_->tp_cs); impl_->tp_cs = nullptr; }   // [claude] TP prefill
@@ -1713,6 +1726,7 @@ void Prefill::release() {
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
     }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    if (impl_->copy2) cudaStreamDestroy(impl_->copy2);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
@@ -2119,6 +2133,15 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.tok_up.init((size_t) chunk);
     }
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    {
+        static const bool dual_copy_on = [] {
+            const char* v = std::getenv("STRATA_PREFILL_DUAL_COPY");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (dual_copy_on && cudaStreamCreateWithFlags(&m.copy2, cudaStreamNonBlocking) != cudaSuccess) m.copy2 = nullptr;
+    }
+#endif
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
@@ -2542,6 +2565,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         return false;
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
+        (m.copy2 && cudaStreamSynchronize(m.copy2) != cudaSuccess) ||
         (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
@@ -3576,7 +3600,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     {
         static const bool on = [] { const char* v = std::getenv("STRATA_PF_BF16W"); return v == nullptr || v[0] != '0'; }();
         const int64_t n = w->ne1 > 0 ? w->ne1 : 1, k = w->ne0;
-        if (on && X_lo == nullptr && !x_f16 && (ldx == 0 || ldx == k) && (ldy == 0 || ldy == n) && T >= 64 && n >= 64 &&
+        if (on && X_lo == nullptr && !x_f16 && (ldx == 0 || ldx == k) && (ldy == 0 || ldy == n) && T >= pf_hcdown_min_t() && n >= 64 &&
             n <= 1024 && k % 64 == 0 && w->q8_scale == nullptr && ((uintptr_t) X % 16) == 0 &&
             strata_pf_hcdown_bf16(X, k, wb, wb, n, 0, Y, Y, T, k, stream ? stream : gm.stream()))   // (ni 0: the second weight / output are never touched)
             return true;
@@ -4034,7 +4058,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                       std::to_string((long long) m.r_cap) + "): STRATA_TP_PREFILL_OWNROWS lays out TP reads only";
                 return false;
             }
-            const int64_t ldx_c = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() && !m.xn16_lo ? D + XN_PAD : D;
+            const int64_t hc_pad_min_t = std::max<int64_t>(pf_hcdown() ? pf_hcdown_min_t() : pf_switch_min_t(), 64);
+            const int64_t ldx_c = hc_pad() && T >= hc_pad_min_t && !gr_unfused() && !m.xn16_lo ? D + XN_PAD : D;
             // (the addresses below the allocation are never read or written: every access is buf + o0 * stride and on)
             m.emb = m.emb_a - o0 * N; m.bo = m.emb; m.R = m.R_a - rb * D; m.grs = m.grs_a - o0 * HC;
             m.xn16 = m.xn16_a - o0 * ldx_c; m.lo = m.lo_a - o0 * LR; m.lo16 = m.lo16_a - o0 * LR; m.inj = m.inj_a - o0 * HC;
@@ -4222,6 +4247,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return true;
         };
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+        ss.mark_dirty(p0 + T + 64);
+        if (dp_foreign_ != nullptr) dp_foreign_->mark_dirty(p0 + T + 64);
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
@@ -4505,23 +4532,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
         } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+        const bool use_copy2 = m.copy2 != nullptr && !tp && !ds_chunk && (m.ring % 2 == 0);
         auto issue_until = [&](size_t limit) {
             limit = std::min(limit, seq.size());
             while (issued < limit) {
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
+                const cudaStream_t cp = (use_copy2 && (sl & 1)) ? m.copy2 : m.copy;
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                if (m.stage_live[sl]) cudaStreamWaitEvent(cp, m.used[m.used_of[sl]], 0);
                 if (en.job < 0) {
-                    cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
+                    cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, cp);
                     ++stats_.experts_dma;
                 } else {
                     const uint8_t* hb = m.stager->wait(en.job);
-                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                    m.stager->issued_one(en.job, m.copy);
+                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, cp);
+                    m.stager->issued_one(en.job, cp);
                 }
-                cudaEventRecord(m.copied[sl], m.copy);
+                cudaEventRecord(m.copied[sl], cp);
                 m.stage_live[sl] = true;
                 stats_.ms_experts_host += ms_since(th);
                 ++stats_.experts_streamed;
@@ -4578,6 +4607,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
+                    const cudaStream_t cp = (use_copy2 && (sl & 1)) ? m.copy2 : m.copy;
                     const auto th = Clock::now();
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                     static const bool trc = std::getenv("STRATA_PF_TRACE") != nullptr;
@@ -4586,22 +4616,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     Clock::time_point tt = Clock::now();
                     if (m.stage_live[sl]) {
                         const int ev = m.used_of[sl];
-                        if (!(p1w && tp && ev == last_ev)) cudaStreamWaitEvent(m.copy, m.used[ev], 0);
+                        if (!(p1w && tp && ev == last_ev)) cudaStreamWaitEvent(cp, m.used[ev], 0);
                         last_ev = ev;
                     } else last_ev = -1;
                     lap(t_w, tt);
                     if (en.job < 0) {
-                        cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
+                        cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, cp);
                         lap(t_m, tt);
                         ++iss_dma;
                     } else {
                         const uint8_t* hb = m.stager->wait(en.job);
                         lap(t_s, tt);
-                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
+                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, cp);
                         lap(t_m, tt);
-                        m.stager->issued_one(en.job, m.copy);
+                        m.stager->issued_one(en.job, cp);
                     }
-                    cudaEventRecord(m.copied[sl], m.copy);
+                    cudaEventRecord(m.copied[sl], cp);
                     lap(t_r, tt);
                     if (trc && t_w + t_s + t_m + t_r > 500)
                         std::fprintf(stderr, "PFTRACE issuer idx=%zu job=%d dma=%d: waitev %.0f stager %.0f memcpy %.0f record %.0f ms (consumed %zu)\n",
@@ -4936,6 +4966,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             core::progress_at(what, layer, p0);
             const auto ts = Clock::now();
             const cudaError_t a = cudaStreamSynchronize(m.cs), b = cudaStreamSynchronize(m.copy);
+            if (m.copy2) (void) cudaStreamSynchronize(m.copy2);
             const double ms = ms_since(ts);
             if (ms > 250.0 || a != cudaSuccess || b != cudaSuccess)
                 std::fprintf(stderr, "strata pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
@@ -4991,7 +5022,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // (strata_pf_hcdown_bf16: X read once; hipBLASLt ran them at ~3 TFLOPS, 25-30 ms a chunk); FP32 sums in
                     // another k order (rounding-level).  STRATA_PF_SKINNY=0: hipBLASLt.
                     static const bool ple_wmma = [] { const char* v = std::getenv("STRATA_PF_SKINNY"); return v == nullptr || v[0] != '0'; }();
-                    if (ple_wmma && pw.key_bf16 != nullptr && e16_lo == nullptr && nb >= 64) {
+                    if (ple_wmma && pw.key_bf16 != nullptr && e16_lo == nullptr && nb >= pf_hcdown_min_t()) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                         if (!strata_pf_hcdown_bf16(e16, N, pw.value_bf16, pw.key_bf16, N, HD, val, key, nb, N, m.cs)) {
                             m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
@@ -5073,7 +5104,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (tp) cudaStreamWaitEvent(cs, m.tp_done, 0);   // [claude] TP prefill: this GPU's last copies have read their buffers
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
-                const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
+                const int64_t hc_pad_min_t = std::max<int64_t>(pf_hcdown() ? pf_hcdown_min_t() : pf_switch_min_t(), 64);
+                const int64_t ldx = hc_pad() && T >= hc_pad_min_t && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 // [claude] TP prefill: the hyper-connection read on this path's rows only (o0, To; the whole chunk otherwise)
@@ -5098,7 +5130,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(xn16_o, ldx, (const uint16_t*) wd->data, lo_o, To, LR, D);
-                } else if (wd->q8_scale == nullptr && ldx != D) {
+                } else if (wd->q8_scale == nullptr && ldx != D && To >= pf_hcdown_min_t()) {
                     if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !strata_pf_hcdown_bf16(xn16_o, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
@@ -5250,7 +5282,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             err = "prefill TP: the GDN conv's head half did not run"; return false;
                         }
                         pt.mark(kPfGdnRec, cs);
-                        const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                        const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                         const int64_t ly = ld_y > 0 ? ld_y : ZV;
                         auto rec = [&](int64_t t0, int64_t nt) -> bool {
                             if (gdn_recurrence_tp(state, hb_o + t0 * CQ, m.gate + t0 * HV, m.beta + t0 * HV, z_o + t0 * ZV,
@@ -5336,7 +5368,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
-                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                    ld_y);
                     pt.mark(kPfGdnOut, cs);
@@ -5553,7 +5585,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(at_o, To * kNHead, m.cs);
                     pt.mark(kPfQsaOut, cs);
-                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                     const int64_t la = ld_a > 0 ? ld_a : ZV;
                     uint16_t* const ah_o = m.attn_h + qb * la;
                     gate_attn(at_o, Qf_o, ah_o, To, m.cs, ld_a);
@@ -5822,7 +5854,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsaOut, cs);
-                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_gemm_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
@@ -6357,10 +6389,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             b.e1 = e;
                             if (run == 0 && k == k0) continue;
                             if (k > k0) {
-                                // one copy stream, in order: the batch's last blob covers the others
+                                // in order per copy stream: wait on the batch's last blob (and last of the other parity under dual copy)
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k - 1);
                                 cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+                                if (use_copy2 && k - k0 >= 2)
+                                    cudaStreamWaitEvent(m.cs, m.copied[(k - 2) % (size_t) m.ring], 0);
                             }
                             pt.mark(kPfGemmGU, cs);
                             if (fused_nat) {
@@ -7920,6 +7954,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
+    }
+    if (m.copy2) {
+        if (const cudaError_t cst = cudaStreamSynchronize(m.copy2); cst != cudaSuccess) {
+            err = std::string("prefill: expert copy2 stream: ") + cudaGetErrorString(cst);
+            return false;
+        }
     }
     if (kv_prefetch) {
         if (const cudaError_t cst = cudaStreamSynchronize(m.kv_copy); cst != cudaSuccess) {

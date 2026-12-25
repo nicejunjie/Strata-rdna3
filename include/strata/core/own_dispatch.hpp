@@ -108,7 +108,8 @@ struct OwnDispatchHsa {
 
 class OwnDispatch {
 public:
-    OwnDispatch(int device, cudaStream_t stream) : device_(device), stream_(stream) {}
+    OwnDispatch(int device, cudaStream_t stream, bool sync_on_capture = false)
+        : device_(device), stream_(stream), sync_on_capture_(sync_on_capture) {}
     OwnDispatch(const OwnDispatch&) = delete;
     OwnDispatch& operator=(const OwnDispatch&) = delete;
     ~OwnDispatch() {   // (the verifier synchronized its stream first)
@@ -158,6 +159,7 @@ private:
     struct Tape {
         int launches = 0;
         bool dead = false, ready = false;
+        hsa_queue_t* q = nullptr;                          // HSA queue captured on (defaults to q_)
         std::vector<hsa_kernel_dispatch_packet_t> cap;     // the first capture's kernel packets
         std::vector<std::vector<uint8_t>> cap_args;        // their kernel arguments
         std::vector<hsa_kernel_dispatch_packet_t> pk;      // the replay packets (headers in hdr)
@@ -304,18 +306,61 @@ private:
         return it == names_.end() ? std::string("?") : it->second;
     }
 
-    // the packets HIP wrote into the queue for one inline hipGraphLaunch
-    bool snap(cudaGraphExec_t graph, std::vector<hsa_kernel_dispatch_packet_t>& out, cudaError_t& err) {
+    // the packets HIP wrote into the queue for one inline hipGraphLaunch (checks q_ and all known stream queues, since
+    // ROCclr may submit an instantiated graph on a different hardware queue than the initial probe kernel ran on)
+    bool snap(cudaGraphExec_t graph, size_t nodes, std::vector<hsa_kernel_dispatch_packet_t>& out,
+              hsa_queue_t*& q_used, cudaError_t& err, uint64_t* w0_out = nullptr, uint64_t* w1_out = nullptr) {
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
-        const uint64_t w0 = h.load_write_index(q_);
+        std::vector<hsa_queue_t*> qs;
+        qs.push_back(q_);
+        for (unsigned long long qa : strata_streams::known_queues()) {
+            auto* q = (hsa_queue_t*) (uintptr_t) qa;
+            if (q == nullptr || q->base_address == nullptr || q->size == 0 || (q->size & (q->size - 1)) != 0) continue;
+            bool seen = false;
+            for (auto* e : qs) seen |= e == q;
+            if (!seen) qs.push_back(q);
+        }
+        std::vector<uint64_t> w0(qs.size(), 0), w1(qs.size(), 0);
+        (void) cudaStreamQuery(stream_);
+        for (size_t i = 0; i < qs.size(); ++i) w0[i] = h.load_write_index(qs[i]);
         err = cudaGraphLaunch(graph, stream_);
-        const uint64_t w1 = h.load_write_index(q_);
+        if (err == cudaSuccess) {
+            if (sync_on_capture_) (void) cudaStreamSynchronize(stream_);
+            else (void) cudaStreamQuery(stream_);
+        }
+        for (size_t i = 0; i < qs.size(); ++i) w1[i] = h.load_write_index(qs[i]);
         out.clear();
-        if (err != cudaSuccess || w1 <= w0 || w1 - w0 > q_->size) return false;
-        const auto* ring = (const hsa_kernel_dispatch_packet_t*) q_->base_address;
-        out.reserve(w1 - w0);
-        for (uint64_t k = w0; k < w1; ++k) out.push_back(ring[k & (q_->size - 1)]);
-        return true;
+        q_used = q_;
+        if (w0_out) *w0_out = w0[0];
+        if (w1_out) *w1_out = w1[0];
+        if (err != cudaSuccess) return false;
+        size_t best_adv = qs.size();
+        for (size_t i = 0; i < qs.size(); ++i) {
+            if (w1[i] <= w0[i] || w1[i] - w0[i] > qs[i]->size) continue;
+            if (best_adv == qs.size()) best_adv = i;
+            const auto* ring = (const hsa_kernel_dispatch_packet_t*) qs[i]->base_address;
+            std::vector<hsa_kernel_dispatch_packet_t> cand;
+            cand.reserve(w1[i] - w0[i]);
+            for (uint64_t k = w0[i]; k < w1[i]; ++k) cand.push_back(ring[k & (qs[i]->size - 1)]);
+            size_t lead = 0, nk = 0;
+            if (kernel_slice(cand, nodes, lead, nk)) {
+                out = std::move(cand);
+                q_used = qs[i];
+                if (w0_out) *w0_out = w0[i];
+                if (w1_out) *w1_out = w1[i];
+                return true;
+            }
+        }
+        if (best_adv < qs.size()) {
+            const auto* ring = (const hsa_kernel_dispatch_packet_t*) qs[best_adv]->base_address;
+            out.reserve(w1[best_adv] - w0[best_adv]);
+            for (uint64_t k = w0[best_adv]; k < w1[best_adv]; ++k) out.push_back(ring[k & (qs[best_adv]->size - 1)]);
+            q_used = qs[best_adv];
+            if (w0_out) *w0_out = w0[best_adv];
+            if (w1_out) *w1_out = w1[best_adv];
+            return true;
+        }
+        return false;
     }
     // [claude q4reg 12-10, issue #31] true when every page of [lo, hi) is mapped in this process (mincore: ENOMEM for a hole;
     // one syscall, no /proc/self/maps).  A host read through hsa_memory_copy of an unmapped source is a plain memcpy -> SIGSEGV.
@@ -379,22 +424,31 @@ private:
     // (The CP overwrites the whole first dword, header AND setup, so a consumed packet's dimension count is lost: it is
     // taken from the other capture when that one still had it, else 3 - the extents of the unused dimensions are 1.)
     static bool is_kernel(const hsa_kernel_dispatch_packet_t& p) { return p.kernel_object != 0 && p.workgroup_size_x != 0; }
-    static int kernel_prefix(const std::vector<hsa_kernel_dispatch_packet_t>& p) {
-        size_t nk = 0;
-        while (nk < p.size() && is_kernel(p[nk])) ++nk;
-        if (nk == p.size() || p.size() - nk > 2) return -1;
-        for (size_t i = nk; i < p.size(); ++i) {
+    static bool kernel_slice(const std::vector<hsa_kernel_dispatch_packet_t>& p, size_t nodes, size_t& lead, size_t& nk) {
+        // Allow up to 2 leading non-kernel sync/barrier packets (e.g. from prior hipStreamWaitValue64/hipStreamWaitEvent
+        // on this stream) before the contiguous run of `nodes` kernel packets, followed by 1-2 dependency-free barrier-ANDs.
+        lead = 0;
+        while (lead < p.size() && lead < 4 && !is_kernel(p[lead])) ++lead;
+        nk = 0;
+        while (lead + nk < p.size() && is_kernel(p[lead + nk])) ++nk;
+        if (nk != nodes) return false;
+        const size_t tail = p.size() - (lead + nk);
+        if (tail == 0 || tail > 3) return false;
+        for (size_t i = lead + nk; i < p.size(); ++i) {
             const auto* b = (const hsa_barrier_and_packet_t*) &p[i];
-            if (b->reserved0 != 0) return -1;
-            for (int d = 0; d < 5; ++d) if (b->dep_signal[d].handle != 0) return -1;
+            if (b->reserved0 != 0) return false;
+            for (int d = 0; d < 5; ++d) if (b->dep_signal[d].handle != 0) return false;
         }
-        return (int) nk;
+        return true;
     }
     bool capture(cudaGraphExec_t graph, Tape& t, size_t nodes, cudaError_t& err) {
         std::vector<hsa_kernel_dispatch_packet_t> p;
-        const bool got = snap(graph, p, err);
+        hsa_queue_t* q_used = q_;
+        uint64_t w0 = 0, w1 = 0;
+        const bool got = snap(graph, nodes, p, q_used, err, &w0, &w1);
         if (err != cudaSuccess) return true;   // the launch itself failed: the caller reports it
-        const int nk = got ? kernel_prefix(p) : -1;
+        size_t lead = 0, nk = 0;
+        const bool ok = got && kernel_slice(p, nodes, lead, nk);
         auto give_up = [&](const char* why) {
             t.dead = true;
             t.cap.clear();
@@ -404,15 +458,24 @@ private:
                              (void*) graph, nodes, why);
             return true;
         };
-        if (nk < 0 || (size_t) nk != nodes) {
-            // another stream's packets in the same queue, or a node HIP does not submit as one kernel packet: try once more
-            if (t.launches < kFirstCapture + 3) return true;
+        if (!ok) {
+            if (own_dispatch_log()) {
+                size_t ktot = 0, kfirst = p.size(), klast = 0;
+                for (size_t i = 0; i < p.size(); ++i)
+                    if (is_kernel(p[i])) { ++ktot; if (kfirst == p.size()) kfirst = i; klast = i; }
+                std::fprintf(stderr, "strata own-dispatch: card %d: exec %p (%zu nodes) capture try %d miss: got=%d q=%p w=[%llu..%llu] total=%zu lead=%zu nk=%zu ktot=%zu kspan=[%zu..%zu]\n",
+                             device_, (void*) graph, nodes, t.launches, (int) got, (void*) q_used, (unsigned long long) w0, (unsigned long long) w1, p.size(), lead, nk, ktot, kfirst, klast);
+            }
+            // another stream's packets in the same queue, or a node HIP does not submit as one kernel packet: retry before giving up
+            if (t.launches < kFirstCapture + 12) return true;
             return give_up("its packets do not map one kernel packet per node");
         }
+        if (lead > 0) p.erase(p.begin(), p.begin() + (std::ptrdiff_t) lead);
         p.resize(nk);
         std::vector<std::vector<uint8_t>> args;
         if (!snap_args(p, args)) return give_up("kernel arguments not readable");
         if (t.cap.empty()) {
+            t.q = q_used;
             t.cap = std::move(p);
             t.cap_args = std::move(args);
             return true;
@@ -429,11 +492,13 @@ private:
         }
         for (size_t i = 0; same && i < p.size(); ++i) if (t.cap[i].setup == 0) t.cap[i].setup = p[i].setup != 0 ? p[i].setup : 3;
         if (!same) {
+            t.q = q_used;
             t.cap = std::move(p);   // compare the next launch with this one
             t.cap_args = std::move(args);
             if (t.launches < kFirstCapture + 4) return true;
             return give_up("two launches did not submit the same packets");
         }
+        t.q = q_used;
         return build(graph, t, nodes);
     }
     bool build(cudaGraphExec_t graph, Tape& t, size_t nodes) {
@@ -491,27 +556,28 @@ private:
         t.cap_args.clear();
         t.ready = true;
         if (own_dispatch_log()) {
-            std::fprintf(stderr, "strata own-dispatch: card %d: exec %p (%zu nodes) captured: %zu packets, %d keep the packet acquire\n",
-                         device_, (void*) graph, nodes, n, keep);
+            std::fprintf(stderr, "strata own-dispatch: card %d: exec %p (%zu nodes) captured on q=%p: %zu packets, %d keep the packet acquire\n",
+                         device_, (void*) graph, nodes, (void*) (t.q != nullptr ? t.q : q_), n, keep);
             for (auto& kv : kept) std::fprintf(stderr, "strata own-dispatch:   keeps acquire x%d %s\n", kv.second, kv.first.c_str());
         }
         return true;
     }
     bool replay(Tape& t, cudaError_t& err) {
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
+        hsa_queue_t* rq = t.q != nullptr ? t.q : q_;
         const uint64_t n = t.pk.size();
         // room in the ring: the launch must never wait for the GPU (the window waits on host flags this thread serves)
-        if (h.load_write_index(q_) + n + 64 > h.load_read_index(q_) + q_->size) return false;
-        const uint64_t w = h.add_write_index(q_, n);
-        while (w + n > h.load_read_index(q_) + q_->size) {}   // (another producer raced in: its packets drain on their own)
-        auto* ring = (hsa_kernel_dispatch_packet_t*) q_->base_address;
-        const uint64_t mask = q_->size - 1;
+        if (h.load_write_index(rq) + n + 64 > h.load_read_index(rq) + rq->size) return false;
+        const uint64_t w = h.add_write_index(rq, n);
+        while (w + n > h.load_read_index(rq) + rq->size) {}   // (another producer raced in: its packets drain on their own)
+        auto* ring = (hsa_kernel_dispatch_packet_t*) rq->base_address;
+        const uint64_t mask = rq->size - 1;
         for (uint64_t i = 0; i < n; ++i) {
             hsa_kernel_dispatch_packet_t* p = &ring[(w + i) & mask];
             std::memcpy(((char*) p) + 4, ((const char*) &t.pk[i]) + 4, sizeof(*p) - 4);
             __atomic_store_n((uint32_t*) p, t.hdr[i], __ATOMIC_RELEASE);
         }
-        h.store_doorbell(q_->doorbell_signal, (hsa_signal_value_t) (w + n - 1));
+        h.store_doorbell(rq->doorbell_signal, (hsa_signal_value_t) (w + n - 1));
         --sig_next_;
         err = hipStreamWaitValue64(stream_, (void*) &sig_->value, (uint64_t) sig_next_, hipStreamWaitValueEq, ~0ull);
         return true;
@@ -519,6 +585,7 @@ private:
 
     int device_;
     cudaStream_t stream_;
+    bool sync_on_capture_ = false;
     bool broken_ = false;
     hsa_queue_t* q_ = nullptr;
     amd_signal_t* sig_ = nullptr;

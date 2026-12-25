@@ -6,9 +6,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
-#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/q8_1_finite.hpp"   // [claude] q4dec4: the merge + gate-quantize epilogue
-#endif
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -311,7 +309,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) { STRATA_KACQ();
     attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                                  part_acc, part_m, part_l, n_chunks, cap,
                                                                  scratch_stride);
@@ -327,7 +325,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* 
                                                                    float* __restrict__ part_acc,
                                                                    float* __restrict__ part_m,
                                                                    float* __restrict__ part_l, int n_chunks, int cap,
-                                                                   long long scratch_stride) {
+                                                                   long long scratch_stride) { STRATA_KACQ();
     attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
                                                       part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
@@ -341,7 +339,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* _
                                                                   float* __restrict__ part_acc,
                                                                   float* __restrict__ part_m,
                                                                   float* __restrict__ part_l, int n_chunks, int cap,
-                                                                  long long scratch_stride) {
+                                                                  long long scratch_stride) { STRATA_KACQ();
     attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
                                                   part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
@@ -558,7 +556,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
+#if defined(__HIPCC__) || __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4dec3: VB_ = cells whose V loads issue together in the value loop (4 = the loop below as it was)
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VB_ = 4>
 #else
@@ -690,7 +688,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         fold_cell<G>(acc, spt[c], v);
     };
     int c = 0;
-#if __has_include("strata/core/geometry_selected.hpp")
+#if defined(__HIPCC__) || __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4dec3: VB_ cells' V loads in flight at once (a 64-cell chunk is 16 dependent load round trips at 4 cells,
     // 4 at 16); every cell's value and its fold are the 4-cell loop's, in the same ascending order, so the sums are
     // unchanged bit for bit.  A group holding a masked cell leaves to the loops below, as there.
@@ -809,7 +807,7 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
                                                            const float* __restrict__ part_m,
                                                            const float* __restrict__ part_l, int n_chunks,
                                                            const int32_t* __restrict__ steps,
-                                                           float* __restrict__ attn, long long scratch_stride = 0) {
+                                                           float* __restrict__ attn, long long scratch_stride = 0) { STRATA_KACQ();
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -934,16 +932,14 @@ bool pre75_attn() {
 #endif  // ready-made CUDA engine
 }
 // `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
-#if defined(__HIPCC__) && __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4dec3: the q4 build's PR #540 kernel with 16 cells' V loads in flight (VB_ 16, bitwise the 4-cell loop);
+#if defined(__HIPCC__)
+// [claude] q4dec3: PR #540 kernel with 16 cells' V loads in flight (VB_ 16, bitwise the 4-cell loop);
 // STRATA_Q4_ATTN_VB=0 keeps the 4-cell loop
 static bool q4_attn_vb() {
     static const bool on = [] { const char* e = std::getenv("STRATA_Q4_ATTN_VB"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? (q4_attn_vb() ? attn_chunk_kernel_pre75<M, 8, true, 16> : attn_chunk_kernel_pre75<M, 8, true, 4>) : attn_chunk_kernel<M>)
-#elif defined(__HIPCC__)
-#define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>)
 #else
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
 #endif
@@ -971,8 +967,8 @@ int attn_merge_v2() {
         const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
-#if __has_include("strata/core/geometry_selected.hpp")
-    // [claude] q4dec3: the q4 build merges with attn_merge_v2_kernel (bitwise attn_merge_kernel: qsa_merge_daily_parity)
+#if defined(__HIPCC__) || __has_include("strata/core/geometry_selected.hpp")
+    // [claude] q4dec3: merge with attn_merge_v2_kernel (bitwise attn_merge_kernel: qsa_merge_daily_parity)
     // unless STRATA_ATTN_MERGE_V2=0
     return env >= 0 ? env : 1;
 #else
@@ -1006,8 +1002,8 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #if defined(STRATA_ATTN_PRE75_BUILT)
-#if __has_include("strata/core/geometry_selected.hpp") && defined(__HIPCC__)
-    // [claude] q4tail-20261207: PR #540's kernel by default in a geometry-selected (q4) build here, the verify window's
+#if defined(__HIPCC__)
+    // [claude] q4tail-20261207: PR #540's kernel by default on HIP, the verify window's
     // chunk pass - bitwise attn_chunk_kernel (same operands, same order); gfx1100, 1 XTX: 27 -> 17 us a call, window GPU
     // time T1/T3/T7 -0.24/-0.08/-0.10 ms.  STRATA_ATTN_PRE75=0 keeps attn_chunk_kernel (pre75_attn() is unchanged, so
     // the multi-slot paths keep their one-launch kernel)
@@ -1126,7 +1122,6 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4dec4: attn_merge_v2_kernel and then, per element, q4f_gate_quantize_kernel's code (native_mmvq.cu) on the
 // merged value: thread d of head h / query y is element i = (y * n_head + h) * HD + d of the gate launch, its 32-lane
 // quantization group is this block's wave (HD 256 = 8 waves of 32), so the warp max / sum see the same 32 values in the
@@ -1180,7 +1175,12 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_gq_kernel(const float* __res
     const size_t head = i / HD, channel = i % HD;
     const float raw = q_full[head * 2 * HD + HD + channel];
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
-    const float xi = a * sigmoid;
+    float xi = a * sigmoid;
+#if defined(__HIPCC__)
+    // Prevent LLVM from contracting `xi + shfl_xor(xi, 16)` into v_fmac_f32(a, sigmoid, ...),
+    // keeping warp_sum bit-exact with separate gate + quantize_q8_1 launches.
+    asm("" : "+v"(xi));
+#endif
     gated[i] = xi;
     const float amax = gq_warp_max(fabsf(xi));
     const float sum = gq_warp_sum(xi);
@@ -1214,7 +1214,6 @@ bool qsa_decode_attn_batch_gq(const float* q, const QsaAttnPools& pools, const i
     }
     return true;
 }
-#endif
 
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {

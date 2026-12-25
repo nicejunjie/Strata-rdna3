@@ -1243,6 +1243,25 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+        # Single-GPU profiles can require the engine's actual placement before publishing READY.
+        required = os.getenv("STRATA_REQUIRE_RESIDENT_EXPERTS")
+        if required:
+            slots = self.info.get("expert_slots_primary")
+            allow_grow = (env or os.environ).get("STRATA_ALLOW_KV_GROW", "0") == "1"
+            if allow_grow:
+                if str(slots) != required or "--kv-grow" not in args:
+                    self.close()
+                    raise EngineDied(f"need {required} experts with --kv-grow, got {slots} experts")
+                print(f"[strata] resident experts verified: {slots}, elastic KV (--kv-grow)", flush=True)
+            else:
+                if (str(slots) != required or self.info.get("kv_resident") != 0
+                        or "--no-prefill-borrow" not in args or "--kv-grow" in args
+                        or (env or os.environ).get("STRATA_KV_GROW", "0") != "0"
+                        or "--vram-elastic" in args):
+                    self.close()
+                    raise EngineDied(f"need {required} experts and fixed device KV with independent prompt buffers, "
+                                     f"got {slots} experts (kv_resident={self.info.get('kv_resident')})")
+                print(f"[strata] resident experts verified: {slots}, fixed KV, separate prompt buffers", flush=True)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -5162,7 +5181,12 @@ class Service:
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if self.family == "qwen4":                     # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
-            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+            rendered = self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+            if os.environ.get("STRATA_AUDIT_EFFORT") == "1":
+                level = next((x for x in ("off", "low", "high", "xhigh") if
+                              rendered.startswith("<|im_start|>system\nReasoning effort is set to " + x + ".")), "unknown")
+                print("[qa-header] " + level, flush=True)
+            return rendered
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -7167,7 +7191,10 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "service": "strata",
+                                 **({"expert_slots": svc.engine.info.get("expert_slots_primary"),
+                                     "kv_streaming": svc.engine.info.get("kv_resident") != 0}
+                                    if os.getenv("STRATA_REQUIRE_RESIDENT_EXPERTS") else {})})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -7308,6 +7335,13 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                # Magpie advertises several static IDs for one GPU. Never answer for an unloaded model.
+                if (os.getenv("STRATA_STRICT_MODEL") == "1" and
+                        path in ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens") and
+                        req.get("model") is not None and req["model"] not in svc.model_names()):
+                    self._json(404, {"error": {"type": "invalid_request_error", "code": "model_not_found",
+                                               "message": "The requested model is not loaded on this GPU."}})
+                    return
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))

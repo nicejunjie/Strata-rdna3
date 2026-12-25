@@ -67,10 +67,13 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
 
-#if __has_include("strata/core/geometry_selected.hpp")
 /// [claude] q4fuse: bf16_gemv_fp32_mmvf_multi(x, ldx, w -> y, ldy, n_out) and the same for (w2 -> y2, ldy2, n_out2), n_tok rows
 /// (1..8; 1 = the bf16_gemv_fp32_mmvf call), in ONE launch, bitwise those calls.  False: not applicable, nothing launched
-/// (STRATA_Q4_BFPAIR=0, STRATA_MMVF_ROWS=1, shapes).  Not compiled into the Flash-Next shape.
+/// (STRATA_Q4_BFPAIR=0, STRATA_MMVF_ROWS=1, shapes).
+bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
+                       const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok, void* stream);
+
+#if __has_include("strata/core/geometry_selected.hpp")
 /// [claude] q8xl-20261214: BF16 weight x FP32 rows for 1..8 contiguous rows (x[c * n_in], y[c * n_out]), the weight read
 /// once for all rows (16-byte loads, the rows staged in LDS), FP32 products and sums (exact: no activation rounding; the sum
 /// order differs from bf16_gemv_fp32_mmvf at rounding level).  False (nothing launched) when the shape does not fit
@@ -78,8 +81,6 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 bool q8xl_bf16_mmv(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols, void* stream);
 bool q8xl_split();
 bool q8xl_takes(int64_t n_in, int64_t n_out);   // [claude 12-16] true: this BF16 shape runs on q8xs at every row count   // [claude 12-16] STRATA_Q8XL_ALL=0: the old 1-2 / 7+ split (3-6 rows on mmvf pairs; bits depend on window size)
-bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
-                       const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok, void* stream);
 /// [claude 12-16] a TP slice read in place out of its full BF16 matrix through a map (WeightRef::map_*, element units: pitch =
 /// the full row's elements, row ranges rlo / radd, column ranges cw / cgap / cadd) on the mmvf order - each output bitwise
 /// bf16_gemv_fp32_mmvf_cols on a dense copy of the slice.  w2 != nullptr: a second mapped matrix on the same rows in the

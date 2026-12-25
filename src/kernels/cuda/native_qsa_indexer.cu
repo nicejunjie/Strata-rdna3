@@ -22,13 +22,9 @@
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/mrope.hpp"
-#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/native_rope.hpp"   // [claude] q4dec4: Q4NormRopeGroup (q4_nr_append)
-#endif
-#if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
-#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <atomic>
@@ -132,7 +128,7 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt) { STRATA_KACQ();
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
@@ -142,7 +138,7 @@ template <bool TAB>
 __global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                              float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
+                              float mscale, const int32_t* __restrict__ mtab, RopeTab rt) { STRATA_KACQ();
     const int i = blockIdx.x;
     float* tail = L.tail[i];
     if (L.tail_src[i] != nullptr) {
@@ -381,8 +377,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
-// [claude] q4fuse-20261206 (not compiled into the Flash-Next shape): a QSA layer's window appends in ONE launch - the
+// [claude] q4fuse-20261206: a QSA layer's window appends in ONE launch - the
 // int8 K/V cells (kv_append_q8_steps: kv_append_q8_kernel<true>), the indexer tail's snapshot (copy_from_mapped) and the
 // indexer keys (native_qsa_indexer_append_steps: append<TAB>).  They touch disjoint memory except the tail, which the
 // snapshot reads before the append writes it: block 0 copies the tail, __syncthreads, then runs append's body exactly;
@@ -780,5 +775,4 @@ bool q4_qsa_append(const Q4QsaAppendArgs& a, const QsaShapes& s, const RopeScali
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
     return true;
 }
-#endif
 } // namespace strata::kernels

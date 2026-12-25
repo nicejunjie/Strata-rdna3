@@ -65,7 +65,7 @@ struct AdaptGate {
 
 class NativeHead;
 class RemoteExpertOpt;
-#if __has_include("strata/core/geometry_selected.hpp")
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
 class OwnDispatch;   // [claude] q4aql: own_dispatch.hpp
 #endif
 
@@ -623,7 +623,7 @@ private:
     /// syncs or enqueues on cs_.  Null until the first launch.
     std::unique_ptr<GraphLauncher> launcher_;
     std::map<cudaGraphExec_t, size_t> graph_nodes_;   ///< #12: each instantiated graph's node count (launch_threaded)
-#if __has_include("strata/core/geometry_selected.hpp")
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     OwnDispatch* od_ = nullptr;   ///< [claude] q4aql: the window's own-packet dispatch (own_dispatch.hpp); null until used, ~Verifier deletes it
 #endif
     bool launch_pending() const { return launcher_ != nullptr && launcher_->pending(); }
