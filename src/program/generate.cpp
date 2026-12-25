@@ -13653,6 +13653,7 @@ int main(int argc, char** argv) {
         // then on the stages are not A's), and B's own request finds its first half done (`on`; `use`: this request is it)
         struct ReadAhead {
             bool on = false, moved = false, use = false;
+            bool cvec = true;            // the control vector's setting it was read with
             std::vector<int32_t> ids;
             int64_t m = 0;               // its tokens [0, m) went through the first stage
             int64_t first = -1;          // this request's read may be followed by a read-ahead when it ends here: the windows read the rest, on the pair
@@ -19925,6 +19926,17 @@ int main(int argc, char** argv) {
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+#if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-25] the control vector is one switch for every row of a window: a request that wants it the other way
+            // than the streams that are decoding would change their replies (and theirs its own)
+            if (strata::kernels::cvec().loaded() &&
+                std::any_of(bs.begin(), bs.end(), [&](const BSlot& s) { return s.active && s.cvec != (req_cvec != 0); })) {
+                std::printf("ERR bad request: the running streams use the control vector the other way (cvec=%d); try again when they have ended\n",
+                            req_cvec != 0 ? 0 : 1);
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -20697,7 +20709,7 @@ int main(int argc, char** argv) {
             if (resume == 0) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 static const bool ra_drop = [] { const char* v = std::getenv("STRATA_TEST_AHEAD_DROP"); return v != nullptr && v[0] == '1'; }();   // test only: every second one
-                ra.use = ra.on && admit_slot >= 0 && req_imgs.empty() && ra.ids.size() == cur.size() && std::equal(cur.begin(), cur.end(), ra.ids.begin()) &&
+                ra.use = ra.on && ra.cvec == want_cvec && admit_slot >= 0 && req_imgs.empty() && ra.ids.size() == cur.size() && std::equal(cur.begin(), cur.end(), ra.ids.begin()) &&
                          sp.ahead_held() && !(ra_drop && (ra.done + ra.dropped) % 2 == 1);
                 if (ra.on && !ra.use) { ++ra.dropped; sp.ahead_drop(); }
                 ra.on = false;
@@ -21935,6 +21947,7 @@ int main(int argc, char** argv) {
                     const std::vector<int64_t> nx64(nx.begin(), nx.end());
                     ra.on = sp.run_ahead(nx64.data(), m, 0, ae);
                     if (!ra.on) { ++ra.dropped; std::fprintf(stderr, "strata batch: read-ahead: %s\n", ae.c_str()); return; }
+                    ra.cvec = want_cvec;
                     ra.ids = std::move(nx);
                     ra.m = m;
                     static int said = 0;
