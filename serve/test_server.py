@@ -5196,7 +5196,7 @@ class SilentEngine(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 5)
         engine.proc.kill.assert_called_once()
         self.assertFalse(engine.alive())                          # the next request restarts it
-        self.assertIn("#481", engine.death_note())
+        self.assertIn("lost step", engine.death_note())
         self.assertNotIn("STOP", engine.proc.stdin.getvalue())    # nothing is listening: no STOP, no drain
 
     def test_death_note_finds_the_watchdog_line_under_a_long_trace(self):

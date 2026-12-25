@@ -3444,9 +3444,9 @@ class StrataEngine:
     def _silent(self, what: str, born: int | None = None) -> EngineSilent:
         """#481: end an engine that lost step with the server (its main thread waits for a command the server never
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
-        self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
+        self.silent_note = ("The engine and the server lost step (a very slow PC can raise "
                             "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
-                            "the end of the engine log to github.com/Niko1221/Strata/issues/481.")
+                            "the end of the engine log to github.com/nicejunjie/Strata-rdna3/issues.")
         said = f"{what}; the server ended the engine"
         if born is not None:                            # --batch: before the kill, so that its other requests say the same
             self.silenced = (born, said)
