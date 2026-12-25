@@ -16177,7 +16177,24 @@ int main(int argc, char** argv) {
         }
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-25] the steps passed since the last batch window: a standstill says where it went
+        struct GapMark { const char* what; Clock::time_point t; };
+        std::vector<GapMark> gap_marks;
+        auto gap_mark = [&](const char* what) { if (o.batch > 0 && gap_marks.size() < 256) gap_marks.push_back({what, Clock::now()}); };
+        auto gap_text = [&](Clock::time_point from) {
+            std::string s;
+            auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+            auto add = [&](const char* to, double d) { if (d >= 15.0) { char b[96]; std::snprintf(b, sizeof b, "%s%.0f to %s", s.empty() ? "" : ", ", d, to); s += b; } };
+            for (const GapMark& m : gap_marks) if (m.t >= from) { add(m.what, ms(m.t - from)); from = m.t; }
+            add("this window", ms(Clock::now() - from));
+            return s;
+        };
+#endif
         auto tr = [&](const char* what, long long a = -1, long long b = -1) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            gap_mark(what);
+#endif
             strata::core::debug::event(what, a, b);   // (--debug: kept in memory, printed when the engine dies)
             if (!trace) return;
             // (d trace, exitfix-20261121) the stamps' origin is the shared trace clock (trace_clock.hpp), so the checkpoint
@@ -18321,6 +18338,7 @@ int main(int argc, char** argv) {
         };
         // a stop is at least one window: it waits until the replies' share of the time that went by pays for one, 250 ms at most;
         // 500 ms where every running reply had a prompt of this one's size (nobody is served sooner by it: 4 prompts of 32K at once lost 6 %)
+        double grow_ms = 0;                          // of the window running now: before its launch
         double win_ms = 15.0;                        // what a window took lately
         auto stop_due = [&](double gap) {
             if (gap < read_slice_ms) return false;
@@ -18332,10 +18350,13 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             const auto win_t0 = Clock::now();
             struct WinEnd { std::function<void()> f; ~WinEnd() { f(); } } win_end{[&] {
-                last_win = Clock::now(); last_win_live = batch_on();
+                last_win = Clock::now(); last_win_live = batch_on(); gap_marks.clear();
+                if (const double ms = std::chrono::duration<double, std::milli>(last_win - win_t0).count(); ms >= 150.0)
+                    std::fprintf(stderr, "strata batch: a window took %.0f ms (%.0f of it moving streams in or out of the pool)\n", ms, grow_ms);
+                grow_ms = 0;
                 win_ms = 0.8 * win_ms + 0.2 * std::min(60.0, std::chrono::duration<double, std::milli>(last_win - win_t0).count());
             }};
-            if (const double gap = since_win(); gap >= 300.0) std::fprintf(stderr, "strata batch: the running replies stood still for %.0f ms\n", gap);
+            if (const double gap = since_win(); gap >= 300.0) std::fprintf(stderr, "strata batch: the running replies stood still for %.0f ms (%s)\n", gap, gap_text(last_win).c_str());
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
             const bool busy_before = strata::core::progress().busy.load();
@@ -18357,7 +18378,9 @@ int main(int argc, char** argv) {
                         bs[b].active = false;
                         bs[b].cached = false;
                     }
+                const auto t_grow = Clock::now();
                 if (!kvp_grow()) { std::printf("ERR %s\n", err.c_str()); return false; }
+                grow_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_grow).count();
             }
 #endif
             int S = 0;
@@ -20849,6 +20872,9 @@ int main(int argc, char** argv) {
             slot_keep = -1;
             park_src = -1;
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            gap_mark("the outgoing conversation parked");
+#endif
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
                 const auto t0 = Clock::now();
@@ -22485,6 +22511,9 @@ int main(int argc, char** argv) {
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
+#if __has_include("strata/core/geometry_selected.hpp")
+                    gap_mark("the read's last chunk");
+#endif
                     if (can && copy_to_slot(ys, pre, ye)) {
                         BSlot& sl = bs[(size_t) ys];
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
@@ -25713,6 +25742,9 @@ int main(int argc, char** argv) {
                         }
                     }
                     const auto tc4 = Clock::now();
+#if __has_include("strata/core/geometry_selected.hpp")
+                    gap_mark("slot taken");
+#endif
                     std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count());
                     if (trace) {   // STRATA_TRACE: the admission's phases (ms), from the drain before BGEN to this copy
