@@ -114,7 +114,10 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         const float a = values[pair], z = values[pair + ROT / 2];
                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
                     }
-                    if (key_page != nullptr) {   // (cell 0 completes nothing: the spare only)
+                    // (cell 0 completes nothing: the spare only.  A block without a run goes to the sink run, which streams share: it is always
+                    // past the stream's declared maximum - before a window every live stream holds the cells of its rows up to that maximum
+                    // (generate.cpp kvp_grow) - so only rows past the reply's end could read it)
+                    if (key_page != nullptr) {
                         if (pos == 0) dead[d] = y;
                         else pooled[std::size_t(key_page[b]) * D + d] = y;
                     } else {
