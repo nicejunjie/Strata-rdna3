@@ -553,6 +553,14 @@ static void leave_host_core() {
     if (CPU_COUNT(&now) > 0) (void) sched_setaffinity(0, sizeof now, &now);
 #endif
 }
+// The same for the other threads of a read: a two-card read's first path (the second runs on the host thread), both issuers, the copy threads and the
+// embedding rows' gather were four busy threads on one CPU.  STRATA_READ_OFF_HOST=0: as before
+static void read_thread_place() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_READ_OFF_HOST"); return !(e && e[0] == '0'); }();
+    if (on) leave_host_core();
+}
+#else
+static inline void read_thread_place() {}
 #endif
 struct HandWorker {
     std::mutex mu;
@@ -903,7 +911,10 @@ struct Stager {
                 strata::platform::name_this_thread("strata-stage");
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
-                else strata::aux_cpus::pin_current_thread();
+                else {
+                    strata::aux_cpus::pin_current_thread();
+                    read_thread_place();
+                }
                 work();
             });
         return true;
@@ -4308,6 +4319,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (ple_on && !ple_next.valid())
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
+                read_thread_place();
                 return ple_gather(c0, b, ple_next_err);
             });
         bool ple_pending = ple_on;
@@ -4355,6 +4367,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = next_mine(c0), b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
+                    read_thread_place();
                     return ple_gather(c1, b, ple_next_err);
                 });
             }
@@ -4706,6 +4719,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
                 strata::aux_cpus::pin_current_thread();
+                read_thread_place();
                 const core::OnDevice od(m.device);
                 // [claude] STRATA_TP_PREFILL_AHEAD (experiment, TP reads only): stream at most this share of the ring ahead
                 // of the compute, leaving the receive link room for the exchanges (1 = the whole ring, as before)
@@ -7968,6 +7982,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             } else
             next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
                 strata::aux_cpus::pin_current_thread();
+                read_thread_place();
                 return next_->run_impl(tokens + c0, T, p0, next_err_);
             });
             hand_buf_ ^= 1;
@@ -8633,6 +8648,7 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     std::string err_a;
     std::future<bool> fa = std::async(std::launch::async, [&] {
         strata::aux_cpus::pin_current_thread();
+        read_thread_place();
         bool r = a.run_impl(tokens, n, pos0, err_a);
         if (r && a.on_dp_done) {   // its device idle first: nothing of this prompt reads its buffers after this
             const core::OnDevice on(a.impl_->device);
@@ -9164,6 +9180,7 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     std::string err_a;
     std::future<bool> fa = std::async(std::launch::async, [&] {
         strata::aux_cpus::pin_current_thread();
+        read_thread_place();
         const bool r = a.run_impl(tokens, n, pos0, err_a);
         if (!r) { std::lock_guard<std::mutex> lk(a.dp_link_->mu); a.dp_link_->abort = true; }
         a.dp_link_->cv.notify_all();
