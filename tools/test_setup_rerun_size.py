@@ -9,6 +9,8 @@ install to a slower size.  The recommended size stays marked, every size stays a
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import sys
 import unittest
 from pathlib import Path

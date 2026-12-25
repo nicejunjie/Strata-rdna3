@@ -18,6 +18,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))

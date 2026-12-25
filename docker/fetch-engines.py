@@ -99,7 +99,7 @@ def fetch_one(feed: feedmod.Feed, pkg: feedmod.EnginePackage, out: Path, trusted
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--release-tag", help="the GitHub release tag, for example v0.2.3")
-    ap.add_argument("--repo", default="Niko1221/Strata", help="owner/name of the GitHub repository (default %(default)s)")
+    ap.add_argument("--repo", help="owner/name of the GitHub repository that has the release (needed with --release-tag)")
     ap.add_argument("--source", help="a release folder or base URL holding strata-feed.json(.sig) and the archives (instead of --release-tag)")
     ap.add_argument("--flavors", default=",".join(FLAVORS), help="comma separated; default: all (%s)" % ", ".join(FLAVORS))
     ap.add_argument("--out", type=Path, help="where the unpacked package folders go")
@@ -108,6 +108,8 @@ def main() -> int:
     a = ap.parse_args()
     if bool(a.release_tag) == bool(a.source):
         ap.error("give exactly one of --release-tag and --source")
+    if a.release_tag and not a.repo:
+        ap.error("--release-tag needs --repo OWNER/NAME: Strata-rdna3 publishes no ready-made engines, so there is no default place to fetch one from")
     if not a.list and not a.out:
         ap.error("--out is required")
     flavors = [f.strip() for f in a.flavors.split(",") if f.strip()]

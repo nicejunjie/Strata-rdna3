@@ -6,6 +6,8 @@ the latest release second, and a binary that says `engine=0.1.40.2` is read as (
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import sys
 import tempfile
 import unittest
@@ -31,15 +33,9 @@ class HotfixTag(unittest.TestCase):
         self.assertLess((0, 1, 42, 1), setup.MIN_ENGINE)    # 0.1.42.1 is replaced
         self.assertLess((0, 1, 40), setup.MIN_ENGINE)       # an installed 0.1.40 engine is replaced
 
-    def test_the_engine_zips_are_found_for_a_hotfix_tag(self):
-        # a hotfix that keeps CMakeLists.txt at the engine's version: the v0.1.40 release still holds the zips
-        bases = setup.prebuilt_bases(setup.PREBUILT_URL)
-        self.assertEqual(bases[0], setup.PREBUILT_TAG_URL.format(version=setup.source_version()))
-        self.assertEqual(bases[-1], setup.PREBUILT_URL)
-        # and if a four-part project version ever exists, its tag is tried first, the latest release is the fallback
-        with mock.patch.object(setup, "source_version", return_value="0.1.40.1"):
-            self.assertEqual(setup.prebuilt_bases(setup.PREBUILT_URL),
-                             ["https://github.com/Niko1221/Strata/releases/download/v0.1.40.1/", setup.PREBUILT_URL])
+    def test_only_the_named_address_is_asked(self):
+        self.assertIsNone(setup.PREBUILT_URL)
+        self.assertEqual(setup.prebuilt_base("https://example.org/dl"), "https://example.org/dl/")
 
     def test_an_engine_that_says_four_parts_is_read_as_four(self):
         with tempfile.TemporaryDirectory() as d:

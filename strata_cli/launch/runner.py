@@ -155,12 +155,12 @@ NO_ENGINE_NEXT = ("Update Strata (`strata update`) and run `strata launch` again
 
 STAGES = ("engine", "model", "config", "tune", "start", "access")
 
-NO_ENGINE_STEP = ("run `strata update` to get the newest engines and start again; if this stays, your graphics card is not one Strata supports yet, "
-                  "and the model files stay on this computer for when it is")
+NO_ENGINE_STEP = ("run ./setup.sh in the Strata folder: it compiles the engine for your AMD card and starts the model itself; "
+                  "the model files stay on this computer")
 
 #: no graphics card Strata can use at all (an Intel UHD/Iris only, an AMD APU-only laptop, a virtual machine, Windows on ARM)
 NO_GPU_PREFIX = "no graphics card that Strata can use was found"
-NO_GPU_STEP = ("Strata needs an NVIDIA or AMD graphics card, an Intel Arc card or an Apple Silicon Mac, and there is no CPU-only engine for this "
+NO_GPU_STEP = ("Strata needs an AMD Radeon graphics card, an Intel Arc card or an Apple Silicon Mac, and there is no CPU-only engine for this "
                 "computer. Run Strata on a computer that has one; the model files stay here")
 
 
@@ -561,6 +561,10 @@ class Runner:
             if stale:
                 self.notices.append(stale + " " + release_source.NO_RELEASES)
                 self.emit("engine", stale + " It is started as it is. " + release_source.NO_RELEASES, 100, level="warn")
+            elif report.get("backend") == "cuda":        # before the model is touched
+                raise LaunchError(release_source.NO_NVIDIA, "Nothing was downloaded.", 5)
+            elif report.get("backend") == "hip" and str(report.get("platform")).startswith("windows"):
+                raise LaunchError(release_source.NO_WINDOWS_ENGINE, "", 5)
             else:
                 # a better reason first: no graphics card Strata knows, or a package here that is for another card
                 self.no_engine(self._no_engine_words(None, report, release_source.NO_RELEASES))
@@ -1099,10 +1103,10 @@ class Runner:
         if cfg is None:
             raise LaunchError("The installer cannot set up this graphics card yet, and the files Strata would need to write the settings itself are not all there: "
                               + "; ".join(problems) + ".",
-                              "Use model files that were prepared on this computer already (folder + pack), or install on a computer with an NVIDIA or AMD card.", 5)
+                              "Use model files that were prepared on this computer already (folder + pack), or install on a computer with an AMD card.", 5)
         path = cat.root / f"strata-{tag}.json"
         adopt.write(path, cfg)
-        self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
+        self.notices.append("The downloader built into this Terminal sets up AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
                             f"run settings itself from the prepared model files already on this computer ({path.name}). Nothing was downloaded.")
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path

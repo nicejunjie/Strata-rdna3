@@ -9,7 +9,7 @@ vulnerability reporting: the repository's **Security** tab, **Report a vulnerabi
 a release, and credit you in the advisory unless you ask us not to.
 
 Ordinary hardening ideas and findings that are safe to discuss in public are welcome as an
-[issue](https://github.com/Niko1221/Strata/issues) (#544 collects audit findings) or as a pull request, which we
+[issue](https://github.com/nicejunjie/Strata-rdna3/issues) (#544 collects audit findings) or as a pull request, which we
 review like our own code.
 
 Supported: the latest release. Fixes go into the next release, not into older ones.
@@ -71,7 +71,7 @@ the model. The section above is about the engine's HTTP server. This is what the
 
 ### How far to trust `curl | sh` and `irm | iex`
 
-The Terminal installs with one line:
+The original project's Terminal installs with one line (Strata-rdna3 publishes no such files; clone the repository and build it):
 
 ```sh
 curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh

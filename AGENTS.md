@@ -15,8 +15,8 @@ or an Apple Silicon Mac. Version 0.2.3, engine 0.1.48. It has three parts:
 ## Installing Strata for a user
 
 This repository is **Strata-rdna3**, a fork tuned for AMD RX 7900 XTX cards (gfx1100). Its engine is compiled on the user's PC, so do
-**not** use the `install.sh` / `install.ps1` one-liners, `strata launch` or `strata update` here: they fetch the original Strata's
-ready-made engine, which has none of this fork's kernels.
+**not** use the original project's `install.sh` / `install.ps1` one-liners: they install its engine, which has none of this fork's kernels.
+NVIDIA cards are not supported: on a PC with only those, say so and point to https://github.com/Niko1221/Strata.
 
 1. Follow **[rdna3/README.md](rdna3/README.md)** from the top: system packages, `./setup.sh --setup --build --backend hip ...`, and
    the ready configs, started with `rdna3/run.py`. The Qwen4 build and its configs are in

@@ -60,7 +60,7 @@ export function rows<T extends RoleCard>(cards: T[] | null | undefined, vendor?:
 function pickVendor(cards: RoleCard[]): string | null {
   const makes = new Set(cards.filter(c => canRun(c) && c.vendor).map(c => c.vendor as string));
   if (makes.size <= 1) return [...makes][0] ?? null;
-  return makes.has('nvidia') ? 'nvidia' : cards[0]?.vendor ?? null;
+  return makes.has('amd') ? 'amd' : cards[0]?.vendor ?? null;
 }
 
 function eligible(cs: RoleCard[]): RoleCard[] {

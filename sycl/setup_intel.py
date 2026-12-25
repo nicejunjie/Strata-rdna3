@@ -151,7 +151,7 @@ def is_b_series(driver: str, devid: str = "") -> bool:
 
 
 B_SERIES_LINE = ("This Intel Arc B-series card is new to Strata and we have not tested it ourselves, so pictures and long answers may fail on it. "
-                 "If something fails, run again with --vision no to turn pictures off, and tell us at https://github.com/Niko1221/Strata/issues "
+                 "If something fails, run again with --vision no to turn pictures off, and tell us at https://github.com/nicejunjie/Strata-rdna3/issues "
                  "(say it is a B-series card and attach the engine log).")
 
 

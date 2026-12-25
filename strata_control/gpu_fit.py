@@ -71,7 +71,7 @@ def _vendor(card: dict) -> str | None:
 
 def pick_vendor(cards: list[dict], backend: str | None = None) -> str | None:
     """The make of card the engine drives: the installed (or detected) engine's, else the only make among the cards that count; with more
-    than one make, NVIDIA (the engine setup picks first), else the make of the card with the most memory. None: no card names a make."""
+    than one make, AMD (the cards this project is for), else the make of the card with the most memory. None: no card names a make."""
     named = vendor_of_backend(backend)
     if named:
         return named
@@ -79,8 +79,8 @@ def pick_vendor(cards: list[dict], backend: str | None = None) -> str | None:
     makes = {_vendor(c) for c in keep if _vendor(c)}
     if len(makes) <= 1:
         return next(iter(makes), None)
-    if "nvidia" in makes:
-        return "nvidia"
+    if "amd" in makes:
+        return "amd"
     return _vendor(keep[0])
 
 
@@ -107,7 +107,7 @@ def other_vendor_note(cards: list[dict], vendor: str | None) -> str | None:
     if not vendor:
         return None
     mine, others = for_vendor(usable_cards(cards)[0], vendor)
-    others = [c for c in others if _vendor(c) and not _shares_memory(c)]
+    others = [c for c in others if _vendor(c) not in (None, "nvidia") and not _shares_memory(c)]      # there is no NVIDIA build of this project
     if not others:
         return None
     best = max(others, key=lambda c: float(c.get("vram_gb") or 0))
@@ -240,7 +240,7 @@ def options(memory_gb: float, ram_gb: float | None, cards: list[dict], vendor: s
     vendor = vendor or pick_vendor(cards)
     mine, others = for_vendor(cards, vendor)
     keep, ignored = usable_cards(mine)
-    ignored = ignored + [{**c, "why_ignored": f"it needs the {VENDOR_NAME.get(_vendor(c), _vendor(c))} build of Strata, and this engine drives "
+    ignored = ignored + [{**c, "why_ignored": "NVIDIA cards are not supported" if _vendor(c) == "nvidia" else f"it needs the {VENDOR_NAME.get(_vendor(c), _vendor(c))} build of Strata, and this engine drives "
                                               f"{VENDOR_NAME.get(vendor, vendor)} cards"} for c in others]
     out: dict[str, Any] = {"options": [], "recommended": None, "ignored": ignored, "cards": len(keep), "vendor": vendor,
                            "other_vendor_note": other_vendor_note(cards, vendor)}

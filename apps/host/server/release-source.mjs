@@ -14,4 +14,6 @@ export function releaseSource(root) {
     return { ...NONE, ...found };
   } catch { return NONE; }
 }
+/** What a PC with only an NVIDIA card is told: "no_nvidia" of the same file (a test compares them). */
+export const NO_NVIDIA_MESSAGE = 'Strata-rdna3 is for AMD Radeon cards (made and tested for RDNA3). NVIDIA cards are not supported; the original Strata project supports them: https://github.com/Niko1221/Strata';
 export const NO_RELEASES_MESSAGE = 'This version of Strata has no release files to update from. Update the source instead: run update.sh or UPDATE.bat in its folder.';

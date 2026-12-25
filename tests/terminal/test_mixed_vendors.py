@@ -52,8 +52,8 @@ class GpuFitMixes(unittest.TestCase):
                 makes = {next(c["vendor"] for c in cards if c["index"] == i and c["vendor"] == vendor) for i in o["cards"]}
                 self.assertEqual(makes, {vendor}, o["key"])
 
-    def test_without_an_engine_named_the_default_is_nvidia_first(self):
-        self.assertEqual(G.pick_vendor([NV_5060TI, AMD_R9700]), "nvidia")
+    def test_without_an_engine_named_the_default_is_amd_first(self):
+        self.assertEqual(G.pick_vendor([NV_5060TI, AMD_R9700]), "amd")
         self.assertEqual(G.pick_vendor([AMD_R9700]), "amd")
         self.assertEqual(G.pick_vendor([NV_5060TI, AMD_R9700], "hip"), "amd")          # the installed engine decides
         self.assertEqual(G.pick_vendor([NV_5060TI, AMD_R9700], "cuda"), "nvidia")
@@ -88,7 +88,7 @@ class LaunchMix(unittest.TestCase):
         self.home = Home().__enter__()
         self.addCleanup(self.home.__exit__, None, None, None)
         self.hw = {**HW_12, "gpus": [NV_5060TI, AMD_R9700]}
-        p = mock.patch("strata_cli.launch.catalog.Catalog.installed_backend", return_value=None)
+        p = mock.patch("strata_cli.launch.catalog.Catalog.installed_backend", return_value="cuda")     # a person's own NVIDIA engine
         p.start()
         self.addCleanup(p.stop)
 
@@ -133,7 +133,8 @@ class LaunchMix(unittest.TestCase):
         cat = catalog(self.hw)
         mcp = cat.mcp
         hw = dict(self.hw)
-        mcp.Strata._engine_vendor(hw)
+        with mock.patch("strata_control.engine_component.status", return_value={"usable": True, "engine": {"backend": "cuda"}}):
+            mcp.Strata._engine_vendor(hw)
         self.assertEqual(hw["engine_vendor"], "nvidia")
         self.assertEqual(hw["gpu_note"], NOTE_AMD)
         usable = cat.strata.engine_gpus(hw)

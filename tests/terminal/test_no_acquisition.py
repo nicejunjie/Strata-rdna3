@@ -173,7 +173,7 @@ class StartNeverAcquiresTests(unittest.TestCase):
         eng.mkdir()
         (eng / setup.EXE).write_bytes(b"engine")
         # an engine older than this Strata expects: a start used to download the new one
-        (eng / "BUILD.json").write_text(json.dumps({"version": "0.1.1", "source": "prebuilt", "backend": "cuda",
+        (eng / "BUILD.json").write_text(json.dumps({"version": "0.1.1", "source": "prebuilt", "from": "https://example.org/", "backend": "cuda",
                                                     "archs": [86]}))
         self.cfg = self.root / "strata-q2_0.json"
         self.cfg.write_text(json.dumps({
@@ -198,6 +198,7 @@ class StartNeverAcquiresTests(unittest.TestCase):
         started = []
         with contextlib.ExitStack() as st:
             st.enter_context(mock.patch.object(setup, "ROOT", self.root))
+            st.enter_context(mock.patch.dict(os.environ, {"STRATA_TEST_NVIDIA": "1"}))      # the shared NVIDIA code
             st.enter_context(mock.patch.object(sys, "argv", ["setup.py", *argv]))
             st.enter_context(mock.patch.object(urllib.request, "urlopen", rec.urlopen))
             for n in ("run", "call", "Popen", "check_call", "check_output"):

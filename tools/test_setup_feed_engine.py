@@ -5,6 +5,8 @@ for its card from the signed update feed and installs its files in engine/.
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import json
 import sys
 import tempfile
@@ -38,6 +40,9 @@ class FeedEngine(unittest.TestCase):
             patch = mock.patch.object(setup, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        patch = mock.patch.dict(os.environ, {"STRATA_UPDATE_FEED": "https://example.org/feed"})     # a feed the person named
+        patch.start()
+        self.addCleanup(patch.stop)
         patch = mock.patch.object(setup.acquisition, "require", lambda what: None)
         patch.start()
         self.addCleanup(patch.stop)
@@ -58,6 +63,12 @@ class FeedEngine(unittest.TestCase):
         self.assertEqual((meta["version"], meta["source"]), ("0.1.46", "prebuilt"))
         self.assertEqual((self.eng / ".previous" / setup.EXE).read_bytes(), b"old")      # one generation to roll back to
 
+    def test_no_named_feed_asks_nothing(self):
+        os.environ.pop("STRATA_UPDATE_FEED")
+        with self.run_update() as run:
+            self.assertIsNone(setup.engine_from_feed(self.eng, updating=True))
+        run.assert_not_called()
+
     def test_no_feed_keeps_the_installed_engine(self):
         with self.run_update(code=6):
             self.assertIsNone(setup.engine_from_feed(self.eng, updating=True))
@@ -67,11 +78,11 @@ class FeedEngine(unittest.TestCase):
         gpu = {"arch": 89, "archs": [89], "vram_gb": 8.0, "index": 0}
         (self.eng / "BUILD.json").write_text(json.dumps({"version": "0.1.45", "source": "prebuilt", "archs": [89]}), encoding="utf-8")
         with mock.patch.object(setup, "engine_dir", lambda toolkit=13: self.eng),                 mock.patch.object(setup, "_urlopen", side_effect=OSError("HTTP Error 404")),                 mock.patch.object(setup, "engine_from_feed", return_value=self.eng) as feed:
-            got = setup.get_prebuilt(setup.PREBUILT_URL, gpu, "none", updating=True)
+            got = setup.get_prebuilt(None, gpu, "none", updating=True)
             self.assertEqual(got, self.eng)
             feed.assert_called_once()
             feed.reset_mock()
-            setup.get_prebuilt(setup.PREBUILT_URL, gpu, "none", updating=True, toolkit=12)
+            setup.get_prebuilt(None, gpu, "none", updating=True, toolkit=12)
             feed.assert_not_called()                      # the experimental CUDA 12 engine has no feed package here
 
     def test_the_minimum_is_the_0_2_engine(self):

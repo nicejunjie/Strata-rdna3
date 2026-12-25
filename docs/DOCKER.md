@@ -1,9 +1,13 @@
 # Strata in Docker
 
 Run Strata as a container: one command, nothing to install on the computer except Docker and your graphics card's driver.
-The images come with Strata's engine already built for your card, so nothing is compiled on your side. The model is
-downloaded on the first start into a volume (a download that stops continues where it stopped), and every later start goes
+The model is downloaded on the first start into a volume (a download that stops continues where it stopped), and every later start goes
 straight to serving.
+
+> **NVIDIA cards are not supported by Strata-rdna3**: [the original Strata project](https://github.com/Niko1221/Strata) supports them.
+
+> **Strata-rdna3 publishes no ready-made images**, and nothing here pulls the original project's. [Build the image yourself](#build-it-yourself)
+> first; the commands below use the tag you give it, for example `strata:0.2.3-rocm-gfx110x`.
 
 > **On this page:** [Which image](#which-image-for-which-card) · [One command per card](#one-command-per-card) ·
 > [Docker Compose](#docker-compose) · [Settings](#settings) · [The API key](#the-api-key) · [Connect your apps](#connect-your-coding-apps) ·
@@ -11,32 +15,22 @@ straight to serving.
 > [From the older image](#from-the-older-image) · [Build it yourself](#build-it-yourself)
 
 Docker on a **Mac** has no access to the Mac's graphics chip (no Metal): use the Mac app or the Terminal
-([MAC.md](MAC.md), [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md)). Docker Desktop on **Windows** passes NVIDIA cards through
-(WSL 2) but not Radeon or Arc cards; on Windows the app is the easier way for every card.
+([MAC.md](MAC.md), [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md)). Docker Desktop on **Windows** does not
+pass Radeon or Arc cards through.
 
 ## Which image for which card
 
 | Your graphics card | Image tag | Needs on the computer |
 | --- | --- | --- |
-| NVIDIA **RTX 20, 30, 40, 50** series (and the matching RTX A / Quadro cards) | `0.2.3-cuda13` | NVIDIA driver **580 or newer**, [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
-| NVIDIA **GTX 10 (Pascal), Tesla P100, V100 (Volta)**, or any NVIDIA card whose driver is **575 to 579** | `0.2.3-cuda12` | NVIDIA driver **575 or newer**, the same toolkit |
 | AMD **RX 9000** series and Radeon AI PRO R9700 (RDNA 4, gfx1200 / gfx1201) | `0.2.3-rocm-gfx120x` | the `amdgpu` kernel driver (Linux 6.8+) |
 | AMD **RX 7000** series (RDNA 3, gfx1100 / gfx1101 / gfx1102) | `0.2.3-rocm-gfx110x` | the `amdgpu` kernel driver |
 | AMD **Ryzen AI Max** ("Strix Halo", Radeon 8060S, gfx1151) | `0.2.3-rocm-gfx1151` | the `amdgpu` kernel driver |
-| Intel **Arc** A-series and B-series (including Arc Pro B70) | `0.2.3-sycl` (only for a release that carries the Intel engine package; otherwise [build it](#build-it-yourself)) | the `i915` or `xe` kernel driver; **prepared model files** (see [Intel](#intel-arc)) |
+| Intel **Arc** A-series and B-series (including Arc Pro B70) | `0.2.3-sycl` | the `i915` or `xe` kernel driver; **prepared model files** (see [Intel](#intel-arc)) |
 
-Size of the images on disk (built from the engine packages of the 0.2.0-beta release): `cuda13` 2.2 GB, `cuda12` 2.9 GB, `rocm-gfx120x` 2.8 GB,
-`rocm-gfx110x` 2.4 GB, `rocm-gfx1151` 1.5 GB; the download is about a third of that (measured on the 0.1.45 packages: `cuda13` 640 MB, `cuda12` 845 MB,
-`rocm-gfx120x` 505 MB, `rocm-gfx110x` 330 MB, `sycl` 450 MB). The model comes on top, on the first start.
+Size of the images on disk (measured on the original project's 0.2.0-beta packages): `rocm-gfx120x` 2.8 GB, `rocm-gfx110x` 2.4 GB,
+`rocm-gfx1151` 1.5 GB. The model comes on top, on the first start.
 
-Not sure which NVIDIA image? Take `cuda13` when `nvidia-smi` shows driver 580 or newer and the card is an RTX; otherwise `cuda12`.
 A wrong pick does no harm: the container starts, says in plain words that the engine does not fit this card, and stops.
-
-**Ready-made images are published from version 0.2.1 on**, to the GitHub Container Registry: `ghcr.io/niko1221/strata:<version>-<flavor>`
-(for example `0.2.3-cuda13`), and `ghcr.io/niko1221/strata:latest-<flavor>` for the newest release of that flavor. Pin the version
-tag if you want updates only when you decide. They are the original project's builds and do not have this repository's changes; for
-those, [build the image yourself](#build-it-yourself). The examples below use these images. If you built an image yourself
-([Build it yourself](#build-it-yourself)), use the tag you gave it (for example `strata:0.2.3-cuda13`) in their place.
 
 ## One command per card
 
@@ -45,15 +39,6 @@ Each command runs Strata in the background, keeps your files in the volume `stra
 `docker logs -f strata`. Already have the model's GGUF files? Add `-e MODEL_PATH=/models -v /your/folder:/models:ro` and nothing is
 downloaded for the model itself ([Files you already have](#files-you-already-have)).
 
-**NVIDIA**
-
-```sh
-docker run -d --name strata --gpus all -p 127.0.0.1:8080:8080 \
-  --ulimit memlock=-1:-1 --shm-size 2g --stop-timeout 120 \
-  -v strata-data:/data -e MODEL=IQ3_XXS -e API_KEY=$(openssl rand -hex 24) \
-  ghcr.io/niko1221/strata:0.2.3-cuda13
-```
-
 **AMD**
 
 ```sh
@@ -61,7 +46,7 @@ docker run -d --name strata --device /dev/kfd --device /dev/dri \
   --group-add video --group-add $(getent group render | cut -d: -f3) -p 127.0.0.1:8080:8080 \
   --ulimit memlock=-1:-1 --shm-size 2g --stop-timeout 120 \
   -v strata-data:/data -e MODEL=IQ3_XXS -e API_KEY=$(openssl rand -hex 24) \
-  ghcr.io/niko1221/strata:0.2.3-rocm-gfx120x
+  strata:0.2.3-rocm-gfx110x
 ```
 
 **Intel Arc**
@@ -70,7 +55,7 @@ docker run -d --name strata --device /dev/kfd --device /dev/dri \
 docker run -d --name strata --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
   -p 127.0.0.1:8080:8080 --ulimit memlock=-1:-1 --shm-size 2g --stop-timeout 120 \
   -v strata-data:/data -e MODEL=IQ3_S -e MODEL_PATH=/models -v /srv/gguf/IQ3_S:/models:ro \
-  -e API_KEY=$(openssl rand -hex 24) ghcr.io/niko1221/strata:0.2.3-sycl
+  -e API_KEY=$(openssl rand -hex 24) strata:0.2.3-sycl
 ```
 
 What the options are for: `--ulimit memlock=-1:-1` lets the engine pin the RAM it uses for the model, `--shm-size 2g` gives
@@ -83,7 +68,7 @@ To print the key you made: `echo` it before you start (it is in your shell histo
 
 ### Intel Arc
 
-Strata's downloader prepares NVIDIA and AMD cards. For an Arc card the container **uses prepared model files**: the model's
+Strata's downloader prepares AMD cards. For an Arc card the container **uses prepared model files**: the model's
 GGUF files in a folder you mount (`-v /srv/gguf/IQ3_S:/models:ro` and `-e MODEL_PATH=/models`), and the prepared pack and MTP
 layer in the data volume (`/data/Strata-data/packs/<model>` and `/data/Strata-data/mtp/rt`, made by the Intel installer on
 this or another computer, see [INTEL.md](INTEL.md)). Without them the container tells you which file is missing and stops.
@@ -92,19 +77,18 @@ GGUF files, so the GGUF folder should be on a fast SSD.
 
 ## Docker Compose
 
-Ready-made files are in [docker/compose/](../docker/compose): `docker-compose.nvidia.yml`, `docker-compose.amd.yml`,
-`docker-compose.intel.yml` and `.env.example`. Copy the one for your card and its `.env.example`, edit, start:
+Compose files are in [docker/compose/](../docker/compose): `docker-compose.amd.yml`, `docker-compose.intel.yml` and `.env.example`. Copy the one for your card and its `.env.example`, edit, start:
 
 ```sh
 cd docker/compose
-cp .env.example .env              # set MODEL=..., API_KEY=...
-docker compose -f docker-compose.nvidia.yml up -d
-docker compose -f docker-compose.nvidia.yml logs -f
+cp .env.example .env              # set STRATA_IMAGE=..., MODEL=..., API_KEY=...
+docker compose -f docker-compose.amd.yml up -d
+docker compose -f docker-compose.amd.yml logs -f
 ```
 
-For an AMD card also set `STRATA_IMAGE=` in `.env`: there is one image per card family (the top of `docker-compose.amd.yml` lists them).
+`STRATA_IMAGE=` in `.env` names the image you built; there is one per card family (the top of `docker-compose.amd.yml` lists the tags).
 
-They set what the commands above set: the GPU (`deploy.resources.reservations.devices` for NVIDIA, `/dev/kfd` and
+They set what the commands above set: the GPU (`/dev/kfd` and
 `/dev/dri` plus the `video` and `render` groups for AMD, `/dev/dri` for Intel), `ulimits.memlock`, `shm_size`, a two-minute
 `stop_grace_period`, the `strata-data` volume, and the port bound to `127.0.0.1`. To let other computers reach it, set
 `STRATA_BIND=0.0.0.0` in `.env` and keep a real `API_KEY`.
@@ -208,9 +192,9 @@ The health check asks `GET /v1/models` with the key. During the first download t
 ## Updating
 
 ```sh
-docker pull ghcr.io/niko1221/strata:0.2.3-cuda13      # the new tag (with a self-built image, build it again instead)
+# build the image again from the new version ("Build it yourself"), with a new tag
 docker stop strata && docker rm strata
-# run the same docker run command again with the new tag (compose: docker compose pull && docker compose up -d)
+# run the same docker run command again with the new tag (compose: docker compose up -d)
 ```
 
 The models, the prepared pack, your preset and tuning stay in the volume `strata-data`; nothing is downloaded again. A new
@@ -222,20 +206,6 @@ engine can make an old tuning result less useful: start once with `-e TUNE=quick
 **"The engine in this image does not match this computer's graphics card"** or the container stops right at the start.
 The card is not visible to the container, or the image is for another card. Check the options for your card in
 [the commands](#one-command-per-card) and the table in [Which image](#which-image-for-which-card).
-
-**NVIDIA: `could not select device driver "" with capabilities: [[gpu]]`, or `docker: Error response from daemon: unknown or
-invalid runtime name: nvidia`.** The NVIDIA Container Toolkit is missing or Docker was not told about it:
-
-```sh
-sudo apt install nvidia-container-toolkit          # or your distribution's package; see NVIDIA's install guide
-sudo nvidia-ctk runtime configure --runtime=docker
-sudo systemctl restart docker
-docker run --rm --gpus all ubuntu nvidia-smi       # must list your card
-```
-
-On Fedora / RHEL with Podman, use CDI: `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, then `--device nvidia.com/gpu=all`.
-If `nvidia-smi` inside the container works but Strata says the driver is too old, you picked `cuda13` with a driver below 580:
-use the `cuda12` image or update the driver.
 
 **AMD: `Permission denied` on `/dev/kfd`, or no card found.** The container needs the device files and your user (or the
 container's user) must be allowed to use them. Add `--device /dev/kfd --device /dev/dri` and the groups
@@ -283,11 +253,10 @@ is left alone: point `MODEL_PATH` at it. The container name, the volume and the 
 
 ## Build it yourself
 
-This is the way to get an image for a computer without registry access or after changing Strata. You need an engine package
-folder (made by `packaging/package_engine.py`, or fetched by `strata update` into a components folder) and Docker on Linux:
+You need an engine package
+folder (made by `packaging/package_engine.py`) and Docker on Linux:
 
 ```sh
-docker/build.sh --flavor cuda --engine ~/components/engine/0.1.45.3-linux-x86_64-cuda-cuda13 --tag strata:0.2.3-cuda13
 docker/build.sh --flavor hip  --engine ~/components/engine/0.1.45.3-linux-x86_64-hip-rx9070 --tag strata:0.2.3-rocm-gfx120x
 docker/build.sh --flavor sycl --engine ~/components/engine/<a-sycl-package-folder> --tag strata:0.2.3-sycl
 ```
@@ -299,28 +268,24 @@ to the system or the graphics driver (`packaging/binary_deps.py`); finally it ch
 library inside the finished image. A package that fails any of these stops the build. Nothing is pushed anywhere.
 `docker/smoke-test.sh` runs the checks we ran on real cards (serves, key, chat, tool call, monitor, clean stop, memory freed, restart); see its first lines for the variables.
 
-**From source.** `docker build -t strata:src .` in the repository compiles the CUDA 13 engine inside Docker, makes the package
-and puts it in the same kind of image (`--build-arg CUDA_ARCHITECTURES=89` for one card only, much faster). For a GTX 10, P100 or
-V100 build the CUDA 12 variant: `docker build -t strata:src-cuda12 --build-arg CUDA_IMAGE=nvidia/cuda:12.9.1-devel-ubuntu24.04
---build-arg CUDA_ARCHITECTURES="60;61;70;75;80;86;89" --build-arg BUILD_VISION=0 .` (the build turns on the Pascal / Volta code by itself
-when an architecture below 75 is listed, and names the package `cuda12` with driver 575.51). For AMD and Intel
-builds from source see [AMD_HIP.md](AMD_HIP.md) and [INTEL.md](INTEL.md); then package the result with
-`packaging/package_engine.py` and use `docker/build.sh`.
+**From source.** Compile the engine first ([AMD_HIP.md](AMD_HIP.md), [INTEL.md](INTEL.md)), package the result with
+`packaging/package_engine.py`, then use `docker/build.sh`. (The repository's `Dockerfile` target that compiles inside Docker is the original
+project's CUDA one; NVIDIA cards are not supported here.)
 
 ## Publishing the images (for maintainers)
 
 The images are built from the **engine packages of a release**, never from a build on the runner, so an image holds exactly the
-files the signed update feed names. Nothing publishes by itself: a maintainer starts the workflow, after the owner's OK.
+files the signed update feed names. Strata-rdna3 has published none so far. Nothing publishes by itself: a maintainer starts the workflow, after the owner's OK.
 
 1. Make the release first (its `strata-feed.json`, `strata-feed.json.sig` and the engine archives must be on the GitHub release).
 2. GitHub, **Actions, Docker images, Run workflow** ([.github/workflows/docker-images.yml](../.github/workflows/docker-images.yml); the file has to be on
    the default branch to show up). Inputs: the release tag (`v0.2.3`), the flavors (empty: every flavor the release has a package
    for), **push** and **latest**. Run it once with **push off**: it builds every image and publishes nothing (a dry run).
 3. Run it again with **push on**. It logs in to `ghcr.io` with the job's `GITHUB_TOKEN` (`packages: write`) and pushes
-   `ghcr.io/niko1221/strata:0.2.3-<flavor>` and `latest-<flavor>`. Turn **latest** off for a pre-release.
+   `ghcr.io/nicejunjie/strata-rdna3:0.2.3-<flavor>` and `latest-<flavor>`. Turn **latest** off for a pre-release.
 4. The first push creates each package as private. In the repository's Packages, open every package, **Package settings, Change
    visibility, Public**, and check it is linked to the repository (the image carries the `org.opencontainers.image.source` label).
-5. Check one pull from a computer that is not logged in: `docker pull ghcr.io/niko1221/strata:0.2.3-cuda13`.
+5. Check one pull from a computer that is not logged in: `docker pull ghcr.io/nicejunjie/strata-rdna3:0.2.3-rocm-gfx110x`.
 
 For each flavor the job runs [docker/fetch-engines.py](../docker/fetch-engines.py), which reads the release's signed feed (the
 Ed25519 key in `strata_control/update_keys.json`), downloads the package, and checks the archive's size and SHA-256, the manifest
@@ -338,7 +303,7 @@ the job starts the image once to see that the Terminal inside it runs.
 | `sycl` | `linux-x86_64`, sycl; **only when the feed lists one** (the 0.2.0-beta feed has none, so no Intel image is built from it) |
 
 A flavor the feed has no package for is left out, with a line in the log. The same steps run from a Linux computer with Docker:
-`docker/publish.sh --release-tag v0.2.3` builds everything and pushes nothing; add `--push` (after `docker login ghcr.io`) to publish.
+`docker/publish.sh --repo OWNER/NAME --image NAME --release-tag v0.2.3` builds everything and pushes nothing; add `--push` (after `docker login ghcr.io`) to publish.
 The images run on the runner without a graphics card, so the card checks (`docker/smoke-test.sh`) stay a manual step on a computer with the card.
 
 ## Tested

@@ -1,6 +1,6 @@
 @echo off
 rem Strata for Windows: the first run installs everything and starts the model; later runs just start it.
-rem Needs only an NVIDIA or AMD graphics driver. Python is installed for your user account if it is missing (no admin needed).
+rem For AMD Radeon cards (docs\AMD_HIP.md); NVIDIA cards are not supported. Needs only the AMD graphics driver. Python is installed for your user account if it is missing (no admin needed).
 setlocal
 rem Python reads and writes text as UTF-8, not in the Windows code page (cp1251, cp866, ...): a folder or user name with Cyrillic or other letters stays intact (#3202).
 set "PYTHONUTF8=1"
