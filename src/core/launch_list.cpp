@@ -129,8 +129,9 @@ hipError_t wire_piece(Wire& w, int wc, const Block& b, hipStream_t q, int qc, bo
     s.last = w1;
     return e != hipSuccess ? e : __real_hipStreamWaitEvent(q, w1, 0);
 }
-enum { DIRECT, WIRED, FAILED };
-/// Before a copy on `q`: DIRECT - every card it needs reaches both sides (chunks are opened for it where that is cheap); WIRED - done here.
+enum { DIRECT, OWN, WIRED, FAILED };
+/// Before a copy on `q`: DIRECT - every card it needs reaches both sides (chunks are opened for it where that is cheap); OWN - only `q`'s card
+/// is known to (opening is slow here): a plain copy on `q`, as the buffer's halves are, not one between two named cards; WIRED - done here.
 int cross(const Block& b, hipStream_t q, int dd, int sd, hipError_t& err) {
     const int od = vmm_owner(b.d), os = vmm_owner(b.s);
     if (od < 0 && os < 0) return DIRECT;
@@ -139,7 +140,7 @@ int cross(const Block& b, hipStream_t q, int dd, int sd, hipError_t& err) {
     if ((q != nullptr ? hipStreamGetDevice(q, &on) : hipGetDevice(&on)) != hipSuccess) { (void) hipGetLastError(); on = -1; }
     if (vmm_peers_slow() && on >= 0) {
         const bool d_far = od >= 0 && od != (int) on && !vmm_open_to(b.d, dn, on), s_far = os >= 0 && os != (int) on && !vmm_open_to(b.s, sn, on);
-        if (!d_far && !s_far) return DIRECT;
+        if (!d_far && !s_far) return OWN;
         Wire* const w = wire_of(d_far ? od : os);
         hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
         if (d_far != s_far && w != nullptr && w->buf.load() != nullptr && (b.h == 1 || b.w <= kWirePiece) &&
@@ -209,19 +210,20 @@ hipError_t __wrap_hipMemcpyPeerAsync(void* d, int dd, const void* s, int sd, siz
     if (swallowed("hipMemcpyPeerAsync")) return hipSuccess;
     hipError_t e = hipSuccess;
     const int how = n == 0 ? strata::core::DIRECT : strata::core::cross({d, n, s, n, n, 1}, q, dd, sd, e);
+    if (how == strata::core::OWN) return __real_hipMemcpyAsync(d, s, n, hipMemcpyDeviceToDevice, q);
     return how == strata::core::DIRECT ? __real_hipMemcpyPeerAsync(d, dd, s, sd, n, q) : e;
 }
 hipError_t __wrap_hipMemcpyAsync(void* d, const void* s, size_t n, hipMemcpyKind k, hipStream_t q) {
     if (swallowed("hipMemcpyAsync")) return hipSuccess;
     hipError_t e = hipSuccess;
     const int how = n == 0 || k == hipMemcpyHostToDevice || k == hipMemcpyDeviceToHost ? strata::core::DIRECT : strata::core::cross({d, n, s, n, n, 1}, q, -1, -1, e);
-    return how == strata::core::DIRECT ? __real_hipMemcpyAsync(d, s, n, k, q) : e;
+    return how <= strata::core::OWN ? __real_hipMemcpyAsync(d, s, n, k, q) : e;
 }
 hipError_t __wrap_hipMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, hipMemcpyKind k, hipStream_t q) {
     if (swallowed("hipMemcpy2DAsync")) return hipSuccess;
     hipError_t e = hipSuccess;
     const int how = w == 0 || h == 0 || k == hipMemcpyHostToDevice || k == hipMemcpyDeviceToHost ? strata::core::DIRECT : strata::core::cross({d, dp, s, sp, w, h}, q, -1, -1, e);
-    return how == strata::core::DIRECT ? __real_hipMemcpy2DAsync(d, dp, s, sp, w, h, k, q) : e;
+    return how <= strata::core::OWN ? __real_hipMemcpy2DAsync(d, dp, s, sp, w, h, k, q) : e;
 }
 STRATA_LL_CALL(hipMemsetAsync, (void* d, int v, size_t n, hipStream_t q), (d, v, n, q))
 STRATA_LL_CALL(hipMemsetD32Async, (hipDeviceptr_t d, int v, size_t n, hipStream_t q), (d, v, n, q))

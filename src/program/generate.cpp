@@ -18935,6 +18935,7 @@ int main(int argc, char** argv) {
                 // card beside DFlash2's round on the second, whose later drafts then follow it.  STRATA_BATCH_MTP_FIRST=0: DFlash2 alone
                 static const bool mtp_first_on = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FIRST"); return !(e && e[0] == '0'); }();
                 bool hyb = bmtp != nullptr && mtp_first_on && !mtp16 && nd > 0 && nd <= strata::core::MtpBatch::kSlots;
+                for (int i = 0; hyb && i < nd; ++i) hyb = who[i] < strata::core::MtpBatch::kSlots;   // (a seat above its slots has no row there: DFlash2 alone)
                 if (hyb) {
                     const strata::core::OnDevice on_0(tp_dev[0]);
                     strata::core::MtpBatch::Row rows[2 * strata::core::MtpBatch::kRows];

@@ -3989,7 +3989,11 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
     // where the whole prompt ends: a streamed session's staging pool is sized by it, in every stage (a later stage gets a chunk at a time)
     if (hand_in_ == nullptr) kv_reach_ = pos0 + n;
     else kv_reach_ = std::max<int64_t>(kv_reach_, pos0 + n);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (next_ != nullptr && !hold_) next_->kv_reach_ = kv_reach_.load();   // (a prompt read ahead: the later stage still reads the one before; run_rest)
+#else
     if (next_ != nullptr) next_->kv_reach_ = kv_reach_.load();
+#endif
     // force_chunk is for this run only: taken before any early return can leave it to the next one
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
@@ -8408,6 +8412,7 @@ bool Prefill::run_rest(std::string& err) {
 #endif
     if (on_stage_chunk && !on_stage_chunk(held_.p0 + held_.T, err)) return false;
     next_err_.clear();
+    next_->kv_reach_ = held_.p0 + held_.T;
     next_->hand_in_ = m.hand[hand_buf_];
     next_->hand_ev_ = m.hand_pieces > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
     next_->hand_pieces_ = m.hand_pieces;
