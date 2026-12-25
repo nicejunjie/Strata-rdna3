@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -195,6 +196,16 @@ class ParallelDownload(unittest.TestCase):
             code, out = run(srv, d)
             self.assertIsNone(code, out)
             self.assertLessEqual(srv.redirects, 2)
+
+    def test_a_redirected_head_stays_a_head(self):
+        def as_in_python_3_12(handler, req, fp, code, msg, headers, newurl):
+            return urllib.request.Request(newurl, headers=dict(req.headers), origin_req_host=req.origin_req_host, unverifiable=True)
+        with small_pieces(), Server(redirect=True) as srv, tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(urllib.request.HTTPRedirectHandler, "redirect_request", as_in_python_3_12):
+            code, out = run(srv, d)
+            self.assertIsNone(code, out)
+            self.assertEqual(srv.heads, 1)
+            self.assertEqual(sorted(asked(srv)), list(range(41)))           # no GET of the whole file beside the pieces
 
     def test_a_small_file_is_one_stream(self):
         with small_pieces(DL_MIN_PARALLEL=len(DATA) + 1), Server() as srv, tempfile.TemporaryDirectory() as d:

@@ -872,10 +872,27 @@ def ask(question, choices, default, yes):
         say(f"  please answer one of: {', '.join(choices)}")
 
 
+class _HeadStaysHead(urllib.request.HTTPRedirectHandler):
+    """Python up to 3.12 asks for a redirected HEAD with a GET: the server then starts to send the whole model file."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and req.get_method() == "HEAD":
+            new.method = "HEAD"
+        return new
+
+
+_opener_set = False
+
+
 def _urlopen(req, timeout=None):
     """Every network request of this file goes through here: starting and serving never reach the network
     (strata_control/acquisition.py), only an explicit setup, update or install does."""
     acquisition.require("a download")
+    global _opener_set
+    if not _opener_set:
+        urllib.request.install_opener(urllib.request.build_opener(_HeadStaysHead))
+        _opener_set = True
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.URLError as e:
