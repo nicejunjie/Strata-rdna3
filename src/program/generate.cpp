@@ -24697,6 +24697,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #if __has_include("strata/core/geometry_selected.hpp")
+            // [claude 12-25] an admission moves this state to the pair again at once (copy_to_slot): the two sides hold the same pages now, so that move
+            // takes none of them (every move and every part that writes the stages clears the credit).  STRATA_TP_ADMIT_CREDIT=0: all pages again
+            static const bool admit_credit = [] { const char* v = std::getenv("STRATA_TP_ADMIT_CREDIT"); return v == nullptr || v[0] != '0'; }();
+            if (tp_on && turn_was_tp && admit_credit && admit_slot >= 0 && !ra.moved && !cancelled) tp_clean_cells = (int64_t) consumed.size() + S + 8;
             static const bool turn_credit = [] { const char* v = std::getenv("STRATA_TP_TURN_CREDIT"); return v == nullptr || v[0] != '0'; }();
             if (tp_on && turn_was_tp && turn_credit && o.batch <= 0) {
                 tp_turn_clean = (int64_t) consumed.size() + S + 8;
