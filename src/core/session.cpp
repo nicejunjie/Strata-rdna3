@@ -756,6 +756,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                 return false;
             }
             if (rang) break;                             // rung, and the graph is still running: the overlap
+            if (std::chrono::steady_clock::now() - t_launch > std::chrono::seconds(20)) {
+                err = "session_loop: timed out waiting for layer " + std::to_string(l);
+                return false;
+            }
             STRATA_SPIN_PAUSE();
         }
         if (mid_graph) ++gr.rings_mid_graph;
@@ -1007,6 +1011,11 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
             }
             if (now - t0 > std::chrono::seconds(20)) {
                 err = "session_run_token: timed out waiting for layer " + std::to_string(l);
+                while (cudaStreamQuery(cs) == cudaErrorNotReady && Clock::now() - now < std::chrono::seconds(5)) {   // no kernel left waiting for a flag
+                    *flag = *seq;
+                    _mm_sfence();
+                    STRATA_SPIN_PAUSE();
+                }
                 return false;
             }
         }

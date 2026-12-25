@@ -443,7 +443,7 @@ bool qsa_stream_prepare(const QsaState& st, const ModelGeometry& g, std::string&
 /// pool); `copy` false: the session is being dropped - nothing is copied, nothing starts resident.
 bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err,
                       const strata::kernels::KvHostPools* host_from = nullptr, bool copy = true);
-void qsa_stream_end(QsaState& st);
+[[nodiscard]] bool qsa_stream_end(QsaState& st);   // false: a card error, nothing changed
 bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells);
 #endif
 int64_t qsa_kv_resident();

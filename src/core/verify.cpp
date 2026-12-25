@@ -7745,7 +7745,12 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
         cudaError_t q;
-        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) _mm_pause();
+        const Clock::time_point w0 = Clock::now();
+        for (uint32_t looks = 0; (q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady; _mm_pause())
+            if ((++looks & 1023u) == 0 && Clock::now() - w0 > std::chrono::seconds(20)) {
+                err = "verify: the commit before did not end within 20 s" + released_note(release_gpu_waits(2000));
+                return false;
+            }
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
     h_commit_[0] = n_keep;
