@@ -3364,9 +3364,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // crosses the bus: on the card with the shared expert the router's projection runs beside gate / up, top-k and plan beside the
         // SwiGLU, and the down projection beside the experts.  0: rank 0 routes and sends
         static const int route_both_min = [] { const char* e = std::getenv("STRATA_TP_ROUTE_BOTH"); return e ? std::atoi(e) : 0; }();
-        const bool route_both = rshare && route_both_min > 0 && n >= std::max(2, route_both_min) && n <= 16 && tp_gpu_only_ && dec_batch && batch_rec_ &&
-                                !kFlashNextShape && NE == 256 && K == 8 && n * K <= q4_plan_most() && !rs_on_ && !prof_on_ && !sh_fork &&
-                                w_router != nullptr;
+        // (only what is the same on both cards may decide: a card that sends to one that does not receive stops the pair)
+        const bool route_both = rshare && route_both_min > 0 && n >= std::max(2, route_both_min) && n <= 16 && dec_batch && !kFlashNextShape && NE == 256 && K == 8;
         const bool rs_recv = rshare && my_shexp_q && !route_both, rs_send = rshare && !my_shexp_q && !route_both;
         int pair_done = 0;
         auto route_part = [&](int part) {
@@ -3421,7 +3420,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 nsw.beside_done = &rs_got;
                 if (rs_fuse_plan && xfuse_comb && rows_combine) nsw.gate_left = &gate_left;
             }
-            if (route_both && my_shexp_q) {
+            if (route_both && my_shexp_q && !sh_fork && w_router != nullptr) {
                 nsw.pair = [](void* a, int part) { (*static_cast<decltype(route_part)*>(a))(part); };
                 nsw.pair_arg = &route_part;
                 nsw.pair_done = &pair_done;
@@ -3490,9 +3489,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (route_both && my_shexp_q) {
             if (!shexp_run()) return false;
             sh_done = true;
-            if (pair_done == 0) { route_part(0); route_part(1); }   // (the shared expert took its two launches)
+            if (pair_done == 0 &&   // (the shared expert took its two launches)
+                !moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, err))
+                return false;
+            const bool nomem_rows = rows_combine;
             static const bool down_on = [] { const char* e = std::getenv("STRATA_TP_DOWN_BESIDE"); return !(e && e[0] == '0'); }();
-            down_beside = down_on && pair_done == 3 && gate_left && qdedup;   // (nothing but the experts' launch follows)
+            down_beside = down_on && pair_done == 3 && gate_left && qdedup && q4p_want && nomem_rows && batch_rec_;   // (nothing but the experts' launch follows)
         } else
 #endif
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
