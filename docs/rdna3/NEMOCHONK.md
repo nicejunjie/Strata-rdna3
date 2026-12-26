@@ -54,7 +54,9 @@ The C++ side of the same contract is now the `strata-nemochonk` executable
 layer are in place in `src/nemochonk/` behind `STRATA_BUILD_NEMOCHONK=OFF` CMake option.
 `weights.hpp` exposes typed `TensorView`s and exact scalar row dequantizers for F32, F16, Q8_0
 and MXFP4; `strata-nemochonk` reads real rows of all four encodings from both shards, and
-`strata-nemochonk-weights-test` checks the reference decoders. Next: implement embedding,
+`strata-nemochonk-weights-test` checks the reference decoders. `ops.hpp` adds scalar RMSNorm,
+activations, quantized-weight GEMV, embedding rows and 3-stream HC read/write, checked by
+`strata-nemochonk-ops-test`. Next: bind per-layer weights and implement embedding,
 HC prefix, RMSNorm,
 recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
 reference allowed. Exit gate: argmax
