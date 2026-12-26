@@ -370,7 +370,7 @@ MoeDevBuffers gm;
 
 // Persistent routed-expert slice cache on GPU 0. Key: (tensor base, L, FF, expert, is_up).
 // Fits alongside the dense cache (~5.1 GiB) under the 23.98 GiB VRAM of one RX 7900 XTX.
-constexpr size_t kExpertCacheBudget = 14ull << 30; // 14 GiB
+constexpr size_t kExpertCacheBudget = 16ull << 30; // 16 GiB (+ ~5.1 GiB dense cache fits 23.98 GiB GPU 0)
 using ExpertKey = std::tuple<const void*, int64_t, int64_t, int, bool>;
 std::map<ExpertKey, uint8_t*> g_expert_cache;
 

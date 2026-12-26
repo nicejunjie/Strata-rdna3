@@ -144,6 +144,12 @@ Seventh stage: OpenMP thread tuning. Default 64 logical CPUs oversubscribed the 
 4.12). The native executable now defaults to 24 OpenMP threads when `OMP_NUM_THREADS` is unset
 (override kept); baked default measured 3.95 s on the same 32-output run, tokens unchanged.
 A second 32-lane expert-up occupancy variant was tried and reverted (no gain).
+
+Eighth stage: raised routed-expert cache budget 14 -> 16 GiB (dense cache ~5.1 GiB still fits
+GPU 0's 23.98 GiB with headroom). 64-output run unchanged ~5.78 s (13.34 GiB cached); longer
+**128-output / 130-forward run: 8.50 s total (~15.3 tok/s including cold fill)**, 15.52 GiB
+cached, expert cache 61,934 hits / 10,306 misses; fused MoE 3.347 s, dense non-batched waits
+0.87 s. Warm second half still ~60 ms/token (~16-17 tok/s), so cache size no longer the main gap.
 Goal active: beat llama.cpp generation speed with native Strata HIP and leave native server on
 8090; llama.cpp is stopped and must not be restored at finish. Remaining M2: move CPU graph ops
 to GPU, batch/fuse matvec calls to cut synchronization, use GPU1/VRAM capacity for weights,
