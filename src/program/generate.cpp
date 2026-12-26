@@ -1543,7 +1543,9 @@ void usage() {
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
+#if __has_include("strata/core/geometry_selected.hpp")
                  "  --batch-draft DIR    Qwen4 on two cards, --batch above 4: the MTP layer (tools/mtp_rt.py) that drafts for every stream\n"
+#endif
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
@@ -3899,7 +3901,6 @@ int main(int argc, char** argv) {
                 setenv("STRATA_BATCH_ROWS_MAX", "32", 0);
                 setenv("STRATA_BATCH_DRAFT_SLOTS", "16", 0);
             }
-            { const char* v = std::getenv("STRATA_KV_POOL"); g_kvp_asked = v != nullptr && std::atoll(v) == 1; }
 #endif
 #if defined(_WIN32)
             const bool win_host = true;
@@ -3942,6 +3943,9 @@ int main(int argc, char** argv) {
         }
         (void) cudaGetLastError();
     }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    { const char* v = std::getenv("STRATA_KV_POOL"); g_kvp_asked = v != nullptr && std::atoll(v) == 1; }   // (after every default)
 #endif
     strata::core::debug::say_env("the engine turned on for these cards");
     debug_devices("before loading");
