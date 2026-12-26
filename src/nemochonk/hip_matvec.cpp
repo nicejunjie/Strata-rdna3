@@ -329,6 +329,24 @@ constexpr size_t kExpertCacheBudget = 14ull << 30; // 14 GiB
 using ExpertKey = std::tuple<const void*, int64_t, int64_t, int, bool>;
 std::map<ExpertKey, uint8_t*> g_expert_cache;
 
+struct ExpertSlab { uint8_t* d = nullptr; size_t bytes = 0, used = 0; };
+std::vector<ExpertSlab> g_expert_slabs;
+size_t g_slab_allocated = 0;
+constexpr size_t kExpertSlabBytes = 128ull << 20;
+uint8_t* g_expert_pinned = nullptr;
+size_t g_pinned_cap = 0;
+
+bool ensure_pinned(size_t bytes) {
+    if (bytes <= g_pinned_cap) return true;
+    if (g_expert_pinned) { (void)hipHostFree(g_expert_pinned); g_expert_pinned = nullptr; g_pinned_cap = 0; }
+    if (hipHostMalloc((void**)&g_expert_pinned, bytes, hipHostMallocDefault) != hipSuccess) {
+        g_expert_pinned = nullptr;
+        return false;
+    }
+    g_pinned_cap = bytes;
+    return true;
+}
+
 uint8_t* cached_expert_slice(const uint8_t* base, int64_t L, int64_t FF, int e, bool is_up,
                              size_t bytes, const uint8_t* src) {
     const ExpertKey key{base, L, FF, e, is_up};
@@ -370,11 +388,55 @@ bool hip_moe_experts(const uint8_t* up, const uint8_t* down, const float* latent
     }
     if (hipMemcpy(gm.x, latent, (size_t)L * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
     if (hipMemset(gm.acc, 0, (size_t)L * sizeof(float)) != hipSuccess) return false;
+    struct Missing { ExpertKey key; const uint8_t* src; size_t bytes; int k; bool is_up; };
+    std::vector<const uint8_t*> udev((size_t)K, nullptr), ddev((size_t)K, nullptr);
+    std::vector<Missing> missing;
     for (int k = 0; k < K; ++k) {
-        const int e = ids[k];
-        const size_t ue = (size_t)e;
-        const uint8_t* u = cached_expert_slice(up, L, FF, e, true, up_slice, up + ue * up_slice);
-        const uint8_t* d = cached_expert_slice(down, L, FF, e, false, down_slice, down + ue * down_slice);
+        const size_t ue = (size_t)ids[k];
+        const ExpertKey uk{up, L, FF, ids[k], true}, dk{down, L, FF, ids[k], false};
+        auto iu = g_expert_cache.find(uk), id = g_expert_cache.find(dk);
+        if (iu != g_expert_cache.end()) { udev[(size_t)k] = iu->second; ++g_exp_hits; }
+        else { ++g_exp_misses; missing.push_back({uk, up + ue * up_slice, up_slice, k, true}); }
+        if (id != g_expert_cache.end()) { ddev[(size_t)k] = id->second; ++g_exp_hits; }
+        else { ++g_exp_misses; missing.push_back({dk, down + ue * down_slice, down_slice, k, false}); }
+    }
+    if (!missing.empty()) {
+        size_t total = 0;
+        for (const auto& m : missing) total += m.bytes;
+        bool need_new = g_expert_slabs.empty() || (g_expert_slabs.back().bytes - g_expert_slabs.back().used) < total;
+        if (need_new) {
+            const size_t slab_bytes = std::max(kExpertSlabBytes, total);
+            if (g_slab_allocated + slab_bytes <= kExpertCacheBudget) {
+                ExpertSlab s;
+                if (hipMalloc((void**)&s.d, slab_bytes) == hipSuccess) {
+                    s.bytes = slab_bytes; s.used = 0;
+                    g_expert_slabs.push_back(s);
+                    g_slab_allocated += slab_bytes;
+                    need_new = false;
+                }
+            }
+        }
+        ExpertSlab* slab = g_expert_slabs.empty() ? nullptr : &g_expert_slabs.back();
+        const bool fits = !need_new && slab && (slab->bytes - slab->used) >= total;
+        if (fits && g_slab_allocated <= kExpertCacheBudget && ensure_pinned(total)) {
+            size_t off = 0;
+            for (const auto& m : missing) {
+                std::memcpy(g_expert_pinned + off, m.src, m.bytes);
+                uint8_t* dst = slab->d + slab->used + off;
+                g_expert_cache.emplace(m.key, dst);
+                if (m.is_up) udev[(size_t)m.k] = dst; else ddev[(size_t)m.k] = dst;
+                off += m.bytes;
+            }
+            if (hipMemcpyAsync(slab->d + slab->used, g_expert_pinned, total, hipMemcpyHostToDevice, 0) != hipSuccess)
+                return false;
+            slab->used += total;
+            g_exp_bytes += total;
+        }
+    }
+    for (int k = 0; k < K; ++k) {
+        const size_t ue = (size_t)ids[k];
+        const uint8_t* u = udev[(size_t)k];
+        const uint8_t* d = ddev[(size_t)k];
         if (!u) {
             if (hipMemcpy(gm.up, up + ue * up_slice, up_slice, hipMemcpyHostToDevice) != hipSuccess) return false;
             u = gm.up;

@@ -122,6 +122,12 @@ Measured fixed prompt `[1,21424]`, 32 new tokens / 34 forwards, `--hip`:
   expert cache 12540 hits / 5940 misses (9.24 GiB cached); dense cold fill 0.691 s.
 - llama.cpp `b13445` same prompt: prompt 27-29 ms, 32 predicted tokens in ~583 ms, **~53.2 tok/s**
   generation (3 runs). Native still ~10x slower.
+
+Fourth stage: routed-expert cache uses 128 MiB VRAM slabs (no per-slice hipMalloc) and a pinned
+host staging buffer; missing slices for a MoE layer are packed on CPU and transferred in one
+`hipMemcpyAsync` on the default stream. Same 32-output/34-forward run, two trials:
+**5.20-5.21 s (~6.5 tok/s including cold fill)**; fused MoE 2.36 s -> **1.83-1.88 s**, token
+sequence unchanged. A 32-lane GEMV occupancy experiment was also tried and reverted (no gain).
 Goal active: beat llama.cpp generation speed with native Strata HIP and leave native server on
 8090; llama.cpp is stopped and must not be restored at finish. Remaining M2: move CPU graph ops
 to GPU, batch/fuse matvec calls to cut synchronization, use GPU1/VRAM capacity for weights,
