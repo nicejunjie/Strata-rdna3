@@ -377,6 +377,7 @@ bool refill_order_prompt() {
 }
 // [claude] planner step 1 (results/planner-20261112): today's thresholds, parsed once exactly as the helpers below parsed
 // them before; the rules themselves live in include/strata/program/segment_plan.hpp (one place, CPU-tested)
+int64_t g_tp_chunk_pool = 0;   // [claude 12-25] --batch with a shared K/V pool: the largest part whose buffers half the pool holds; 0: the table's / the key's
 strata::program::segment_plan::Thresholds legacy_base_thresholds() {
     static const strata::program::segment_plan::Thresholds t = [] {
         strata::program::segment_plan::Thresholds t;
@@ -407,6 +408,11 @@ strata::program::segment_plan::Thresholds legacy_base_thresholds() {
         if (const char* v = env("STRATA_REFILL_HEAD_TP_MIN")) t.head_tp_min = (int64_t) std::max(0, std::atoi(v));
         return t;
     }();
+    if (g_tp_chunk_pool > 0 && g_tp_chunk_pool < t.tp_chunk) {
+        strata::program::segment_plan::Thresholds u = t;
+        u.tp_chunk = g_tp_chunk_pool;
+        return u;
+    }
     return t;
 }
 // [claude] planner step 1b: the thresholds in force for the request now - today's (legacy_base_thresholds) unless the
@@ -16769,6 +16775,27 @@ int main(int argc, char** argv) {
                     got = strata::core::kv_shared_tail(kvp_mem[r], from * kvp_rp);
                 }
                 if (got) kvp_tail_run = (int32_t) from;
+                // [claude 12-25] the part size of a read on both cards: the largest whose buffers half the pool holds.  Larger ones found the running
+                // streams' cells in the way and took expert slots: Q4 with 16 streams, 38 ms a window with 16K parts, 16 with 8K; a 32K-64K prompt
+                // alone takes 4 % longer.  Decided once, before the first prompt: how a prompt is cut never follows the load.
+                if (got && std::getenv("STRATA_TP_PREFILL_CHUNK") == nullptr && strata::prefill::Prefill::tp_prefill_env()) {
+                    const uint64_t room = kvp_mem[0].tail_bytes / (uint64_t) (all - from) * (uint64_t) (all / 2);
+                    const int64_t c0 = legacy_base_thresholds().tp_chunk;
+                    auto need = [&](int64_t c) {
+                        uint64_t m = 0;
+                        for (const PfPart& p : pf_parts) {
+                            if (p.first < 0) continue;
+                            const strata::core::OnDevice on_p(p.dev);
+                            m = std::max(m, strata::prefill::Prefill::bytes_needed(g, *p.ses, c, true));
+                        }
+                        return m;
+                    };
+                    int64_t c = c0;
+                    while (c >= 4096 && need(c) > room) c = c / 2 / 256 * 256;
+                    if (c >= 4096 && c < c0) { g_tp_chunk_pool = c; thresholds_now().tp_chunk = c; }
+                    std::fprintf(stderr, "strata serve: long prompts are read in parts of up to %lld tokens (buffers: %llu MiB a card; half the K/V pool: %llu)\n",
+                                 (long long) legacy_base_thresholds().tp_chunk, (unsigned long long) (need(legacy_base_thresholds().tp_chunk) >> 20), (unsigned long long) (room >> 20));
+                }
                 std::fprintf(stderr, "strata serve: shared K/V pool: %s\n", got ? ("the last " + std::to_string(all - from) + " runs (" + std::to_string(kvp_mem[0].tail_bytes >> 20) + " MiB a card) can hold a long prompt's read buffers while they are free").c_str() : "no loan for prompt reads");
             }
             auto secs = [](const char* n, double d) { const char* v = std::getenv(n); return v != nullptr && v[0] ? std::atof(v) : d; };   // tests: short turns
