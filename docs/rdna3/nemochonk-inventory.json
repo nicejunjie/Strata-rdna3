@@ -1,0 +1,455 @@
+{
+  "architecture": "nemochonk",
+  "errors": [],
+  "expected_tensor_count": 1048,
+  "files": [
+    {
+      "bytes": 44928319200,
+      "data_start": 19245312,
+      "name": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf",
+      "tensors": 855
+    },
+    {
+      "bytes": 8454223264,
+      "data_start": 15584,
+      "name": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00002-of-00002.gguf",
+      "tensors": 193
+    }
+  ],
+  "layers": [
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 12288,
+      "ffn": "dense",
+      "layer": 0
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 12288,
+      "ffn": "dense",
+      "layer": 1
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 2
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 3
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 4
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 5
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 6
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 7
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 8
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 9
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 10
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 11
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 12
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 13
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 14
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 15
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 16
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 17
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 18
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 19
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 20
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 21
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 22
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 23
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 24
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 25
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 26
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 27
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 28
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 29
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 30
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 31
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 32
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 33
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 34
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 0,
+      "ffn": "none",
+      "layer": 35
+    },
+    {
+      "attention": "attention",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 36
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 4096,
+      "feed_forward": 0,
+      "ffn": "moe",
+      "layer": 37
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 12288,
+      "ffn": "dense",
+      "layer": 38
+    },
+    {
+      "attention": "recurrent",
+      "expert_feed_forward": 0,
+      "feed_forward": 12288,
+      "ffn": "dense",
+      "layer": 39
+    }
+  ],
+  "metadata": {
+    "general.architecture": "nemochonk",
+    "general.file_type": 38,
+    "general.name": "Uncensored_Out_P2",
+    "general.quantization_version": 2,
+    "general.size_label": "512x5.2B",
+    "general.type": "model",
+    "nemochonk.attention.head_count": 16,
+    "nemochonk.attention.indexer.head_count": 4,
+    "nemochonk.attention.indexer.key_length": 128,
+    "nemochonk.attention.indexer.top_k": 2048,
+    "nemochonk.attention.key_length": 256,
+    "nemochonk.attention.layer_norm_epsilon": 9.999999974752427e-07,
+    "nemochonk.attention.layer_norm_rms_epsilon": 9.999999747378752e-06,
+    "nemochonk.attention.value_length": 256,
+    "nemochonk.block_count": 40,
+    "nemochonk.context_length": 1048576,
+    "nemochonk.embedding_length": 3072,
+    "nemochonk.expert_count": 512,
+    "nemochonk.expert_gating_func": 2,
+    "nemochonk.expert_shared_count": 1,
+    "nemochonk.expert_used_count": 10,
+    "nemochonk.expert_weights_norm": true,
+    "nemochonk.expert_weights_scale": 3.1600000858306885,
+    "nemochonk.hyper_connection.count": 3,
+    "nemochonk.moe_latent_size": 768,
+    "nemochonk.rope.freq_base": 10000.0,
+    "nemochonk.router_bias_space": "score",
+    "nemochonk.ssm.conv_kernel": 4,
+    "nemochonk.ssm.group_count": 24,
+    "nemochonk.ssm.inner_size": 1536,
+    "nemochonk.ssm.state_size": 128,
+    "nemochonk.ssm.time_step_rank": 24,
+    "nemochonk.vocab_size": 262144,
+    "quantize.imatrix.chunks_count": 48,
+    "quantize.imatrix.dataset": "calib-clean.txt",
+    "quantize.imatrix.entries_count": 485,
+    "quantize.imatrix.file": "imatrix.gguf",
+    "split.count": 2,
+    "split.no": 0,
+    "split.tensors.count": 1048,
+    "tokenizer.ggml.add_bos_token": true,
+    "tokenizer.ggml.add_eos_token": false,
+    "tokenizer.ggml.bos_token_id": 1,
+    "tokenizer.ggml.eos_token_id": 2,
+    "tokenizer.ggml.model": "gpt2",
+    "tokenizer.ggml.padding_token_id": 11,
+    "tokenizer.ggml.pre": "tekken-num3",
+    "tokenizer.ggml.unknown_token_id": 0
+  },
+  "schedule": {
+    "attention": {
+      "attention": [
+        3,
+        7,
+        12,
+        17,
+        22,
+        27,
+        32,
+        36
+      ],
+      "recurrent": [
+        0,
+        1,
+        2,
+        4,
+        5,
+        6,
+        8,
+        9,
+        10,
+        11,
+        13,
+        14,
+        15,
+        16,
+        18,
+        19,
+        20,
+        21,
+        23,
+        24,
+        25,
+        26,
+        28,
+        29,
+        30,
+        31,
+        33,
+        34,
+        35,
+        37,
+        38,
+        39
+      ]
+    },
+    "ffn": {
+      "dense": [
+        0,
+        1,
+        38,
+        39
+      ],
+      "moe": [
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        10,
+        12,
+        13,
+        14,
+        15,
+        17,
+        18,
+        19,
+        20,
+        22,
+        23,
+        24,
+        25,
+        27,
+        28,
+        29,
+        30,
+        32,
+        33,
+        34,
+        36,
+        37
+      ],
+      "none": [
+        2,
+        6,
+        11,
+        16,
+        21,
+        26,
+        31,
+        35
+      ]
+    }
+  },
+  "tensor_count": 1048,
+  "weight_bytes": 53363277100,
+  "weight_bytes_by_type": {
+    "F16": 1296,
+    "F32": 186605596,
+    "MXFP4": 47915728896,
+    "Q8_0": 5260941312
+  }
+}

@@ -1,0 +1,83 @@
+# NemoChonk-Nano-95B-A7B on RDNA3 — native backend plan
+
+Status: **Phase 0 (artifact contract) implemented in `feat/nemochonk`; native kernels not yet written.**
+The working model server today is upstream `llama.cpp` `b13445` (HIP, gfx1100), kept outside the
+custom Strata engine as the oracle and fallback while this port is developed.
+
+Target artifact: `Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF`, revision
+`67de8f2f33eca08afcc3a44ef1d24c83ffc647a4`, `MXFP4_MOE/` (2 shards, 53,382,742,464 bytes).
+Run `python tools/nemochonk/audit.py <MXFP4_MOE dir>` to validate the contract below.
+The generated summary is in [nemochonk-inventory.json](nemochonk-inventory.json).
+
+## What the artifact actually contains
+
+- Architecture `nemochonk`; 2 shards; 1,048 tensors; weight payload **49.698 GiB**.
+- Dtypes: **MXFP4** 44.625 GiB (routed experts only), **Q8_0** 4.900 GiB (dense matrices,
+  embedding and output heads), **F32** 0.174 GiB (norms, small SSM/router/HC vectors),
+  **F16** (3×3 HC mix matrices).
+- Embedding width 3072; vocab 262,144 (`tekken-num3` tokenizer); 3 hyper-connection streams.
+- 40 trunk layers:
+  - **8 attention layers** at `[3, 7, 12, 17, 22, 27, 32, 36]`: 16 Q heads × 256, one KV head
+    × 256, plus a learned lightning indexer (4 heads × 128, top-k 2048).
+  - **32 recurrent GDP layers**: 24 groups, state width 128, inner width 1536 (64 per group),
+    conv width 4, 3 Householder updates per token, SiLU gate and output RMSNorm.
+  - **28 MoE layers** `[3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,24,25,27,28,29,30,32,33,34,36,37]`:
+    latent down/up 768, 512 MXFP4 routed experts top-10, one shared Q8_0 expert, sigmoid
+    routing with bias, weights-norm and scale 3.16, squared-ReLU FFN, Q8_0 latent/shared matrices.
+  - **4 dense FFN layers** `[0, 1, 38, 39]`: Q8_0 up/down, FF 12288, squared-ReLU.
+  - **8 mixer-only layers** `[2, 6, 11, 16, 21, 26, 31, 35]`: no FFN tensors at all.
+- The two GGUF shards together hold all layers 0–39 (layers 32–39 are in shard 2); a loader must
+  read both directories before allocating. No MTP/draft head is present in this 40-layer set; upstream llama.cpp's
+  `--mtp` draft is a separate optional GGUF and is out of scope for first correctness.
+
+## Reuse map (what is close, what is not)
+
+| NemoChonk block | Nearest existing Strata code | Reuse expectation |
+|---|---|---|
+| Hyper-connection read/write/mix (3 streams) | `src/kernels/cuda/gr.cu`, `fused_gr.cu`; `dsv41` HC in `ds4_model.cu` | Same reshape/gating pattern; tiny 3×3 F16 mix. Reuse helpers or write a small dedicated kernel. |
+| Recurrent GDP (DeltaNet-style, r=3) | `src/kernels/cuda/gdn.cu`, `native_gdn.cu`, `fused_gdn.cu`; same names in `dsv41` | Closest major block, but q/k/v channels are replicated r=3, decay is applied on first update, and Householder count is 3. Needs new wrapper/state layout; not a drop-in call. |
+| Sparse attention + lightning indexer | Qwen QSA kernels/tests in `src/kernels/`, `dsv41` indexer, `q36_engine.cu` attention | For `n_kv <= 2048` the top-k mask is absent: initial milestone can use plain causal MQA and skip indexer. Above 2048 needs lightning-indexer scores/top-k/mask. |
+| MoE router / shared expert | `src/kernels/native_router.*`, `native_expert_grouped`, `q36_engine.cu` MoE; `dsv41` top-k | Similar 512-expert/top-10/shared shape; NemoChonk uses latent 768 down/up, squared-ReLU and sigmoid with bias/scale/norm. New routing glue required. |
+| MXFP4 experts | `src/dsv41/ds4_gguf.cu`, `ds4_mx_kern.inc`, `ds4_iq*` | Only existing on-GPU MXFP4 code in tree. Strong numerical-kernel reuse candidate; extraction from `dsv41` layout into generic backend is real work. |
+| Q8_0 dense matmuls | `src/kernels/native_mmvq.*`, `src/qwen35/q36_engine.cu` | Reuse patterns; Q8_0 is already a first-class path. |
+| Tokenizer/template/server protocol | `serve/frontend.py`, `serve/server.py` (Qwen/DeepSeek-specific), `q36_engine.cu` serve protocol | Mistral Tekken tokens and Mistral v15 `[THINK]`/`[TOOL_CALLS]` template need their own front-end integration after model math works. `llama-server` already handles these today. |
+
+## Milestones and exit gates
+
+**M0 — artifact contract (done).** Audit both shards, tensor names/shapes/dtypes, layer schedule,
+shard extents, and save inventory. Failure exits non-zero. No engine behavior changed.
+
+**M1 — CPU reference forward, one token at a time.** New `src/nemochonk/` executable behind
+`STRATA_BUILD_NEMOCHONK=OFF` CMake option. mmap both GGUFs; load F32/F16/Q8_0 dense tensors and
+MXFP4 expert blocks; implement embedding, HC prefix, RMSNorm, recurrent GDP, dense MQA for
+context ≤2048, dense/MoE/none FFN, output head. Pure scalar reference allowed. Exit gate: argmax
+token and top-k logits agree with a `b13445` logits dump on two short prompts; greedy 8-token
+continuation identical. This is slow but proves math and tensor layout.
+
+**M2 — GPU bring-up (HIP, gfx1100).** Move Q8_0 matmuls and MXFP4 expert matmuls to Strata's
+existing HIP building blocks; keep a `--reference` CPU path for regression. Start with one GPU,
+then two GPU layer split. Exit gate: same greedy tokens as M1/oracle on 4 prompts; no NaN;
+peak VRAM/RAM reported. No speed claim yet.
+
+**M3 — serving path.** Add tokenizer/template support for Mistral Tekken and a Strata engine
+protocol (`READY/GEN/T/DONE/STOP/PP`) or a documented adapter. Start with single request,
+text-only; reasoning effort `low/high/max`; no vision, no MTP. Exit gate: `/v1/chat/completions`
+through Strata returns identical greedy text to the oracle for short prompts.
+
+**M4 — long context and speed.** Lightning indexer fast path above 2048 keys, KV/recurrent state
+cache and growth, prompt chunk batching, fused kernels, two-GPU tensor parallel, optional MTP
+draft. Only after M3; each needs parity tests and measurements.
+
+## Risks / non-goals
+
+- This is not a Qwen variant. Shared GDN/MoE/MXFP4 machinery reduces work, but every block's
+  dimensions, gating and state layout must match NemoChonk exactly.
+- `MXFP4` kernel extraction from `dsv41` is the largest single lever; if extraction slips,
+  fallback for M2 is dequantize-to-F16/CPU expert path, slower but still native.
+- The 53.38 GB set exceeds usable 48 GB VRAM on 2×RX 7900 XTX. Upstream `llama.cpp` auto-fit
+  already offloads some tensors to CPU. Native engine must support partial offload or CPU lane
+  before it can serve on this host; full-VRAM-only is out of scope.
+- No vision tower or MTP draft exists in the downloaded GGUF; neither is required for first text
+  support. Do not claim them in configs.
+- The uncommitted DeepSeek edits in `src-next` are on another branch/worktree and are not touched
+  by `feat/nemochonk`.
