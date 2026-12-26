@@ -22440,6 +22440,12 @@ int main(int argc, char** argv) {
             bool first_piece = true;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
             int yielded_slot = -1;
+#if __has_include("strata/core/geometry_selected.hpp")
+            // #52: a read with the slots' memory lent to the expert cache (ms, not claimed) cannot copy its state into a slot: that memory
+            // holds experts.  The slot is kept here and written at the end of the request, once the loans are back and the slots claimed
+            bool yield_later = false;
+            BSlot yield_held;
+#endif
             // `BYIELD <slot>` (the server: a shorter request is waiting): at the next chunk boundary the part read so
             // far is copied into <slot> (this admission's own, or a free one the server reserved for a solo request),
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
@@ -22704,8 +22710,18 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                     gap_mark("the read's last chunk");
 #endif
-                    if (can && copy_to_slot(ys, pre, ye)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                    const bool later = can && ms.on && !ms.claimed;
+#else
+                    const bool later = false;
+#endif
+                    if (can && (later || copy_to_slot(ys, pre, ye))) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                        BSlot& sl = later ? yield_held : bs[(size_t) ys];
+                        yield_later = later;
+#else
                         BSlot& sl = bs[(size_t) ys];
+#endif
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
                         const bool df2_was = sl.df2_ok;   // [claude 12-15] copy_to_slot set it; the reset below must keep it
                         sl = BSlot{};
@@ -22730,7 +22746,7 @@ int main(int argc, char** argv) {
                         yielded_at = q;
                         yielded_slot = ys;
                         std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
-                                             "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
+                                             "%s in %.1f ms)\n", (long long) q, (long long) n, ys, later ? "takes it when this request ends (noted" : "holds it (copied",
                                      std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
 #if __has_include("strata/core/geometry_selected.hpp")
                         if (!window_between()) { err = "a batch window failed"; return true; }
@@ -25832,6 +25848,29 @@ int main(int argc, char** argv) {
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (yield_later) {   // #52: the loans are back (above): the slots take their memory from the experts, then the part read goes into its slot
+                const auto ty = Clock::now();
+                std::string ye;
+                adapt_quiesce();
+                late_apply(true);
+                if (cudaDeviceSynchronize() != cudaSuccess || !ms_claim()) {
+                    std::printf("ERR the slot sessions could not take their cache slots\n");
+                    return 1;
+                }
+                BSlot& sl = bs[(size_t) yielded_slot];
+                if (copy_to_slot(yielded_slot, yield_held.ids, ye)) {
+                    const bool df2_was = sl.df2_ok;   // (copy_to_slot set it)
+                    sl = std::move(yield_held);
+                    sl.df2_ok = df2_was;
+                    std::fprintf(stderr, "strata batch: slot %d holds the %lld tokens read (%.1f ms)\n", yielded_slot, (long long) yielded_at,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
+                } else {   // the resend reads from the start
+                    sl.cached = false;
+                    std::fprintf(stderr, "strata batch: slot %d did not take the part read: %s\n", yielded_slot, ye.c_str());
+                }
+            }
+#endif
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             if (read_failed)   // todo 7: the request's one terminal line (the server: no DONE follows an ERR)
                 std::printf("ERR prompt read failed: %s\n", read_err.c_str());
