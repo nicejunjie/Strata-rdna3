@@ -9222,10 +9222,14 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     for (int i = 0; i < 2; ++i) {   // what the other path writes here, open to its card while both are quiet (vmm.hpp)
         Impl& xm = *P[i]->impl_;
         const int other = P[1 - i]->impl_->device;
-        const uint8_t* const in0 = reinterpret_cast<const uint8_t*>(xm.tp_in_ab);
-        const uint8_t* const in1 = reinterpret_cast<const uint8_t*>(xm.tp_in_sum) + tp_half_rows((size_t) xm.T) * N * 2;
+        // each buffer by itself: lent by the expert cache they lie in one row, but a layout that owns them has an allocation for each, in any order
+        const size_t th = tp_half_rows((size_t) xm.T);
+        const std::pair<const void*, size_t> in[] = {{xm.tp_in_ab, th * 2 * HV * 4}, {xm.tp_in_y, th * (ZV / 2) * 2}, {xm.tp_in_qkv, th * (512 + 512 + 128) * 4},
+                                                     {xm.tp_in_min, th * (N * 2 + K * 8)}, {xm.tp_in_sum, th * N * 2}};
+        bool open = true;
+        for (const auto& [at, bytes] : in) open = open && core::vmm_peer_ready(at, (uint64_t) bytes, other);
         const int64_t rrows = xm.own_rows ? std::min<int64_t>(min_last, xm.r_cap) : xm.T;
-        if (in1 <= in0 || !core::vmm_peer_ready(in0, (uint64_t) (in1 - in0), other) || !core::vmm_peer_ready(xm.mixed_h, (uint64_t) xm.T * N * 2, other) ||
+        if (!open || !core::vmm_peer_ready(xm.mixed_h, (uint64_t) xm.T * N * 2, other) ||
             !core::vmm_peer_ready(xm.own_rows ? xm.R_a : xm.R, (uint64_t) rrows * D * 4, other)) {
             err = "prefill TP: the exchange buffers could not be opened to the other card";
             restore();
