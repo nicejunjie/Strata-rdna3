@@ -89,10 +89,11 @@ void gg_cpu_quant(int act, const float* x, int k, void* dst) {
 // and own_ok() below checks it once per type on this CPU against the ggml-cpu build in use), so taking them or not never changes an
 // answer, at any number of tokens - the choice is speed only.  Measured on the rows alone: no faster than ggml's dot at one token
 // (both wait for the codebook lookups), x1.7-2.9 at 2-4 tokens, x1.4 on IQ3_S already at one; so by default ggml's dot below
-// min_tokens(type) and these rows from there.  DS4_GG_IQ256=0 never takes them, =1 always (the old opt-in).
+// min_tokens(type) and these rows from there.  Exception: IQ1_M's ggml dot is much slower (3.1 GB/s vs 42.5 GB/s on this Zen 2,
+// bit-identical), so it uses these rows from the first token.  DS4_GG_IQ256=0 never takes them, =1 always (the old opt-in).
 static int g_iq256 = -1;   // -1: from the environment and the CPU, 0 off, 1 always, 2 from min_tokens(type)
 void gg_cpu_set_iq256(int mode) { g_iq256 = mode; }
-static int min_tokens(int type) { return type == 21 ? 1 : type == 29 ? 3 : 2; }
+static int min_tokens(int type) { return type == 21 || type == 29 ? 1 : 2; }
 static bool own_ok(int type, int impl) {
     static std::once_flag once[2][32];
     static bool ok[2][32];
