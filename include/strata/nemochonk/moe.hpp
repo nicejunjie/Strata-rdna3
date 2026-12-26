@@ -63,12 +63,21 @@ inline void moe_forward(const MoeViews& w, const MoeParams& p, const std::vector
     linear(w.latent_down, routed, latent);
     if ((int64_t)latent.size() != L) throw std::invalid_argument("moe_forward: latent rows mismatch");
     std::vector<float> acc((size_t)L, 0.0f), hidden((size_t)FF), eout((size_t)L);
-    for (int e : order) {
-        const float weight = probs[(size_t)e] * wscale;
-        matvec(w.up_exps, latent.data(), hidden.data(), (uint64_t)FF, (uint64_t)e * (uint64_t)FF);
-        for (float& v : hidden) v = relu_sqr(v);
-        matvec(w.down_exps, hidden.data(), eout.data(), (uint64_t)L, (uint64_t)e * (uint64_t)L);
-        for (int64_t j = 0; j < L; ++j) acc[(size_t)j] += weight * eout[(size_t)j];
+    std::vector<float> expert_w((size_t)K);
+    for (int64_t k = 0; k < K; ++k) expert_w[(size_t)k] = probs[(size_t)order[(size_t)k]] * wscale;
+    bool gpu_done = false;
+    if (g_moe_experts_accel && w.up_exps.type == 39 && w.down_exps.type == 39)
+        gpu_done = g_moe_experts_accel(w.up_exps.data, w.down_exps.data, latent.data(), L, FF,
+                                       order.data(), expert_w.data(), (int)K, acc.data());
+    if (!gpu_done) {
+        for (int64_t k = 0; k < K; ++k) {
+            const int e = order[(size_t)k];
+            const float weight = expert_w[(size_t)k];
+            matvec(w.up_exps, latent.data(), hidden.data(), (uint64_t)FF, (uint64_t)e * (uint64_t)FF);
+            for (float& v : hidden) v = relu_sqr(v);
+            matvec(w.down_exps, hidden.data(), eout.data(), (uint64_t)L, (uint64_t)e * (uint64_t)L);
+            for (int64_t j = 0; j < L; ++j) acc[(size_t)j] += weight * eout[(size_t)j];
+        }
     }
     std::vector<float> rnorm((size_t)L), normed((size_t)L);
     dequant_row(w.routed_norm, 0, rnorm.data(), (uint64_t)L);

@@ -96,17 +96,27 @@ only. Non-MXFP4 full matrices (about 5.1 GiB) are cached in VRAM on first use (7
 routed MXFP4 expert slices are still streamed from mmap per call through one reusable scratch
 buffer. The CPU path remains default and unchanged.
 
-Measured on the server with llama.cpp stopped (gfx1100, 1 GPU, prompt `[1,21424]`, `--hip`):
-- parity: `1266 48075 1376`, exact match to oracle/M1.
-- 4 forwards (2 prompt + 2 generated): **2.19 s** with dense cache, vs 2.60 s uncached, vs
-  30.55 s scalar CPU in the earlier baseline (note CPU baseline ran with llama.cpp resident;
-  keep this as a rough comparison, not a controlled benchmark).
-- 9 forwards (2 prompt + 7 generated): **3.38 s** total, roughly **0.38 s/token (~2.7 tok/s)**
-  steady-state on this short run.
-Still far below llama.cpp HIP (~52 tok/s short smoke), so not yet a production replacement.
-Remaining M2: keep Q8_0/MXFP4 weights in VRAM working set/LRU across tokens, fuse expert GEMMs,
-move more elementwise/attention/GDP work to GPU, multi-GPU cache/weights, reduce per-op
-synchronization, and run a proper benchmark across several prompt lengths.
+Second stage (same file): fused routed-expert kernels. For each selected expert, up-projection +
+clamped squared-ReLU + down-projection + router-weighted accumulate run on GPU without returning
+the intermediate `hidden[4096]` to CPU. Also added a persistent VRAM cache for routed MXFP4
+expert slices (up and down separately, budget 14 GiB) alongside the dense cache.
+
+Measured on the server with llama.cpp stopped (gfx1100, 1 GPU, prompt `[1,21424]`, `--hip`,
+`STRATA_NEMOCHONK_HIP_PROFILE=1`):
+- parity: `1266 48075 1376` on the short run, and the 24-output greedy sequence started with
+  the earlier oracle-matching tokens; exact match to oracle/M1 on checked short prompt.
+- 4 forwards (2 prompt + 2 generated): 2.60 s uncached -> **2.19 s** cached dense -> **2.04 s**
+  with fused MoE (before expert-slice cache), vs 30.55 s scalar CPU baseline (rough comparison).
+- 9 forwards: 3.38 s dense-cache only -> 3.13 s fused MoE -> **3.02 s** with expert cache.
+  Profile: dense-cache cold fill ~0.66 s, fused MoE 0.98 s, expert cache 2264 hits / 2776 misses,
+  4.32 GiB expert slices cached.
+- **24 generated tokens / 26 forwards: 5.61 s total (~4.6 tok/s including cold cache fill).**
+  Profile: dense cold fill 0.665 s, x_h2d 0.300 s, kernel+y wait 0.484 s, fused MoE 1.783 s;
+  expert cache 9182 hits / 4818 misses (7.50 GiB cached). Remaining ~2.4 s is CPU-side scalar
+  graph work (GDP recurrence, attention math, routing, norms, HC updates, softmax, etc.).
+Still below llama.cpp HIP (~52 tok/s short smoke), so not yet a production replacement.
+Remaining M2: move remaining CPU graph ops/attention/GDP to GPU, overlap expert H2D with compute,
+use second GPU for weight cache/compute, reduce per-op synchronization, proper multi-prompt benchmark.
 
 **M3 — serving path.** Add tokenizer/template support for Mistral Tekken and a Strata engine
 protocol (`READY/GEN/T/DONE/STOP/PP`) or a documented adapter. Start with single request,

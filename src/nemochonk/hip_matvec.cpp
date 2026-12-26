@@ -5,10 +5,14 @@
 #include "strata/nemochonk/accel.hpp"
 
 #include <hip/hip_runtime.h>
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <tuple>
 #include <vector>
 
 namespace strata::nemochonk {
@@ -98,6 +102,82 @@ __global__ void matvec_kernel(const uint8_t* __restrict__ W, const float* __rest
     if (active && lane == 0) y[row] = smem[tid];
 }
 
+__device__ __forceinline__ float relu_clamp_sqr_dev(float v) {
+    if (v <= 0.0f) return 0.0f;
+    if (v > 16.0f) v = 16.0f;
+    return v * v;
+}
+
+// Fused routed-expert step 1: hidden[o] = relu_clamp16((W_up_expert * x)[o])^2.
+__global__ void expert_up_relu_kernel(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                      float* __restrict__ hidden, int64_t rows, int64_t n) {
+    __shared__ float smem[kThreads];
+    const int tid = (int)threadIdx.x, wave = tid / 64, lane = tid % 64;
+    const int64_t row = (int64_t)blockIdx.x * kWaves + wave;
+    const bool active = row < rows;
+    float local = 0.0f;
+    if (active) {
+        const int64_t nb = n / 32;
+        const int64_t row_bytes = nb * 17;
+        const uint8_t* rowp = W + (uint64_t)row * row_bytes;
+        for (int64_t b = lane; b < nb; b += 64) {
+            const uint8_t* blk = rowp + b * 17;
+            const uint8_t e = blk[0];
+            const uint32_t bits = e < 2 ? (0x00200000u << e) : ((uint32_t)(e - 1) << 23);
+            const float d = __uint_as_float(bits);
+            float sub = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t q = blk[1 + j];
+                sub += (float)kMxfp4Dev[q & 0xf] * x[b * 32 + j];
+                sub += (float)kMxfp4Dev[q >> 4] * x[b * 32 + j + 16];
+            }
+            local += d * sub;
+        }
+    }
+    smem[tid] = local;
+    __syncthreads();
+    for (int s = 32; s > 0; s >>= 1) {
+        if (lane < s) smem[tid] += smem[tid + s];
+        __syncthreads();
+    }
+    if (active && lane == 0) hidden[row] = relu_clamp_sqr_dev(smem[tid]);
+}
+
+// Fused routed-expert step 2: acc[row] += weight * (W_down_expert * hidden)[row].
+__global__ void expert_down_acc_kernel(const uint8_t* __restrict__ W, const float* __restrict__ hidden,
+                                       float* __restrict__ acc, int64_t rows, int64_t n, float weight) {
+    __shared__ float smem[kThreads];
+    const int tid = (int)threadIdx.x, wave = tid / 64, lane = tid % 64;
+    const int64_t row = (int64_t)blockIdx.x * kWaves + wave;
+    const bool active = row < rows;
+    float local = 0.0f;
+    if (active) {
+        const int64_t nb = n / 32;
+        const int64_t row_bytes = nb * 17;
+        const uint8_t* rowp = W + (uint64_t)row * row_bytes;
+        for (int64_t b = lane; b < nb; b += 64) {
+            const uint8_t* blk = rowp + b * 17;
+            const uint8_t e = blk[0];
+            const uint32_t bits = e < 2 ? (0x00200000u << e) : ((uint32_t)(e - 1) << 23);
+            const float d = __uint_as_float(bits);
+            float sub = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t q = blk[1 + j];
+                sub += (float)kMxfp4Dev[q & 0xf] * hidden[b * 32 + j];
+                sub += (float)kMxfp4Dev[q >> 4] * hidden[b * 32 + j + 16];
+            }
+            local += d * sub;
+        }
+    }
+    smem[tid] = local;
+    __syncthreads();
+    for (int s = 32; s > 0; s >>= 1) {
+        if (lane < s) smem[tid] += smem[tid + s];
+        __syncthreads();
+    }
+    if (active && lane == 0) acc[row] += weight * smem[tid];
+}
+
 struct DevBuffers {
     uint8_t* w = nullptr;
     float* x = nullptr;
@@ -105,6 +185,26 @@ struct DevBuffers {
     size_t wcap = 0, xcap = 0, ycap = 0;
 };
 DevBuffers g;
+double g_t_w = 0, g_t_x = 0, g_t_launch = 0, g_t_wait = 0, g_t_moe = 0;
+uint64_t g_calls = 0, g_hits = 0, g_stream_bytes = 0, g_moe_calls = 0;
+uint64_t g_exp_hits = 0, g_exp_misses = 0; size_t g_exp_bytes = 0;
+using ProfClock = std::chrono::steady_clock;
+static double sec_since(ProfClock::time_point t) {
+    return std::chrono::duration<double>(ProfClock::now() - t).count();
+}
+struct HipProfilePrinter {
+    ~HipProfilePrinter() {
+        if (!std::getenv("STRATA_NEMOCHONK_HIP_PROFILE")) return;
+        std::fprintf(stderr,
+            "[nemochonk hip profile] matvec calls=%llu cache_hits=%llu streamed_MiB=%.1f | "
+            "weights+sched=%.3fs x_h2d=%.3fs launch=%.3fs kernel+y_d2h=%.3fs | fused_moe calls=%llu total=%.3fs "
+            "expert_cache hits=%llu misses=%llu cached_GiB=%.2f\n",
+            (unsigned long long)g_calls, (unsigned long long)g_hits, (double)g_stream_bytes / 1048576.0,
+            g_t_w, g_t_x, g_t_launch, g_t_wait, (unsigned long long)g_moe_calls, g_t_moe,
+            (unsigned long long)g_exp_hits, (unsigned long long)g_exp_misses,
+            (double)g_exp_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+} g_profile_printer;
 
 // Persistent VRAM cache for full non-MXFP4 matrices (embeddings, output head, attention,
 // SSM, dense FFN, shared experts, norms). Total payload of those types is ~5.1 GiB.
@@ -157,6 +257,8 @@ bool hip_matvec(const uint8_t* W, uint32_t type, uint64_t n, uint64_t rows, uint
     case 39: if (n % 32) return false; row_bytes = (n / 32) * 17; break;
     default: return false;
     }
+    ++g_calls;
+    auto tp0 = ProfClock::now();
     const size_t wbytes = (size_t)(rows * row_bytes);
     const uint8_t* wsrc = W + (size_t)(first_row * row_bytes);
     const uint8_t* dweights = nullptr;
@@ -164,6 +266,7 @@ bool hip_matvec(const uint8_t* W, uint32_t type, uint64_t n, uint64_t rows, uint
     if (cacheable) {
         if (CachedMatrix* hit = find_cached(W, type, n, rows)) {
             dweights = hit->d;
+            ++g_hits;
         } else if (g_cached_bytes + wbytes <= kCacheBudget) {
             CachedMatrix c;
             c.key = W; c.type = type; c.n = n; c.rows = rows; c.bytes = wbytes;
@@ -186,13 +289,18 @@ bool hip_matvec(const uint8_t* W, uint32_t type, uint64_t n, uint64_t rows, uint
             return false;
         }
         if (hipMemcpy(g.w, wsrc, wbytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+        g_stream_bytes += wbytes;
         dweights = g.w;
     } else if (!ensure_bufs(0, (size_t)n, (size_t)rows)) {
         std::fprintf(stderr, "[nemochonk hip] device activation allocation failed; falling back to CPU\n");
         g_matvec_accel = nullptr;
         return false;
     }
+    g_t_w += sec_since(tp0);
+    auto tp1 = ProfClock::now();
     if (hipMemcpy(g.x, x, (size_t)n * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+    g_t_x += sec_since(tp1);
+    auto tp2 = ProfClock::now();
     const dim3 blocks((unsigned)((rows + kWaves - 1) / kWaves));
     switch (type) {
     case 0: hipLaunchKernelGGL(matvec_kernel<0>, blocks, dim3(kThreads), 0, 0, dweights, g.x, g.y, (int64_t)rows, (int64_t)n); break;
@@ -201,7 +309,89 @@ bool hip_matvec(const uint8_t* W, uint32_t type, uint64_t n, uint64_t rows, uint
     case 39: hipLaunchKernelGGL(matvec_kernel<39>, blocks, dim3(kThreads), 0, 0, dweights, g.x, g.y, (int64_t)rows, (int64_t)n); break;
     }
     if (hipGetLastError() != hipSuccess) return false;
+    g_t_launch += sec_since(tp2);
+    auto tp3 = ProfClock::now();
     if (hipMemcpy(y, g.y, (size_t)rows * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    g_t_wait += sec_since(tp3);
+    return true;
+}
+
+struct MoeDevBuffers {
+    uint8_t *up = nullptr, *down = nullptr;
+    float *x = nullptr, *hidden = nullptr, *acc = nullptr;
+    size_t upcap = 0, downcap = 0, xcap = 0, hcap = 0, acap = 0;
+};
+MoeDevBuffers gm;
+
+// Persistent routed-expert slice cache on GPU 0. Key: (tensor base, L, FF, expert, is_up).
+// Fits alongside the dense cache (~5.1 GiB) under the 23.98 GiB VRAM of one RX 7900 XTX.
+constexpr size_t kExpertCacheBudget = 14ull << 30; // 14 GiB
+using ExpertKey = std::tuple<const void*, int64_t, int64_t, int, bool>;
+std::map<ExpertKey, uint8_t*> g_expert_cache;
+
+uint8_t* cached_expert_slice(const uint8_t* base, int64_t L, int64_t FF, int e, bool is_up,
+                             size_t bytes, const uint8_t* src) {
+    const ExpertKey key{base, L, FF, e, is_up};
+    auto it = g_expert_cache.find(key);
+    if (it != g_expert_cache.end()) { ++g_exp_hits; return it->second; }
+    ++g_exp_misses;
+    if (g_exp_bytes + bytes > kExpertCacheBudget) return nullptr;
+    uint8_t* d = nullptr;
+    if (hipMalloc((void**)&d, bytes) != hipSuccess) return nullptr;
+    if (hipMemcpy(d, src, bytes, hipMemcpyHostToDevice) != hipSuccess) { (void)hipFree(d); return nullptr; }
+    g_expert_cache.emplace(key, d);
+    g_exp_bytes += bytes;
+    return d;
+}
+
+template <typename T>
+bool grow(T*& p, size_t& cap, size_t need, size_t elem_size) {
+    if (need <= cap) return true;
+    if (p) { (void)hipFree(p); p = nullptr; cap = 0; }
+    if (hipMalloc((void**)&p, need * elem_size) != hipSuccess) { p = nullptr; return false; }
+    cap = need;
+    return true;
+}
+
+bool hip_moe_experts(const uint8_t* up, const uint8_t* down, const float* latent, int64_t L, int64_t FF,
+                     const int* ids, const float* weights, int K, float* acc) {
+    if (!up || !down || !latent || !ids || !weights || !acc || L <= 0 || FF <= 0 || K <= 0 || L % 32 || FF % 32)
+        return false;
+    ++g_moe_calls;
+    auto tm0 = ProfClock::now();
+    const size_t up_slice = (size_t)FF * (size_t)(L / 32) * 17;
+    const size_t down_slice = (size_t)L * (size_t)(FF / 32) * 17;
+    if (!grow(gm.up, gm.upcap, up_slice, 1) || !grow(gm.down, gm.downcap, down_slice, 1) ||
+        !grow(gm.x, gm.xcap, (size_t)L, sizeof(float)) || !grow(gm.hidden, gm.hcap, (size_t)FF, sizeof(float)) ||
+        !grow(gm.acc, gm.acap, (size_t)L, sizeof(float))) {
+        std::fprintf(stderr, "[nemochonk hip] fused MoE allocation failed; falling back to CPU path\n");
+        g_moe_experts_accel = nullptr;
+        return false;
+    }
+    if (hipMemcpy(gm.x, latent, (size_t)L * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+    if (hipMemset(gm.acc, 0, (size_t)L * sizeof(float)) != hipSuccess) return false;
+    for (int k = 0; k < K; ++k) {
+        const int e = ids[k];
+        const size_t ue = (size_t)e;
+        const uint8_t* u = cached_expert_slice(up, L, FF, e, true, up_slice, up + ue * up_slice);
+        const uint8_t* d = cached_expert_slice(down, L, FF, e, false, down_slice, down + ue * down_slice);
+        if (!u) {
+            if (hipMemcpy(gm.up, up + ue * up_slice, up_slice, hipMemcpyHostToDevice) != hipSuccess) return false;
+            u = gm.up;
+        }
+        if (!d) {
+            if (hipMemcpy(gm.down, down + ue * down_slice, down_slice, hipMemcpyHostToDevice) != hipSuccess) return false;
+            d = gm.down;
+        }
+        const dim3 bu((unsigned)(((uint64_t)FF + kWaves - 1) / kWaves));
+        const dim3 bd((unsigned)(((uint64_t)L + kWaves - 1) / kWaves));
+        hipLaunchKernelGGL(expert_up_relu_kernel, bu, dim3(kThreads), 0, 0, u, gm.x, gm.hidden, FF, L);
+        hipLaunchKernelGGL(expert_down_acc_kernel, bd, dim3(kThreads), 0, 0, d, gm.hidden, gm.acc,
+                           L, FF, weights[k]);
+    }
+    if (hipGetLastError() != hipSuccess) return false;
+    if (hipMemcpy(acc, gm.acc, (size_t)L * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    g_t_moe += sec_since(tm0);
     return true;
 }
 
@@ -217,6 +407,7 @@ bool enable_hip_matvec(std::string& err) {
     e = hipSetDevice(0);
     if (e != hipSuccess) { err = std::string("hipSetDevice failed: ") + hipGetErrorString(e); return false; }
     g_matvec_accel = &hip_matvec;
+    g_moe_experts_accel = &hip_moe_experts;
     return true;
 }
 
