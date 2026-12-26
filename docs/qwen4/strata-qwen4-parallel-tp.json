@@ -37,6 +37,7 @@
   "--batch-draft",
   "/models/qwen4-35b-a3b/mtp-batch"
  ],
+ "backend": "hip",
  "gpu": [
   0,
   1
