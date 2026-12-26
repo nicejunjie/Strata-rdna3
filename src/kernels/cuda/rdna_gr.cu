@@ -1036,12 +1036,14 @@ __device__ __forceinline__ void grid_barrier_ticket(unsigned long long* cnt, uns
             const unsigned long long tk = atomicAdd(cnt, 1ull);
             lo32 = (unsigned) tk; hi32 = (unsigned) (tk >> 32);
         }
-        const unsigned long long tk = ((unsigned long long) __builtin_amdgcn_readfirstlane(hi32) << 32) | __builtin_amdgcn_readfirstlane(lo32);
+        // readfirstlane returns int: without the cast a low word past 2^31 fills the high word with ones, the target leaves the grid's
+        // boundary and the grid hangs or runs on early (#60; minutes of 16 streams, hours of one)
+        const unsigned long long tk = ((unsigned long long) __builtin_amdgcn_readfirstlane(hi32) << 32) | (unsigned) __builtin_amdgcn_readfirstlane(lo32);
         const unsigned long long target = (tk / nb + 1) * nb;
         for (;;) {
             const unsigned long long v = __hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             const unsigned long long u = ((unsigned long long) __builtin_amdgcn_readfirstlane((unsigned) (v >> 32)) << 32) |
-                                         __builtin_amdgcn_readfirstlane((unsigned) v);
+                                         (unsigned) __builtin_amdgcn_readfirstlane((unsigned) v);
             if (u >= target) break;
             __builtin_amdgcn_s_sleep(1);
         }
