@@ -1,7 +1,7 @@
 // include/strata/nemochonk/ffn.hpp - reference quantized linear + squared-ReLU FFN blocks.
 #pragma once
 
-#include "strata/nemochonk/forward.hpp"
+#include "strata/nemochonk/ops.hpp"
 
 #include <vector>
 
@@ -20,12 +20,6 @@ inline void dense_ffn(const TensorView& up, const TensorView& down, const std::v
     linear(up, x, hidden);
     for (float& v : hidden) v = relu_sqr(v);
     linear(down, hidden, out);
-}
-
-// Final logits: y = output_head @ normalized_hidden.
-inline void output_logits(const PrefixWeights& w, const std::vector<float>& normalized,
-                          std::vector<float>& logits) {
-    linear(w.output, normalized, logits);
 }
 
 } // namespace strata::nemochonk

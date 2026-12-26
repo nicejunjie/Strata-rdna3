@@ -50,6 +50,7 @@ struct ModelSpec {
     int64_t idx_top_k = 0;
     int64_t vocab = 0;
     double rms_eps = 0.0;
+    double expert_weights_scale = 3.16;
     std::vector<LayerSpec> layers;
 
     std::vector<int> attention_layers() const {
@@ -111,6 +112,9 @@ inline bool read_model_spec(const GgufFile& f, ModelSpec& s, std::string& err) {
     const MetaValue* eps = f.get(detail::meta_key("attention.layer_norm_rms_epsilon"));
     if (!eps || !eps->is_num()) { err = "missing nemochonk.attention.layer_norm_rms_epsilon"; return false; }
     s.rms_eps = eps->num();
+    const MetaValue* wscale = f.get(detail::meta_key("expert_weights_scale"));
+    if (!wscale || !wscale->is_num()) { err = "missing nemochonk.expert_weights_scale"; return false; }
+    s.expert_weights_scale = wscale->num();
     std::vector<int64_t> head_kv, ffn, expert_ffn;
     if (!detail::read_i64_array(f, detail::meta_key("attention.head_count_kv"), head_kv, err)) return false;
     if (!detail::read_i64_array(f, detail::meta_key("feed_forward_length"), ffn, err)) return false;

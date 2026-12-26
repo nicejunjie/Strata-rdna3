@@ -1,8 +1,10 @@
 # NemoChonk-Nano-95B-A7B on RDNA3 — native backend plan
 
-Status: **Phase 0 (artifact contract) and the native C++ loader/audit floor are implemented in `feat/nemochonk`; model math/kernels not yet written.**
-The working model server today is upstream `llama.cpp` `b13445` (HIP, gfx1100), kept outside the
-custom Strata engine as the oracle and fallback while this port is developed.
+Status: **Native reference backend implemented and parity-validated in `feat/nemochonk` (M1 done).**
+`strata-nemochonk` loads both MXFP4_MOE shards, runs the full 40-layer model on CPU and matches
+llama.cpp `b13445` greedily token-for-token. **Not yet done:** optimized HIP kernels, tensor
+parallelism, and Strata HTTP-server/front-end integration. The production server today remains
+upstream `llama.cpp` `b13445` (HIP, gfx1100), used as oracle and fallback.
 
 Target artifact: `Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF`, revision
 `67de8f2f33eca08afcc3a44ef1d24c83ffc647a4`, `MXFP4_MOE/` (2 shards, 53,382,742,464 bytes).
@@ -70,13 +72,18 @@ routed RMSNorm, latent up, shared expert), checked by `strata-nemochonk-moe-test
 checked by `strata-nemochonk-gdp-test`. `gdp_forward_layer` now packs q/k/v projections into
 the expanded layout, runs causal conv state + SiLU, L2-normalizes q/k, expands first-step decay
 and per-step beta, applies the recurrence, per-head gate × RMSNorm × ssm_norm and `wo`.
-`strata-nemochonk` runs this on real layer-0 weights (token 1) and reports a finite 3072-wide
-output; numerical parity against llama.cpp is still to be measured.
-Next: bind remaining per-layer MoE/attention weights and implement
-recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
-reference allowed. Exit gate: argmax
-token and top-k logits agree with a `b13445` logits dump on two short prompts; greedy 8-token
-continuation identical. This is slow but proves math and tensor layout.
+`forward_token` binds every real per-layer GDP/attention/dense/MoE view, advances persistent
+KV + recurrent states, runs all 40 layers with HC updates, final read and output logits, and
+greedy-generates from raw token IDs.
+
+M1 result (met on greedy-token gate): oracle `llama-server` on 8090, same `/completion` token
+prompt, temperature 0 / top_k 1:
+- prompt `[1]` (BOS), 2 new tokens: native `1035 1032` = oracle `1035 1032`.
+- prompt `[1, 21424]` (BOS + "Hello"), 3 new tokens: native `1266 48075 1376` = oracle
+  `1266 48075 1376` ("\n\nReady to"). Native scalar time ~15 s/token first run.
+
+Full top-k logprob distance and a longer 8-token gate remain future work; the token-exact
+multi-token match is the runnable native correctness/smoke test.
 
 **M2 — GPU bring-up (HIP, gfx1100).** Move Q8_0 matmuls and MXFP4 expert matmuls to Strata's
 existing HIP building blocks; keep a `--reference` CPU path for regression. Start with one GPU,

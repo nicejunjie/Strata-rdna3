@@ -11,12 +11,33 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "usage: strata-nemochonk <MXFP4_MOE directory | any GGUF shard>\n";
+    if (argc < 2) {
+        std::cerr << "usage: strata-nemochonk <MXFP4_MOE directory | any GGUF shard> [--tokens ID,ID,...] [--max-new N]\n";
+        return 2;
+    }
+    std::vector<uint32_t> prompt_ids;
+    int max_new = 0;
+    try {
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--tokens" && i + 1 < argc) {
+                std::stringstream ss(argv[++i]);
+                std::string item;
+                while (std::getline(ss, item, ',')) if (!item.empty()) prompt_ids.push_back((uint32_t)std::stoul(item));
+            } else if (a == "--max-new" && i + 1 < argc) {
+                max_new = std::stoi(argv[++i]);
+            } else {
+                std::cerr << "unknown argument: " << a << "\n";
+                return 2;
+            }
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "bad arguments: " << e.what() << "\n";
         return 2;
     }
     try {
@@ -140,6 +161,36 @@ int main(int argc, char** argv) {
         std::cout << "gdp probe: layer0 GDP mixer on real weights L2=" << std::sqrt(gsq)
                   << " (width " << gdp_out.size() << ")\n";
         std::cout << "AUDIT PASSED\n";
+        if (prompt_ids.empty()) return 0;
+
+        // Native reference generation for oracle parity (slow scalar path).
+        strata::nemochonk::ModelState state;
+        state.init(spec, std::min<int64_t>(spec.idx_top_k, (int64_t)prompt_ids.size() + max_new + 1));
+        std::vector<float> logits;
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            if (!strata::nemochonk::forward_token(model, spec, pw, state, prompt_ids[i], logits, err)) {
+                std::cerr << "strata-nemochonk forward: " << err << "\n";
+                return 1;
+            }
+            std::cerr << "prompt token " << (i + 1) << "/" << prompt_ids.size() << " done\n";
+        }
+        std::vector<uint32_t> generated;
+        for (int i = 0; i < max_new; ++i) {
+            uint32_t tok = 0;
+            float best = 0.0f;
+            strata::nemochonk::argmax(logits, tok, &best);
+            generated.push_back(tok);
+            std::cout << "generated[" << i << "]=" << tok << " logit=" << best << "\n" << std::flush;
+            if (i + 1 < max_new) {
+                if (!strata::nemochonk::forward_token(model, spec, pw, state, tok, logits, err)) {
+                    std::cerr << "strata-nemochonk forward: " << err << "\n";
+                    return 1;
+                }
+            }
+        }
+        std::cout << "generated:";
+        for (uint32_t t : generated) std::cout << " " << t;
+        std::cout << "\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "strata-nemochonk: " << e.what() << "\n";
