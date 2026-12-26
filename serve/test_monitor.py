@@ -1,5 +1,6 @@
 """Request inspection through HTTP; no native model or GPU is required."""
 import json
+import re
 import threading
 import time
 import unittest
@@ -194,7 +195,10 @@ class Monitor(unittest.TestCase):
         code, script = self.request("/web/monitor.js")
         self.assertEqual(code, 200)
         self.assertIn("textContent", script)
-        self.assertNotIn("innerHTML", script)
+        # markup from a string only as a fixed literal: nothing of a request or reply may become markup
+        for value in re.findall(r"innerHTML\s*\+?=\s*([^\n]*)", script):
+            self.assertRegex(value, r"^'[^'`$]*';$")
+        self.assertNotIn("insertAdjacentHTML", script)
         self.assertEqual(self.request("/web/../server.py")[0], 404)
 
 
