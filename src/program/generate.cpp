@@ -16757,7 +16757,12 @@ int main(int argc, char** argv) {
             // [claude 12-24] a long prompt's read buffers at the pool's end while no stream needs it: the read lends no expert slots, so none is copied
             // back behind it (57 of 440 ms at 2.8K, 99 of 815 ms at 6.7K).  Mapped here once.  STRATA_KV_POOL_LEND=0: always the expert cache's slots
             if (const char* v = std::getenv("STRATA_KV_POOL_LEND"); !(v != nullptr && v[0] == '0')) {
-                const int64_t all = (g_kvp_cells + g_kvp_lane) / RC + 1, from = all - all / 2;   // (a read takes only what it needs, from the end)
+                // (a second mapping of memory the pool has: it costs nothing, and a read takes only what it needs, from the end.  It was half the pool: a
+                // 14K-token part of a file with larger experts needs more, and took expert slots every time.)
+                static const bool half = [] { const char* h = std::getenv("STRATA_KV_POOL_LEND_HALF"); return h && h[0] == '1'; }();
+                const int64_t all = (g_kvp_cells + g_kvp_lane) / RC + 1;
+                const int64_t lane_end = (kvp_mem[0].lane_page + kvp_mem[0].lane_pages + kvp_rp - 1) / kvp_rp + 1;
+                const int64_t from = half ? all - all / 2 : std::min(all - all / 2, std::max(all / 8, lane_end));
                 bool got = true;
                 for (int r = 0; r < 2 && got; ++r) {
                     const strata::core::OnDevice on_r(tp_dev[r]);
@@ -17918,7 +17923,8 @@ int main(int argc, char** argv) {
         };
         // [claude 12-25] the pool's end freed for a prompt read's buffers (KvTurns::clear_end).  Without it the read takes expert slots, and every window beside
         // the read fetches those experts from host RAM: 52 ms a window instead of 13 with 16 streams.  Between two windows.  1: free now, 0: no, -1: err
-        int64_t kvp_shifted = 0, kvp_shift_n = 0;
+        int64_t kvp_shifted = 0, kvp_shift_n = 0, kvp_too_large = 0;   // (reads whose buffers the lendable end cannot hold)
+        uint64_t kvp_need_mib = 0;
         double kvp_shift_ms = 0;
         auto kvp_clear_end = [&](int32_t from) -> int {
             static const int mode = [] { const char* v = std::getenv("STRATA_KV_POOL_CLEAR"); return v && v[0] ? std::atoi(v) : 2; }();   // 0: never, 1: no conversation is dropped for it
@@ -19374,8 +19380,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: run ms by kind of window: %s\n", by.c_str());
                     if (g_kvp_cells > 0)
                         std::fprintf(stderr, "strata batch: the K/V pool's end for prompt reads: lent %lld times; refused: %lld a stream is out, %lld an ended conversation sits there, "
-                                             "%lld a running one does, %lld the running ones may need it\n", (long long) kvp.lend_n[0], (long long) kvp.lend_n[1], (long long) kvp.lend_n[2],
-                                     (long long) kvp.lend_n[3], (long long) kvp.lend_n[4]);
+                                             "%lld a running one does, %lld the running ones may need it, %lld need more than it has (largest read %llu MiB of %llu)\n", (long long) kvp.lend_n[0], (long long) kvp.lend_n[1], (long long) kvp.lend_n[2],
+                                     (long long) kvp.lend_n[3], (long long) kvp.lend_n[4], (long long) kvp_too_large, (unsigned long long) kvp_need_mib, (unsigned long long) (kvp_mem[0].tail_bytes >> 20));
                     bt_kind = {};
                 }
                 if (tp_on)   // [claude 12-15] TP batch: the pair's cards
@@ -22228,6 +22234,8 @@ int main(int argc, char** argv) {
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true);
                         const int64_t pg = need > 0 ? strata::core::kv_shared_tail_page(pm, need) : -1;
                         bool lent_end = pg >= 0 && kvp.lend((int32_t) (pg / kvp_rp));
+                        kvp_too_large += need > 0 && pg < 0;
+                        kvp_need_mib = std::max<uint64_t>(kvp_need_mib, need >> 20);
                         if (pg >= 0 && !lent_end) {
                             const int made = kvp_clear_end((int32_t) (pg / kvp_rp));
                             if (made < 0) { e = err; return false; }
