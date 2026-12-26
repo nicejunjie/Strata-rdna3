@@ -60,7 +60,10 @@ activations, quantized-weight GEMV, embedding rows and 3-stream HC read/write, c
 token 1 embedding → 3 streams → layer 0 HC read + RMSNorm → final HC read + output norm on the
 real artifact (finite outputs, printed by `strata-nemochonk`). `ffn.hpp` implements quantized
 linear, dense squared-ReLU FFN, shared-expert block and output logits (checked by
-`strata-nemochonk-ffn-test`). Next: bind per-layer mixer/FFN weights and implement
+`strata-nemochonk-ffn-test`). `moe.hpp` implements the full reference latent MoE
+(sigmoid router, score-space bias top-k, weight norm/scale, clamped squared-ReLU experts,
+routed RMSNorm, latent up, shared expert), checked by `strata-nemochonk-moe-test`.
+Next: bind per-layer mixer/FFN weights and implement
 recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
 reference allowed. Exit gate: argmax
 token and top-k logits agree with a `b13445` logits dump on two short prompts; greedy 8-token

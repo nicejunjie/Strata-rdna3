@@ -17,6 +17,7 @@ int main() {
     CHECK(close(softplus(0.0f), std::log(2.0f)));
     CHECK(close(relu_sqr(-2.0f), 0.0f));
     CHECK(close(relu_sqr(3.0f), 9.0f));
+    CHECK(close(relu_sqr(20.0f), 256.0f));   // clamped at 16 before squaring
 
     const float x[2] = {3.0f, 4.0f}, w[2] = {1.0f, 2.0f};
     float y[2];

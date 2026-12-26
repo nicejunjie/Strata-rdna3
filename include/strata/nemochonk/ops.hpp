@@ -14,7 +14,12 @@ namespace strata::nemochonk {
 inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
 inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 inline float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
-inline float relu_sqr(float x) { return x > 0.0f ? x * x : 0.0f; }
+// NemoChonk clamps ReLU at 16 before squaring (hparams.relu_clamp).
+inline float relu_sqr(float x, float limit = 16.0f) {
+    if (x <= 0.0f) return 0.0f;
+    if (x > limit) x = limit;
+    return x * x;
+}
 
 // out = x / sqrt(mean(x^2) + eps) * weight
 inline void rmsnorm(const float* x, const float* weight, int64_t n, float eps, float* out) {
@@ -26,12 +31,13 @@ inline void rmsnorm(const float* x, const float* weight, int64_t n, float eps, f
 
 // y[o] = dot(W row o, x), W row o has `row_elements()` values. Works for every
 // encoding supported by dequant_row. Reuses one row buffer across rows.
-inline void matvec(const TensorView& W, const float* x, float* y, uint64_t out_rows) {
-    if (out_rows > W.rows()) throw std::out_of_range("matvec: more output rows than tensor rows");
+inline void matvec(const TensorView& W, const float* x, float* y, uint64_t out_rows, uint64_t first_row = 0) {
+    if (first_row > W.rows() || out_rows > W.rows() - first_row)
+        throw std::out_of_range("matvec: output rows outside tensor");
     const uint64_t n = W.row_elements();
     std::vector<float> row((size_t)n);
     for (uint64_t o = 0; o < out_rows; ++o) {
-        dequant_row(W, o, row.data(), n);
+        dequant_row(W, first_row + o, row.data(), n);
         double sum = 0.0;
         for (uint64_t i = 0; i < n; ++i) sum += (double)row[i] * x[i];
         y[o] = (float)sum;
