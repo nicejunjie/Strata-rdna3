@@ -69,6 +69,15 @@ struct KvTurns {
         lent_from = from;
         return true;
     }
+    /// A loan that is out may stay for another part of the read: nobody waits outside the pool, and the running streams still have room to grow.
+    bool loan_fits() const {
+        int64_t more = 0;
+        for (const Stream& x : s) {
+            if (x.at == At::parked) return false;
+            if (x.at == At::live) more += growth(x);
+        }
+        return (int64_t) free_runs.size() >= more;
+    }
     struct Shift { int32_t from, to; };
     /// [claude 12-25] Makes the pool's end free for lend(from): the runs that streams hold there change places with free ones below, and where those do not
     /// suffice the ended conversations that are oldest go (`keep`[k]: not this one).  The caller copies every shift's bytes and writes the tables of `moved`.

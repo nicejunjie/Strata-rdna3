@@ -17917,13 +17917,14 @@ int main(int argc, char** argv) {
         int64_t kvp_shifted = 0, kvp_shift_n = 0;
         double kvp_shift_ms = 0;
         auto kvp_clear_end = [&](int32_t from) -> int {
-            static const bool on = [] { const char* v = std::getenv("STRATA_KV_POOL_CLEAR"); return !(v && v[0] == '0'); }();
+            static const int mode = [] { const char* v = std::getenv("STRATA_KV_POOL_CLEAR"); return v && v[0] ? std::atoi(v) : 2; }();   // 0: never, 1: no conversation is dropped for it
+            const bool on = mode != 0, shift_only = mode == 1;
             if (!on || kvp_stage[0] == nullptr || kvp_stage[1] == nullptr) return 0;
             const auto t0 = Clock::now();
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }
             if (!kvp_sync(admit_slot)) return -1;
             std::vector<char> keep(bs.size(), 0);
-            for (size_t b = 0; b < bs.size(); ++b) keep[b] = bs[b].partial || (int) b == admit_slot;   // (a read that gave way: its work so far)
+            for (size_t b = 0; b < bs.size(); ++b) keep[b] = shift_only || bs[b].partial || (int) b == admit_slot;   // (a read that gave way: its work so far)
             std::vector<size_t> ev, moved;
             std::vector<strata::core::KvTurns::Shift> sh;
             if (!kvp.clear_end(from, keep, ev, sh, moved)) return 0;
@@ -22116,6 +22117,12 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: prompt ring %d slots (%s)\n", r,
                                      kv_streams ? "the K/V streams from RAM" : "the K/V is resident");
                     }
+                }
+                // [claude 12-25] the pool's end is out since an earlier part, and a reply has gone out of the pool or is short of room to grow: the loan ends,
+                // and with it that reply's wait (it was the rest of the read); this part and the ones after it find their buffers as if they were the first
+                if (g_kvp_cells > 0 && !kvp.lent.empty() && !kvp.loan_fits()) {
+                    kvp_loan_end();
+                    std::fprintf(stderr, "strata batch: K/V pool: its end back from a prompt read under way, the replies need it\n");
                 }
 #endif
                 for (PfPart& p : pf_parts) {

@@ -173,6 +173,8 @@ static int lend_checks() {
     k.step({30, 0, 0, 0}, 1, ev, mv);
     ck(k.held(0) == 30, "grows beside the loan");
     for (const int32_t r : k.s[0].runs) ck(r < 71, "a lent run was handed out");
+    ck(k.loan_fits(), "room beside the loan");
+    {   KvTurns z = k; z.free_runs.resize(0); z.s[0].max = 40; ck(!z.loan_fits(), "a stream short of room ends the loan"); }
     k.lend_back(); ck(k.free_runs.size() == 70 && k.lent.empty(), "all back");
     ck(k.admit(1, 5, 60, 2, 0, ev, mv), "admit 1");
     ck(k.reserved() <= k.host, "the host pool takes both"); ck(k.lend(71) && k.free_runs.size() == 35, "two runs each are enough then"); k.lend_back();
