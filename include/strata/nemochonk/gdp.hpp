@@ -30,9 +30,12 @@ inline void gdp_step(GdpState& st, const float* q, const float* k, const float* 
                      const float* g, const float* beta, std::vector<float>& out) {
     const int64_t D = st.D, H = st.H, R = st.R;
     out.assign((size_t)(H * D), 0.0f);
-    std::vector<float> delta((size_t)D);
     const float scale = 1.0f / std::sqrt((float)D);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int64_t h = 0; h < H; ++h) {
+        std::vector<float> delta((size_t)D);
         float* S = st.s.data() + (size_t)(h * D * D);
         for (int64_t step = 0; step < R; ++step) {
             const float* qs = q + ((size_t)(step * H + h) * D);
@@ -77,6 +80,7 @@ struct GdpParams {
 struct GdpLayerState {
     GdpState delta;
     std::vector<float> conv_hist; // [channels][conv-1], oldest -> newest raw projection
+    std::vector<float> conv_w;    // [channels][conv] F32 weight cache, loaded once
     int64_t channels = 0, conv = 0, V = 0;
     void init(const GdpParams& p) {
         delta.init(p.D, p.H, p.R);
@@ -109,12 +113,21 @@ inline void gdp_forward_layer(const GdpLayerViews& w, const GdpParams& p, GdpLay
     dequant_row(w.ssm_norm, 0, norm.data(), (uint64_t)(H * V));
 
     // concat projections, causal conv (zero history), SiLU
-    std::vector<float> raw((size_t)C), mixed((size_t)C), cw((size_t)p.conv);
+    std::vector<float> raw((size_t)C), mixed((size_t)C);
     std::copy(qraw.begin(), qraw.end(), raw.begin());
     std::copy(kraw.begin(), kraw.end(), raw.begin() + H * D);
     std::copy(vraw.begin(), vraw.end(), raw.begin() + H * D + R * H * D);
+    if ((int64_t)st.conv_w.size() != C * p.conv) {
+        st.conv_w.resize((size_t)(C * p.conv));
+        for (int64_t c = 0; c < C; ++c)
+            dequant_row(w.ssm_conv1d, (uint64_t)c, st.conv_w.data() + (size_t)(c * p.conv), (uint64_t)p.conv);
+    }
+    const float* convw = st.conv_w.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int64_t c = 0; c < C; ++c) {
-        dequant_row(w.ssm_conv1d, (uint64_t)c, cw.data(), (uint64_t)p.conv);
+        const float* cw = convw + (size_t)(c * p.conv);
         float* hist = st.conv_hist.data() + (size_t)(c * K);
         float sum = raw[(size_t)c] * cw[(size_t)K];
         for (int64_t k = 0; k < K; ++k) sum += hist[(size_t)k] * cw[(size_t)k];
@@ -135,6 +148,9 @@ inline void gdp_forward_layer(const GdpLayerViews& w, const GdpParams& p, GdpLay
     const float* qm = mixed.data();
     const float* km = mixed.data() + H * D;
     const float* vm = mixed.data() + H * D + R * H * D;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int64_t h = 0; h < H; ++h) {
         // q: normalized raw per head, placed at the last update step only
         l2(qm + h * D, qexp.data() + ((size_t)((R - 1) * H + h) * D), D);

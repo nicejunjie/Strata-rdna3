@@ -114,9 +114,18 @@ Measured on the server with llama.cpp stopped (gfx1100, 1 GPU, prompt `[1,21424]
   Profile: dense cold fill 0.665 s, x_h2d 0.300 s, kernel+y wait 0.484 s, fused MoE 1.783 s;
   expert cache 9182 hits / 4818 misses (7.50 GiB cached). Remaining ~2.4 s is CPU-side scalar
   graph work (GDP recurrence, attention math, routing, norms, HC updates, softmax, etc.).
-Still below llama.cpp HIP (~52 tok/s short smoke), so not yet a production replacement.
-Remaining M2: move remaining CPU graph ops/attention/GDP to GPU, overlap expert H2D with compute,
-use second GPU for weight cache/compute, reduce per-op synchronization, proper multi-prompt benchmark.
+Third stage: GDP CPU cleanup. Conv weights are dequantized once per layer into a persistent F32
+cache; GDP recurrence heads, conv channels and q/k L2 packing run in parallel with OpenMP.
+Measured fixed prompt `[1,21424]`, 32 new tokens / 34 forwards, `--hip`:
+- **5.87 s total (~0.173 s/token, ~5.8 tok/s including cold cache fill)**, profile: matvec
+  11253 calls, x_h2d 0.404 s, launch 0.028 s, kernel+y wait 0.641 s, fused MoE 2.361 s,
+  expert cache 12540 hits / 5940 misses (9.24 GiB cached); dense cold fill 0.691 s.
+- llama.cpp `b13445` same prompt: prompt 27-29 ms, 32 predicted tokens in ~583 ms, **~53.2 tok/s**
+  generation (3 runs). Native still ~10x slower.
+Goal active: beat llama.cpp generation speed with native Strata HIP and leave native server on
+8090; llama.cpp is stopped and must not be restored at finish. Remaining M2: move CPU graph ops
+to GPU, batch/fuse matvec calls to cut synchronization, use GPU1/VRAM capacity for weights,
+overlap expert transfers, then add native tokenizer/HTTP serving.
 
 **M3 — serving path.** Add tokenizer/template support for Mistral Tekken and a Strata engine
 protocol (`READY/GEN/T/DONE/STOP/PP`) or a documented adapter. Start with single request,
