@@ -8848,7 +8848,91 @@ int main(int argc, char** argv) {
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
-        for (int64_t i = 0; i < want; ++i) {
+#if defined(STRATA_USE_HIP)
+        // Read immutable GGUF experts into two pinned buffers. Only the serving
+        // thread changes slot ownership or issues HIP calls. Fill one bank on
+        // the CPU while the legacy stream drains the previous one.
+        const char* boot_batch = std::getenv("STRATA_BOOT_BATCH");
+        if (boot_batch && std::atoi(boot_batch) == 1 && srcp == &src && src.gguf_mode() &&
+            !per_layer && !src.unbuffered() && !multi_gpu && want > 0) {
+            constexpr int64_t bank = 32;
+            constexpr int64_t threads = 4;
+            uint64_t stride = 0;
+            for (int64_t i = 0; i < want; ++i)
+                stride = std::max<uint64_t>(stride, src.blob_bytes(profile[(size_t)i].first));
+            struct Staging {
+                void* data = nullptr;
+                ~Staging() {
+                    if (data) {
+                        (void)cudaStreamSynchronize((cudaStream_t)0);
+                        (void)cudaFreeHost(data);
+                    }
+                }
+            } stage;
+            if (stride && stride <= (4u << 20) &&
+                cudaHostAlloc(&stage.data, (size_t)(2 * bank * stride), cudaHostAllocDefault) == cudaSuccess) {
+                std::fprintf(stderr, "strata generate: startup pipeline: %lld workers, %lld slots per bank\n",
+                             (long long)threads, (long long)bank);
+                for (int64_t at = 0; at < want; at += bank) {
+                    int32_t slots[bank];
+                    const int64_t count = std::min<int64_t>(bank, want - at);
+                    uint8_t* data = static_cast<uint8_t*>(stage.data) + (at % (2 * bank)) * stride;
+                    for (int64_t j = 0; j < count; ++j) {
+                        const auto& pair = profile[(size_t)(at + j)];
+                        const auto size = src.blob_bytes(pair.first);
+                        const int32_t slot = xcache.admit(pair.first, pair.second);
+                        if (slot < 0 || !size || size > xcache.slot_room(slot) ||
+                            size != (uint64_t)strata::kernels::cpu::expert_layout().blob_bytes(pair.first)) {
+                            std::fprintf(stderr, "strata: invalid startup slot at pair %lld\n", (long long)(at + j));
+                            return 1;
+                        }
+                        slots[j] = slot;
+                    }
+                    auto copy = [&](int64_t worker) {
+                        for (int64_t j = worker; j < count; j += threads) {
+                            const auto& pair = profile[(size_t)(at + j)];
+                            if (!src.copy_blob(pair.first, pair.second, data + j * stride)) return false;
+                        }
+                        return true;
+                    };
+                    std::future<bool> jobs[threads - 1];
+                    for (int64_t w = 1; w < threads; ++w)
+                        jobs[w - 1] = std::async(std::launch::async, copy, w);
+                    bool ok = copy(0);
+                    for (auto& job : jobs) ok = job.get() && ok;
+                    if (!ok || !xcache.sync_queued(err)) {
+                        std::fprintf(stderr, "strata: startup batch %lld failed: %s\n", (long long)at, err.c_str());
+                        return 1;
+                    }
+                    for (int64_t j = 0; j < count; ++j) {
+                        const int64_t n = (int64_t)src.blob_bytes(profile[(size_t)(at + j)].first);
+                        if (!xcache.fill_slot_queued(slots[j], data + j * stride, err, n)) {
+                            std::fprintf(stderr, "strata: startup transfer failed: %s\n", err.c_str());
+                            return 1;
+                        }
+                        ++prefilled;
+                        fill_bytes += n;
+                    }
+                }
+                if (!xcache.sync_queued(err)) {
+                    std::fprintf(stderr, "strata: startup stream failed: %s\n", err.c_str());
+                    return 1;
+                }
+                for (const int64_t check : {want / 2, want - 1}) {
+                    const auto& pair = profile[(size_t)check];
+                    if (!xcache.verify_slot(xcache.slot_of(pair.first, pair.second),
+                            src.blob_stable(pair.first, pair.second), err, (int64_t)src.blob_bytes(pair.first))) {
+                        std::fprintf(stderr, "strata: startup check failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+            } else {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "strata: no startup staging, using blocking profile fill\n");
+            }
+        }
+#endif
+        for (int64_t i = prefilled; i < want; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
