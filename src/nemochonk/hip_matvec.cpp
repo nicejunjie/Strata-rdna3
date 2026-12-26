@@ -316,6 +316,51 @@ bool hip_matvec(const uint8_t* W, uint32_t type, uint64_t n, uint64_t rows, uint
     return true;
 }
 
+bool hip_matvec_batch(const MatvecBatchJob* jobs, int count, const float* x) {
+    if (!jobs || !x || count <= 0) return false;
+    const uint64_t n = jobs[0].n;
+    std::vector<const uint8_t*> dw((size_t)count);
+    std::vector<uint64_t> off((size_t)count);
+    uint64_t total_rows = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& j = jobs[i];
+        if (j.n != n || !j.W || !j.y) return false;
+        uint64_t rb;
+        if (j.type == 0) rb = n * 4;
+        else if (j.type == 1) rb = n * 2;
+        else if (j.type == 8 && n % 32 == 0) rb = (n / 32) * 34;
+        else return false;
+        const size_t wb = (size_t)(j.rows * rb);
+        if (CachedMatrix* hit = find_cached(j.W, j.type, n, j.rows)) { dw[(size_t)i] = hit->d; ++g_hits; }
+        else {
+            if (g_cached_bytes + wb > kCacheBudget) return false;
+            CachedMatrix c; c.key = j.W; c.type = j.type; c.n = n; c.rows = j.rows; c.bytes = wb;
+            if (hipMalloc((void**)&c.d, wb) != hipSuccess) return false;
+            if (hipMemcpy(c.d, j.W, wb, hipMemcpyHostToDevice) != hipSuccess) { (void)hipFree(c.d); return false; }
+            g_cached_bytes += wb; c.key = j.W;
+            dw[(size_t)i] = c.d; g_cache.push_back(c);
+        }
+        off[(size_t)i] = total_rows; total_rows += j.rows;
+    }
+    if (!ensure_bufs(0, (size_t)n, (size_t)total_rows)) return false;
+    if (hipMemcpy(g.x, x, (size_t)n * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+    for (int i = 0; i < count; ++i) {
+        const auto& j = jobs[i];
+        float* y = g.y + off[(size_t)i];
+        const dim3 blocks((unsigned)((j.rows + kWaves - 1) / kWaves));
+        if (j.type == 0) hipLaunchKernelGGL(matvec_kernel<0>, blocks, dim3(kThreads), 0, 0, dw[(size_t)i], g.x, y, (int64_t)j.rows, (int64_t)n);
+        else if (j.type == 1) hipLaunchKernelGGL(matvec_kernel<1>, blocks, dim3(kThreads), 0, 0, dw[(size_t)i], g.x, y, (int64_t)j.rows, (int64_t)n);
+        else hipLaunchKernelGGL(matvec_kernel<8>, blocks, dim3(kThreads), 0, 0, dw[(size_t)i], g.x, y, (int64_t)j.rows, (int64_t)n);
+    }
+    if (hipGetLastError() != hipSuccess) return false;
+    std::vector<float> out((size_t)total_rows);
+    if (hipMemcpy(out.data(), g.y, (size_t)total_rows * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    for (int i = 0; i < count; ++i)
+        std::memcpy(jobs[i].y, out.data() + off[(size_t)i], (size_t)jobs[i].rows * sizeof(float));
+    g_calls += (uint64_t)count;
+    return true;
+}
+
 struct MoeDevBuffers {
     uint8_t *up = nullptr, *down = nullptr;
     float *x = nullptr, *hidden = nullptr, *acc = nullptr;
@@ -469,6 +514,7 @@ bool enable_hip_matvec(std::string& err) {
     e = hipSetDevice(0);
     if (e != hipSuccess) { err = std::string("hipSetDevice failed: ") + hipGetErrorString(e); return false; }
     g_matvec_accel = &hip_matvec;
+    g_matvec_batch_accel = &hip_matvec_batch;
     g_moe_experts_accel = &hip_moe_experts;
     return true;
 }

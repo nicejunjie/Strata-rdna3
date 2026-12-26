@@ -16,4 +16,14 @@ using MoeExpertsAccelFn = bool (*)(const uint8_t* up, const uint8_t* down, const
                                    int64_t L, int64_t FF, const int* ids, const float* weights, int K, float* acc);
 inline MoeExpertsAccelFn g_moe_experts_accel = nullptr;
 
+struct MatvecBatchJob {
+    const uint8_t* W;
+    uint32_t type;
+    uint64_t n, rows;
+    float* y;
+};
+// All jobs consume the same input x; each y is written in full.
+using MatvecBatchFn = bool (*)(const MatvecBatchJob* jobs, int count, const float* x);
+inline MatvecBatchFn g_matvec_batch_accel = nullptr;
+
 } // namespace strata::nemochonk

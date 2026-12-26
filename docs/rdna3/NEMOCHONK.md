@@ -128,6 +128,13 @@ host staging buffer; missing slices for a MoE layer are packed on CPU and transf
 `hipMemcpyAsync` on the default stream. Same 32-output/34-forward run, two trials:
 **5.20-5.21 s (~6.5 tok/s including cold fill)**; fused MoE 2.36 s -> **1.83-1.88 s**, token
 sequence unchanged. A 32-lane GEMV occupancy experiment was also tried and reverted (no gain).
+
+Fifth stage: batched dense projections (`g_matvec_batch_accel`). GDP layer Q/K/V/gate projections
+share one x upload and one combined output download; attention Q/K/V similarly; MoE router +
+latent_down share routed input. Same 32-output/34-forward run: **4.69-4.94 s (~6.8 tok/s
+including cold fill)** across two trials, token sequence unchanged. Pinned dense x/y staging was
+also tried and reverted (regression). Profile of non-batched dense calls dropped to
+weights+sched 0.31-0.36 s, x_h2d 0.22 s, kernel+y 0.28 s; fused MoE 1.78-1.81 s.
 Goal active: beat llama.cpp generation speed with native Strata HIP and leave native server on
 8090; llama.cpp is stopped and must not be restored at finish. Remaining M2: move CPU graph ops
 to GPU, batch/fuse matvec calls to cut synchronization, use GPU1/VRAM capacity for weights,

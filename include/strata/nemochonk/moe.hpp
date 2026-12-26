@@ -37,8 +37,17 @@ inline void moe_forward(const MoeViews& w, const MoeParams& p, const std::vector
                         const std::vector<float>& routed, std::vector<float>& out) {
     const int64_t N = p.n_expert, K = p.n_expert_used, L = p.latent, FF = p.expert_ff;
     if (N <= 0 || K <= 0 || K > N || L <= 0 || FF <= 0) throw std::invalid_argument("moe_forward: bad params");
-    std::vector<float> logits, probs, bias, selection;
-    linear(w.gate_inp, routed, logits);
+    std::vector<float> logits((size_t)w.gate_inp.rows()), latent((size_t)w.latent_down.rows());
+    bool batched = false;
+    if (g_matvec_batch_accel) {
+        const MatvecBatchJob jobs[2] = {
+            {w.gate_inp.data, w.gate_inp.type, w.gate_inp.row_elements(), w.gate_inp.rows(), logits.data()},
+            {w.latent_down.data, w.latent_down.type, w.latent_down.row_elements(), w.latent_down.rows(), latent.data()},
+        };
+        batched = g_matvec_batch_accel(jobs, 2, routed.data());
+    }
+    if (!batched) { linear(w.gate_inp, routed, logits); linear(w.latent_down, routed, latent); }
+    std::vector<float> probs, bias, selection;
     if ((int64_t)logits.size() != N) throw std::invalid_argument("moe_forward: router rows != expert_count");
     probs.resize(N);
     for (int64_t e = 0; e < N; ++e) probs[e] = sigmoid(logits[e]);
@@ -59,8 +68,6 @@ inline void moe_forward(const MoeViews& w, const MoeParams& p, const std::vector
     if (sumw < 6.103515625e-5f) sumw = 6.103515625e-5f;
     const float wscale = p.weights_scale / sumw;
 
-    std::vector<float> latent;
-    linear(w.latent_down, routed, latent);
     if ((int64_t)latent.size() != L) throw std::invalid_argument("moe_forward: latent rows mismatch");
     std::vector<float> acc((size_t)L, 0.0f), hidden((size_t)FF), eout((size_t)L);
     std::vector<float> expert_w((size_t)K);

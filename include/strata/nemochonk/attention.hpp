@@ -30,10 +30,17 @@ inline void attention_step(const AttentionViews& w, AttentionState& st, const st
                            std::vector<float>& y) {
     const int64_t H = st.heads, D = st.head_dim;
     if (st.len >= st.capacity) throw std::out_of_range("attention_step: cache full");
-    std::vector<float> q, k, v;
-    linear(w.q, x, q);
-    linear(w.k, x, k);
-    linear(w.v, x, v);
+    std::vector<float> q((size_t)w.q.rows()), k((size_t)w.k.rows()), v((size_t)w.v.rows());
+    bool batched = false;
+    if (g_matvec_batch_accel) {
+        const MatvecBatchJob jobs[3] = {
+            {w.q.data, w.q.type, w.q.row_elements(), w.q.rows(), q.data()},
+            {w.k.data, w.k.type, w.k.row_elements(), w.k.rows(), k.data()},
+            {w.v.data, w.v.type, w.v.row_elements(), w.v.rows(), v.data()},
+        };
+        batched = g_matvec_batch_accel(jobs, 3, x.data());
+    }
+    if (!batched) { linear(w.q, x, q); linear(w.k, x, k); linear(w.v, x, v); }
     if ((int64_t)q.size() != H * D || (int64_t)k.size() != D || (int64_t)v.size() != D)
         throw std::invalid_argument("attention_step: projection shape mismatch");
     const int64_t n = st.len + 1;
