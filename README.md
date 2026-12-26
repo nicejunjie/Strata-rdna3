@@ -41,22 +41,18 @@ Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for
 
 ## Supported and optimized
 
-| Model | Quantization | 1 GPU | 2 GPUs (tensor parallel) | Context | Status |
-|---|---|---|---|---|---|
-| **Qwen4-35B-A3B** | **UD-Q4_K_M** | optimized | optimized | 1K - 1M | current focus; [details](docs/rdna3/QWEN4.md) |
-| Qwen4-35B-A3B | **UD-Q8_K_XL** | BF16 projections exact, small-window BF16 kernel | same, BF16 tensor-parallel slices | 1K - 1M | new 12-14; closest to BF16 (first-token KL median 0.037 vs Q8_0 0.054) |
-| Qwen4-35B-A3B | **UD-Q6_K_XL** | Q6_K experts on the fused prefill kernels | same | 1K - 1M | new 12-15; 30 GB, KLD vs BF16 0.032 / 0.022 (wiki / code), about Q8_0 (0.030 / 0.021) |
-| Qwen4-35B-A3B | **UD-IQ4_XS** | fused FP16 prefill experts (incl. its Q4_K downs) | same + tensor-parallel prompt path | 1K - 1M | new 12-19; prefill 8K 6.8K tok/s (1 GPU), 11.4K (2 GPUs); decode 365 tok/s (1 GPU), 528 (2 GPUs) |
-| Qwen4-35B-A3B | **UD-IQ3_XXS** | fused FP16 prefill experts (IQ3 / IQ4 / Q4_K mix) | same + tensor-parallel prompt path | 1K - 1M | new 12-19; prefill 8K 6.5K (1 GPU), 11.2K (2 GPUs); decode 323 (1 GPU), 430 (2 GPUs) |
-| Qwen4-35B-A3B | Q8_0 | decode + prefill experts tuned | decode + prefill experts tuned | 1K - 1M | in progress; [details](docs/rdna3/QWEN4.md#q8_0) |
-| **Qwen3.8-Flash-Next** | **IQ3_S** | optimized | optimized | 1K - 256K (the model's limit) | [details](docs/rdna3/FLASH_NEXT.md) |
-| Qwen3.8-Flash-Next | **UD-IQ4_XS** | optimized | optimized | 1K - 256K (the model's limit) | [details](docs/rdna3/FLASH_NEXT.md) |
-| Qwen3.8-Flash-Next | **UD-Q4_K_XL** | optimized | optimized | 1K - 256K (the model's limit) | [details](docs/rdna3/FLASH_NEXT.md) |
+| Model | Quantization | 1 GPU | 2 GPUs | Context | Many requests at once |
+|---|---|:-:|:-:|---|---|
+| **Qwen4-35B-A3B** | UD-Q4_K_M | ✅ | ✅ | 1M | ✅ up to 16 (2 GPUs) |
+| | UD-IQ4_XS | ✅ | ✅ | 1M | ✅ up to 16 (2 GPUs) |
+| | UD-Q8_K_XL | ✅ | ✅ | 1M | 🔨 next |
+| | UD-Q6_K_XL | ✅ | ✅ | 1M | not yet |
+| | UD-IQ3_XXS | ✅ | ✅ | 1M | not yet |
+| **Qwen3.8-Flash-Next** | IQ3_S | ✅ | ✅ | 256K | not yet |
+| | UD-IQ4_XS | ✅ | ✅ | 256K | not yet |
+| | UD-Q4_K_XL | ✅ | ✅ | 256K | not yet |
 
-Other upstream models and quantizations still run, but with upstream's untuned kernels.
-
-> **New: up to 16 requests at once on two cards**, for Qwen4 UD-Q4_K_M and UD-IQ4_XS ([speed](#several-requests-at-once-2026-12-26),
-> [how to run it](docs/rdna3/QWEN4.md#several-requests-at-once)). UD-Q8_K_XL follows in a later release. On one card, and with Flash-Next, requests are answered one after another.
+✅ = tuned and measured. [What is tuned for each file](docs/rdna3/SUPPORTED.md) · [Run many requests at once](docs/rdna3/QWEN4.md#several-requests-at-once) · [Its speed](#several-requests-at-once-2026-12-26)
 
 **Tested setup:**
 - Linux with ROCm 7.10 (the TheRock wheels).
@@ -70,19 +66,19 @@ Other upstream models and quantizations still run, but with upstream's untuned k
 
 ## Work in progress
 
-Plans, not promises: the order can change, and nothing here has a date. Wishes and reports are welcome as [issues](https://github.com/nicejunjie/Strata-rdna3/issues).
+Plans, not promises. Wishes and reports are welcome as [issues](https://github.com/nicejunjie/Strata-rdna3/issues).
 
-| | What | What it brings |
-|---|---|---|
-| 🔨 **Being tested now** | Faster expert kernel for IQ3 / IQ2 files (from #53) | faster decode with UD-IQ3_XXS |
-| | Batched expert loading on one card (#57, opt-in) | shorter engine start |
-| ⏭️ **Next** | Several requests at once with UD-Q8_K_XL | today this works well with UD-Q4_K_M and UD-IQ4_XS only |
-| | One set of fast kernels for all common GGUF types and mixes | other quantizations (#41) at full speed without tuning each file |
-| | No engine restart when a parked conversation finds no VRAM (#48) | steadier long conversations on one card |
-| 🔭 **Later** | Conversations over 256K tokens with several requests at once (#49) | 2 x 1M or 4 x 512K on two cards |
-| | A drafter trained for long context | faster decode on long prompts, if it proves better |
-| | Work split tuned by itself for two unequal cards | full speed when the cards differ in power limit or clock |
-| | Several requests at once with Qwen3.8-Flash-Next | under study: its experts do not all fit in VRAM |
+| Status | What |
+|---|---|
+| 🔨 Testing | Faster decode for UD-IQ3_XXS (#53) |
+| 🔨 Testing | Faster engine start on one GPU (#57) |
+| ⏭️ Next | Many requests at once with UD-Q8_K_XL |
+| ⏭️ Next | Fast kernels for all common GGUF types (#41) |
+| ⏭️ Next | Steadier long conversations on one GPU (#48) |
+| 🔭 Later | Over 256K tokens per request with many requests (#49) |
+| 🔭 Later | Faster decode on long prompts |
+| 🔭 Later | Automatic balance for two unequal GPUs |
+| 🔭 Later | Many requests at once with Qwen3.8-Flash-Next |
 
 ## Speed
 
