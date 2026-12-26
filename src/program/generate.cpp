@@ -18410,7 +18410,7 @@ int main(int argc, char** argv) {
             return alike ? gap >= 500.0 : gap >= 250.0 || reply_share() * gap >= win_ms;
         };
 #endif
-        auto batch_step = [&](bool concurrent_read = false) -> bool {
+        auto batch_step = [&](bool concurrent_read = false, int from_line = __builtin_LINE()) -> bool {
 #if __has_include("strata/core/geometry_selected.hpp")
             const auto win_t0 = Clock::now();
             struct WinEnd { std::function<void()> f; ~WinEnd() { f(); } } win_end{[&] {
@@ -18761,7 +18761,8 @@ int main(int argc, char** argv) {
                 static const bool wl = [] { const char* e = std::getenv("STRATA_BATCH_WINLOG"); return e && e[0] == '1'; }();
                 static int wn = 0;
                 static Clock::time_point wprev{};
-                if (wl && wn < 100000) { ++wn; std::fprintf(stderr, "strata batch win %d: %d rows, %d slots, run %.2f ms, start-to-start %.2f ms,", wn, S, A, msd(w0, w1), wn > 1 ? msd(wprev, w0) : 0.0); }
+                if (wl && wn < 100000) { ++wn; std::fprintf(stderr, "strata batch win %d: %d rows, %d slots, run %.2f ms, start-to-start %.2f ms, line %d, beside a read %d, runs lent %zu,", wn, S, A, msd(w0, w1), wn > 1 ? msd(wprev, w0) : 0.0, from_line, (int) in_prompt_read,
+                                                                           g_kvp_cells > 0 ? kvp.lent.size() : (size_t) 0); }
                 wprev = w0;
             }
 #endif
