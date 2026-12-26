@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B-A7B on RDNA3 — native backend plan
 
-Status: **Phase 0 (artifact contract) implemented in `feat/nemochonk`; native kernels not yet written.**
+Status: **Phase 0 (artifact contract) and the native C++ loader/audit floor are implemented in `feat/nemochonk`; model math/kernels not yet written.**
 The working model server today is upstream `llama.cpp` `b13445` (HIP, gfx1100), kept outside the
 custom Strata engine as the oracle and fallback while this port is developed.
 
@@ -46,11 +46,15 @@ The generated summary is in [nemochonk-inventory.json](nemochonk-inventory.json)
 
 **M0 — artifact contract (done).** Audit both shards, tensor names/shapes/dtypes, layer schedule,
 shard extents, and save inventory. Failure exits non-zero. No engine behavior changed.
+The C++ side of the same contract is now the `strata-nemochonk` executable
+(`include/strata/nemochonk/model.hpp`, `src/nemochonk/nemochonk_main.cpp`), built with
+`-DSTRATA_BUILD_NEMOCHONK=ON`; it mmaps the shards through `GgufModel` and prints the audit.
 
-**M1 — CPU reference forward, one token at a time.** New `src/nemochonk/` executable behind
-`STRATA_BUILD_NEMOCHONK=OFF` CMake option. mmap both GGUFs; load F32/F16/Q8_0 dense tensors and
-MXFP4 expert blocks; implement embedding, HC prefix, RMSNorm, recurrent GDP, dense MQA for
-context ≤2048, dense/MoE/none FFN, output head. Pure scalar reference allowed. Exit gate: argmax
+**M1 — CPU reference forward, one token at a time.** Loader/contract floor is in place in
+`src/nemochonk/` behind `STRATA_BUILD_NEMOCHONK=OFF` CMake option. Next: bind F32/F16/Q8_0
+dense tensors and MXFP4 expert blocks to typed views; implement embedding, HC prefix, RMSNorm,
+recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
+reference allowed. Exit gate: argmax
 token and top-k logits agree with a `b13445` logits dump on two short prompts; greedy 8-token
 continuation identical. This is slow but proves math and tensor layout.
 

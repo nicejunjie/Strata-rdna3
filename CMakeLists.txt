@@ -1015,6 +1015,15 @@ endif()
     endif()
   endif()
 
+  # NemoChonk-Nano-95B-A7B (GGUF architecture nemochonk): native backend, starting with the
+  # artifact loader/contract (docs/rdna3/NEMOCHONK.md). OFF by default: changes no existing target.
+  option(STRATA_BUILD_NEMOCHONK "Build the native NemoChonk backend path (strata-nemochonk)" OFF)
+  if(STRATA_BUILD_NEMOCHONK)
+    add_executable(strata-nemochonk src/nemochonk/nemochonk_main.cpp)
+    target_include_directories(strata-nemochonk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(strata-nemochonk PRIVATE cxx_std_20)
+  endif()
+
   if(STRATA_ENABLE_HIP)
     enable_testing()
     set(_strata_hip_tests)
