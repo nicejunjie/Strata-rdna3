@@ -8863,7 +8863,7 @@ int main(int argc, char** argv) {
             struct Staging {
                 void* data = nullptr;
                 ~Staging() {
-                    if (data) {
+                    if (data) {   // the uploads all go through the default stream (ExpertCache::fill_slot_queued)
                         (void)cudaStreamSynchronize((cudaStream_t)0);
                         (void)cudaFreeHost(data);
                     }
@@ -8873,14 +8873,20 @@ int main(int argc, char** argv) {
                 cudaHostAlloc(&stage.data, (size_t)(2 * bank * stride), cudaHostAllocDefault) == cudaSuccess) {
                 std::fprintf(stderr, "strata generate: startup pipeline: %lld workers, %lld slots per bank\n",
                              (long long)threads, (long long)bank);
-                for (int64_t at = 0; at < want; at += bank) {
+                bool full = false;   // no slot left: the fill ends there, as the blocking one does
+                for (int64_t at = 0; at < want && !full; at += bank) {
                     int32_t slots[bank];
-                    const int64_t count = std::min<int64_t>(bank, want - at);
+                    int64_t count = std::min<int64_t>(bank, want - at);
                     uint8_t* data = static_cast<uint8_t*>(stage.data) + (at % (2 * bank)) * stride;
                     for (int64_t j = 0; j < count; ++j) {
                         const auto& pair = profile[(size_t)(at + j)];
                         const auto size = src.blob_bytes(pair.first);
                         const int32_t slot = xcache.admit(pair.first, pair.second);
+                        if (slot == strata::core::kNotResident) {
+                            full = true;
+                            count = j;
+                            break;
+                        }
                         if (slot < 0 || !size || size > xcache.slot_room(slot) ||
                             size != (uint64_t)strata::kernels::cpu::expert_layout().blob_bytes(pair.first)) {
                             std::fprintf(stderr, "strata: invalid startup slot at pair %lld\n", (long long)(at + j));
@@ -8888,7 +8894,8 @@ int main(int argc, char** argv) {
                         }
                         slots[j] = slot;
                     }
-                    auto copy = [&](int64_t worker) {
+                    if (count == 0) break;
+                    auto copy = [&](int64_t worker) {   // (copy_blob does not throw: false on a failed read)
                         for (int64_t j = worker; j < count; j += threads) {
                             const auto& pair = profile[(size_t)(at + j)];
                             if (!src.copy_blob(pair.first, pair.second, data + j * stride)) return false;
@@ -8900,6 +8907,8 @@ int main(int argc, char** argv) {
                         jobs[w - 1] = std::async(std::launch::async, copy, w);
                     bool ok = copy(0);
                     for (auto& job : jobs) ok = job.get() && ok;
+                    // This wait must stay between the workers' copies and this bank's uploads: it ends the previous
+                    // bank's uploads, and that bank is the one the workers write next.
                     if (!ok || !xcache.sync_queued(err)) {
                         std::fprintf(stderr, "strata: startup batch %lld failed: %s\n", (long long)at, err.c_str());
                         return 1;
@@ -8918,7 +8927,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata: startup stream failed: %s\n", err.c_str());
                     return 1;
                 }
-                for (const int64_t check : {want / 2, want - 1}) {
+                // one slot of every bank and the last one are read back (slot 0 below, with the blocking fill's)
+                for (int64_t at = bank / 2; at < prefilled + bank; at += bank) {
+                    const int64_t check = std::min<int64_t>(at, prefilled - 1);
+                    if (check < 0) break;
                     const auto& pair = profile[(size_t)check];
                     if (!xcache.verify_slot(xcache.slot_of(pair.first, pair.second),
                             src.blob_stable(pair.first, pair.second), err, (int64_t)src.blob_bytes(pair.first))) {

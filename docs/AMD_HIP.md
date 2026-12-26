@@ -244,7 +244,7 @@ Four CPU workers copy expert data into two alternating banks of 32 slots. The se
 queues each bank on the default stream while workers prepare the next one. This temporarily
 uses 64 times the largest profiled expert size in pinned host memory (at most 256 MiB).
 If that allocation fails, a blob exceeds 4 MiB, or the source is ineligible, the blocking
-path remains in use. A failed transfer or readback stops startup.
+path remains in use. One slot of every bank is read back; a failed transfer or readback stops startup.
 
 Look for `startup pipeline:` and the `pre-filled` timing in the engine log. For comparison,
 repeat with the variable unset and keep the OS file cache state the same. A cold disk can
