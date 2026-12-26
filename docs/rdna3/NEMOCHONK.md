@@ -65,7 +65,10 @@ linear, dense squared-ReLU FFN, shared-expert block and output logits (checked b
 routed RMSNorm, latent up, shared expert), checked by `strata-nemochonk-moe-test`.
 `attention.hpp` implements the dense causal MQA path for ≤2048 keys (plain scaled dot-product,
 16 query heads / 1 KV head; upstream sets RoPE type NONE and applies no q/k norm), checked by
-`strata-nemochonk-attention-test`.
+`strata-nemochonk-attention-test`. `gdp.hpp` implements the gated delta-net state recurrence
+(transposed per-head D×D state, r-step log decay, beta residual update, last-step query readout),
+checked by `strata-nemochonk-gdp-test`. Still missing for the GDP layer: projection packing,
+causal conv state/SiLU, L2 norm, step-0 decay/beta expansion, per-head gate*RMSNorm and wo.
 Next: bind per-layer mixer/FFN weights and implement
 recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
 reference allowed. Exit gate: argmax
