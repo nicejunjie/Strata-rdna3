@@ -63,6 +63,9 @@ linear, dense squared-ReLU FFN, shared-expert block and output logits (checked b
 `strata-nemochonk-ffn-test`). `moe.hpp` implements the full reference latent MoE
 (sigmoid router, score-space bias top-k, weight norm/scale, clamped squared-ReLU experts,
 routed RMSNorm, latent up, shared expert), checked by `strata-nemochonk-moe-test`.
+`attention.hpp` implements the dense causal MQA path for ≤2048 keys (plain scaled dot-product,
+16 query heads / 1 KV head; upstream sets RoPE type NONE and applies no q/k norm), checked by
+`strata-nemochonk-attention-test`.
 Next: bind per-layer mixer/FFN weights and implement
 recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
 reference allowed. Exit gate: argmax
