@@ -138,6 +138,12 @@ weights+sched 0.31-0.36 s, x_h2d 0.22 s, kernel+y 0.28 s; fused MoE 1.78-1.81 s.
 Sixth stage: added `ssm_alpha` and `ssm_beta` to the GDP six-way projection batch (they previously
 ran on CPU via small-matvec fallback). Same benchmark: **4.12-4.15 s (~7.8 tok/s including cold
 fill)** across two trials, token sequence unchanged; non-batched profile x_h2d dropped to ~0.125 s.
+
+Seventh stage: OpenMP thread tuning. Default 64 logical CPUs oversubscribed the 24 GDP heads;
+`OMP_NUM_THREADS=24` measured 3.77 s (vs 4.12 s default; 16 threads 4.07, 32 threads 3.81, 8 threads
+4.12). The native executable now defaults to 24 OpenMP threads when `OMP_NUM_THREADS` is unset
+(override kept); baked default measured 3.95 s on the same 32-output run, tokens unchanged.
+A second 32-lane expert-up occupancy variant was tried and reverted (no gain).
 Goal active: beat llama.cpp generation speed with native Strata HIP and leave native server on
 8090; llama.cpp is stopped and must not be restored at finish. Remaining M2: move CPU graph ops
 to GPU, batch/fuse matvec calls to cut synchronization, use GPU1/VRAM capacity for weights,

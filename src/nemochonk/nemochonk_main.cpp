@@ -9,14 +9,22 @@
 #include "strata/nemochonk/weights.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 int main(int argc, char** argv) {
+#ifdef _OPENMP
+    // Tuned for this server: 24 heads match the 24 GDP groups; overridable via OMP_NUM_THREADS.
+    if (!std::getenv("OMP_NUM_THREADS")) omp_set_num_threads(24);
+#endif
     if (argc < 2) {
         std::cerr << "usage: strata-nemochonk <MXFP4_MOE directory | any GGUF shard> [--tokens ID,ID,...] [--max-new N]\n";
         return 2;
