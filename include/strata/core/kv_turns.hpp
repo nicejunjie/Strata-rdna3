@@ -45,7 +45,11 @@ struct KvTurns {
     int64_t lend_n[5] = {};          ///< loans: made; refused: a stream is parked, an ended / a running one sits there, the running ones may still need it
     std::vector<int32_t> lent;       ///< [claude 12-24] runs out on loan (lend): no stream's
 
-    /// Every run from `from` on, for as long as a prompt is read, if all are free and every admitted stream can still grow to its maximum without them.
+    /// What a running stream may need while a prompt is read: two runs (2,048 tokens) at most, whatever maximum it declared.  A read takes seconds; should one
+    /// need more after all, step() parks a stream, as it does whenever the pool is full.  Where the host pool could not take everybody, no stream may have
+    /// to go out for a loan: its whole maximum then.
+    int64_t growth(const Stream& x) const { return std::min<int64_t>(reserved() <= host ? 2 : x.max, std::max<int64_t>(0, x.max - (int64_t) x.runs.size())); }
+    /// Every run from `from` on, for as long as a prompt is read, if all are free and the running streams keep room to grow (growth).
     /// A loan that is out already is made longer when `from` is lower; a refusal leaves it as it was.
     bool lend(int32_t from) {
         if (!lent.empty() && lent_from <= from) { ++lend_n[0]; return true; }
@@ -53,7 +57,7 @@ struct KvTurns {
         const int64_t all = (int64_t) (free_runs.size() + lent.size());
         for (const Stream& x : s) {
             if (x.at == At::parked) { ++lend_n[1]; return false; }
-            if (x.at == At::live) more += std::max<int64_t>(0, x.max - (int64_t) x.runs.size());
+            if (x.at == At::live) more += growth(x);
             for (const int32_t r : x.runs) if (r >= from) { ++lend_n[x.at == At::idle ? 2 : 3]; return false; }
         }
         for (const int32_t r : free_runs) tail += r >= from;
@@ -63,6 +67,46 @@ struct KvTurns {
         for (const int32_t r : free_runs) (r >= from ? lent : rest).push_back(r);
         free_runs.swap(rest);
         lent_from = from;
+        return true;
+    }
+    struct Shift { int32_t from, to; };
+    /// [claude 12-25] Makes the pool's end free for lend(from): the runs that streams hold there change places with free ones below, and where those do not
+    /// suffice the ended conversations that are oldest go (`keep`[k]: not this one).  The caller copies every shift's bytes and writes the tables of `moved`.
+    /// false: not possible, nothing changed.
+    bool clear_end(int32_t from, const std::vector<char>& keep, std::vector<size_t>& evicted, std::vector<Shift>& shifts, std::vector<size_t>& moved) {
+        int64_t low = 0, there = 0, more = 0;
+        for (const int32_t r : free_runs) low += r < from;
+        for (const Stream& x : s) {
+            if (x.at == At::parked) return false;
+            if (x.at == At::live) more += growth(x);
+            for (const int32_t r : x.runs) there += r >= from;
+        }
+        std::vector<size_t> old;
+        for (size_t k = 0; k < s.size(); ++k) if (s[k].at == At::idle && held(k) > 0 && !(k < keep.size() && keep[k])) old.push_back(k);
+        std::sort(old.begin(), old.end(), [&](size_t a, size_t b) { return s[a].order < s[b].order; });
+        size_t n = 0;
+        for (; low < there + more && n < old.size(); ++n)
+            for (const int32_t r : s[old[n]].runs) (r >= from ? there : low) += r >= from ? -1 : 1;
+        if (low < there + more) return false;
+        for (size_t i = 0; i < n; ++i) { release(old[i]); evicted.push_back(old[i]); ++evictions; }
+        std::vector<int32_t> below, rest;
+        for (const int32_t r : free_runs) (r < from ? below : rest).push_back(r);
+        std::sort(below.begin(), below.end(), [](int32_t a, int32_t b) { return a > b; });   // (the lowest is taken first, as in take())
+        for (size_t k = 0; k < s.size(); ++k) {
+            bool any = false;
+            for (int32_t& r : s[k].runs) {
+                if (r < from) continue;
+                const int32_t to = below.back();
+                below.pop_back();
+                shifts.push_back({r, to});
+                rest.push_back(r);
+                r = to;
+                any = true;
+            }
+            if (any) moved.push_back(k);
+        }
+        free_runs = std::move(rest);
+        free_runs.insert(free_runs.end(), below.begin(), below.end());
         return true;
     }
     void lend_back() { free_runs.insert(free_runs.begin(), lent.begin(), lent.end()); lent.clear(); }

@@ -18,7 +18,7 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
     KvTurns k;
     k.init(1, total, host, n, seed % 2 ? seed : 0);   // even seeds: the pool in order, as in the engine, with its end on loan to prompt reads
     double loan_end = -1;
-    int64_t loans = 0;
+    int64_t loans = 0, clears = 0;
     k.lanes = lanes;
     std::vector<Req> q, on(n);
     const double dt = 0.02;
@@ -57,8 +57,37 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
             } else if (t - q[j].came >= k.starve) break;   // an aged one: nobody goes before it
             else ++j;
         }
-        if (seed % 2 == 0 && u() < 0.2 && k.lend(1 + (int32_t) (total / 2 + (int64_t) (u() * (double) total / 2)))) {   // a read, or its next part, for up to 0.4 s
-            if (loan_end <= t) { loan_end = t + 0.4 * u(); ++loans; }
+        if (seed % 2 == 0 && u() < 0.2) {   // a read, or its next part, for up to 0.4 s; the pool's end is made free for it
+            const int32_t from = 1 + (int32_t) (total / 2 + (int64_t) (u() * (double) total / 2));
+            const bool there = !k.lent.empty() && k.lent_from <= from;
+            bool lent = k.lend(from);
+            if (!lent) {
+                std::vector<int64_t> mem((size_t) total + 2, -1), was;   // what each physical run holds
+                std::vector<char> keep(n, 0);
+                for (size_t i = 0; i < n; ++i) {
+                    keep[i] = u() < 0.2;
+                    for (size_t j = 0; j < k.s[i].runs.size(); ++j) mem[(size_t) k.s[i].runs[j]] = (int64_t) (i * 100000 + j);
+                }
+                std::vector<size_t> gone, moved_s;
+                std::vector<KvTurns::Shift> sh;
+                const KvTurns before = k;
+                if (k.clear_end(from, keep, gone, sh, moved_s)) {
+                    ++clears;
+                    for (const auto& x : sh) { CHECK(x.from >= from && x.to < from && x.to > 0, "seed %u: a shift %d -> %d", seed, x.from, x.to); mem[(size_t) x.to] = mem[(size_t) x.from]; }
+                    for (size_t i = 0; i < n; ++i) {
+                        const bool went = std::find(gone.begin(), gone.end(), i) != gone.end();
+                        CHECK(!went || (before.s[i].at == KvTurns::At::idle && !keep[i]), "seed %u: a stream that had to stay was dropped", seed);
+                        CHECK(went ? k.s[i].runs.empty() : k.s[i].runs.size() == before.s[i].runs.size(), "seed %u: runs of stream %zu", seed, i);
+                        const bool m = std::find(moved_s.begin(), moved_s.end(), i) != moved_s.end();
+                        CHECK(went || m || k.s[i].runs == before.s[i].runs, "seed %u: a stream moved unsaid", seed);
+                        for (size_t j = 0; j < k.s[i].runs.size(); ++j)
+                            CHECK(mem[(size_t) k.s[i].runs[j]] == (int64_t) (i * 100000 + j) && k.s[i].runs[j] < from, "seed %u: a moved run holds something else", seed);
+                    }
+                    lent = k.lend(from);
+                    CHECK(lent, "seed %u: cleared, and still no loan", seed);
+                } else CHECK(k.free_runs == before.free_runs && gone.empty() && sh.empty(), "seed %u: a refusal changed something", seed);
+            }
+            if (lent && loan_end <= t && !there) { loan_end = t + 0.4 * u(); ++loans; }
         }
         std::vector<int64_t> need(n, 0);
         for (size_t i = 0; i < n; ++i) if (k.in(i)) need[i] = KvTurns::runs_for(on[i].cells + 9);
@@ -92,6 +121,7 @@ static void sim(uint32_t seed, int64_t total, int64_t host, size_t n, int64_t la
         }
     }
     CHECK(seed % 2 || total < 16 || loans > 0, "seed %u: the pool's end was never lent", seed);
+    if (print) std::printf("  the end was made free %lld times\n", (long long) clears);
     CHECK(done == asked, "seed %u: %lld of %lld ended", seed, (long long) done, (long long) asked);
     // a small stream stands still for one turn of each stream that starved, at most; a big one until all the others above their share had theirs
     CHECK(small_frozen <= k.starve + 2.0 * (double) n / (double) lanes * (k.quantum + 0.1), "seed %u: a small stream stood still %.1f s", seed, small_frozen);
@@ -145,9 +175,13 @@ static int lend_checks() {
     for (const int32_t r : k.s[0].runs) ck(r < 71, "a lent run was handed out");
     k.lend_back(); ck(k.free_runs.size() == 70 && k.lent.empty(), "all back");
     ck(k.admit(1, 5, 60, 2, 0, ev, mv), "admit 1");
-    ck(!k.lend(71), "stream 1 may still need it"); ck(k.lent.empty() && k.free_runs.size() == 65, "a refusal changes nothing");
+    ck(k.reserved() <= k.host, "the host pool takes both"); ck(k.lend(71) && k.free_runs.size() == 35, "two runs each are enough then"); k.lend_back();
+    k.host = 80; ck(!k.lend(71), "stream 1 may still need it"); ck(k.lent.empty() && k.free_runs.size() == 65, "a refusal changes nothing"); k.host = 100;
     k.step({30, 60, 0, 0}, 3, ev, mv); k.idle(0, 4); k.release(0);
     ck(!k.lend(71), "stream 1 is in it");
+    {   KvTurns z = k; std::vector<size_t> g, m; std::vector<KvTurns::Shift> sh;
+        const size_t inside = (size_t) std::count_if(z.s[1].runs.begin(), z.s[1].runs.end(), [](int32_t r) { return r >= 71; });
+        ck(inside > 0 && z.clear_end(71, {}, g, sh, m) && sh.size() == inside && g.empty() && m.size() == 1 && z.lend(71), "it moves down"); }
     k.release(1); ck(k.lend(71), "free again"); ck(k.lend(41) && k.lent.size() == 60, "made longer"); ck(k.lend(90) && k.lent.size() == 60, "a shorter one fits in it");
     k.lend_back(); ck(k.free_runs.size() == 100, "whole");
     return bad;

@@ -363,6 +363,8 @@ uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit);
 /// Queues on the current device's default stream: `n` runs (physical numbers, in units of `unit` pages) out of the pool into the host images `at`
 /// (pinned), or back (`out` false), by way of `stage` (device memory for n images).  The caller synchronizes the device.  false: a copy failed.
 bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out);
+/// [claude 12-25] The same, within the pool: `n` runs `from` to the runs `to` (none of them among `from`), by way of `stage`; no host memory.
+bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from, const int32_t* to, int n, uint8_t* stage);
 #endif
 bool qsa_kv_elastic();
 #if __has_include("strata/core/geometry_selected.hpp")

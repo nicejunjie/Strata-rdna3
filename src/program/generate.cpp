@@ -17912,6 +17912,47 @@ int main(int argc, char** argv) {
                 if (p.first_now == -4 && !p.sp->settle()) std::fprintf(stderr, "strata serve: a prompt read's stream failed as its buffers went back to the K/V pool\n");
             kvp.lend_back();
         };
+        // [claude 12-25] the pool's end freed for a prompt read's buffers (KvTurns::clear_end).  Without it the read takes expert slots, and every window beside
+        // the read fetches those experts from host RAM: 52 ms a window instead of 13 with 16 streams.  Between two windows.  1: free now, 0: no, -1: err
+        int64_t kvp_shifted = 0, kvp_shift_n = 0;
+        double kvp_shift_ms = 0;
+        auto kvp_clear_end = [&](int32_t from) -> int {
+            static const bool on = [] { const char* v = std::getenv("STRATA_KV_POOL_CLEAR"); return !(v && v[0] == '0'); }();
+            if (!on || kvp_stage[0] == nullptr || kvp_stage[1] == nullptr) return 0;
+            const auto t0 = Clock::now();
+            { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }
+            if (!kvp_sync(admit_slot)) return -1;
+            std::vector<char> keep(bs.size(), 0);
+            for (size_t b = 0; b < bs.size(); ++b) keep[b] = bs[b].partial || (int) b == admit_slot;   // (a read that gave way: its work so far)
+            std::vector<size_t> ev, moved;
+            std::vector<strata::core::KvTurns::Shift> sh;
+            if (!kvp.clear_end(from, keep, ev, sh, moved)) return 0;
+            strata::core::progress_at("K/V pool: making room for a prompt read");
+            auto sync_all = [&] {
+                bool ok = true;
+                for (int r = 0; r < 2; ++r) { const strata::core::OnDevice on_r(tp_dev[r]); ok = cudaDeviceSynchronize() == cudaSuccess && ok; }
+                return ok;
+            };
+            bool ok = sync_all();
+            std::vector<int32_t> a, z;
+            for (const auto& x : sh) { a.push_back(x.from); z.push_back(x.to); }
+            for (int r = 0; ok && r < 2; ++r) {
+                const strata::core::OnDevice on_r(tp_dev[r]);
+                for (size_t i = 0; ok && i < a.size(); i += kKvpStage)
+                    ok = strata::core::kv_shared_shift(kvp_mem[r], kvp_rp, a.data() + i, z.data() + i, (int) std::min<size_t>(kKvpStage, a.size() - i), kvp_stage[r]);
+            }
+            if (!sync_all() || !ok) { err = "K/V pool: moving streams within the pool failed"; return -1; }
+            if (!kvp_evicted(ev)) return -1;
+            for (const size_t b : moved) if (!kvp_map(b, 0)) return -1;
+            if (!sync_all()) { err = "K/V pool: device sync failed"; return -1; }
+            ++kvp_shift_n;
+            kvp_shifted += (int64_t) sh.size();
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            kvp_shift_ms += ms;
+            if (!sh.empty() || !ev.empty())
+                std::fprintf(stderr, "strata batch: K/V pool: its end made free for a prompt read: %zu runs moved, %zu ended conversations dropped, %.1f ms\n", sh.size(), ev.size(), ms);
+            return 1;
+        };
         auto kvp_admit = [&](int b, int64_t cells, int64_t most, double waited) -> int {
             kvp_loan_end();
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }   // the last window's commit has landed
@@ -22168,7 +22209,13 @@ int main(int argc, char** argv) {
                         const strata::core::KvSharedPool& pm = kvp_mem[p.dev == tp_dev[1] ? 1 : 0];
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, true);
                         const int64_t pg = need > 0 ? strata::core::kv_shared_tail_page(pm, need) : -1;
-                        if (pg >= 0 && kvp.lend((int32_t) (pg / kvp_rp))) {
+                        bool lent_end = pg >= 0 && kvp.lend((int32_t) (pg / kvp_rp));
+                        if (pg >= 0 && !lent_end) {
+                            const int made = kvp_clear_end((int32_t) (pg / kvp_rp));
+                            if (made < 0) { e = err; return false; }
+                            lent_end = made > 0 && kvp.lend((int32_t) (pg / kvp_rp));
+                        }
+                        if (lent_end) {
                             if (want_p != p.sp->chunk() || p.first_now != kTailFirst || need != p.laid_need || tp_mismatch || smin_mismatch || ring_moved) {
                                 if (!p.sp->relayout(want_p, pm.tail->base(), need, e)) return false;   // (`need`: a layout past it is an error, not another stream's cells)
                                 p.laid_need = need;
