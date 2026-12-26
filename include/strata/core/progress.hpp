@@ -11,6 +11,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
+#if defined(__linux__)
+#include <csignal>
+#include <unistd.h>
+#endif
 
 namespace strata::core {
 
@@ -41,6 +46,20 @@ inline std::atomic<DiagFn>& diag_verify_fn() { static std::atomic<DiagFn> f{null
 inline std::atomic<DiagFn>& release_gpu_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
 inline void release_gpu_waits(std::FILE* f) {
     if (auto fn = release_gpu_fn().load()) fn(f);
+}
+/// [claude 12-26] issues #30, #52: an engine that ends itself because a card hangs still has to get past the GPU runtime (the release of the
+/// waits asks the card, abort's handlers may too), and stood there for minutes, neither working nor gone.  Called first: the process is gone
+/// after `seconds`, whatever the threads that end it wait for.
+inline void end_within(int seconds) {
+#if defined(__linux__)
+    std::thread([seconds] {
+        std::this_thread::sleep_for(std::chrono::seconds(seconds));
+        std::fprintf(stderr, "strata: the engine did not end by itself within %d s: killed\n", seconds);
+        (void) ::kill(::getpid(), SIGKILL);
+    }).detach();
+#else
+    (void) seconds;
+#endif
 }
 /// --pipeline-windows: the pipelined loop's windows and the drafter's chain (set while that loop runs)
 inline std::atomic<DiagFn>& diag_pipeline_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }

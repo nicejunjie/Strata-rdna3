@@ -17007,6 +17007,7 @@ int main(int argc, char** argv) {
                                      launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
                                                          "finish with it (#1341)" : "");
                         stall_report(stderr, p.ticks.load() - ticks_at);
+                        strata::core::end_within(20);
                         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
                         std::fflush(stderr);
                         std::abort();
@@ -18496,6 +18497,7 @@ int main(int argc, char** argv) {
 #endif
             if (!hung) return;
             std::fflush(stdout);
+            strata::core::end_within(20);
             stall_report(stderr, 0);
             strata::core::release_gpu_waits(stderr);
             std::fprintf(stderr, "strata serve: a card hangs: the engine ends here so that the server starts it again\n");
@@ -27144,6 +27146,7 @@ int main(int argc, char** argv) {
                     if (now - since < std::chrono::seconds(limit)) continue;
                     std::fprintf(stderr, "strata generate: no progress for %d s (%s)\n", limit, stage_text().c_str());
                     stall_report(stderr, pr.ticks.load() - ticks_at);
+                    strata::core::end_within(20);
                     strata::core::release_gpu_waits(stderr);
                     std::fflush(stderr);
                     std::abort();
