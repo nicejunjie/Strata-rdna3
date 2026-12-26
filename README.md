@@ -55,8 +55,8 @@ Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for
 
 Other upstream models and quantizations still run, but with upstream's untuned kernels.
 
-> **Qwen4 serves one stream at a time.** Support for several streams at once (parallel requests) is work in
-> progress and may take some time. Until then, requests are answered one after another.
+> **New: up to 16 requests at once on two cards**, for Qwen4 UD-Q4_K_M and UD-IQ4_XS ([speed](#several-requests-at-once-2026-12-26),
+> [how to run it](docs/rdna3/QWEN4.md#several-requests-at-once)). UD-Q8_K_XL follows in a later release. On one card, and with Flash-Next, requests are answered one after another.
 
 **Tested setup:**
 - Linux with ROCm 7.10 (the TheRock wheels).
@@ -147,6 +147,25 @@ Two cases are not reproducible yet:
 | UD-IQ4_XS | 3,558 / 7,034 | 125 / 169 | 92 / 129 |
 | UD-Q4_K_XL | 3,688 / 6,322 | 92 / 151 | 75 / 121 |
 
+### Several requests at once (2026-12-26)
+
+Qwen4-35B-A3B on two cards.
+
+<p align="center"><img src="docs/media/rdna3/qwen4/concurrency.png" width="100%" alt="Qwen4-35B-A3B on 2x RX 7900 XTX: decode tokens per second of 1 to 16 requests at once, UD-IQ4_XS and UD-Q4_K_M, prompts of 1K, 8K, 32K and 128K"></p>
+
+| tokens/s, decode (with prompt reading) | 1 request | 4 at once | 8 at once | 16 at once |
+|---|---|---|---|---|
+| UD-IQ4_XS, 1K prompts | 381 (349) | 840 (721) | 1,167 (967) | 1,497 (1,200) |
+| UD-IQ4_XS, 8K prompts | 370 (282) | 796 (474) | 1,117 (572) | 1,398 (644) |
+| UD-Q4_K_M, 1K prompts | 356 (328) | 752 (655) | 1,066 (895) | 1,388 (1,126) |
+| UD-Q4_K_M, 8K prompts | 338 (261) | 697 (432) | 986 (528) | 1,265 (606) |
+
+- **The first number is decode speed**, all replies together. The number in brackets also counts the time spent reading the prompts. [All lengths](docs/rdna3/QWEN4.md#several-requests-at-once).
+- **The same reply as alone.** With the same settings and the same conversation history, what else is running does not change a reply. In rare cases a conversation that had to
+  make room and is read again later can continue differently.
+- **More than fits waits in the queue.** Nothing is refused for lack of VRAM, but with many very long prompts the wait is long: of 16 requests with 128K prompts sent at once,
+  the last one waits about 3.5 minutes for its first token (UD-IQ4_XS).
+
 ## Headlines
 
 - **Two cards work as one.** Every layer runs on both cards: attention is split by head and the routed experts by expert id. Prompts are read across both cards too.
@@ -173,4 +192,4 @@ Two cases are not reproducible yet:
 | The benchmark package (frozen prompts, protocols) | [benchmarks/README.md](benchmarks/README.md) |
 | Upstream Strata (install, models, app, agents) | [UPSTREAM_README.md](UPSTREAM_README.md) |
 
-Branch: `main` is the only branch, and it is what the numbers were measured on. License: MIT, as upstream.
+Branches: `main` is the release, `dev` the newest code, not fully tested. License: MIT, as upstream.
