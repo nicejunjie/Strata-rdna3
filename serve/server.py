@@ -2854,13 +2854,13 @@ class StrataEngine:
                         gave_at = self._yielded[1]
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
+                        with self.slot_cv:              # still its turn: what is counted from here on went before it
+                            epoch, base = self.ctl_epoch, getattr(self, "ctl_tokens", 0)
                         self.ctl.release()
                         side.holding = False
-                        with self.slot_cv:
-                            epoch = self.ctl_epoch
                         waits = place(True)
                         if waits is not None:
-                            waits.credit, waits.base = turn_read, getattr(self, "ctl_tokens", 0)
+                            waits.credit, waits.base = turn_read, base
                         ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, ask=waits)
                         if not ok:
                             return

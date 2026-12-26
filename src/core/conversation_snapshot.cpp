@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
+#include <algorithm>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -266,7 +267,11 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
     if (from_page > 0 && from.kv_pages == nullptr && to.kv_pages == nullptr) { error = "conversation snapshot: a partial copy needs the shared K/V pool"; return false; }
+#else
+    if (from_page > 0) { error = "conversation snapshot: a partial copy needs the shared K/V pool"; return false; }
+#endif
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
@@ -317,7 +322,7 @@ int64_t conversation_kv_differ(const QsaState& from, const QsaState& to, const M
     if (!layout(from, g, upto, true, lf, error) || !layout(to, g, upto, true, lt, error)) return -1;
     const auto a = pools(from), b = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
-    int64_t bad = 0;
+    std::vector<char> differs((size_t) std::max<int64_t>(pages, 0), 0);   // (a page counts once, whichever of its arrays differ)
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         const int64_t np = i < 4 ? lf.cells / lf.page_size : lf.pooled_rows - 1;
@@ -327,10 +332,10 @@ int64_t conversation_kv_differ(const QsaState& from, const QsaState& to, const M
             const size_t qa = (size_t) (from.kv_pages != nullptr ? from.kv_pages[q] : q), qb = (size_t) (to.kv_pages != nullptr ? to.kv_pages[q] : q);
             if (cudaMemcpy(x.data(), static_cast<const uint8_t*>(a[i]) + qa * pb, pb, cudaMemcpyDeviceToHost) != cudaSuccess ||
                 cudaMemcpy(y.data(), static_cast<const uint8_t*>(b[i]) + qb * pb, pb, cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-            bad += x != y;
+            if (x != y) differs[(size_t) q] = 1;
         }
     }
-    return bad;
+    return (int64_t) std::count(differs.begin(), differs.end(), (char) 1);
 }
 
 bool conversation_index_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& error) {

@@ -17906,11 +17906,15 @@ int main(int argc, char** argv) {
             kvp_peak = std::max(kvp_peak, used);
         };
         // slot b takes a request of `cells` cells now and at most `most`, which has waited `waited` seconds here; 0: it waits; -1: err
-        auto kvp_loan_end = [&]() {   // [claude 12-24] the pool's end back from the last prompt read: only once nothing on either card can touch it any more
-            if (kvp.lent.empty()) return;
+        auto kvp_loan_end = [&]() -> bool {   // [claude 12-24] the pool's end back from the last prompt read: only once nothing on either card can touch it any more
+            if (kvp.lent.empty()) return true;
             for (PfPart& p : pf_parts)
-                if (p.first_now == -4 && !p.sp->settle()) std::fprintf(stderr, "strata serve: a prompt read's stream failed as its buffers went back to the K/V pool\n");
+                if (p.first_now == -4 && !p.sp->settle()) {   // (what the stream still writes is unknown: the runs stay out, and the engine ends)
+                    err = "a prompt read's stream failed as its buffers went back to the K/V pool";
+                    return false;
+                }
             kvp.lend_back();
+            return true;
         };
         // [claude 12-25] the pool's end freed for a prompt read's buffers (KvTurns::clear_end).  Without it the read takes expert slots, and every window beside
         // the read fetches those experts from host RAM: 52 ms a window instead of 13 with 16 streams.  Between two windows.  1: free now, 0: no, -1: err
@@ -17955,7 +17959,7 @@ int main(int argc, char** argv) {
             return 1;
         };
         auto kvp_admit = [&](int b, int64_t cells, int64_t most, double waited) -> int {
-            kvp_loan_end();
+            if (!kvp_loan_end()) return -1;
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }   // the last window's commit has landed
             if (!kvp_sync(-1)) return -1;
             const int64_t had = kvp.held((size_t) b);
@@ -17968,7 +17972,7 @@ int main(int argc, char** argv) {
         };
         auto kvp_grow = [&]() -> bool {   // before a window: every live slot holds the cells its rows may write, or goes out until its turn
             using strata::core::KvTurns;
-            if (!in_prompt_read) kvp_loan_end();
+            if (!in_prompt_read && !kvp_loan_end()) return false;
             if (!kvp_sync(admit_slot)) return false;
             std::vector<int64_t> need(bs.size(), 0), had(bs.size(), 0);
             for (size_t b = 0; b < bs.size(); ++b) {
@@ -18122,7 +18126,13 @@ int main(int argc, char** argv) {
 #endif
             if (slot_copy_direct) {
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (!direct_slot_copy(true, b, ids, e, kept)) return false;
+                if (!direct_slot_copy(true, b, ids, e, kept)) {
+                    if (tp_on) {   // the stages have the state, whole; the pair's copy may lack the kept pages: nobody goes on from it
+                        tp_state_tp = false;
+                        tp_moved_cells = tp_clean_cells = -1;
+                    }
+                    return false;
+                }
                 static const bool keep_check = [] { const char* v = std::getenv("STRATA_SLOT_KEEP_CHECK"); return v != nullptr && v[0] == '1'; }();
                 if (keep_check && kept > 0) {   // test: the pages it did not bring against a full move of the live state
                     tp_state_tp = false;
@@ -19765,7 +19775,7 @@ int main(int argc, char** argv) {
             }
             admit_slot = -1;
 #if __has_include("strata/core/geometry_selected.hpp")
-            kvp_loan_end();   // (no prompt is being read here)
+            if (!kvp_loan_end()) { std::printf("ERR %s\n", err.c_str()); return 1; }   // (no prompt is being read here)
             if (line.rfind("BMOVE ", 0) == 0) {
                 int a = -1, b = -1;
                 if (std::sscanf(line.c_str() + 6, "%d %d", &a, &b) == 2 && !slot_move(a, b)) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -22122,7 +22132,7 @@ int main(int argc, char** argv) {
                 // [claude 12-25] the pool's end is out since an earlier part, and a reply has gone out of the pool or is short of room to grow: the loan ends,
                 // and with it that reply's wait (it was the rest of the read); this part and the ones after it find their buffers as if they were the first
                 if (g_kvp_cells > 0 && !kvp.lent.empty() && !kvp.loan_fits()) {
-                    kvp_loan_end();
+                    if (!kvp_loan_end()) { e = err; return false; }
                     std::fprintf(stderr, "strata batch: K/V pool: its end back from a prompt read under way, the replies need it\n");
                 }
 #endif
