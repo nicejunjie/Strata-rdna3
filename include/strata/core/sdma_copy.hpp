@@ -36,7 +36,7 @@ public:
     bool landed(const Done& d) const;
     /// [claude] review M5: blocks until `d` lands; false when a copy failed (negative signal) or `timeout_ms` passed.
     /// [claude] issue #14: a timeout marks the copier lost; a wait on a lost copier only looks (never blocks again)
-    bool wait(const Done& d, int timeout_ms = 30000) const;
+    bool wait(const Done& d, int timeout_ms = 5000) const;
     bool lost() const { return lost_.load(); }
     /// `fn(arg)` once `d` lands (the runtime's async thread; at most once per call; the Done must stay alive until then).
     /// false: not registered (the caller polls `landed` instead).

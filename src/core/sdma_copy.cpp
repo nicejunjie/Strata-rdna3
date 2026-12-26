@@ -40,16 +40,19 @@ inline hsa_signal_t sig_of(const SdmaCopier::Done& d) { hsa_signal_t s; s.handle
 // [claude] issue #14: STRATA_TEST_SDMA_FAIL=probe | wait (tests only, see sdma_copy.hpp)
 const char* test_fail() { static const char* v = std::getenv("STRATA_TEST_SDMA_FAIL"); return v != nullptr ? v : ""; }
 // 1: landed, 0: not within timeout_ms, -1: a copy failed (negative signal; `v` its value)
+/// 1: every copy landed, -1: one failed, 0: none landed for timeout_ms (counted from the last one that did).
 int wait_signal(hsa_signal_t s, int timeout_ms, hsa_signal_value_t& v) {
     static const uint64_t freq = [] {
         uint64_t f = 0;
         return hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &f) == HSA_STATUS_SUCCESS && f > 0 ? f : (uint64_t) 1000000000;
     }();
-    const auto t0 = std::chrono::steady_clock::now();
+    auto t0 = std::chrono::steady_clock::now();
+    hsa_signal_value_t last = 0;
     for (;;) {
         v = hsa_signal_wait_scacquire(s, HSA_SIGNAL_CONDITION_LT, 1, freq / 100, HSA_WAIT_STATE_BLOCKED);
         if (v == 0) return 1;
         if (v < 0) return -1;
+        if (v != last) { last = v; t0 = std::chrono::steady_clock::now(); continue; }
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() > timeout_ms) return 0;
     }
 }
@@ -190,7 +193,7 @@ bool SdmaCopier::wait(const Done& d, int timeout_ms) const {
     if (r == 1) return true;
     if (r < 0) { std::fprintf(stderr, "strata sdma: a copy failed (signal %lld)\n", (long long) v); return false; }
     if (!lost_.exchange(true))
-        std::fprintf(stderr, "strata sdma: copies not landed after %d ms (%lld left); CUDA%d's copies go through hipMemcpyAsync "
+        std::fprintf(stderr, "strata sdma: no copy landed for %d ms (%lld left); CUDA%d's copies go through hipMemcpyAsync "
                              "from now on (issue #14)\n", timeout_ms, (long long) v, dev_);
     return false;
 }
