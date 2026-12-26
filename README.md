@@ -68,6 +68,22 @@ Other upstream models and quantizations still run, but with upstream's untuned k
 > measured on it. Windows builds are community-maintained (issue #25); reports and fixes are welcome.
 > Other RDNA3 cards are untested too.
 
+## Work in progress
+
+Plans, not promises: the order can change, and nothing here has a date. Wishes and reports are welcome as [issues](https://github.com/nicejunjie/Strata-rdna3/issues).
+
+| | What | What it brings |
+|---|---|---|
+| 🔨 **Being tested now** | Faster expert kernel for IQ3 / IQ2 files (from #53) | faster decode with UD-IQ3_XXS |
+| | Batched expert loading on one card (#57, opt-in) | shorter engine start |
+| ⏭️ **Next** | Several requests at once with UD-Q8_K_XL | today this works well with UD-Q4_K_M and UD-IQ4_XS only |
+| | One set of fast kernels for all common GGUF types and mixes | other quantizations (#41) at full speed without tuning each file |
+| | No engine restart when a parked conversation finds no VRAM (#48) | steadier long conversations on one card |
+| 🔭 **Later** | Conversations over 256K tokens with several requests at once (#49) | 2 x 1M or 4 x 512K on two cards |
+| | A drafter trained for long context | faster decode on long prompts, if it proves better |
+| | Work split tuned by itself for two unequal cards | full speed when the cards differ in power limit or clock |
+| | Several requests at once with Qwen3.8-Flash-Next | under study: its experts do not all fit in VRAM |
+
 ## Speed
 
 ### Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL, UD-IQ4_XS and UD-IQ3_XXS (2026-12-21 / 12-22)
