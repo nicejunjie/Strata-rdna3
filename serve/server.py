@@ -1193,7 +1193,7 @@ class StrataEngine:
             self._fit_key0 = batch_fit_key(exe, args, env)   # [claude 12-21] the self-test remembers its answer for the asked config
             self._asked0 = (int(args[args.index("--batch") + 1]) if args[args.index("--batch") + 1].isdigit() else 0,
                             int(args[args.index("--batch-context") + 1]) if "--batch-context" in args else 0)
-        if _attempt == 0 and "--batch" in args and (env if env is not None else os.environ).get("STRATA_KV_POOL") == "1" \
+        if _attempt == 0 and "--batch" in args and (env if env is not None else os.environ).get("STRATA_KV_POOL") != "0" \
                 and "STRATA_KV_POOL_CELLS" not in (env if env is not None else os.environ):   # [claude 12-22] the pool size that fitted before
             kp = batch_fit_load().get("pool:" + batch_fit_key(exe, args, env))
             if isinstance(kp, int) and kp > 0:

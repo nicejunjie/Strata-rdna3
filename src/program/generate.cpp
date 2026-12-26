@@ -456,7 +456,7 @@ static int64_t slot_ctx_of(int b) { return b >= 0 && (size_t) b < g_ms_seat_ctx.
 static int64_t g_kvp_cells = 0;   // the pool's cells (0: off)
 // [claude 12-23] the configuration asks for the pool, whether or not this start had the VRAM for it (a full card steps down to fewer slots, to none in
 // the end): how a prompt is read follows this
-static const bool g_kvp_asked = [] { const char* v = std::getenv("STRATA_KV_POOL"); return v != nullptr && std::atoll(v) == 1; }();
+static bool g_kvp_asked = false;   // (set once, right after the defaults of the card and the pair)
 static int64_t g_kvp_lane = 0;   // [claude 12-23] cells of the pool that are the solo TP session's own first cells (0: none)
 static int64_t g_kvp_most = 0;    // the cells it has addresses for
 // [claude 12-22] The pool is filled last, from what is left; so what takes "the free VRAM" before it has a measure of its own while a pool is on: the
@@ -1543,6 +1543,7 @@ void usage() {
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
+                 "  --batch-draft DIR    Qwen4 on two cards, --batch above 4: the MTP layer (tools/mtp_rt.py) that drafts for every stream\n"
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
@@ -3414,6 +3415,9 @@ int main(int argc, char** argv) {
     prime_hw_queues();
 #endif
     Options o;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool schedule_set = false;   // --schedule was given
+#endif
     bool have_tokens = false;
     bool have_logits_stride = false;
     for (int i = 1; i < argc; ++i) {
@@ -3643,7 +3647,11 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         else if (a == "--schedule") {   // [claude 12-25] schedule_option.hpp
             if (const std::string why = strata::program::parse_schedule(next("--schedule"), o.schedule); !why.empty()) { std::fprintf(stderr, "%s\n", why.c_str()); return 2; }
+            schedule_set = true;
         }
+#if !defined(_WIN32)
+        else if (a == "--batch-draft") setenv("STRATA_BATCH_MTP_DIR", next("--batch-draft"), 1);   // [claude 12-25] the MTP layer that drafts for every stream when more than 4 run
+#endif
 #endif
         else if (a == "--batch-context") o.batch_context = std::atoll(next("--batch-context"));   // [claude ms-20261214]
 #endif
@@ -3876,10 +3884,22 @@ int main(int argc, char** argv) {
 #endif
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, n_dev_all, o.tensor_parallel != 0);
 #if __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
+            if (o.tensor_parallel == 2 && o.batch > 1) {
+                // [claude 12-25] several streams on a pair: what was measured and stress-tested is what everybody gets.  One K/V pool for all streams, one
+                // owner card per expert (a reply then does not depend on the VRAM that was free), the balanced plan.  STRATA_KV_POOL=0,
+                // STRATA_TP_PIN_OWNER=0, --schedule fifo: as before
+                setenv("STRATA_KV_POOL", "1", 0);
+                setenv("STRATA_TP_PIN_OWNER", "1", 0);
+                if (!schedule_set) (void) strata::program::parse_schedule("balanced", o.schedule);
+                if (std::getenv("STRATA_BATCH_MTP_VOCAB") == nullptr && !o.mtp_draft_vocab.empty()) setenv("STRATA_BATCH_MTP_VOCAB", o.mtp_draft_vocab.c_str(), 1);
+                if (o.batch > 4 && std::getenv("STRATA_BATCH_MTP_DIR") == nullptr)
+                    std::fprintf(stderr, "strata generate: --batch %d without --batch-draft DIR: slower with more than 4 replies at once (docs/rdna3/QWEN4.md)\n", (int) o.batch);
+            }
             if (const char* md = std::getenv("STRATA_BATCH_MTP_DIR"); md != nullptr && *md) {   // [claude 12-24] a draft for each of 16 streams: 32-row windows
                 setenv("STRATA_BATCH_ROWS_MAX", "32", 0);
                 setenv("STRATA_BATCH_DRAFT_SLOTS", "16", 0);
             }
+            { const char* v = std::getenv("STRATA_KV_POOL"); g_kvp_asked = v != nullptr && std::atoll(v) == 1; }
 #endif
 #if defined(_WIN32)
             const bool win_host = true;
