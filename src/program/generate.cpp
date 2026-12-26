@@ -13764,6 +13764,10 @@ int main(int argc, char** argv) {
             tp_pre_err.clear();
             return p;
         };
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::function<bool()> tp_move_window;   // --batch: a window between the layers of a long move (false: it failed), only where a caller sets tp_move_windows
+        bool tp_move_windows = false;
+#endif
         auto tp_to = [&](bool want_tp, int64_t cells, std::string& e) -> bool {
             if (!tp_on || tp_state_tp == want_tp) {
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -13808,7 +13812,22 @@ int main(int argc, char** argv) {
             for (int h = 0; mv_ok && h < (split_move ? 2 : 1); ++h) {
                 const bool later = want_tp && ra.moved;   // the first half is there already, and the first stage holds the next prompt
                 if (later && split_move && h == 1) break;
-                const strata::core::StateLayersScope sc(later || (split_move && h == 0) ? slb[1] : 0, !later && split_move && h == 1 ? slb[1] : INT64_MAX);
+                const int64_t lo = later || (split_move && h == 0) ? slb[1] : 0, hi = !later && split_move && h == 1 ? slb[1] : INT64_MAX;
+                // [claude 12-25] a long conversation between the cards: 0.43 s for 127K cells where the link is slow.  Four layers at a time then, each
+                // call complete before the next, and the running replies' windows between them (150 ms): they use the slots' sessions, not these
+                if (tp_move_windows && tp_move_window && cells >= 16384) {
+                    for (int64_t l = lo; mv_ok && l < std::min<int64_t>(hi, g.n_layers); l += 4) {
+                        if (l > lo) {
+                            strata::core::g_tp_resident_skip_pages = -1;
+                            if (!tp_move_window()) { e = "a batch window failed"; return false; }
+                            strata::core::g_tp_resident_skip_pages = rskip;
+                        }
+                        const strata::core::StateLayersScope sc(l, l + 4 >= g.n_layers ? hi : std::min(hi, l + 4));
+                        mv_ok = strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip);
+                    }
+                    continue;
+                }
+                const strata::core::StateLayersScope sc(lo, hi);
                 mv_ok = strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip);
             }
             strata::core::g_tp_resident_skip_pages = -1;
@@ -19335,6 +19354,12 @@ int main(int argc, char** argv) {
             in_prompt_read = false;
             return cudaSetDevice(dev) == cudaSuccess && ok;   // (false: the park fails and with it the engine, as a failed window between requests)
         };
+        if (park_window) tp_move_window = [&]() -> bool {
+            static const double after = [] { const char* v = std::getenv("STRATA_TEST_MOVE_WINDOW_MS"); return v != nullptr ? std::atof(v) : 150.0; }();   // (test: 0 = between all of them)
+            if (park_window(after)) return true;
+            park_failed = true;
+            return false;
+        };
 #endif
         // ---- --batch-groups: the slot groups pipelined through the stages (--batch-groups G > 1 with a layer split)
         const int n_pipe = (int) stages.size() + 1;
@@ -20879,7 +20904,17 @@ int main(int argc, char** argv) {
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
                 const auto t0 = Clock::now();
-                if (!copy_from_slot(slot_source, slot_ck, err)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                park_src = slot_source;   // (windows between the cards' layers: the source keeps its cells, as in the park)
+                tp_move_windows = true;
+                const bool came = copy_from_slot(slot_source, slot_ck, err);
+                tp_move_windows = false;
+                park_src = -1;
+                if (park_failed) { std::printf("ERR a batch window failed\n"); return 1; }
+#else
+                const bool came = copy_from_slot(slot_source, slot_ck, err);
+#endif
+                if (!came) {
                     // the main session may be half written: read this prompt from the start
                     std::fprintf(stderr, "strata batch: restoring slot %d failed (%s); reading the prompt\n",
                                  slot_source, err.c_str());
@@ -23785,7 +23820,14 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 tr("part merged", at, to);
 #endif
-                if (tp_on && !tp_to(win, at, err)) {   // TENSOR PARALLEL: the windows read on the pair, the parts on the stages
+#if __has_include("strata/core/geometry_selected.hpp")
+                tp_move_windows = o.batch > 0;
+#endif
+                const bool there = !tp_on || tp_to(win, at, err);   // TENSOR PARALLEL: the windows read on the pair, the parts on the stages
+#if __has_include("strata/core/geometry_selected.hpp")
+                tp_move_windows = false;
+#endif
+                if (!there) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
