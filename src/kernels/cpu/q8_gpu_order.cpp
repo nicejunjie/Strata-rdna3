@@ -5,10 +5,12 @@
 #include "gpu_exp2.hpp"
 
 #include <immintrin.h>
+#if !defined(_WIN32)   // #44: the exception table is mapped with POSIX calls (q8g_load_table)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -384,6 +386,9 @@ void q8g_quant_h_blocks(const float* h, const float* hl, const float* hh, const 
 void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int n, const uint8_t* skip) {
     q8g_quant_h_blocks(h, hl, hh, tt, dst, 0, n / 32, skip);
 }
+#if defined(_WIN32)
+std::string q8g_load_table(const std::string& path, bool) { return "not on Windows: " + path; }   // (as with no table: the caller goes on without it)
+#else
 std::string q8g_load_table(const std::string& path, bool check_format) {
     if (g_tab.ready) return "";
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -443,6 +448,7 @@ std::string q8g_load_table(const std::string& path, bool check_format) {
     g_tab.ready = true;
     return "";
 }
+#endif
 bool q8g_table_ready() { return g_tab.ready; }
 static bool g_active = false;
 void q8g_set_active(bool on) { g_active = on && g_tab.ready; }
