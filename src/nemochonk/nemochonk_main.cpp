@@ -3,6 +3,7 @@
 // M1 begins here: mmap both GGUF shards through Strata's artifact reader, read the typed
 // nemochonk model spec, and validate the complete tensor contract before any math is added.
 #include "strata/nemochonk/forward.hpp"
+#include "strata/nemochonk/gdp.hpp"
 #include "strata/nemochonk/model.hpp"
 #include "strata/nemochonk/weights.hpp"
 
@@ -112,6 +113,32 @@ int main(int argc, char** argv) {
         }
         std::cout << "prefix probe: token 1 embedding -> 3 streams; layer0 read L2=" << std::sqrt(sq)
                   << "; final_read probe L2=" << std::sqrt(fsq) << "\n";
+
+        // Real layer-0 GDP mixer on the normalized prefix activation (token 1, cache empty).
+        strata::nemochonk::GdpLayerViews gw;
+        const char* gnames[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
+            "ssm_alpha.weight", "ssm_beta.weight", "ssm_a.weight", "ssm_dt.bias", "ssm_conv1d.weight",
+            "ssm_norm.weight", "attn_output.weight"};
+        strata::nemochonk::TensorView* gviews[] = {&gw.wq, &gw.wk, &gw.wv, &gw.wg, &gw.ssm_alpha,
+            &gw.ssm_beta, &gw.ssm_a, &gw.ssm_dt_bias, &gw.ssm_conv1d, &gw.ssm_norm, &gw.wo};
+        for (size_t i = 0; i < sizeof(gnames) / sizeof(gnames[0]); ++i)
+            if (!strata::nemochonk::tensor_view(model, std::string("blk.0.") + gnames[i], *gviews[i], err)) {
+                std::cerr << "strata-nemochonk: " << err << "\n";
+                return 1;
+            }
+        strata::nemochonk::GdpParams gp;
+        gp.H = spec.ssm_groups; gp.D = spec.ssm_state; gp.inner = spec.ssm_inner; gp.conv = spec.ssm_conv;
+        gp.rms_eps = (float)spec.rms_eps;
+        strata::nemochonk::GdpLayerState gst; gst.init(gp);
+        std::vector<float> gdp_out;
+        strata::nemochonk::gdp_forward_layer(gw, gp, gst, cur, gdp_out);
+        double gsq = 0.0;
+        for (float x : gdp_out) {
+            if (!std::isfinite(x)) { std::cerr << "strata-nemochonk: non-finite GDP activation\n"; return 1; }
+            gsq += (double)x * x;
+        }
+        std::cout << "gdp probe: layer0 GDP mixer on real weights L2=" << std::sqrt(gsq)
+                  << " (width " << gdp_out.size() << ")\n";
         std::cout << "AUDIT PASSED\n";
         return 0;
     } catch (const std::exception& e) {

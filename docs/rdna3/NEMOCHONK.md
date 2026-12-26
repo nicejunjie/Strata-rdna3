@@ -67,9 +67,12 @@ routed RMSNorm, latent up, shared expert), checked by `strata-nemochonk-moe-test
 16 query heads / 1 KV head; upstream sets RoPE type NONE and applies no q/k norm), checked by
 `strata-nemochonk-attention-test`. `gdp.hpp` implements the gated delta-net state recurrence
 (transposed per-head D×D state, r-step log decay, beta residual update, last-step query readout),
-checked by `strata-nemochonk-gdp-test`. Still missing for the GDP layer: projection packing,
-causal conv state/SiLU, L2 norm, step-0 decay/beta expansion, per-head gate*RMSNorm and wo.
-Next: bind per-layer mixer/FFN weights and implement
+checked by `strata-nemochonk-gdp-test`. `gdp_forward_layer` now packs q/k/v projections into
+the expanded layout, runs causal conv state + SiLU, L2-normalizes q/k, expands first-step decay
+and per-step beta, applies the recurrence, per-head gate × RMSNorm × ssm_norm and `wo`.
+`strata-nemochonk` runs this on real layer-0 weights (token 1) and reports a finite 3072-wide
+output; numerical parity against llama.cpp is still to be measured.
+Next: bind remaining per-layer MoE/attention weights and implement
 recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
 reference allowed. Exit gate: argmax
 token and top-k logits agree with a `b13445` logits dump on two short prompts; greedy 8-token
