@@ -7321,7 +7321,8 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-15] --batch: the hc half-grid read is the default (STRATA_GR_HALF=0 turns it off; a value you set is kept).
     // Exact (byte-identical rows), +4-7% C2-C8; 30-min variable-width soak 0 stalls (TP C1-C8, 1 GPU C1-C4); gate46 Q4 46/46.
-    if (o.batch > 0) setenv("STRATA_GR_HALF", "1", 0);
+    // [claude 12-26] one user too: replies byte-identical, a window 1.5-3 % shorter (IQ4, one card and two, 1K and 16K)
+    setenv("STRATA_GR_HALF", "1", 0);
 #endif
     {
         const char* v = std::getenv("STRATA_MS_SLOTS_ON_CACHE");

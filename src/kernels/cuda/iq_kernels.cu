@@ -4849,6 +4849,7 @@ template<> struct Q4fIqFmt<21> {   // IQ3_S
         return w;
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
@@ -4882,6 +4883,7 @@ template<> struct Q4fIqFmt<18> {   // IQ3_XXS
         return w;
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
@@ -4919,6 +4921,7 @@ template<> struct Q4fIqFmt<22> {   // IQ2_S
         return w;
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
         int sumi0 = 0, sumi1 = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
@@ -4956,6 +4959,7 @@ template<> struct Q4fIqFmt<16> {   // IQ2_XXS
         return w;
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
@@ -4990,6 +4994,7 @@ template<> struct Q4fIqFmt<17> {   // IQ2_XS
         return w;
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
         int sumi0 = 0, sumi1 = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
@@ -5022,6 +5027,7 @@ template<> struct Q4fIqFmt<23> {   // IQ4_XS
         return w;
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -5063,6 +5069,7 @@ template<> struct Q4fIqFmt<29> {   // IQ1_M
         return w;
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
         int sumi[2] = {0, 0};
         float sumf[2] = {0.0f, 0.0f};
 #pragma unroll
@@ -5111,7 +5118,13 @@ __device__ __forceinline__ void q4fi_dn_acc_store(const typename Q4fIqFmt<TD>::W
         for (int j = 0; j < 8; ++j) u[j] = qp[j];
         const float d8 = __low2float(b8->ds);
 #pragma unroll
-        for (int q = 0; q < RD; ++q) s[q][cc] = Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+        for (int q = 0; q < RD; ++q) {
+            float term = Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+#if defined(__HIPCC__)
+            asm("" : "+v"(term));   // no product joined with the sum's first add: that would differ by the number of columns (NC)
+#endif
+            s[q][cc] = term;
+        }
     }
     static_assert(RD == 4, "q4fi_dn_acc_store expects RD == 4");
     float v[16];
