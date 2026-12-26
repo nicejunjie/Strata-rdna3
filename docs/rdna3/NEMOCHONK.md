@@ -56,8 +56,10 @@ layer are in place in `src/nemochonk/` behind `STRATA_BUILD_NEMOCHONK=OFF` CMake
 and MXFP4; `strata-nemochonk` reads real rows of all four encodings from both shards, and
 `strata-nemochonk-weights-test` checks the reference decoders. `ops.hpp` adds scalar RMSNorm,
 activations, quantized-weight GEMV, embedding rows and 3-stream HC read/write, checked by
-`strata-nemochonk-ops-test`. Next: bind per-layer weights and implement embedding,
-HC prefix, RMSNorm,
+`strata-nemochonk-ops-test`. `forward.hpp` now binds the real embedding/HC/output views and runs
+token 1 embedding → 3 streams → layer 0 HC read + RMSNorm → final HC read + output norm on the
+real artifact (finite outputs, printed by `strata-nemochonk`). Next: bind per-layer mixer/FFN
+weights and implement
 recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
 reference allowed. Exit gate: argmax
 token and top-k logits agree with a `b13445` logits dump on two short prompts; greedy 8-token

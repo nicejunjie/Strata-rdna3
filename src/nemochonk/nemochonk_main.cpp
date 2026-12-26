@@ -2,6 +2,7 @@
 //
 // M1 begins here: mmap both GGUF shards through Strata's artifact reader, read the typed
 // nemochonk model spec, and validate the complete tensor contract before any math is added.
+#include "strata/nemochonk/forward.hpp"
 #include "strata/nemochonk/model.hpp"
 #include "strata/nemochonk/weights.hpp"
 
@@ -87,6 +88,30 @@ int main(int argc, char** argv) {
                       << std::setw(4) << n << " values, sum " << std::fixed << std::setprecision(6) << sum
                       << "  " << name << "\n";
         }
+        // Real prefix probe: embedding -> 3 streams -> layer 0 HC read + RMSNorm.
+        strata::nemochonk::PrefixWeights pw;
+        if (!strata::nemochonk::PrefixWeights::load(model, spec, pw, err)) {
+            std::cerr << "strata-nemochonk: " << err << "\n";
+            return 1;
+        }
+        strata::nemochonk::PrefixState st;
+        strata::nemochonk::init_streams(pw, 1, st);
+        std::vector<float> cur;
+        strata::nemochonk::layer_read(pw, spec, 0, st, cur);
+        double sq = 0.0;
+        for (float x : cur) {
+            if (!std::isfinite(x)) { std::cerr << "strata-nemochonk: non-finite prefix activation\n"; return 1; }
+            sq += (double)x * x;
+        }
+        std::vector<float> fin, scratch;
+        strata::nemochonk::final_read(pw, spec, st, fin, scratch);
+        double fsq = 0.0;
+        for (float x : fin) {
+            if (!std::isfinite(x)) { std::cerr << "strata-nemochonk: non-finite final_read probe\n"; return 1; }
+            fsq += (double)x * x;
+        }
+        std::cout << "prefix probe: token 1 embedding -> 3 streams; layer0 read L2=" << std::sqrt(sq)
+                  << "; final_read probe L2=" << std::sqrt(fsq) << "\n";
         std::cout << "AUDIT PASSED\n";
         return 0;
     } catch (const std::exception& e) {
