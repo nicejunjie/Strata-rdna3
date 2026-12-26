@@ -41,7 +41,7 @@ Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for
 
 ## Supported and optimized
 
-| Model | Quantization | 1 GPU | 2 GPUs | Context | Many requests at once |
+| Model | Quantization | 1 GPU | 2 GPUs | Context | Concurrency |
 |---|---|:-:|:-:|---|---|
 | **Qwen4-35B-A3B** | UD-Q4_K_M | ✅ | ✅ | 1M | ✅ up to 16 (2 GPUs) |
 | | UD-IQ4_XS | ✅ | ✅ | 1M | ✅ up to 16 (2 GPUs) |
@@ -52,7 +52,7 @@ Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for
 | | UD-IQ4_XS | ✅ | ✅ | 256K | not yet |
 | | UD-Q4_K_XL | ✅ | ✅ | 256K | not yet |
 
-✅ = tuned and measured. [What is tuned for each file](docs/rdna3/SUPPORTED.md) · [Run many requests at once](docs/rdna3/QWEN4.md#several-requests-at-once) · [Its speed](#several-requests-at-once-2026-12-26)
+✅ = tuned and measured. [What is tuned for each file](docs/rdna3/SUPPORTED.md) · [Run concurrent requests](docs/rdna3/QWEN4.md#concurrent-requests) · [Concurrency speed](#concurrent-requests-2026-12-26)
 
 **Tested setup:**
 - Linux with ROCm 7.10 (the TheRock wheels).
@@ -72,13 +72,13 @@ Plans, not promises. Wishes and reports are welcome as [issues](https://github.c
 |---|---|
 | 🔨 Testing | Faster decode for UD-IQ3_XXS (#53) |
 | 🔨 Testing | Faster engine start on one GPU (#57) |
-| ⏭️ Next | Many requests at once with UD-Q8_K_XL |
+| ⏭️ Next | Concurrent requests with UD-Q8_K_XL |
 | ⏭️ Next | Fast kernels for all common GGUF types (#41) |
 | ⏭️ Next | Steadier long conversations on one GPU (#48) |
-| 🔭 Later | Over 256K tokens per request with many requests (#49) |
+| 🔭 Later | Over 256K tokens per request with concurrency (#49) |
 | 🔭 Later | Faster decode on long prompts |
 | 🔭 Later | Automatic balance for two unequal GPUs |
-| 🔭 Later | Many requests at once with Qwen3.8-Flash-Next |
+| 🔭 Later | Concurrent requests with Qwen3.8-Flash-Next |
 
 ## Speed
 
@@ -159,20 +159,20 @@ Two cases are not reproducible yet:
 | UD-IQ4_XS | 3,558 / 7,034 | 125 / 169 | 92 / 129 |
 | UD-Q4_K_XL | 3,688 / 6,322 | 92 / 151 | 75 / 121 |
 
-### Several requests at once (2026-12-26)
+### Concurrent requests (2026-12-26)
 
 Qwen4-35B-A3B on two cards.
 
-<p align="center"><img src="docs/media/rdna3/qwen4/concurrency.png" width="100%" alt="Qwen4-35B-A3B on 2x RX 7900 XTX: decode tokens per second of 1 to 16 requests at once, UD-IQ4_XS and UD-Q4_K_M, prompts of 1K, 8K, 32K and 128K"></p>
+<p align="center"><img src="docs/media/rdna3/qwen4/concurrency.png" width="100%" alt="Qwen4-35B-A3B on 2x RX 7900 XTX: decode tokens per second of 1 to 16 concurrent requests, UD-IQ4_XS and UD-Q4_K_M, prompts of 1K, 8K, 32K and 128K"></p>
 
-| tokens/s, decode (with prompt reading) | 1 request | 4 at once | 8 at once | 16 at once |
+| tokens/s, decode (with prompt reading) | 1 request | 4 concurrent | 8 concurrent | 16 concurrent |
 |---|---|---|---|---|
 | UD-IQ4_XS, 1K prompts | 381 (349) | 840 (721) | 1,167 (967) | 1,497 (1,200) |
 | UD-IQ4_XS, 8K prompts | 370 (282) | 796 (474) | 1,117 (572) | 1,398 (644) |
 | UD-Q4_K_M, 1K prompts | 356 (328) | 752 (655) | 1,066 (895) | 1,388 (1,126) |
 | UD-Q4_K_M, 8K prompts | 338 (261) | 697 (432) | 986 (528) | 1,265 (606) |
 
-- **The first number is decode speed**, all replies together. The number in brackets also counts the time spent reading the prompts. [All lengths](docs/rdna3/QWEN4.md#several-requests-at-once).
+- **The first number is decode speed**, all replies together. The number in brackets also counts the time spent reading the prompts. [All lengths](docs/rdna3/QWEN4.md#concurrent-requests).
 - **The same reply as alone.** With the same settings and the same conversation history, what else is running does not change a reply. In rare cases a conversation that had to
   make room and is read again later can continue differently.
 - **More than fits waits in the queue.** Nothing is refused for lack of VRAM, but with many very long prompts the wait is long: of 16 requests with 128K prompts sent at once,

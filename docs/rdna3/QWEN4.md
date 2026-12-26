@@ -240,15 +240,15 @@ order give the same replies under any load.  Suffix drafts stay (copying a 4K-to
 `benchmarks/` context-sweep: `--warmups N` sends exactly N warm-up requests.  Without it the count follows the measured speed (until
 two agree within 5 %), and the engine learns across requests, so replies of two runs compare only with a fixed count.
 
-## Several requests at once
+## Concurrent requests
 
-Two cards, UD-Q4_K_M and UD-IQ4_XS, up to 16 requests at once, each with up to 256K tokens. (UD-Q8_K_XL follows in a later release.)
+Two cards, UD-Q4_K_M and UD-IQ4_XS, up to 16 concurrent requests, each with up to 256K tokens. (UD-Q8_K_XL follows in a later release.)
 
 **Run it.** [`docs/qwen4/strata-qwen4-parallel-tp.json`](../qwen4/strata-qwen4-parallel-tp.json) is the two-card config plus:
 
 | Option | What it does |
 |---|---|
-| `--batch 16` | up to 16 replies at once; more requests wait in the queue, none is refused |
+| `--batch 16` | up to 16 concurrent replies; more requests wait in the queue, none is refused |
 | `--batch-context 262144` | the longest conversation of one request |
 | `--batch-draft DIR` | a small draft layer for each reply when more than 4 run. Without it everything works, but 5 and more replies are slower |
 | `--schedule NAME` | who goes first; `balanced` is the default here ([BATCHING.md](../BATCHING.md#who-goes-first---schedule)) |
@@ -263,7 +263,7 @@ python tools/mtp_rt.py --gguf mtp-q4_0.gguf --out /models/qwen4-35b-a3b/mtp-batc
 
 **How fast.**
 
-| tokens/s, decode (with prompt reading) | 1 request | 2 at once | 3 at once | 4 at once | 8 at once | 16 at once |
+| tokens/s, decode (with prompt reading) | 1 request | 2 concurrent | 3 concurrent | 4 concurrent | 8 concurrent | 16 concurrent |
 |---|---|---|---|---|---|---|
 | UD-IQ4_XS, 1K prompts | 381 (349) | 548 (487) | 726 (630) | 840 (721) | 1,167 (967) | 1,497 (1,200) |
 | UD-IQ4_XS, 8K prompts | 370 (282) | 528 (365) | 706 (441) | 796 (474) | 1,117 (572) | 1,398 (644) |
@@ -274,9 +274,9 @@ python tools/mtp_rt.py --gguf mtp-q4_0.gguf --out /models/qwen4-35b-a3b/mtp-batc
 | UD-Q4_K_M, 32K prompts | 361 (163) | 485 (182) | 643 (199) | 686 (202) | 934 (219) | 1,171 (227) |
 | UD-Q4_K_M, 128K prompts | 356 (59) | 456 (57) | 532 (56) | 593 (56) | 617 (52) | 664 (50) |
 
-The same 16 different prompts at every point (15 with 3 at once; 8 code, 8 prose), up to 768 output tokens each, temperature 0, no prompt cache. Mean of 2 runs
-(3 for UD-Q4_K_M at 128K with 2 to 4 at once: decode there varies by up to 15 % from run to run). The prompts are 1.0K, 7.5K, 30K and 122K tokens long. Measured 2026-12-25/26, 2x RX 7900 XTX.
-To run replies to a fixed length as here, start the engine with `--eos-ids 999999999` and the server with `STRATA_BENCH_NO_EOS=1`. A request's own `ignore_eos: true` works too, but it bans the end tokens in every step and costs about 10 % of the decode speed at 16 at once (UD-Q4_K_M, 1K). Ordinary requests do not pay that.
+The same 16 different prompts at every point (15 with 3 concurrent; 8 code, 8 prose), up to 768 output tokens each, temperature 0, no prompt cache. Mean of 2 runs
+(3 for UD-Q4_K_M at 128K with 2 to 4 concurrent: decode there varies by up to 15 % from run to run). The prompts are 1.0K, 7.5K, 30K and 122K tokens long. Measured 2026-12-25/26, 2x RX 7900 XTX.
+To run replies to a fixed length as here, start the engine with `--eos-ids 999999999` and the server with `STRATA_BENCH_NO_EOS=1`. A request's own `ignore_eos: true` works too, but it bans the end tokens in every step and costs about 10 % of the decode speed at 16 concurrent (UD-Q4_K_M, 1K). Ordinary requests do not pay that.
 Prompts are read one after another, not together. With long prompts most of the time is reading, so the number in brackets does not grow with more requests; at 128K it falls a little.
 
 **Against Radiance 2.13.0**, on one and the same second machine (2x RX 7900 XTX): our UD-IQ4_XS, its IQ4R-V4 with MTP. Mean of 6 alternating rounds, ours ahead in every round.
@@ -284,11 +284,11 @@ The two are different 4-bit formats; answer quality was not compared.
 
 | tokens/s, decode (with prompt reading) | Strata-rdna3 | Radiance |
 |---|---|---|
-| 1K prompts, 4 at once | 752 (621) | 656 (568) |
-| 1K prompts, 8 at once | 1,062 (836) | 969 (798) |
-| 1K prompts, 16 at once | 1,333 (1,008) | 1,248 (976) |
-| 8K prompts, 4 at once | 733 (417) | 587 (296) |
-| 8K prompts, 16 at once | 1,247 (524) | 990 (386) |
+| 1K prompts, 4 concurrent | 752 (621) | 656 (568) |
+| 1K prompts, 8 concurrent | 1,062 (836) | 969 (798) |
+| 1K prompts, 16 concurrent | 1,333 (1,008) | 1,248 (976) |
+| 8K prompts, 4 concurrent | 733 (417) | 587 (296) |
+| 8K prompts, 16 concurrent | 1,247 (524) | 990 (386) |
 
 **How it behaves.**
 - **One K/V pool for all requests.** Nothing is reserved per request: one 256K conversation or sixteen short ones use the same memory. When it is full, conversations

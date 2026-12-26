@@ -63,5 +63,5 @@
   "family": "qwen4",
   "tap": "block-input"
  },
- "_note": "Qwen4-35B-A3B UD-Q4_K_M, up to 16 requests at once on two cards (docs/rdna3/QWEN4.md, \"Several requests at once\"). UD-IQ4_XS: the same with its own pack, GGUF and shard. Maintainer paths; edit them for your machine."
+ "_note": "Qwen4-35B-A3B UD-Q4_K_M, up to 16 concurrent requests on two cards (docs/rdna3/QWEN4.md, \"Concurrent requests\"). UD-IQ4_XS: the same with its own pack, GGUF and shard. Maintainer paths; edit them for your machine."
 }

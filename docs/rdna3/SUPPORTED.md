@@ -14,6 +14,6 @@ The short table is in the [README](../../README.md#supported-and-optimized). Thi
 | Qwen3.8-Flash-Next | **UD-IQ4_XS** | optimized | optimized | 1K - 256K (the model's limit) | [details](FLASH_NEXT.md) |
 | Qwen3.8-Flash-Next | **UD-Q4_K_XL** | optimized | optimized | 1K - 256K (the model's limit) | [details](FLASH_NEXT.md) |
 
-**Several requests at once** is tuned for two cards with Qwen4-35B-A3B UD-Q4_K_M and UD-IQ4_XS: up to 16 requests, up to 256K tokens each ([how to run it](QWEN4.md#several-requests-at-once)). It is not tuned yet for the other files; there, use one request at a time.
+**Concurrency** is tuned for two cards with Qwen4-35B-A3B UD-Q4_K_M and UD-IQ4_XS: up to 16 requests, up to 256K tokens each ([how to run it](QWEN4.md#concurrent-requests)). It is not tuned yet for the other files; there, use one request at a time.
 
 Other upstream models and quantizations still run, but with upstream's untuned kernels.
