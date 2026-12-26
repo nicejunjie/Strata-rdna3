@@ -96,22 +96,23 @@ inline void gdp_forward_layer(const GdpLayerViews& w, const GdpParams& p, GdpLay
     const int64_t H = p.H, D = p.D, R = p.R, V = st.V, C = st.channels, K = p.conv - 1;
     if (st.channels == 0) throw std::invalid_argument("gdp_forward_layer: state not initialized");
     std::vector<float> qraw((size_t)w.wq.rows()), kraw((size_t)w.wk.rows()), vraw((size_t)w.wv.rows());
-    std::vector<float> gate_raw((size_t)w.wg.rows()), alpha_raw, beta_raw;
+    std::vector<float> gate_raw((size_t)w.wg.rows()), alpha_raw((size_t)w.ssm_alpha.rows()), beta_raw((size_t)w.ssm_beta.rows());
     bool batched = false;
     if (g_matvec_batch_accel) {
-        const MatvecBatchJob jobs[4] = {
+        const MatvecBatchJob jobs[6] = {
             {w.wq.data, w.wq.type, w.wq.row_elements(), w.wq.rows(), qraw.data()},
             {w.wk.data, w.wk.type, w.wk.row_elements(), w.wk.rows(), kraw.data()},
             {w.wv.data, w.wv.type, w.wv.row_elements(), w.wv.rows(), vraw.data()},
             {w.wg.data, w.wg.type, w.wg.row_elements(), w.wg.rows(), gate_raw.data()},
+            {w.ssm_alpha.data, w.ssm_alpha.type, w.ssm_alpha.row_elements(), w.ssm_alpha.rows(), alpha_raw.data()},
+            {w.ssm_beta.data, w.ssm_beta.type, w.ssm_beta.row_elements(), w.ssm_beta.rows(), beta_raw.data()},
         };
-        batched = g_matvec_batch_accel(jobs, 4, x.data());
+        batched = g_matvec_batch_accel(jobs, 6, x.data());
     }
     if (!batched) {
         linear(w.wq, x, qraw); linear(w.wk, x, kraw); linear(w.wv, x, vraw); linear(w.wg, x, gate_raw);
+        linear(w.ssm_alpha, x, alpha_raw); linear(w.ssm_beta, x, beta_raw);
     }
-    linear(w.ssm_alpha, x, alpha_raw);
-    linear(w.ssm_beta, x, beta_raw);
     if ((int64_t)qraw.size() != H * D || (int64_t)kraw.size() != R * H * D ||
         (int64_t)vraw.size() != R * H * V || (int64_t)gate_raw.size() != H * V ||
         (int64_t)alpha_raw.size() != H || (int64_t)beta_raw.size() != R * H)

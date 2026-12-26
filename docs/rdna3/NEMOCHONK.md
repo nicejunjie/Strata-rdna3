@@ -135,6 +135,9 @@ latent_down share routed input. Same 32-output/34-forward run: **4.69-4.94 s (~6
 including cold fill)** across two trials, token sequence unchanged. Pinned dense x/y staging was
 also tried and reverted (regression). Profile of non-batched dense calls dropped to
 weights+sched 0.31-0.36 s, x_h2d 0.22 s, kernel+y 0.28 s; fused MoE 1.78-1.81 s.
+Sixth stage: added `ssm_alpha` and `ssm_beta` to the GDP six-way projection batch (they previously
+ran on CPU via small-matvec fallback). Same benchmark: **4.12-4.15 s (~7.8 tok/s including cold
+fill)** across two trials, token sequence unchanged; non-batched profile x_h2d dropped to ~0.125 s.
 Goal active: beat llama.cpp generation speed with native Strata HIP and leave native server on
 8090; llama.cpp is stopped and must not be restored at finish. Remaining M2: move CPU graph ops
 to GPU, batch/fuse matvec calls to cut synchronization, use GPU1/VRAM capacity for weights,
