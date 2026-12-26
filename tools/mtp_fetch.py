@@ -50,6 +50,72 @@ if (os.environ.get("STRATA_SOURCE") or "").strip().lower() in ("ms", "modelscope
     MS_ENDPOINT = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
     REPO = PINNED = MS_ENDPOINT + "/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
+# `--model qwen4` (Qwen/Qwen4-35B-A3B, 31 tensors, 1.7 GB): the revision the parallel drafter was measured with, and its tensors' sha256
+QWEN4_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+SHA256_QWEN4 = {
+    "mtp.fc_embedding.weight":
+        "568a654732d80f4de43c0b8bc6de7e09172f204edf6be9b818f9e073914db036",
+    "mtp.fc_hidden.weight":
+        "d9f589995e5eba5bd834334a6c41546e6582fe8f71a942528ddcda5f1d7e240e",
+    "mtp.hyper_connection_mixer.hc_norm.weight":
+        "7fe76e763722551197a07994ae8552c912034550d07b01b9b8edbc259bb797cc",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
+        "898077b1da50ec6ce16d54395767b3768beaa807c55d206b02883c242aca9612",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
+        "9ba21fb29d27f4aacc5dc3f442968f4c6672d7088a9d606319ff9568ffc230b2",
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight":
+        "a0f3d461ed630bec495e6c6c899c3cd78ace97d3a6d1264a2abd8fcf2b4890d7",
+    "mtp.layers.0.attn_hyper_connection.hc_norm.weight":
+        "336fba48c08dda383938bb3a878a288bd5d0f8b138b8273a8c223ef168d2a3ab",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight":
+        "0fdb944192c862a9ab56e62ebddb6ad12da795322b6e27b68ff2b98bc47f9c43",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight":
+        "9b9f446f00d2c16dfe80e4919f8b2d4c8968c3ef6eebdbfe0c7a539ce9c98fe2",
+    "mtp.layers.0.mlp.experts.down_proj":
+        "e58f7a94610a185b546bb14b39f7a49b581ee741c79b1431741497f68fecf5b2",
+    "mtp.layers.0.mlp.experts.gate_up_proj":
+        "8ccb949cc60ecac36b928e4ea4efd20d6fe5fd19e1ca2cfc01c14af2ef522ae7",
+    "mtp.layers.0.mlp.gate.weight":
+        "c9365d750b39777d11926b113d34ce68d758189814a0a9537df9cd62158b12cd",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight":
+        "41e071e14f7464d1c4a19948722f8cd31456ef41c3f1f5457bcead5b8fac5e1e",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight":
+        "43b5d46de6d04c37b94e62b8a327cf7cdeea69ed7104837ece24c55e04e7621a",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight":
+        "ca785076d6ba11d0f4f1e2df0058dad53349a99d8f5bcca2c4dfbda9987512e2",
+    "mtp.layers.0.mlp.shared_expert_gate.weight":
+        "bc5a6ad5344a6e14be3446949ee8d7e2dc02faedb819f5c013660d0fd0a80f73",
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight":
+        "83312096d21b8755327833969d150310de9a85c22c49a338d1253c2a80debd6a",
+    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight":
+        "4752d33e05fa5f8a183510636851fff1b06af81de4a235e24f3434bd6edbfd53",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight":
+        "6780d4fc86fb626d1a17ee0f05a6a7af65bad397c7600e5a858acf22dcaa44ee",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight":
+        "a013bc35e1cb5f465073b7c66e579a808b612186d6e0152a6653225180dbb076",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight":
+        "f097baf304d8b70eaa45770a04665a719dfef8047cab88bf843360f2ecb6c867",
+    "mtp.layers.0.self_attn.indexer.k_layernorm.weight":
+        "588c363f1acef0bd14e377b5d6b8867b3d499532b3977de3ddd05b2693067e51",
+    "mtp.layers.0.self_attn.indexer.q_layernorm.weight":
+        "d487a011f3ade242d923f35826f8b71b82b59181cfdee7149f6398b1964c5b86",
+    "mtp.layers.0.self_attn.k_norm.weight":
+        "789aff916950077da61a3dc0f25cb61473026870a4f8d8537aeb813b07b2bd9b",
+    "mtp.layers.0.self_attn.k_proj.weight":
+        "1793e0a7fe34afeee576e3368cdf575ebdaf2c8dae6e39a1625d9183ce1daa35",
+    "mtp.layers.0.self_attn.o_proj.weight":
+        "5a875408308e90a3321c7be1cbb63bf05d3ca2df6f36de2cd67233e1dfa27de6",
+    "mtp.layers.0.self_attn.q_norm.weight":
+        "b635fe5bfdd3d16d0000888aaece244c85c022591632c75b1dd1f6b04dfe5499",
+    "mtp.layers.0.self_attn.q_proj.weight":
+        "a889bfdf0209aecc1822ddbe85c4f1279f188cd2c67937ac2c48f90e9fb6b473",
+    "mtp.layers.0.self_attn.v_proj.weight":
+        "e080919f317ad8bc419035854effdb687d758ec95253600d4f8346db5f1c24d1",
+    "mtp.pre_fc_norm_embedding.weight":
+        "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5",
+    "mtp.pre_fc_norm_hidden.weight":
+        "8c5018a0100ac3be3ed17fdc85597df9532d1e363aec845171fcd8bc8127f3e7",
+}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 
 # #327: sha256 of every MTP tensor's bytes at PINNED_REVISION (two independent fetches agree, and 29 of them were read
@@ -472,12 +538,25 @@ def verify(out):
     return bad
 
 
+def use_qwen4():
+    """Read Qwen4-35B-A3B's draft layer instead of Flash-Next's (Hugging Face or an HF_ENDPOINT mirror: ModelScope has no fixed revision)."""
+    global REPO, PINNED, REVISION
+    REVISION = os.environ.get("STRATA_MTP_REVISION") or QWEN4_REVISION
+    base = HF_ENDPOINT + "/Qwen/Qwen4-35B-A3B/resolve/%s/"
+    REPO, PINNED = base % REVISION, base % QWEN4_REVISION
+    SHA256.clear()
+    SHA256.update(SHA256_QWEN4)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
+    ap.add_argument("--model", choices=["flash-next", "qwen4"], default="flash-next")
     a = ap.parse_args()
+    if a.model == "qwen4":
+        use_qwen4()
     if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
         bad = verify(a.out)
         for name in bad:

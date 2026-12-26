@@ -6,6 +6,7 @@ Writes
   experts.bin   512 routed experts in the engine's blob layout (`include/strata/kernels/cpu/expert.hpp`): gate/up
                 rows interleaved (2r = gate r, 2r+1 = up r), then down rows; the Q2_0 codes in one plane and the fp16
                 scales in another.  A lossless relayout of the GGUF's Q2_0 blocks (same bytes, `cpu_expert_fixture.py`).
+                Any other type (`mtp_pack.py --experts q4_0`): the GGUF's blocks as they are, and experts.txt with type and sizes.
   dense.bin     every other tensor: the large projections quantized to Q8_0 (ggml's reference rounding) so the
                 engine's multi-column MMVQ can run them; the hyper-connection and router weights kept BF16; the
                 RMSNorm weights as F32 with the Gemma "+1" applied (vLLM GemmaRMSNorm scales by 1 + w).
@@ -67,12 +68,29 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     r = gguf.GGUFReader(a.gguf)
     tens = {t.name: t for t in r.tensors}
-    gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
-    dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
-    with open(out / "experts.bin", "wb") as f:
-        for e in range(NE):
-            f.write(blob_of(gu[e], dn[e]))
+    gu_t, dn_t = tens["mtp.layers.0.mlp.experts.gate_up_proj"], tens["mtp.layers.0.mlp.experts.down_proj"]
+    gu, dn = np.asarray(gu_t.data), np.asarray(dn_t.data)
+    gu_type, d_type = int(gu_t.tensor_type), int(dn_t.tensor_type)
+    q2 = int(gguf.GGMLQuantizationType.Q2_0)
+    if gu_type == q2 and d_type == q2:
+        assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+        with open(out / "experts.bin", "wb") as f:
+            for e in range(NE):
+                f.write(blob_of(gu[e], dn[e]))
+        (out / "experts.txt").unlink(missing_ok=True)
+        exp_bytes = NE * BLOB
+    else:                                      # any other type, any size: the GGUF's own blocks, gate rows | up rows | down rows
+        ne, ff, h = gu.shape[0], gu.shape[1] // 2, dn.shape[1]
+        assert dn.shape[0] == ne, (gu.shape, dn.shape)
+        blob = 2 * ff * gu.shape[2] + h * dn.shape[2]
+        with open(out / "experts.bin", "wb") as f:
+            for e in range(ne):
+                part = np.ascontiguousarray(gu[e]).tobytes() + np.ascontiguousarray(dn[e]).tobytes()
+                assert len(part) == blob, (len(part), blob)
+                f.write(part)
+        (out / "experts.txt").write_text(f"format native\ngu_type {gu_type}\nd_type {d_type}\nn_expert {ne}\nn_embd {h}\nn_ff {ff}\n"
+                                         f"blob_bytes {blob}\n", encoding="utf-8")
+        exp_bytes = ne * blob
     lines = []
     off = 0
     with open(out / "dense.bin", "wb") as f:
@@ -101,7 +119,7 @@ def main() -> int:
             lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
             off += len(raw)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"experts.bin {NE * BLOB} B, dense.bin {off} B, {len(lines)} tensors -> {out}")
+    print(f"experts.bin {exp_bytes} B, dense.bin {off} B, {len(lines)} tensors -> {out}")
     for l in lines:
         print("  " + l)
     return 0

@@ -240,6 +240,36 @@ order give the same replies under any load.  Suffix drafts stay (copying a 4K-to
 `benchmarks/` context-sweep: `--warmups N` sends exactly N warm-up requests.  Without it the count follows the measured speed (until
 two agree within 5 %), and the engine learns across requests, so replies of two runs compare only with a fixed count.
 
+## Several requests at once
+
+Two cards, UD-Q4_K_M and UD-IQ4_XS, up to 16 requests at once, each with up to 256K tokens. (UD-Q8_K_XL follows in a later release.)
+
+**Run it.** [`docs/qwen4/strata-qwen4-parallel-tp.json`](../qwen4/strata-qwen4-parallel-tp.json) is the two-card config plus:
+
+| Option | What it does |
+|---|---|
+| `--batch 16` | up to 16 replies at once; more requests wait in the queue, none is refused |
+| `--batch-context 262144` | the longest conversation of one request |
+| `--batch-draft DIR` | a small draft layer for each reply when more than 4 run. Without it everything works, but 5 and more replies are slower |
+| `--schedule NAME` | who goes first; `balanced` is the default here ([BATCHING.md](../BATCHING.md#who-goes-first---schedule)) |
+
+The draft layer is made once, about 0.5 GB:
+
+```bash
+python tools/mtp_fetch.py fetch --model qwen4 --out mtp-fetch
+python tools/mtp_pack.py --src mtp-fetch --experts q4_0 --out mtp-q4_0.gguf
+python tools/mtp_rt.py --gguf mtp-q4_0.gguf --out /models/qwen4-35b-a3b/mtp-batch
+```
+
+**How it behaves.**
+- **One K/V pool for all requests.** Nothing is reserved per request: one 256K conversation or sixteen short ones use the same memory. When it is full, conversations
+  take turns; those that wait are kept in host RAM. It gets slower then, but no request fails.
+- **Same reply as alone.** With the same settings and the same conversation history a request gets, bit for bit, the reply it would get alone, also with sampling and a
+  seed (1 or higher; a seed of 0 counts as none). One exception: when an idle conversation had to make room and is read again later, its next reply can differ in rare cases.
+- **Waiting under heavy load.** With the cards busy all the time, the first token of a new request can take 2 to 3 minutes, more under overload. Short requests go first;
+  a long prompt cannot be passed for ever.
+- **JSON mode checks, it does not force.** `response_format` replies are checked; a reply that is not valid JSON ends with the error `structured_output_failed`.
+
 ## Vision (2026-12-14)
 
 Image input uses upstream's own vision tower (`strata-vision` with the model's mmproj, resident on the CPU), on every Qwen4

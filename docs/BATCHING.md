@@ -569,9 +569,9 @@ With several requests at once, something has to wait. `--schedule NAME` (Qwen4-3
 
 | Name | Queue | Running replies beside a long read |
 |---|---|---|
-| `fifo` (default) | in the order they came | wait for the read's chunk, up to 1.8 s; the most tokens in all |
+| `fifo` (default on one card) | in the order they came | wait for the read's chunk, up to 1.8 s; the most tokens in all |
 | `throughput` | short requests first | get just enough to go on, every 0.25 s |
-| `balanced` | short requests first | chats get their share, stops of about 0.2 s |
+| `balanced` (default on two cards) | short requests first | chats get their share, stops of about 0.2 s |
 | `chat` | short requests first | twice the share of `balanced`; long prompts wait longest |
 | `radiance` | priority, then the shortest, 120 s at most | as `balanced` |
 
