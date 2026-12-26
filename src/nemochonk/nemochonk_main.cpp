@@ -3,11 +3,14 @@
 // M1 begins here: mmap both GGUF shards through Strata's artifact reader, read the typed
 // nemochonk model spec, and validate the complete tensor contract before any math is added.
 #include "strata/nemochonk/model.hpp"
+#include "strata/nemochonk/weights.hpp"
 
+#include <cmath>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
 
 int main(int argc, char** argv) {
     if (argc != 2) {
@@ -53,6 +56,36 @@ int main(int argc, char** argv) {
             std::cout << "  " << std::left << std::setw(8) << strata::ggml_type_name((uint32_t)t)
                       << std::right << std::setw(8) << std::fixed << std::setprecision(3)
                       << (double)per_type[t] / (1024.0 * 1024.0 * 1024.0) << " GiB\n";
+        }
+        // Read one real row of every encoding from both shards; proves typed views + reference decode.
+        const char* samples[] = {
+            "token_embd.weight",              // Q8_0, shard 1
+            "blk.0.hc_attn_mix.weight",       // F16, shard 1
+            "blk.0.attn_norm.weight",         // F32, shard 1
+            "blk.3.ffn_up_exps.weight",       // MXFP4, shard 1
+            "blk.37.ffn_down_exps.weight",    // MXFP4, shard 2
+        };
+        std::cout << "reference row samples:\n";
+        for (const char* name : samples) {
+            strata::nemochonk::TensorView v;
+            if (!strata::nemochonk::tensor_view(model, name, v, err)) {
+                std::cerr << "strata-nemochonk: " << err << "\n";
+                return 1;
+            }
+            const uint64_t n = std::min<uint64_t>(v.row_elements(), 64);
+            std::vector<float> row((size_t)n);
+            strata::nemochonk::dequant_row(v, 0, row.data(), n);
+            double sum = 0.0;
+            for (float x : row) {
+                if (!std::isfinite(x)) {
+                    std::cerr << "strata-nemochonk: non-finite value in " << name << "\n";
+                    return 1;
+                }
+                sum += x;
+            }
+            std::cout << "  " << std::left << std::setw(26) << v.type_name() << std::right
+                      << std::setw(4) << n << " values, sum " << std::fixed << std::setprecision(6) << sum
+                      << "  " << name << "\n";
         }
         std::cout << "AUDIT PASSED\n";
         return 0;

@@ -50,9 +50,12 @@ The C++ side of the same contract is now the `strata-nemochonk` executable
 (`include/strata/nemochonk/model.hpp`, `src/nemochonk/nemochonk_main.cpp`), built with
 `-DSTRATA_BUILD_NEMOCHONK=ON`; it mmaps the shards through `GgufModel` and prints the audit.
 
-**M1 — CPU reference forward, one token at a time.** Loader/contract floor is in place in
-`src/nemochonk/` behind `STRATA_BUILD_NEMOCHONK=OFF` CMake option. Next: bind F32/F16/Q8_0
-dense tensors and MXFP4 expert blocks to typed views; implement embedding, HC prefix, RMSNorm,
+**M1 — CPU reference forward, one token at a time.** Loader/contract floor and numeric weight
+layer are in place in `src/nemochonk/` behind `STRATA_BUILD_NEMOCHONK=OFF` CMake option.
+`weights.hpp` exposes typed `TensorView`s and exact scalar row dequantizers for F32, F16, Q8_0
+and MXFP4; `strata-nemochonk` reads real rows of all four encodings from both shards, and
+`strata-nemochonk-weights-test` checks the reference decoders. Next: implement embedding,
+HC prefix, RMSNorm,
 recurrent GDP, dense MQA for context ≤2048, dense/MoE/none FFN, output head. Pure scalar
 reference allowed. Exit gate: argmax
 token and top-k logits agree with a `b13445` logits dump on two short prompts; greedy 8-token
