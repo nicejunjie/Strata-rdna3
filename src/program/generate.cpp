@@ -25923,12 +25923,11 @@ int main(int argc, char** argv) {
                 std::string ye;
                 adapt_quiesce();
                 late_apply(true);
-                if (cudaDeviceSynchronize() != cudaSuccess || !ms_claim()) {
-                    std::printf("ERR the slot sessions could not take their cache slots\n");
-                    return 1;
-                }
                 BSlot& sl = bs[(size_t) yielded_slot];
-                if (copy_to_slot(yielded_slot, yield_held.ids, ye)) {
+                if (cudaDeviceSynchronize() != cudaSuccess || !ms_claim()) {   // (as at BGEN: not the engine's end; that request says it if it lasts)
+                    sl.cached = false;
+                    std::fprintf(stderr, "strata batch: slot %d did not take the part read: the slot sessions could not take their cache slots\n", yielded_slot);
+                } else if (copy_to_slot(yielded_slot, yield_held.ids, ye)) {
                     const bool df2_was = sl.df2_ok;   // (copy_to_slot set it)
                     sl = std::move(yield_held);
                     sl.df2_ok = df2_was;
