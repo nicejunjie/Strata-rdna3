@@ -4,6 +4,7 @@
 // nemochonk model spec, and validate the complete tensor contract before any math is added.
 #include "strata/nemochonk/forward.hpp"
 #include "strata/nemochonk/gdp.hpp"
+#include "strata/nemochonk/hip_backend.hpp"
 #include "strata/nemochonk/model.hpp"
 #include "strata/nemochonk/weights.hpp"
 
@@ -22,6 +23,7 @@ int main(int argc, char** argv) {
     }
     std::vector<uint32_t> prompt_ids;
     int max_new = 0;
+    bool use_hip = false;
     try {
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
@@ -31,6 +33,8 @@ int main(int argc, char** argv) {
                 while (std::getline(ss, item, ',')) if (!item.empty()) prompt_ids.push_back((uint32_t)std::stoul(item));
             } else if (a == "--max-new" && i + 1 < argc) {
                 max_new = std::stoi(argv[++i]);
+            } else if (a == "--hip") {
+                use_hip = true;
             } else {
                 std::cerr << "unknown argument: " << a << "\n";
                 return 2;
@@ -163,7 +167,14 @@ int main(int argc, char** argv) {
         std::cout << "AUDIT PASSED\n";
         if (prompt_ids.empty()) return 0;
 
-        // Native reference generation for oracle parity (slow scalar path).
+        // Native generation; --hip accelerates the large quantized GEMVs.
+        if (use_hip) {
+            if (!strata::nemochonk::enable_hip_matvec(err)) {
+                std::cerr << "strata-nemochonk --hip: " << err << "\n";
+                return 1;
+            }
+            std::cout << "HIP matvec enabled (F32/F16/Q8_0/MXFP4)\n" << std::flush;
+        }
         strata::nemochonk::ModelState state;
         state.init(spec, std::min<int64_t>(spec.idx_top_k, (int64_t)prompt_ids.size() + max_new + 1));
         std::vector<float> logits;

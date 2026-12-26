@@ -2,6 +2,7 @@
 // NemoChonk forward pass. Slow by design (correctness oracle for later HIP kernels).
 #pragma once
 
+#include "strata/nemochonk/accel.hpp"
 #include "strata/nemochonk/weights.hpp"
 
 #include <cmath>
@@ -35,6 +36,7 @@ inline void matvec(const TensorView& W, const float* x, float* y, uint64_t out_r
     if (first_row > W.rows() || out_rows > W.rows() - first_row)
         throw std::out_of_range("matvec: output rows outside tensor");
     const uint64_t n = W.row_elements();
+    if (g_matvec_accel && g_matvec_accel(W.data, W.type, n, out_rows, first_row, x, y)) return;
     std::vector<float> row((size_t)n);
     for (uint64_t o = 0; o < out_rows; ++o) {
         dequant_row(W, first_row + o, row.data(), n);

@@ -1,10 +1,12 @@
 # NemoChonk-Nano-95B-A7B on RDNA3 — native backend plan
 
-Status: **Native reference backend implemented and parity-validated in `feat/nemochonk` (M1 done).**
-`strata-nemochonk` loads both MXFP4_MOE shards, runs the full 40-layer model on CPU and matches
-llama.cpp `b13445` greedily token-for-token. **Not yet done:** optimized HIP kernels, tensor
-parallelism, and Strata HTTP-server/front-end integration. The production server today remains
-upstream `llama.cpp` `b13445` (HIP, gfx1100), used as oracle and fallback.
+Status: **Native reference backend parity-validated (M1 done); first custom HIP GEMV accelerator
+implemented (M2 partial, `--hip`).** `strata-nemochonk` loads both MXFP4_MOE shards, runs the
+full 40-layer model and matches llama.cpp `b13445` greedily token-for-token. `--hip` accelerates
+large quantized F32/F16/Q8_0/MXFP4 matrix-vector calls on one gfx1100 GPU with a dense-matrix
+VRAM cache; the rest of the graph is still CPU. **Not yet done:** fully GPU-resident optimized
+kernels, tensor parallelism, and Strata HTTP-server/front-end integration. The production server
+today remains upstream `llama.cpp` `b13445` (HIP, gfx1100), used as oracle and fallback.
 
 Target artifact: `Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF`, revision
 `67de8f2f33eca08afcc3a44ef1d24c83ffc647a4`, `MXFP4_MOE/` (2 shards, 53,382,742,464 bytes).
@@ -85,10 +87,26 @@ prompt, temperature 0 / top_k 1:
 Full top-k logprob distance and a longer 8-token gate remain future work; the token-exact
 multi-token match is the runnable native correctness/smoke test.
 
-**M2 — GPU bring-up (HIP, gfx1100).** Move Q8_0 matmuls and MXFP4 expert matmuls to Strata's
-existing HIP building blocks; keep a `--reference` CPU path for regression. Start with one GPU,
-then two GPU layer split. Exit gate: same greedy tokens as M1/oracle on 4 prompts; no NaN;
-peak VRAM/RAM reported. No speed claim yet.
+**M2 — HIP bring-up (partial, first accelerator working).** `src/nemochonk/hip_matvec.cpp`
+implements custom gfx1100 HIP GEMV kernels for F32/F16/Q8_0/MXFP4 (one 64-lane wavefront per row,
+4 waves/block, shared-memory reduction). `--hip` installs the hook only for large GEMVs
+(`rows*cols >= 262144`); RMSNorm, activations, conv/GDP recurrence, attention math, routing,
+softmax, HC updates and all data movement between ops still run on the CPU. Single GPU (device 0)
+only. Non-MXFP4 full matrices (about 5.1 GiB) are cached in VRAM on first use (7 GiB budget);
+routed MXFP4 expert slices are still streamed from mmap per call through one reusable scratch
+buffer. The CPU path remains default and unchanged.
+
+Measured on the server with llama.cpp stopped (gfx1100, 1 GPU, prompt `[1,21424]`, `--hip`):
+- parity: `1266 48075 1376`, exact match to oracle/M1.
+- 4 forwards (2 prompt + 2 generated): **2.19 s** with dense cache, vs 2.60 s uncached, vs
+  30.55 s scalar CPU in the earlier baseline (note CPU baseline ran with llama.cpp resident;
+  keep this as a rough comparison, not a controlled benchmark).
+- 9 forwards (2 prompt + 7 generated): **3.38 s** total, roughly **0.38 s/token (~2.7 tok/s)**
+  steady-state on this short run.
+Still far below llama.cpp HIP (~52 tok/s short smoke), so not yet a production replacement.
+Remaining M2: keep Q8_0/MXFP4 weights in VRAM working set/LRU across tokens, fuse expert GEMMs,
+move more elementwise/attention/GDP work to GPU, multi-GPU cache/weights, reduce per-op
+synchronization, and run a proper benchmark across several prompt lengths.
 
 **M3 — serving path.** Add tokenizer/template support for Mistral Tekken and a Strata engine
 protocol (`READY/GEN/T/DONE/STOP/PP`) or a documented adapter. Start with single request,
