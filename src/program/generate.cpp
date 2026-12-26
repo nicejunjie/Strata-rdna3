@@ -17700,6 +17700,9 @@ int main(int argc, char** argv) {
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        std::array<std::pair<int64_t, double>, 12> bt_kind{};
+#endif
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
 #if __has_include("strata/core/geometry_selected.hpp")
         int64_t bt_look = 0, bt_look_kept = 0;   // [claude 12-24] drafts copied from the stream's own text, and how many held
@@ -18701,6 +18704,17 @@ int main(int argc, char** argv) {
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (tp_on) {   // [claude 12-25] what kind of window takes the time: its layout known, new as a tape, new as a HIP graph; a row past 135,000 cells; beside a read
+                static uint64_t tapes = 0, graphs = 0;
+                const uint64_t nt = tpv[0].made_tapes + tpv[1].made_tapes, ng = tpv[0].made_graphs + tpv[1].made_graphs;
+                auto& k = bt_kind[(ng != graphs ? 2 : nt != tapes ? 1 : 0) + (tpv[0].batch_deep() ? 3 : 0) + (in_prompt_read ? 6 : 0)];
+                ++k.first;
+                k.second += msd(w0, w1);
+                tapes = nt;
+                graphs = ng;
+            }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
             {   // [claude 12-15] measurement: the first 160 batch windows one by one (STRATA_BATCH_WINLOG=1)
                 static const bool wl = [] { const char* e = std::getenv("STRATA_BATCH_WINLOG"); return e && e[0] == '1'; }();
                 static int wn = 0;
@@ -19295,6 +19309,18 @@ int main(int argc, char** argv) {
                              100.0 * e_pcie / e_all, e_cpu / w, 100.0 * e_cpu / e_all, adapt_txt,
                              1000.0 * bt_rows / std::max(wall, 1e-9), wall);
 #if __has_include("strata/core/geometry_selected.hpp")
+                if (tp_on) {
+                    std::string by;
+                    for (size_t i = 0; i < bt_kind.size(); ++i) {
+                        if (bt_kind[i].first == 0) continue;
+                        char one[128];
+                        std::snprintf(one, sizeof one, "%s%s%s%s %lld x %.2f", by.empty() ? "" : "; ", i >= 6 ? "beside a read, " : "", i % 6 >= 3 ? "past 135K, " : "",
+                                      i % 3 == 0 ? "layout known" : i % 3 == 1 ? "new tape" : "new HIP graph", (long long) bt_kind[i].first, bt_kind[i].second / (double) bt_kind[i].first);
+                        by += one;
+                    }
+                    std::fprintf(stderr, "strata batch: run ms by kind of window: %s\n", by.c_str());
+                    bt_kind = {};
+                }
                 if (tp_on)   // [claude 12-15] TP batch: the pair's cards
                     for (int r = 0; r < 2; ++r) {
                         const std::string pr = tpv[r].profile_report();

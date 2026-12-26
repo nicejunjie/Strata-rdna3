@@ -296,6 +296,10 @@ public:
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
 #if __has_include("strata/core/geometry_selected.hpp")
+    uint64_t made_tapes = 0, made_graphs = 0;   ///< batch layouts recorded as a list of launches / captured as a HIP graph so far (statistics)
+    bool batch_deep() const { return b_deep_; }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-22] VRAM the captured window graphs leave free: below it the least recently used batch layouts go before a new one is made.  They
     /// used to go only when an allocation had failed: a card with many mixed requests ended with 12 MiB, and the next allocation is anybody's.
     /// [claude 12-23] How many layouts are kept is a number (64, least recently used first) and their room is set aside before the K/V pool is filled:

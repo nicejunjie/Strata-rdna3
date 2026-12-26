@@ -6099,6 +6099,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         }
         ex = tk;
         graph_nodes_[tk] = ll.v.size();
+        ++made_tapes;
         static const bool on = std::getenv("STRATA_TRACE") != nullptr;
         if (on) std::fprintf(stderr, "strata verify: a tape of %zu launches over %d rows in %.2f ms (record %.2f), %zu layouts held, CUDA%d\n", ll.v.size(), S,
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count(),
@@ -6165,6 +6166,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 #endif
     window_sync();
 #if __has_include("strata/core/geometry_selected.hpp")
+    ++made_graphs;
     {   // [claude 12-24] where a capture's time goes
         static const bool on = std::getenv("STRATA_TRACE") != nullptr;
         const auto d = [](auto a, auto z) { return std::chrono::duration<double, std::milli>(z - a).count(); };
