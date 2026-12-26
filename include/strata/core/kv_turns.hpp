@@ -42,21 +42,23 @@ struct KvTurns {
     int32_t lent_from = 0;
     int64_t tick = 0, evictions = 0, parks = 0;
 
+    int64_t lend_n[5] = {};          ///< loans: made; refused: a stream is parked, an ended / a running one sits there, the running ones may still need it
     std::vector<int32_t> lent;       ///< [claude 12-24] runs out on loan (lend): no stream's
 
     /// Every run from `from` on, for as long as a prompt is read, if all are free and every admitted stream can still grow to its maximum without them.
     /// A loan that is out already is made longer when `from` is lower; a refusal leaves it as it was.
     bool lend(int32_t from) {
-        if (!lent.empty() && lent_from <= from) return true;
+        if (!lent.empty() && lent_from <= from) { ++lend_n[0]; return true; }
         int64_t tail = (int64_t) lent.size(), more = 0;
         const int64_t all = (int64_t) (free_runs.size() + lent.size());
         for (const Stream& x : s) {
-            if (x.at == At::parked) return false;
+            if (x.at == At::parked) { ++lend_n[1]; return false; }
             if (x.at == At::live) more += std::max<int64_t>(0, x.max - (int64_t) x.runs.size());
-            for (const int32_t r : x.runs) if (r >= from) return false;
+            for (const int32_t r : x.runs) if (r >= from) { ++lend_n[x.at == At::idle ? 2 : 3]; return false; }
         }
         for (const int32_t r : free_runs) tail += r >= from;
-        if (tail == 0 || all - tail < more) return false;
+        if (tail == 0 || all - tail < more) { ++lend_n[4]; return false; }
+        ++lend_n[0];
         std::vector<int32_t> rest;
         for (const int32_t r : free_runs) (r >= from ? lent : rest).push_back(r);
         free_runs.swap(rest);

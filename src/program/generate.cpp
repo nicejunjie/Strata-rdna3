@@ -19319,6 +19319,10 @@ int main(int argc, char** argv) {
                         by += one;
                     }
                     std::fprintf(stderr, "strata batch: run ms by kind of window: %s\n", by.c_str());
+                    if (g_kvp_cells > 0)
+                        std::fprintf(stderr, "strata batch: the K/V pool's end for prompt reads: lent %lld times; refused: %lld a stream is out, %lld an ended conversation sits there, "
+                                             "%lld a running one does, %lld the running ones may need it\n", (long long) kvp.lend_n[0], (long long) kvp.lend_n[1], (long long) kvp.lend_n[2],
+                                     (long long) kvp.lend_n[3], (long long) kvp.lend_n[4]);
                     bt_kind = {};
                 }
                 if (tp_on)   // [claude 12-15] TP batch: the pair's cards
