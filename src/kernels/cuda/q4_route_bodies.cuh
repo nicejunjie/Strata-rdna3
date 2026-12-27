@@ -176,6 +176,8 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
     __shared__ int32_t s_ids[PM];
     __shared__ int32_t s_excl[PM];
     __shared__ int32_t s_wsum[PM / 32];
+    __shared__ int32_t s_excl2[PM];     // the cold experts' (pa.cold_from)
+    __shared__ int32_t s_wsum2[PM / 32];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
     const bool act = tid < PM;
@@ -213,7 +215,9 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
             }
         }
     }
-    const bool is_first = (tid < n && first_j == tid && slot >= 0);
+    const bool split = pa.cold_from > 0, cold = split && slot >= pa.cold_from;
+    const bool first_any = (tid < n && first_j == tid && slot >= 0);
+    const bool is_first = first_any && !cold;
     const int my_cnt = is_first ? count_same : 0;
     const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
     const int lane = tid & 31;
@@ -227,6 +231,17 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
     if (act) s_excl[tid] = pref - my_pack;
     if (act && lane == 31) {
         s_wsum[warp] = pref;
+    }
+    if (split) {
+        const int pack2 = first_any && cold ? (count_same << 16) | 1 : 0;
+        int pref2 = pack2;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref2, d);
+            if (lane >= d) pref2 += up;
+        }
+        if (act) s_excl2[tid] = pref2 - pack2;
+        if (act && lane == 31) s_wsum2[warp] = pref2;
     }
     __syncthreads();
     if (!act) return;
@@ -250,7 +265,26 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (tid < n && slot >= 0) {   // (partial: an entry of an expert another card holds gets no row)
+    int res_sum = 0, cold_sum = 0;
+    if (split) {
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) { res_sum += s_wsum[w]; cold_sum += s_wsum2[w]; }
+    }
+    if (cold && tid < n) {   // a cold group and its entries: behind every resident one
+        int tot = s_excl2[first_j];
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) if (w < (first_j >> 5)) tot += s_wsum2[w];
+        const int c = tot & 0xffff, e0 = (res_sum >> 16) + (tot >> 16);
+        dst[e0 + rank_in_group] = tid;
+        tok[e0 + rank_in_group] = tid / k;
+        if (first_j == tid) {
+            const unsigned long long from = (unsigned long long) (cache_base + (size_t) slot_off[slot]);
+            ptr[capx + c] = c < pa.stage_n ? pa.stage + (unsigned long long) c * (unsigned long long) pa.stage_stride : from;
+            if (c < pa.stage_n) ptr[capx - 1 - c] = from;
+            start2[c] = e0;
+        }
+    }
+    if (tid < n && slot >= 0 && !cold) {   // (partial: an entry of an expert another card holds gets no row)
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -265,12 +299,12 @@ __device__ __forceinline__ void q4_plan_body(const RouterPlanArgs& pa) {
         int sum = 0;
 #pragma unroll
         for (int w = 0; w < PM / 32; ++w) sum += s_wsum[w];
-        const int groups = sum & 0xffff, entries = partial ? (sum >> 16) : n;
-        start[groups] = entries;
-        start2[0] = entries;
+        const int groups = sum & 0xffff, entries = split ? (res_sum >> 16) + (cold_sum >> 16) : partial ? (sum >> 16) : n;
+        start[groups] = split ? res_sum >> 16 : entries;
+        start2[split ? cold_sum & 0xffff : 0] = entries;
         counts[0] = groups;
         counts[1] = entries;
-        counts[2] = 0;
+        counts[2] = split ? cold_sum & 0xffff : 0;
         if (skip != nullptr) {
             __threadfence();
             *skip = ring;

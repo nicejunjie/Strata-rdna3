@@ -462,6 +462,23 @@ __global__ void __launch_bounds__(256) q4_recv_plan_kernel(float4* __restrict__ 
     q4_plan_body<PM>(pa);
 }
 
+// [claude 12-27] cold experts: the plan in a launch of its own (windows too wide for the top-k's block), and their copy into VRAM
+template <int PM>
+__global__ void __launch_bounds__(PM) plan_split_kernel(RouterPlanArgs pa) { STRATA_KACQ();
+    q4_plan_body<PM>(pa);
+}
+__global__ void cold_fetch_kernel(const int32_t* __restrict__ pl, long long capx, int cap, long long n16) { STRATA_KACQ();
+    const int m = pl[2] < cap ? pl[2] : cap;
+    if (m <= 0) return;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    const unsigned long long* ptr = (const unsigned long long*) (pl + ptr_off);
+    const long long all = (long long) gridDim.x * blockDim.x;
+    for (long long j = (long long) blockIdx.x * blockDim.x + threadIdx.x; j < (long long) m * n16; j += all) {
+        const long long c = j / n16, i = j - c * n16;
+        ((uint4*) ptr[capx + c])[i] = ((const uint4*) ptr[capx - 1 - c])[i];
+    }
+}
+
 // the launch counters of q4_topk_plan_kernel: per device (module globals), one per plan buffer for the process's life
 // (q4_plan_ctr): two launches only share a counter when they write the same plan, which would race anyway
 constexpr int kQ4PlanSlots = 64;
@@ -649,6 +666,20 @@ bool router_top10_plan_taken() {
 #else
     return false;
 #endif
+}
+
+void resident_plan_split(const RouterPlanArgs& pa, void* stream) {
+    if (pa.n <= 128) plan_split_kernel<128><<<1, 128, 0, (cudaStream_t) stream>>>(pa);
+    else if (pa.n <= 256) plan_split_kernel<256><<<1, 256, 0, (cudaStream_t) stream>>>(pa);
+    else if (pa.n <= 512) plan_split_kernel<512><<<1, 512, 0, (cudaStream_t) stream>>>(pa);
+    else { strata::kernels::launch_failed("resident_plan_split: %d entries\n", pa.n); }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { strata::kernels::launch_failed("resident_plan_split launch: %s\n", cudaGetErrorString(e)); }
+}
+void cold_fetch(const int32_t* pl, long long capx, int cap, long long blob_bytes, void* stream) {
+    if (cap <= 0) return;
+    if (blob_bytes % 16 != 0) { strata::kernels::launch_failed("cold_fetch: a blob of %lld bytes\n", blob_bytes); }
+    cold_fetch_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(pl, capx, cap, blob_bytes / 16);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { strata::kernels::launch_failed("cold_fetch launch: %s\n", cudaGetErrorString(e)); }
 }
 #endif
 

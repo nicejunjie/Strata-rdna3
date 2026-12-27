@@ -38,7 +38,17 @@ struct RouterPlanArgs {
     float* xsend = nullptr;
     long long xsend_n = 0;
     TpXArgs xa{};
+    // [claude 12-27] cold experts (a slot index from cold_from on: the weights are in host RAM): groups of their own after the resident ones -
+    // ptr2 / start2 / counts[2], their entries behind the others' - with ptr2 in VRAM at stage + i * stage_stride for the first stage_n, whose
+    // host addresses go to the end of ptr, backwards (cold_fetch copies them).  0: every group in the one list, read where it is
+    int cold_from = 0, stage_n = 0;
+    unsigned long long stage = 0;
+    long long stage_stride = 0;
 };
+/// the first min(counts[2], cap) cold groups' blobs from host RAM to their VRAM places, by the plan `pl` (see cold_from)
+void cold_fetch(const int32_t* pl, long long capx, int cap, long long blob_bytes, void* stream);
+/// resident_plan (verify_kernels.hpp) with cold groups apart, up to 512 entries, as a launch of its own
+void resident_plan_split(const RouterPlanArgs& plan, void* stream);
 void router_top10_attach_plan(const RouterPlanArgs* plan);
 bool router_top10_plan_taken();
 /// [claude 12-24] the peer's routing taken in (tp_exchange mode 2 of n floats into buf: weights then ids) and resident_plan on it, in one

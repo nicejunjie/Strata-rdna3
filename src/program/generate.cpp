@@ -18194,6 +18194,8 @@ int main(int argc, char** argv) {
                         if (s >= 0) cold.used_at[i] = -1 - (int64_t) s;   // (the slots were filled in rank order)
                     }
                     tpv[0].set_usage_tp(true);
+                    static const bool copy = [] { const char* e = std::getenv("STRATA_COLD_COPY"); return e && e[0] == '1'; }();   // (a test until it is measured)
+                    for (int r = 0; r < 2; ++r) tpv[r].set_cold_copy(copy && virt_short[0] + virt_short[1] > 0);
                     cold.on = true;
                     std::fprintf(stderr, "strata serve: cold experts follow the use: one read from RAM takes the slot of its card's least recently used (STRATA_COLD_FOLLOW=0: off)\n");
                 } else (void) cudaGetLastError();

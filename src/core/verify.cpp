@@ -3430,12 +3430,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool rs_fuse_plan = rs_plan_on && rs_recv && q4p_tp && !noxchg && !kFlashNextShape && !rs_on_ && !prof_on_ && NE == 256 && K == 8 &&
                                   dec_batch && n > 1 && n * K <= 256 && (rs_n & 3) == 0 && ((uintptr_t) rs_buf & 15u) == 0;
         bool rs_planned = false, gate_left = false;
+        // cold experts as groups of their own (set_cold_copy)
+        auto cold_args = [&](strata::kernels::RouterPlanArgs& pa, int64_t layer) {
+            if (!cold_copy_) return;
+            pa.cold_from = (int) hits_.n_slots;
+            pa.stage = (unsigned long long) staging_;
+            pa.stage_stride = (long long) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+            pa.stage_n = (int) kStagingBlobs;
+        };
         auto rs_take = [&]() {
             if (rs_fuse_plan) {
-                const strata::kernels::RouterPlanArgs pa{ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                strata::kernels::RouterPlanArgs pa{ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                                          hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
                                                          nullptr, 0, nullptr, true};
+                cold_args(pa, l);
                 rs_planned = strata::kernels::router_recv_plan(rs_buf, rs_n, tp_xargs(1, 2), pa, cs);
                 return;   // (rs_fuse_plan holds every condition it refuses on)
             }
@@ -3500,6 +3509,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    nullptr, 0, q4p_tp ? nullptr : m_plan_err_, q4p_tp,
                                                    usage_d_ != nullptr && (!q4p_tp || usage_tp_) ? usage_d_ + (size_t) l * (size_t) g.n_expert : nullptr};
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (q4p_tp) cold_args(q4pa, l);
             // [claude 12-18] rank 0 of a routing share: the send rides in the plan's block (STRATA_TP_RS_FUSE=0: its own launch)
             static const bool rs_fuse = [] { const char* e = std::getenv("STRATA_TP_RS_FUSE"); return !(e && e[0] == '0'); }();
             if (rs_send && rs_fuse && !noxchg) {
@@ -3609,7 +3619,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (tp_gpu_only_) {   // TP by id: this card's resident experts planned on the device (the rest are the other card's)
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
-            if (!q4p_done)
+            if (!q4p_done && cold_copy_) {
+                strata::kernels::RouterPlanArgs pa{ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, nullptr, true,
+                                                   usage_d_ != nullptr && usage_tp_ ? usage_d_ + (size_t) l * (size_t) g.n_expert : nullptr};
+                cold_args(pa, l);
+                strata::kernels::resident_plan_split(pa, cs);
+            } else if (!q4p_done)
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -3802,10 +3819,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             stamp(l, 19, grp);
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (cold_copy_) {   // the copy first, then beside it what is in VRAM: the copy has the bus to itself while the card computes
+                strata::kernels::cold_fetch(pl, capx, (int) kStagingBlobs, (long long) lay.blob_bytes(l), cs);
+                strata::kernels::own_dispatch_mark(cs);
+            } else
             if (down_beside && nomemset == 1) strata::kernels::own_dispatch_mark(cs);   // (it reads the plan, two launches back, and writes its own rows)
             down_beside = false;
 #endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out);   // (STRATA_TEST_NOEXP=1: skipped inside)
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (cold_copy_) grouped(p_ptr2, p_start2, p_counts + 2, 0, parts_out);
+#endif
             stamp(l, 20, grp);
             if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
                 cudaStreamWaitEvent(cs, ev_join_, 0);

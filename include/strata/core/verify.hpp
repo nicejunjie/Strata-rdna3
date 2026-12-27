@@ -821,6 +821,10 @@ public:
     /// [claude 12-27] a tensor-parallel pair: this card counts too (one card is enough, both plan the same routing).  Before the first window
     void set_usage_tp(bool on) { usage_tp_ = on; }
     bool usage_tp_ = false;
+    /// [claude 12-27] an expert out of this card's cache is copied into VRAM beside the resident ones' work and computed after them, instead of
+    /// being read in place over PCIe (the same bits; two launches more a layer).  Before the first window
+    void set_cold_copy(bool on) { cold_copy_ = on && virt_ && staging_ != nullptr; }
+    bool cold_copy_ = false;
 private:
 #endif
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
