@@ -21311,14 +21311,20 @@ int main(int argc, char** argv) {
                 for (BSlot& x : bs) { x.cached = false; x.ids.clear(); x.checks.clear(); x.tainted = false; }
             }
 #endif
+            // [claude 12-27] #48: a parked conversation taken at one of its checkpoints, longer than the K/V this prompt has: only the cells up to the
+            // checkpoint come back.  This request writes the cells past it anyway, and growing the K/V for them could fail and end the engine
+            bool part = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+            part = incoming && stages.empty() && !parked.live && kvg.on && (int64_t) incoming->live.ids.size() + 256 > kvg.cells;
+#endif
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
-            if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
+            if (incoming && !part && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
             }
-            if (borrow) {
+            if (borrow || part) {
                 const auto t0 = Clock::now();
-                const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
+                const strata::core::SavedConversation* donor = part ? &*incoming : conversations.find(parked.serial);   // (borrowed: still parked)
                 if (donor == nullptr ||
                     strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
@@ -21338,11 +21344,19 @@ int main(int argc, char** argv) {
                 cvec_cached = donor->cvec;
                 resume = parked.tokens;
                 from_live = false;
+                if (part) {
+                    std::fprintf(stderr, "strata serve: conversation cache: restored the first %lld of %zu tokens (checkpoint; the K/V has %lld cells) "
+                                 "in %.1f ms\n", (long long) resume, donor->live.ids.size(), (long long) kvg.cells,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                    incoming.reset();
+                    lent_slot = -1;   // (the main session holds the conversation now)
+                } else {
                 conversations.count_borrow();
                 std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                }
             }
             if (incoming) {
                 const auto t0 = Clock::now();
