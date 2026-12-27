@@ -490,6 +490,27 @@ void dp_resident_thresholds(strata::program::segment_plan::Thresholds& t) {
     t.tp_hi = std::max<int64_t>(t.tp_hi, g_dp_resident_ctx);
 }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-27] The part length from which reading in EVERY expert the card does not hold is the faster way on one card.  Below it
+// only the experts the part's tokens route to are copied (the staged walk): UD-Q8_K_XL, 970 tokens 1,250 -> 710-980 ms, 3,700 tokens
+// 1,355 -> 1,160-1,285, 5,570 tokens level, 7,430 slower.  Copying them all takes `all` ms at 12.9 GB/s (measured); the part's tokens leave
+// about 0.58 - 0.077 a thousand tokens of the missing experts alone; the staged walk's own cost is 50 ms + 26 a thousand tokens.
+// 0.8 of the point where both are level (the first reads of a start find fewer of their experts in the cache).  From the cache's SIZE only,
+// so a prompt is always read the same way.  With (nearly) every expert in the cache: 0, nothing changes.
+// STRATA_PREFILL_COLD_MIN: this many tokens instead (0: never)
+int64_t cold_part_min(int64_t experts, int64_t slots, double cache_bytes) {
+    static const int64_t env = [] { const char* v = std::getenv("STRATA_PREFILL_COLD_MIN"); return v && *v ? (int64_t) std::atoll(v) : (int64_t) -1; }();
+    if (env >= 0) return env;
+    if (slots <= 0 || slots >= experts) return 0;
+    const double all = (double) (experts - slots) * (cache_bytes / (double) slots) / 12.9e6;
+    const double level = 1000.0 * (0.58 * all - 50.0) / (0.077 * all + 26.0);
+    const int64_t n = (int64_t) (0.8 * level / 256.0) * 256;
+    static const bool said = [&] { std::fprintf(stderr, "strata plan: %lld of %lld experts are not in VRAM: prompt parts below %lld tokens copy only the ones they use\n",
+                                                (long long) (experts - slots), (long long) experts, (long long) (n < 256 ? 0 : n)); return true; }();
+    (void) said;
+    return n < 256 ? 0 : n;
+}
+#endif
 // at every GEN/GENI after reqsw::apply_request: the request's forced plan values (none: today's), and the staged threshold
 // and walk limit the prompt kernels take for this request's parts (Prefill::set_part_stream_min / set_part_walk_max)
 bool g_plan_forced = false;   // the request running now forced a plan (for the plan log line)
@@ -22373,6 +22394,15 @@ int main(int argc, char** argv) {
                     spn::PartFacts& f = seg_facts;
                     f = spn::PartFacts{};
                     f.a0 = a0; f.b0 = a0 + tokens; f.cap = o.prefill_chunk; f.host_plan_chunk = pf_plan_chunk;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    // [claude 12-27] one card that does not hold every expert (UD-Q8_K_XL: 5,691 of 10,240): a part of fewer than
+                    // cold_part_min() tokens copies only the experts its tokens route to, a longer one every missing expert, as before
+                    if (!multi_gpu && pf_parts.size() == 1 && !g_plan_forced && !g_shadow.apply && strata::prefill::Prefill::legacy_stream_min_tokens() <= 1) {
+                        const auto& pc = *pf_parts[0].cache;
+                        const int64_t cold = cold_part_min((int64_t) g.n_layers * g.n_expert, pc.slots(), (double) pc.bytes());
+                        strata::prefill::Prefill::set_part_stream_min(tokens < cold ? cold : 0);
+                    }
+#endif
                     f.stream_all_min = strata::prefill::Prefill::stream_all_min_tokens();
                     f.idx_block = strata::kernels::qsa_real_shapes().idx_block;
                     f.dp_on = dp_on; f.layer_split = !stages.empty();
