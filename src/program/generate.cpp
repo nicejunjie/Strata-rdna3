@@ -17037,7 +17037,7 @@ int main(int argc, char** argv) {
                 int64_t cells = g_ms_slot_ctx;
                 const int64_t nq = (int64_t) kvp_mem[0].layers.size();
                 const uint64_t cell = strata::core::kv_shared_cell_bytes(tp_g[0], nq);
-                const uint64_t lay = strata::core::kv_host_image_bytes(tp_g[0], 1, 1024, nullptr) / 1024 / (uint64_t) page + 1;   // one layer, both heads
+                const uint64_t lay = strata::core::kv_host_image_bytes(g, 1, 1024, nullptr) / 1024 / (uint64_t) page + 1;   // one layer, both heads (`g`, not a card's half)
                 for (int r = 0; r < 2; ++r) {
                     const strata::core::OnDevice on_r(tp_dev[r]);
                     const uint64_t fr = strata::core::device_free_bytes(), f = fr > unseen[r] ? fr - unseen[r] : 0;
@@ -17047,7 +17047,7 @@ int main(int argc, char** argv) {
                 cells = std::min<int64_t>(cells, (int64_t) ((av > keep ? av - keep : 0) / 2 / std::max<uint64_t>(1, lay * (uint64_t) nq))) / RC * RC;
                 bool ok = cells >= 4 * RC;
                 if (ok) {
-                    const uint64_t bytes = strata::core::kv_host_image_bytes(tp_g[0], nq, cells / page, &V.img);
+                    const uint64_t bytes = strata::core::kv_host_image_bytes(g, nq, cells / page, &V.img);
                     ok = cudaHostAlloc((void**) &V.img.base, (size_t) bytes, cudaHostAllocPortable) == cudaSuccess;
                     if (!ok) { (void) cudaGetLastError(); V.img = {}; }
                 }

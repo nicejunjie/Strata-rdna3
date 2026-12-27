@@ -380,6 +380,7 @@ bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1);
 struct KvHostImage {
     uint8_t* base = nullptr;
     int64_t pages = 0;
+    int heads = 0;                                  ///< K/V heads a page: the model's, not a card's half
     uint64_t off[4] = {}, per[4] = {}, pitch = 0;   ///< k_q, v_q, k_scale, v_scale of a layer; bytes a page and head; bytes a layer
 };
 uint64_t kv_host_image_bytes(const ModelGeometry& g, int64_t n_layers, int64_t pages, KvHostImage* im);
