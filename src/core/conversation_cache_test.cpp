@@ -327,6 +327,29 @@ int main() {
         const auto cont = cache.best(std::vector<int64_t>{1, 2, 3, 4, 10, 11, 12, 13, 14}, {}, true);
         check(cont.live && !cache.borrows(cont), "A going on is taken");
         check(!cache.borrows(cache.best(std::vector<int64_t>{5, 6, 7}, {}, true)), "no match, nothing to borrow");
+#if __has_include("strata/core/geometry_selected.hpp")
+        {   // [claude 12-27] a pinned system prompt: a long conversation behind it stays parked for a sibling, a short one is taken
+            auto pinned = [&](int64_t tail, bool deeper) {
+                SavedConversation e = image({});
+                e.live.ids = {1, 2, 3, 4};
+                for (int64_t i = 0; i < tail; ++i) e.live.ids.push_back(100 + (int32_t) i);
+                e.checkpoints = {cp({1, 2, 3, 4})};
+                e.checkpoints[0].pinned = true;
+                if (deeper) e.checkpoints.push_back(cp({1, 2, 3, 4, 100, 101}));
+                return e;
+            };
+            for (const bool deeper : {false, true}) {
+                ConversationCache l(1 << 20, 2), k(1 << 20, 2);
+                check(l.put(pinned(600, deeper)) && k.put(pinned(20, deeper)), "park behind a pinned prompt");
+                const std::vector<int64_t> q = {1, 2, 3, 4, 20, 21};
+                check(l.borrows(l.best(q, {}, true)), "a sibling of a long conversation borrows the pinned prompt");
+                check(!k.borrows(k.best(q, {}, true)), "a short conversation's pinned prompt is taken");
+                if (deeper)
+                    check(!l.borrows(l.best(std::vector<int64_t>{1, 2, 3, 4, 100, 101, 7}, {}, true)),
+                          "the conversation going on from its deepest checkpoint is taken");
+            }
+        }
+#endif
         // while the outgoing conversations are parked, the guarded donor is neither evicted nor dropped
         cache.guard(sib.serial);
         check(cache.put(image({7, 7, 7})) && cache.put(image({8, 8, 8})), "two outgoing conversations park");

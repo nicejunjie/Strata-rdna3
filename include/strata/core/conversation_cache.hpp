@@ -312,7 +312,18 @@ public:
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
-            if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
+            if (c.pinned && (int64_t) c.ids.size() <= m.tokens) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-27] every system prompt is pinned there, so taking the entry ended a long conversation for a short one behind the
+                // same system prompt (its next turn read 120K tokens again, 22 s).  Taken only when little is lost (as a park: 512 tokens)
+                // (a match past the pin: the rule below, as without a pin - the deepest checkpoint is the same conversation going on)
+                if ((int64_t) entries_[m.index].live.ids.size() - m.tokens >= 512) {
+                    deepest = std::max(deepest, c.ids.size() + ((int64_t) c.ids.size() == m.tokens ? 1 : 0));
+                    continue;
+                }
+#endif
+                return false;
+            }
             deepest = std::max(deepest, c.ids.size());
         }
         return (size_t) m.tokens < deepest;
