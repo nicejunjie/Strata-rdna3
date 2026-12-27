@@ -1175,6 +1175,8 @@ endif()
     add_test(NAME hip_kv_key_runs COMMAND hip_kv_key_runs)
     set_tests_properties(hip_kv_key_runs PROPERTIES SKIP_RETURN_CODE 77)
     list(APPEND _strata_hip_tests hip_kv_key_runs)
+    add_executable(hip_kv_append_host_bench EXCLUDE_FROM_ALL tests/hip/kv_append_host_bench.cpp)   # by hand: a second copy of each new cell in host RAM
+    target_link_libraries(hip_kv_append_host_bench PRIVATE strata_core strata_hip_runtime)
     list(APPEND _strata_hip_tests hip_prefill_paged_keys)
     list(APPEND _strata_hip_tests hip_prefill_kv_head_pages)
     # S6: the AMD fast router against the portable kernel, bitwise
