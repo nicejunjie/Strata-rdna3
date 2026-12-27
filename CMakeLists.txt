@@ -317,7 +317,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(address_book_test tests/core/address_book_test.cpp)
   target_include_directories(address_book_test PRIVATE include)
   add_test(NAME address_book_test COMMAND address_book_test)
-  # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
+  # seats whose K/V stays in host RAM: key table and image stretches
   add_executable(kv_ram_seat_test tests/core/kv_ram_seat_test.cpp)
   target_include_directories(kv_ram_seat_test PRIVATE include)
   add_test(NAME kv_ram_seat_test COMMAND kv_ram_seat_test)
