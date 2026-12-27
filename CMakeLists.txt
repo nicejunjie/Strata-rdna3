@@ -1177,6 +1177,8 @@ endif()
     list(APPEND _strata_hip_tests hip_kv_key_runs)
     add_executable(hip_kv_append_host_bench EXCLUDE_FROM_ALL tests/hip/kv_append_host_bench.cpp)   # by hand: a second copy of each new cell in host RAM
     target_link_libraries(hip_kv_append_host_bench PRIVATE strata_core strata_hip_runtime)
+    add_executable(hip_kv_miss_bench EXCLUDE_FROM_ALL tests/hip/kv_miss_bench.cpp)   # by hand: blocks read from host RAM, by their number
+    target_link_libraries(hip_kv_miss_bench PRIVATE strata_core strata_hip_runtime)
     list(APPEND _strata_hip_tests hip_prefill_paged_keys)
     list(APPEND _strata_hip_tests hip_prefill_kv_head_pages)
     # S6: the AMD fast router against the portable kernel, bitwise
