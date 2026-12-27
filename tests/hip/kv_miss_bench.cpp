@@ -62,7 +62,8 @@ int main() {
             if (w == warm) for (auto& x : m[0]) m0 += k::kv_stream_counters(x).misses;
             cudaStreamSynchronize(cs);
             const auto t0 = std::chrono::steady_clock::now();
-            for (int l = 0; l < L; ++l) k::kv_stream_resolve_multi(m[l], at[l], h[l], k::kKvInt8, q0, n3, S, ids, steps, cap, s, cs, false);
+            for (int l = 0; l < L; ++l) for (int i = 0; i < S; i += k::kKvResolveMaxMaps)
+                k::kv_stream_resolve_multi(m[l] + i, at[l] + i, h[l] + i, k::kKvInt8, q0 + i, n3 + i, std::min(S - i, (int) k::kKvResolveMaxMaps), ids, steps, cap, s, cs, false);
             if (cudaStreamSynchronize(cs) != cudaSuccess) return 1;
             if (w >= warm) ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
