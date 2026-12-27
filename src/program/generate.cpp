@@ -21606,7 +21606,6 @@ int main(int argc, char** argv) {
                 for (int r = 0; r < 2; ++r)
                     if (!kvv_send(r, from, r, to, 0, resume, 0, (int64_t) kvp_mem[r].layers.size(), true, true, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
             }
-            if (g_kvv.on && admit_slot >= 0 && admit_slot != slot_source) bs[(size_t) admit_slot].cached = false;   // (its cells are this request's now)
 #endif
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
@@ -21880,6 +21879,7 @@ int main(int argc, char** argv) {
                 ra.on = false;
             }
             if (g_kvv.on && resume != 0) kvv_ahead_drop();
+            if (g_kvv.on && admit_slot >= 0) bs[(size_t) admit_slot].cached = false;   // the read writes into its cells: what it held before is gone from here on
 #endif
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
