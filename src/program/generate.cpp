@@ -10011,6 +10011,7 @@ int main(int argc, char** argv) {
     // a prompt read come back while the first tokens are decoded, at another moment on every start, and a ring's sums are in another order - so
     // the first reply of a start could differ (UD-Q8_K_XL, 122K).  Lent ones are read at their virtual slots: the sums of a hit
     std::function<int64_t(int)> virt_kept_out;
+    int64_t virt_short[2] = {0, 0};   // experts of card `idx` that never fitted (pinned owners): out for every request
     auto virt_rings_stay = [&]() {
         if (virt_max == INT64_MAX || virt_tbls.empty() || !virt_kept_out) return false;
         for (const VirtTbl& v : virt_tbls) if (virt_kept_out(v.idx) > virt_max) return true;
@@ -10048,8 +10049,8 @@ int main(int argc, char** argv) {
         for (const VirtTbl& v : virt_tbls) {
             if (v.rings == nullptr || v.rings->load() == rings) continue;
             v.rings->store(rings, std::memory_order_release);
-            std::fprintf(stderr, "strata serve: a card lost %lld experts to the K/V: they are read %s\n", (long long) virt_lost[v.idx],
-                         rings ? "through the host rings (the doorbell graph)" : "at their virtual slots");
+            std::fprintf(stderr, "strata serve: CUDA%d lost %lld experts to the K/V%s: they are read %s\n", v.idx, (long long) virt_lost[v.idx],
+                         &v == vt && lost > virt_lost[v.idx] ? " (more are lent to the prompt read)" : "", rings ? "through the host rings (the doorbell graph)" : "at their virtual slots");
             if (&v != vt && !virt_last[v.idx].empty() && e == cudaSuccess) e = virt_upload(v, virt_last[v.idx], rings);
         }
         return e != cudaSuccess ? e : virt_upload(*vt, tbl, rings);
@@ -10596,7 +10597,7 @@ int main(int argc, char** argv) {
     KvCard kvc[2];
     bool kvt_on = false;
 #if __has_include("strata/core/geometry_selected.hpp")
-    virt_kept_out = [&](int idx) -> int64_t { return kvt_on ? (int64_t) kvc[idx].evicted.size() : INT64_MAX; };
+    virt_kept_out = [&](int idx) -> int64_t { return virt_short[idx] + (kvt_on ? (int64_t) kvc[idx].evicted.size() : 0); };
 #endif
     bool kvt_trim_tp = false;   // [claude] q4ctx cycle: the trim is for a prompt read tensor parallel
     auto kvt_pool_publish = [&](KvCard& c) -> bool {   // the pool's experts whose bytes are all mapped
@@ -13275,6 +13276,11 @@ int main(int argc, char** argv) {
                 virt_tbls.push_back({d_res, xcache.slots(), &virt_own0, &virt_rings0, 0, 0});
                 if (tp2) virt_tbls.push_back({stages[0]->d_res, stages[0]->cache.slots(), &virt_own1, &virt_rings1, 1, stages[0]->dev});
                 vh.virt_rings = &virt_rings0;
+                if (tp2)
+                    for (size_t i = 0; i < N; ++i) {
+                        virt_short[0] += virt_own0[i] && host_res[i] < 0;
+                        virt_short[1] += virt_own1[i] && host_res1[i] < 0;
+                    }
                 if (pin_virt) {   // [claude 12-22] both cards' tables again, now that the experts that never fitted have their virtual slots
                     const int64_t out_n = std::count_if(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }) +
                                           std::count_if(host_res1.begin(), host_res1.end(), [](int32_t r) { return r >= 0; });
