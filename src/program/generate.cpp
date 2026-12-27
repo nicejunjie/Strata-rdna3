@@ -10007,6 +10007,15 @@ int main(int argc, char** argv) {
     // card's last plain table is kept so a flip re-uploads the other card's table in the joint mode.
     std::vector<int32_t> virt_last[2];
     int64_t virt_lost[2] = {0, 0};
+    // [claude 12-27] experts the K/V holds out of card `idx`'s cache for the whole request.  Only these count towards the rings: the ones lent to
+    // a prompt read come back while the first tokens are decoded, at another moment on every start, and a ring's sums are in another order - so
+    // the first reply of a start could differ (UD-Q8_K_XL, 122K).  Lent ones are read at their virtual slots: the sums of a hit
+    std::function<int64_t(int)> virt_kept_out;
+    auto virt_rings_stay = [&]() {
+        if (virt_max == INT64_MAX || virt_tbls.empty() || !virt_kept_out) return false;
+        for (const VirtTbl& v : virt_tbls) if (virt_kept_out(v.idx) > virt_max) return true;
+        return false;
+    };
     auto virt_upload = [&](const VirtTbl& v, const std::vector<int32_t>& tbl, bool rings) -> cudaError_t {
         const strata::core::OnDevice on_v(v.dev);   // [claude 12-25] a flip writes the other card's table too: its copy is waited for on its own card
         const auto put = [&](const std::vector<int32_t>& t) -> cudaError_t {
@@ -10033,7 +10042,7 @@ int main(int argc, char** argv) {
         if (virt_max != INT64_MAX)
             for (size_t i = 0; i < tbl.size(); ++i) lost += tbl[i] < 0 && (*vt->own)[i];
         virt_last[vt->idx] = tbl;
-        virt_lost[vt->idx] = lost;
+        virt_lost[vt->idx] = virt_kept_out ? std::min(lost, virt_kept_out(vt->idx)) : lost;
         bool rings = false;
         for (const VirtTbl& v : virt_tbls) rings = rings || virt_lost[v.idx] > virt_max;
         for (const VirtTbl& v : virt_tbls) {
@@ -10586,6 +10595,9 @@ int main(int argc, char** argv) {
     };
     KvCard kvc[2];
     bool kvt_on = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    virt_kept_out = [&](int idx) -> int64_t { return kvt_on ? (int64_t) kvc[idx].evicted.size() : INT64_MAX; };
+#endif
     bool kvt_trim_tp = false;   // [claude] q4ctx cycle: the trim is for a prompt read tensor parallel
     auto kvt_pool_publish = [&](KvCard& c) -> bool {   // the pool's experts whose bytes are all mapped
         if (!c.pool || c.pool_sp == nullptr) return true;
@@ -22067,8 +22079,11 @@ int main(int argc, char** argv) {
                 // [claude] per-context refill parity: the cap lend() set for a part B-fresh moved to TP (after a TP read only)
                 const int64_t late_cap = tpp_read_req ? p.late_cap : -1;
                 p.late_cap = -1;
-                const size_t head_n = strata::program::segment_plan::head_rows(legacy_thresholds(), rows.size(), p.lent_chunk,
-                                                                               req_prompt_n, paced, dp_read_req, tpp_read_req, late_cap);
+                size_t head_n = strata::program::segment_plan::head_rows(legacy_thresholds(), rows.size(), p.lent_chunk,
+                                                                         req_prompt_n, paced, dp_read_req, tpp_read_req, late_cap);
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (virt_rings_stay()) head_n = rows.size();   // [claude 12-27] this request decodes with the rings on: which experts ring must not follow the copies' timing
+#endif
                 plan_heads_note(p.dev, rows.size(), head_n, paced, late_cap);
                 for (size_t t0 = 0, t = 0, step = head_n > 0 ? head_n : per; t0 < rows.size(); t0 += step, ++t, step = per) {
                     const bool is_head = head_n > 0 && t0 == 0;
