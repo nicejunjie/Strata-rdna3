@@ -349,7 +349,7 @@ std::atomic<bool> g_mk_off{false};
 #if __has_include("strata/core/geometry_selected.hpp")
 inline bool q4_mk_on() { static const bool on = [] { const char* v = std::getenv("STRATA_Q4_MK"); return v != nullptr && v[0] == '1'; }(); return on; }
 #endif
-inline bool g_megakernel() { static const bool on = [] { const char* v = std::getenv("STRATA_MEGAKERNEL"); return v != nullptr && std::atoi(v) != 0; }(); return on && !g_mk_off.load(std::memory_order_relaxed); }
+inline bool g_megakernel() { static const bool on = [] { const char* v = std::getenv("STRATA_MEGAKERNEL"); return v != nullptr && std::atoi(v) != 0 && strata::kernels::mk_gdn_cards_ok(); }(); return on && !g_mk_off.load(std::memory_order_relaxed); }
 // fork 34a35db + b063c13 (Eddoursul), STRATA_SIDE_MIXER=1 / =2: the mixer's work that reads only the layer's input on
 // branches of the window's graph (bitwise the same outputs); 0 = in line, and no branch stream is created.  Unset: 2 on a
 // compute capability 12.0 card (sm120_series.hpp; STRATA_SM120_PERF=0 turns it off), 0 elsewhere.

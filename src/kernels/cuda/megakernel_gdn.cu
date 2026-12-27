@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 namespace strata::kernels {
@@ -587,6 +588,34 @@ void launch(const MkGdnArgs& a, cudaStream_t s) {
     else launch_m<NCOLS, false>(a, s);
 }
 }  // namespace
+
+// [claude 12-27] (#18) The persistent kernel's grid fills the card, so a kernel of another queue (the drafter, a refill) can keep its last
+// groups out; its phases then never complete and the request is lost before the plain kernels take over.  It runs reliably on the full
+// Navi 31 (48 WGPs), stalls on a 7900 XT (42), and no smaller grid is both safe and faster there.  So: only where every visible gfx1100 card has at
+// least 48 (every one, so that both of a pair take the same path).  STRATA_MEGAKERNEL_ANY=1: on any card
+bool mk_gdn_cards_ok() {
+#if defined(STRATA_USE_HIP)
+    static const bool ok = [] {
+        const char* v = std::getenv("STRATA_MEGAKERNEL_ANY");
+        if (v != nullptr && v[0] == '1') return true;
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess) return true;
+        for (int d = 0; d < n; ++d) {
+            hipDeviceProp_t pr;
+            if (hipGetDeviceProperties(&pr, d) != hipSuccess || std::strncmp(pr.gcnArchName, "gfx1100", 7) != 0) continue;   // (the CPU's own GPU is not used)
+            int cus = 0;
+            if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && cus > 0 && cus < 48) {
+                std::fprintf(stderr, "strata verify: STRATA_MEGAKERNEL is not used: GPU %d has %d WGPs, the persistent kernel needs 48 (the plain kernels run, the same replies)\n", d, cus);
+                return false;
+            }
+        }
+        return true;
+    }();
+    return ok;
+#else
+    return true;
+#endif
+}
 
 // [claude] the mapped Q8_0 GEMV outside the persistent kernel (8 rows a 256-thread block)
 template <int NCOLS>

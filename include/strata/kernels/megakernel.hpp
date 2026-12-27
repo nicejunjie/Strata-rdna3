@@ -66,6 +66,8 @@ struct MkGdnArgs {
 
 /// Device scratch for the counters (16 uints); the caller keeps it alive for every launch.
 unsigned* mk_counters_alloc();
+/// false: a visible gfx1100 card has fewer than 48 WGPs, where the persistent kernel stalls beside other queues (#18)
+bool mk_gdn_cards_ok();
 /// The persistent grid the kernel uses on this device (every block co-resident), for information.
 int mk_gdn_grid(int n_tok);
 /// The six-node chain as one launch (plus a memset of the counters) on `stream`.  n_tok 1..8.
