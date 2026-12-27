@@ -1923,7 +1923,11 @@ STRATA_RP_TEMPLATE
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring, volatile uint32_t* plan_err, bool partial) { STRATA_KACQ();
+                                     uint32_t ring, volatile uint32_t* plan_err, bool partial
+#if __has_include("strata/core/geometry_selected.hpp")
+                                     , uint32_t* usage
+#endif
+                                     ) { STRATA_KACQ();
     __shared__ int32_t s_ids[kResidentPlanMax];
     __shared__ int32_t s_excl[kResidentPlanMax];
     STRATA_RP_WARPS
@@ -1940,6 +1944,9 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
         s_ids[tid] = eid;
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
         if (slot < 0 && !(partial && eid >= 0 && eid < n_expert)) atomicOr(&s_bad, 1);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (usage != nullptr && eid >= 0 && eid < n_expert) atomicAdd(usage + eid, 1u);   // [claude 12-27] which experts a window used
+#endif
     }
     __syncthreads();
     if (s_bad) {
@@ -2111,14 +2118,18 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err, bool partial) {
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err, bool partial
+#if __has_include("strata/core/geometry_selected.hpp")
+                   , uint32_t* usage
+#endif
+                   ) {
 #if __has_include("strata/core/geometry_selected.hpp")
     if (kResidentPlanWide > kResidentPlanMax && n_entries > kResidentPlanMax)   // [claude 12-15] W32
         resident_plan_kernel<kResidentPlanWide><<<1, kResidentPlanWide, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                                  blob, plan, capx, skip, ring, plan_err, partial);
+                                                                  blob, plan, capx, skip, ring, plan_err, partial, usage);
     else
     resident_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err, partial);
+                                                              blob, plan, capx, skip, ring, plan_err, partial, usage);
 #else
     resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
                                                               blob, plan, capx, skip, ring, plan_err, partial);

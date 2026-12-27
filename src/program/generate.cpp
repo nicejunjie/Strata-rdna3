@@ -8672,10 +8672,12 @@ int main(int argc, char** argv) {
     auto short_card_room = [&](std::vector<int64_t>& slots, size_t selected, int dev) {
         if (slots.size() >= selected) return;
         const size_t was = slots.size();
-        for (int64_t freed = 0; freed < ((int64_t) 1 << 30) && !slots.empty(); slots.pop_back())
+        // STRATA_TEST_SHORT_ROOM_MIB: another room than 1 GiB (a test: a few cold experts out, on a card with room for the rest)
+        static const int64_t room = [] { const char* v = std::getenv("STRATA_TEST_SHORT_ROOM_MIB"); return (v != nullptr && v[0] ? std::max<int64_t>(0, std::atoll(v)) : 1024) << 20; }();
+        for (int64_t freed = 0; freed < room && !slots.empty(); slots.pop_back())
             freed += strata::core::ExpertCache::slot_stride(slots.back(), slot_guard);
-        std::fprintf(stderr, "strata generate: CUDA%d cannot hold its %zu experts: %zu slots instead of %zu, so that 1 GiB stays free for what loads "
-                             "after them\n", dev, selected, slots.size(), was);
+        std::fprintf(stderr, "strata generate: CUDA%d cannot hold its %zu experts: %zu slots instead of %zu, so that %lld MiB stay free for what loads "
+                             "after them\n", dev, selected, slots.size(), was, (long long) (room >> 20));
     };
 #endif
     std::vector<int64_t> sized_slots;
@@ -18164,6 +18166,112 @@ int main(int argc, char** argv) {
         // the adaptive VRAM tier in batch windows: windows seen since the engine started (--adapt-every counts them), and,
         // since the last timing line, its rounds, the experts it swapped in and the ms a window waited for it
         int64_t ba_window = 0, bt_adapt_rounds = 0, bt_adapt_swaps = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-27] cold experts follow the use (a pair with pinned owners, some experts out of VRAM).  After a window the routing card's counts
+        // say which experts it used; one that was read from RAM takes the slot of its own card's least recently used expert.  Owners never
+        // change and a slot holds the same bytes, so the sums are the same whatever is where.  The copies start when the window's work has ended
+        // and have landed before batch_step returns: no window, prompt read or loan ever meets one in flight.
+        // STRATA_COLD_FOLLOW=0: off (the set of the start stays); STRATA_COLD_FOLLOW_MOST: experts a card a window
+        struct ColdFollow {
+            struct Move { int32_t in, out, slot; };
+            bool on = false;
+            uint32_t* host = nullptr;               // the counts' landing place, pinned
+            std::vector<uint32_t> seen;             // the counts after the last window
+            std::vector<int64_t> used_at;           // the window an expert was last used in (before the first: by its place in the cache)
+            std::vector<Move> moves[2];
+            int64_t now = 0, windows = 0, misses = 0, swaps = 0;
+            double ms = 0;
+        } cold;
+        {
+            static const bool want = [] { const char* e = std::getenv("STRATA_COLD_FOLLOW"); return !(e && e[0] == '0'); }();
+            if (want && tp_on && tp2 && virt_tbls.size() == 2 && pin_owner.size() == host_res.size() && host_res1.size() == host_res.size() && tpv[0].usage_counts() != nullptr) {
+                const strata::core::OnDevice on0(tp_dev[0]);
+                if (cudaMallocHost((void**) &cold.host, host_res.size() * sizeof(uint32_t)) == cudaSuccess) {
+                    cold.seen.assign(host_res.size(), 0);
+                    cold.used_at.assign(host_res.size(), INT64_MIN / 2);
+                    for (size_t i = 0; i < host_res.size(); ++i) {
+                        const int32_t s = pin_owner[i] == 0 ? host_res[i] : host_res1[i];
+                        if (s >= 0) cold.used_at[i] = -1 - (int64_t) s;   // (the slots were filled in rank order)
+                    }
+                    tpv[0].set_usage_tp(true);
+                    cold.on = true;
+                    std::fprintf(stderr, "strata serve: cold experts follow the use: one read from RAM takes the slot of its card's least recently used (STRATA_COLD_FOLLOW=0: off)\n");
+                } else (void) cudaGetLastError();
+            }
+        }
+        const auto cold_ms = [](Clock::time_point a0) { return std::chrono::duration<double, std::milli>(Clock::now() - a0).count(); };
+        auto cold_begin = [&](bool may_swap) -> bool {
+            if (!cold.on) return true;
+            const auto t0 = Clock::now();
+            bool out = false;
+            for (size_t i = 0; i < host_res.size() && !out; ++i) out = (pin_owner[i] == 0 ? host_res[i] : host_res1[i]) < 0;
+            if (!out) return true;
+            {
+                const strata::core::OnDevice on0(tp_dev[0]);
+                if (cudaMemcpyAsync(cold.host, tpv[0].usage_counts(), cold.seen.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess ||
+                    cudaStreamSynchronize(adapt_stream) != cudaSuccess)
+                    return false;
+            }
+            ++cold.now; ++cold.windows;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            static const size_t most = [] { const char* e = std::getenv("STRATA_COLD_FOLLOW_MOST"); return (size_t) (e && *e ? std::max(0, std::atoi(e)) : 8); }();
+            std::vector<std::pair<uint32_t, int32_t>> want[2];
+            for (size_t i = 0; i < cold.seen.size(); ++i) {
+                const uint32_t n = cold.host[i] - cold.seen[i];
+                if (n == 0) continue;
+                cold.seen[i] = cold.host[i];
+                cold.used_at[i] = cold.now;
+                const int c = pin_owner[i];
+                if ((c == 0 ? host_res[i] : host_res1[i]) < 0) { want[c].emplace_back(n, (int32_t) i); ++cold.misses; }
+            }
+            if (may_swap)
+                for (int c = 0; c < 2; ++c) {
+                    if (want[c].empty()) continue;
+                    std::vector<int32_t>& tbl = c == 0 ? host_res : host_res1;
+                    std::sort(want[c].begin(), want[c].end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+                    if (want[c].size() > most) want[c].resize(most);
+                    std::vector<std::pair<int64_t, int32_t>> old;
+                    for (size_t i = 0; i < tbl.size(); ++i)
+                        if (tbl[i] >= 0 && pin_owner[i] == c && cold.used_at[i] < cold.now) old.emplace_back(cold.used_at[i], (int32_t) i);
+                    const size_t nk = std::min(old.size(), want[c].size() + 64);   // (some of another size among them: spares)
+                    std::partial_sort(old.begin(), old.begin() + (ptrdiff_t) nk, old.end());
+                    std::vector<char> taken(nk, 0);
+                    const strata::core::OnDevice on(tp_dev[c]);
+                    for (const auto& w : want[c]) {
+                        const int64_t l = w.second / g.n_expert, nb = (int64_t) lay.blob_bytes(l);
+                        size_t k = 0;
+                        while (k < nk && (taken[k] || (int64_t) lay.blob_bytes(old[k].second / g.n_expert) != nb)) ++k;
+                        if (k == nk) continue;
+                        const uint8_t* b = srcp->blob_stable(l, w.second % g.n_expert);
+                        if (b == nullptr) continue;
+                        taken[k] = 1;
+                        const int32_t slot = tbl[(size_t) old[k].second];
+                        if (cudaMemcpyAsync(c == 0 ? xcache.device_slot(slot) : stages[0]->cache.device_slot(slot), b, (size_t) nb, cudaMemcpyHostToDevice,
+                                            c == 0 ? adapt_stream : stages[0]->adapt_stream) != cudaSuccess)
+                            return false;
+                        cold.moves[c].push_back({w.second, old[k].second, slot});
+                    }
+                }
+            cold.ms += cold_ms(t0);
+            return true;
+        };
+        auto cold_end = [&]() -> bool {
+            if (!cold.on || (cold.moves[0].empty() && cold.moves[1].empty())) return true;
+            const auto t0 = Clock::now();
+            for (int c = 0; c < 2; ++c) {
+                if (cold.moves[c].empty()) continue;
+                const strata::core::OnDevice on(tp_dev[c]);
+                if (cudaStreamSynchronize(c == 0 ? adapt_stream : stages[0]->adapt_stream) != cudaSuccess) return false;
+                std::vector<int32_t>& tbl = c == 0 ? host_res : host_res1;
+                for (const auto& m : cold.moves[c]) { tbl[(size_t) m.out] = strata::core::kNotResident; tbl[(size_t) m.in] = m.slot; }
+                cold.swaps += (int64_t) cold.moves[c].size();
+                cold.moves[c].clear();
+                if (res_put_tbl(c == 0 ? d_res : stages[0]->d_res, tbl) != cudaSuccess) return false;
+            }
+            cold.ms += cold_ms(t0);
+            return true;
+        };
+#endif
         double bt_adapt_wait = 0;
         bool in_prompt_read = false;   // batch_step runs between a prompt's chunks: the adaptive tier stands still then
         double serve_adapt_drain_ms = 0.0;   // 149: the request's wait for the adaptive round in flight
@@ -19360,6 +19468,13 @@ int main(int argc, char** argv) {
                 bool ok = true;
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
+#if __has_include("strata/core/geometry_selected.hpp")
+            {
+                bool lent = !late.empty() || !pending.empty();
+                for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
+                if (!cold_begin(!in_prompt_read && !lent)) { std::printf("ERR moving a cold expert into VRAM failed\n"); return false; }
+            }
+#endif
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
@@ -19943,6 +20058,9 @@ int main(int argc, char** argv) {
                 apply_pending(true);   // the copies land and the tables follow (the next window plans from them)
                 bt_adapt_wait += msd(wa, Clock::now());
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (!cold_end()) { std::printf("ERR moving a cold expert into VRAM failed\n"); return false; }
+#endif
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             if (!batch_on() && bt_windows > 0) {
@@ -19968,6 +20086,12 @@ int main(int argc, char** argv) {
                     std::snprintf(adapt_txt, sizeof adapt_txt, "; adaptive tier: %lld rounds, %lld experts swapped in",
                                   (long long) bt_adapt_rounds, (long long) bt_adapt_swaps);
 #if __has_include("strata/core/geometry_selected.hpp")
+                if (cold.windows > 0) {
+                    std::fprintf(stderr, "strata batch: cold experts: %.2f read from RAM a window, %.2f moved into VRAM, %.3f ms of the host's time (%lld windows)\n",
+                                 (double) cold.misses / (double) cold.windows, (double) cold.swaps / (double) cold.windows, cold.ms / (double) cold.windows, (long long) cold.windows);
+                    cold.windows = cold.misses = cold.swaps = 0;
+                    cold.ms = 0;
+                }
                 if (const char* sc = std::getenv("STRATA_MS_STREAM_CHECK"); sc != nullptr && sc[0] == '1' && tp_on) {   // [claude 12-17]
                     unsigned long long n[2] = {0, 0}, bad[2] = {0, 0};
                     for (int r = 0; r < 2; ++r) {

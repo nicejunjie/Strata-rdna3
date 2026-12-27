@@ -3498,7 +3498,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
                                                    nullptr, 0, q4p_tp ? nullptr : m_plan_err_, q4p_tp,
-                                                   usage_d_ != nullptr && !q4p_tp ? usage_d_ + (size_t) l * (size_t) g.n_expert : nullptr};
+                                                   usage_d_ != nullptr && (!q4p_tp || usage_tp_) ? usage_d_ + (size_t) l * (size_t) g.n_expert : nullptr};
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude 12-18] rank 0 of a routing share: the send rides in the plan's block (STRATA_TP_RS_FUSE=0: its own launch)
             static const bool rs_fuse = [] { const char* e = std::getenv("STRATA_TP_RS_FUSE"); return !(e && e[0] == '0'); }();
@@ -3613,7 +3613,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, nullptr, true);
+                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, nullptr, true
+#if __has_include("strata/core/geometry_selected.hpp")
+                          , usage_d_ != nullptr && usage_tp_ ? usage_d_ + (size_t) l * (size_t) g.n_expert : nullptr
+#endif
+                          );
             if (sh_fork_late) {   // the shared expert's fork, as the doorbell path records it after the publish
                 cudaEventRecord(ev_fork_, cs);
                 cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);

@@ -818,6 +818,9 @@ private:
     uint32_t* usage_d_ = nullptr;
 public:
     const uint32_t* usage_counts() const { return usage_d_; }
+    /// [claude 12-27] a tensor-parallel pair: this card counts too (one card is enough, both plan the same routing).  Before the first window
+    void set_usage_tp(bool on) { usage_tp_ = on; }
+    bool usage_tp_ = false;
 private:
 #endif
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
