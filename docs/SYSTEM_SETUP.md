@@ -23,6 +23,10 @@ Tested and **not** helpful (leave at default): `vm.extfrag_threshold=1000`, `HSA
 
 ## 1. Memlock limit
 
+Which starts need it: Flash Next, and Qwen4 on two cards for one request at a time. Qwen4 with `--batch` on two cards, and on one card, keeps the experts in
+memory of the graphics driver (GTT) when it fits; the kernel does not move that. The `expert arena:` line at start says which one is used. `STRATA_ARENA_GTT=1` asks for
+driver memory on two cards for one request too: no stalls from compaction, long UD-Q8_K_XL prompts read about 3.5 % slower.
+
 Why: the expert arena (host RAM that holds the experts not resident on the GPU, up to ~19 GiB) is registered with the GPU
 driver. On ROCm that registration is an HMM mirror, not a pin: when the kernel's compaction (`kcompactd`) migrates one of
 its pages, KFD evicts **every** queue of the engine and restores it, 0.4-1.4 s each time. The engine locks the arena as it

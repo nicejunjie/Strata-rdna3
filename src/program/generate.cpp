@@ -3953,6 +3953,10 @@ int main(int argc, char** argv) {
 #endif
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, n_dev_all, o.tensor_parallel != 0);
 #if __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
+            // [claude 12-26] a pair for one request at a time: the registered expert arena.  Experts copied from the driver's memory (GTT) arrive later: UD-Q8_K_XL
+            // reads 128K in 12.2 s from GTT, 11.8 s from the registered arena.  With --batch GTT stays (no stops of both cards while the kernel compacts memory).
+            // STRATA_ARENA_GTT=1: GTT here too
+            if (o.tensor_parallel == 2 && o.batch <= 1) setenv("STRATA_ARENA_GTT", "0", 0);
             if (o.tensor_parallel == 2 && o.batch > 1) {
                 // [claude 12-25] several streams on a pair: what was measured and stress-tested is what everybody gets.  One K/V pool for all streams, one
                 // owner card per expert (a reply then does not depend on the VRAM that was free), the balanced plan.  STRATA_KV_POOL=0,
