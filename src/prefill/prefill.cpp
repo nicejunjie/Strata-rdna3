@@ -9298,9 +9298,18 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         for (int64_t q = F->qsa_ord0; q < F->qsa_ord0 + F->qsa_alloc; ++q) {
             core::QsaState& f = F->qsa_states[q];
             const core::QsaState& o = O.qsa_states[q];
-            strata::core::flat_keys_only(f, "prefill (state copy)"); strata::core::flat_keys_only(o, "prefill (state copy)");
-            const int64_t rows = std::min<int64_t>(f.idx_pooled_rows, pos0 / blk + 2);
-            cp(f.idx_pooled, o.idx_pooled, (size_t) (rows * Di) * 4);
+#if STRATA_PF_POOL
+            // [claude 12-27] views of the shared pool: the cells before pos0, both heads, and their keys are on this card already (whoever bound the
+            // tables fetched them); the running parts below are a session's own
+            const bool view = f.kv_pages != nullptr && o.kv_pages != nullptr;
+#else
+            constexpr bool view = false;
+#endif
+            if (!view) {
+                strata::core::flat_keys_only(f, "prefill (state copy)"); strata::core::flat_keys_only(o, "prefill (state copy)");
+                const int64_t rows = std::min<int64_t>(f.idx_pooled_rows, pos0 / blk + 2);
+                cp(f.idx_pooled, o.idx_pooled, (size_t) (rows * Di) * 4);
+            }
             cp(f.idx_tail, o.idx_tail, (size_t) ((blk - 1) * Di) * 4);
             cp(f.idx_dead, o.idx_dead, (size_t) Di * 4);
             cp(f.idx_block_pos, o.idx_block_pos, 4);
@@ -9310,7 +9319,8 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             // owner's: copied in [page][kv_head][PS][...] order (both page tables are the identity; a shared arena's
             // table was overwritten by the TP session, so it is written again first)
             // ([claude] q4ctx: an elastic pool is mapped past pos0 on both sides - kvt_ensure grows every pool before a prompt)
-            if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages) {
+            if (view) {
+            } else if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages) {
                 if (X.dp_foreign_shared_) strata::kernels::kv_ring_table(f.page_table, f.n_pages, f.n_slots, X.impl_->cs);
                 const uint64_t PS = (uint64_t) qs.page_size, HD = (uint64_t) g.head_dim;
                 const uint64_t np = std::min<uint64_t>((uint64_t) f.n_pages, ((uint64_t) pos0 + PS - 1) / PS);

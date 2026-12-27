@@ -14093,7 +14093,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(tp_dev[r]);
                     strata::core::SessionState& T = tp_ss[r];
                     for (int64_t q = T.qsa_ord0; q < T.qsa_ord0 + T.qsa_alloc; ++q)
-                        if (T.qsa_states[q].kv_mode == 0)
+                        if (T.qsa_states[q].kv_mode == 0 && T.qsa_states[q].kv_pages == nullptr)   // (a view's table is its owner's)
                             strata::kernels::kv_ring_table(T.qsa_states[q].page_table, T.qsa_states[q].n_pages,
                                                            T.qsa_states[q].n_slots, nullptr);
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "tensor parallel: the TP page tables"; return false; }

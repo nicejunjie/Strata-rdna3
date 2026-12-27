@@ -961,6 +961,14 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 static const int nopool_env = [] { const char* v = std::getenv("STRATA_TP_MOVE_NOPOOL"); return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0); }();
                 const bool nopool = nopool_env == 1 || (nopool_env < 0 && !stg.direct);
                 const bool skip_pool = nopool && F.kv_mode == 1 && H.kv_mode == 1 && !check_only;
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-27] views of the shared pool (docs/MULTISTREAM-SOLO-POOL.md 15): both sides' tables name the same cells; what a card lacks
+                // (its head of the layers the other card read alone) the owner of the runs brings over (kv_shared_send)
+                const bool view = F.kv_pages != nullptr && H.kv_pages != nullptr;
+                if (!view && (F.kv_pages != nullptr || H.kv_pages != nullptr)) { err = "tp: only one side of the state is a view of the shared K/V pool"; return false; }
+#else
+                constexpr bool view = false;
+#endif
                 if (skip_pool && !host_only && (to_tp || r == 0)) {
                     const int rd = to_tp ? tp_dev[r] : d0;
                     const OnDevice on(rd);
@@ -1004,7 +1012,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                     return pool((const uint8_t*) fp + rp0 * NKV * PS * per_head, (const uint8_t*) hp + rp0 * nkv * PS * per_head,
                                 per_head, vp - rp0);
                 };
-                if (!host_only && !skip_pool &&
+                if (!host_only && !skip_pool && !view &&
                     (!rpool(F.k_pool, H.k_pool, HD * 2) || !rpool(F.v_pool, H.v_pool, HD * 2) ||
                      !rpool(F.k_q, H.k_q, HD) || !rpool(F.v_q, H.v_q, HD) || !rpool(F.k_scale, H.k_scale, scale_row) ||
                      !rpool(F.v_scale, H.v_scale, scale_row) || !rpool(F.k_q4, H.k_q4, q4_row) || !rpool(F.v_q4, H.v_q4, q4_row)))
@@ -1056,7 +1064,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 if (host_only) continue;
                 // the indexer: replicated (both cards select identically)
                 const uint64_t ID = (uint64_t) g.idx_key_dim, TS = (uint64_t) (sf.idx_block - 1) * ID;
-                flat_keys_only(F, "tp state copy"); flat_keys_only(H, "tp state copy");
+                if (!view) { flat_keys_only(F, "tp state copy"); flat_keys_only(H, "tp state copy"); }
                 const uint64_t prow = std::min<uint64_t>((uint64_t) F.idx_pooled_rows, (uint64_t) (cells / sf.idx_block) + 2);
                 auto flat = [&](const void* f, const void* h, uint64_t bytes) -> bool {
                     if (f == nullptr || h == nullptr || bytes == 0) return true;
@@ -1065,7 +1073,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 };
                 if (to_tp || r == 0) {   // back: rank 0's copy (both are the same)
                     if (!flat(F.idx_tail, H.idx_tail, TS * 4) || !flat(F.idx_dead, H.idx_dead, ID * 4) ||
-                        !flat(F.idx_pooled, H.idx_pooled, prow * ID * 4) || !flat(F.idx_block_pos, H.idx_block_pos, 4))
+                        (!view && !flat(F.idx_pooled, H.idx_pooled, prow * ID * 4)) || !flat(F.idx_block_pos, H.idx_block_pos, 4))
                         return false;
                 }
             }

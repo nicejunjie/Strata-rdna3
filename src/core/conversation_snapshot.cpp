@@ -100,6 +100,7 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-22] a shared pool's state: its cells are not in order, and only the direct copy walks the table
     if (st.kv_pages != nullptr && !g_paged_ok) { error = "conversation snapshot: a shared-pool state is copied directly only"; return false; }
+    if (st.kv_head_stride > 0) { error = "conversation snapshot: a prompt reader's view (both K/V heads) is not a request's state"; return false; }
 #endif
     if (st.kv_mode == 1) {
         const auto& m = st.map;
@@ -295,6 +296,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             for (int64_t q = std::max<int64_t>(0, from_page); q < np;) {
                 int64_t n = 1;
                 while (q + n < np && at(from, q + n) == at(from, q) + n && at(to, q + n) == at(to, q) + n) ++n;
+                if (src[i] == dst[i] && at(from, q) == at(to, q)) { q += n; continue; }   // [claude 12-27] two tables over the same cells (kv_view_open)
                 const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(dst[i]) + (size_t) at(to, q) * pb,
                                                                             static_cast<const uint8_t*>(src[i]) + (size_t) at(from, q) * pb, (size_t) n * pb, queued);
                 if (e != cudaSuccess) { error = std::string("conversation snapshot paged copy: ") + cudaGetErrorString(e); return false; }
