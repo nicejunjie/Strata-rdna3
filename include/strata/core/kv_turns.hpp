@@ -120,6 +120,34 @@ struct KvTurns {
     }
     void lend_back() { free_runs.insert(free_runs.begin(), lent.begin(), lent.end()); lent.clear(); }
 
+    // [claude 12-27] STAGING (docs/MULTISTREAM-SOLO-POOL.md 14): while a prompt is read on the pair each card needs both K/V heads of every layer.  Its own head
+    // goes into the request's runs, the other one into these: any free runs, nobody's, given back when the read ends.  One read at a time.
+    std::vector<int32_t> staged;
+    /// At least n runs of staging.  Free runs must suffice (admit's `extra` saw to it); else the ended conversations that are oldest go, `keep`[k] never.
+    /// false: nothing changed.
+    bool stage(int64_t n, const std::vector<char>& keep, std::vector<size_t>& evicted) {
+        const int64_t more = n - (int64_t) staged.size();
+        if (more <= 0) return true;
+        std::vector<size_t> old;
+        for (size_t k = 0; k < s.size(); ++k) if (s[k].at == At::idle && held(k) > 0 && !(k < keep.size() && keep[k])) old.push_back(k);
+        std::sort(old.begin(), old.end(), [&](size_t a, size_t b) { return s[a].order < s[b].order; });
+        int64_t have = (int64_t) free_runs.size();
+        size_t go = 0;
+        for (; have < more && go < old.size(); ++go) have += held(old[go]);
+        if (have < more) return false;
+        for (size_t i = 0; i < go; ++i) { release(old[i]); evicted.push_back(old[i]); ++evictions; }
+        for (int64_t i = 0; i < more; ++i) staged.push_back(pop_run());
+        return true;
+    }
+    void stage_back() { free_runs.insert(free_runs.begin(), staged.begin(), staged.end()); staged.clear(); }
+    /// Stream `from`'s place, runs and turn become stream `to`'s (what `to` had left is given up): no cell moves.
+    void hand_over(size_t from, size_t to) {
+        if (from == to) return;
+        release(to);
+        s[to] = std::move(s[from]);
+        s[from] = Stream{};
+    }
+
     // [claude 12-27] THE LANE: runs [lane0, lane0 + lane_n) are also the first cells of the session prompts are read in (one memory, two mappings).  They are
     // ordinary runs, handed out last; for a read their first n are lent to that session (nobody's while it lasts), so what it writes is never a stream's.
     int32_t lane0 = 0;
@@ -171,6 +199,7 @@ struct KvTurns {
         lane0 = lane;
         lane_n = lane_runs;
         lane_lent.clear();
+        staged.clear();
         host = host_runs;
         lanes = (int64_t) streams;
         free_runs.clear();
@@ -189,7 +218,7 @@ struct KvTurns {
     int64_t host_used() const { int64_t n = 0; for (const Stream& x : s) if (x.at == At::parked) n += x.out; return n; }
 
     /// A new request in stream `i` with `now` runs, at most `max`; it has waited `waited` seconds.  false: not yet, nothing changed.
-    /// `extra`: runs that are free besides once it is in (lane_lend, right after this).
+    /// `extra`: runs that are free besides once it is in (stage or lane_lend, right after this).
     bool admit(size_t i, int64_t now, int64_t max, double t, double waited, std::vector<size_t>& evicted, std::vector<Move>& moves, int64_t extra = 0) {
         now = std::max<int64_t>({now, 1, s[i].at == At::idle ? held(i) : 0});
         max = std::max(max, now);
@@ -197,7 +226,7 @@ struct KvTurns {
         for (const Stream& x : s) if (x.at == At::parked && t - x.since >= starve) return false;
         const int64_t sum = reserved() + max;
         // (while a prompt is read the lane is not the streams': beside others the maxima fit what is left, or host RAM holds whoever goes out)
-        if (sum > (admitted() > 0 ? total - lane_n : total) && sum > host) return false;
+        if (sum > (admitted() > 0 ? total - std::max(lane_n, std::max(extra, (int64_t) staged.size())) : total) && sum > host) return false;
         const int64_t share = total / (admitted() + 1);
         std::vector<size_t> go;
         if (!room(i, now + extra, share, now <= share || waited >= quantum, now > share && waited >= starve, waited >= quantum, t, go)) return false;
@@ -312,11 +341,13 @@ private:
             evicted.push_back(v);
             ++evictions;
         }
-        while (held(i) < to) {   // the lowest free run (tests with a shuffled pool: the last), so that the pool's end stays free for a loan
-            if (!shuffled) std::iter_swap(std::min_element(free_runs.begin(), free_runs.end(), [&](int32_t a, int32_t b) { return before(a, b); }), free_runs.end() - 1);
-            s[i].runs.push_back(free_runs.back());
-            free_runs.pop_back();
-        }
+        while (held(i) < to) s[i].runs.push_back(pop_run());
+    }
+    int32_t pop_run() {   // the lowest free run (tests with a shuffled pool: the last), so that the pool's end stays free for a loan
+        if (!shuffled) std::iter_swap(std::min_element(free_runs.begin(), free_runs.end(), [&](int32_t a, int32_t b) { return before(a, b); }), free_runs.end() - 1);
+        const int32_t r = free_runs.back();
+        free_runs.pop_back();
+        return r;
     }
 };
 
