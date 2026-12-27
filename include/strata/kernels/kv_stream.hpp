@@ -97,6 +97,11 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-27] Pages [run * unit, + unit) of the `n` runs change owner (device array `runs`; quiet card): `loses` first, by the map that had them - its table no
+/// longer names their blocks; then all three page arrays say "nobody's".  A page that kept its last owner's block number would unmap that block for the next one.
+void kv_stream_runs_off(const KvStreamMap& m, const int32_t* runs, int n, bool loses, void* stream);
+#endif
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call

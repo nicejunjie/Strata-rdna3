@@ -26901,6 +26901,7 @@ int main(int argc, char** argv) {
                         miss += c.misses; look += c.lookups;
                         if (bytes == 0) bytes = strata::kernels::kv_block_bytes(strata::core::qsa_shapes(tp_g[r]), strata::core::qsa_kv_format(q));
                     }
+                    if (look < pl[r] || miss < pm[r]) pm[r] = pl[r] = 0;   // (the map was made anew: its counters began at 0)
                     if (look > pl[r])
                         std::fprintf(stderr, "strata serve: TP KV streaming CUDA%d: %.2f%% of %llu block reads hit VRAM, %.1f MiB read from RAM "
                                              "(%.3f MiB a window over %lld windows)\n", tp_dev[r],

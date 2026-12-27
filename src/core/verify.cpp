@@ -3067,7 +3067,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int32_t* pg[strata::kernels::kScoreRowsMax];
                     for (int i = 0; i < m; ++i) {
                         const QsaState& x = slot_ss(t0 + i).qsa_states[qi];
-                        kp[i] = x.idx_pooled; kd[i] = x.idx_dead; pg[i] = x.page_table;
+                        kp[i] = x.idx_pooled; kd[i] = x.idx_dead; pg[i] = qsa_key_table(x);
                     }
                     if (!qsa_block_scores_window(kp, kd, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
                                                  scores_ + (size_t) t0 * max_blocks_, cs, pg))
@@ -3091,8 +3091,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     bool ok = true;
                     for (int t = tb; ok && t < te; ++t) {
                         const QsaState* sx = &slot_ss(t).qsa_states[qi];
-                        if (sx->kv_mode != 1) { ok = false; break; }
-                        if (sr_n > 0 && sr_st[sr_n - 1] == sx) { ++sr_nq[sr_n - 1]; continue; }
+                        if (sx->kv_mode != 1) continue;   // [claude 12-27] an ordinary seat beside streamed ones: nothing to resolve, the same launches read it
+                        if (sr_n > 0 && sr_st[sr_n - 1] == sx && sr_q0[sr_n - 1] + sr_nq[sr_n - 1] == t) { ++sr_nq[sr_n - 1]; continue; }
                         for (int i = 0; i < sr_n; ++i) ok = ok && sr_st[i] != sx;   // a slot's rows must be one run
                         sr_st[sr_n] = sx; sr_q0[sr_n] = t; sr_nq[sr_n] = 1; ++sr_n;
                     }
@@ -4595,7 +4595,7 @@ bool Verifier::capture_commit(std::string& err) {
                 il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
                 il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (st.kv_pages != nullptr) il.key_page[nq] = st.page_table;
+                il.key_page[nq] = qsa_key_table(st);
 #endif
                 il.block_pos[nq] = st.idx_block_pos;
                 ++nq;
@@ -6317,7 +6317,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     QsaIndexerLayers& il = ils[k];
                     il.gamma[nq] = (const float*) wikn->data;
                     il.tail_src[nq] = tail_snap_b_ + ((size_t) row * nQ + qi) * TS;
-                    il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled; il.block_pos[nq] = st.idx_block_pos; il.key_page[nq] = st.kv_pages != nullptr ? st.page_table : nullptr;
+                    il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled; il.block_pos[nq] = st.idx_block_pos; il.key_page[nq] = qsa_key_table(st);
                 }
                 ++nq;
                 ++qi;

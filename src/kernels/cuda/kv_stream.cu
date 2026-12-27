@@ -204,6 +204,19 @@ __global__ void reset_kernel(KvStreamMap m) {
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+__global__ void runs_off_kernel(KvStreamMap m, const int32_t* __restrict__ runs, int n, bool loses) {
+    const int unit = (int) m.unit;
+    for (long long k = (long long) blockIdx.x * blockDim.x + threadIdx.x; k < (long long) n * unit; k += (long long) gridDim.x * blockDim.x) {
+        const long long p = (long long) runs[k / unit] * unit + k % unit;
+        const int b = m.slot_block[p];
+        if (loses && b >= 0 && b < m.n_blocks && m.page_table[b] == (int) p) m.page_table[b] = -1;
+        m.slot_block[p] = -1;
+        m.slot_stamp[p] = -1;
+        m.slot_ref[p] = 0;
+    }
+}
+#endif
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
@@ -409,6 +422,14 @@ bool kv_stream_check_counts(unsigned long long* compared, unsigned long long* di
     *compared = c[0];
     *differ = c[1];
     return true;
+}
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+void kv_stream_runs_off(const KvStreamMap& m, const int32_t* runs, int n, bool loses, void* stream) {
+    if (n <= 0) return;
+    if (m.unit <= 0) strata::kernels::launch_failed("kv_stream: runs_off on a map without runs\n");
+    runs_off_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(m, runs, n, loses);
+    check("runs off");
 }
 #endif
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

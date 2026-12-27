@@ -58,6 +58,21 @@ int main() {
         const int nq = 6, cap = 2048;
         int32_t *ids = dev<int32_t>((size_t) nq * cap), *steps = dev<int32_t>((size_t) nq * k::kStepCount);
         for (int round = 0; round < 24; ++round) {
+            if (round == 8 || round == 16) {   // the seats exchange half their runs (their maps' state goes with them)
+                const int half = seat_runs / 2;
+                std::vector<int32_t> r[2];
+                for (int i = 0; i < 2; ++i) {
+                    r[i].resize(seat_runs);
+                    cudaMemcpy(r[i].data(), m[i].runs, seat_runs * 4, cudaMemcpyDeviceToHost);
+                    k::kv_stream_runs_off(m[i], m[i].runs, half, true, nullptr);
+                }
+                cudaDeviceSynchronize();
+                std::swap_ranges(r[0].begin(), r[0].begin() + half, r[1].begin());
+                for (int i = 0; i < 2; ++i) {
+                    cudaMemcpy((void*) m[i].runs, r[i].data(), seat_runs * 4, cudaMemcpyHostToDevice);
+                    mine[i] = std::set<int>(r[i].begin(), r[i].end());
+                }
+            }
             std::vector<int32_t> hi((size_t) nq * cap, 0), hs((size_t) nq * k::kStepCount, 0);
             std::set<int> want[2];
             for (int q = 0; q < nq; ++q) {
