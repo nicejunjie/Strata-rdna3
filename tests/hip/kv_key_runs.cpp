@@ -42,6 +42,8 @@ int main() {
     std::vector<uint8_t> pool0((size_t) bytes, 0x5a);
     uint8_t* pool = up(pool0);
     k::QsaIndexerBuffers b[2];
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreate(&cs));
     float* flat = up(std::vector<float>((size_t) ((blocks + 1) * D), 0.0f));
     for (int w = 0; w < 2; ++w) {
         b[w].tail = up(std::vector<float>((size_t) (s.idx_block * D), 0.0f));
@@ -52,11 +54,11 @@ int main() {
         const strata::kernels::RopeScaling rs{};
         for (int64_t p = 0; p < read;) {   // in pieces that cut blocks
             const int64_t n = std::min<int64_t>(read - p, 2048 + (int64_t) (rng() % 7) * (w == 0 ? 0 : 1) + 1);
-            k::native_qsa_indexer_append_batch(d_raw + p * D, n, p, 0, d_gamma, 1e-6f, b[w], s, cells, rs, nullptr);
+            k::native_qsa_indexer_append_batch(d_raw + p * D, n, p, 0, d_gamma, 1e-6f, b[w], s, cells, rs, cs);
             p += n;
         }
         for (int64_t t = 0; t < more; t += 5)   // windows of five rows
-            k::native_qsa_indexer_append_steps(d_raw + (read + t) * D, d_steps + t * k::kStepCount + k::kStepPos, k::kStepCount, 5, 0, d_gamma, 1e-6f, b[w], s, cells, rs, nullptr);
+            k::native_qsa_indexer_append_steps(d_raw + (read + t) * D, d_steps + t * k::kStepCount + k::kStepPos, k::kStepCount, 5, 0, d_gamma, 1e-6f, b[w], s, cells, rs, cs);
     }
     ck(cudaDeviceSynchronize());
     int bad = 0;
