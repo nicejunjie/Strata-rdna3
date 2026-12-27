@@ -1152,6 +1152,11 @@ endif()
     add_executable(hip_prefill_kv_head_pages tests/hip/prefill_kv_head_pages.cpp)   # one K/V table entry per (page, head)
     target_link_libraries(hip_prefill_kv_head_pages PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_prefill_kv_head_pages COMMAND hip_prefill_kv_head_pages)
+    add_executable(hip_prefill_paged_keys tests/hip/prefill_paged_keys.cpp)   # the prompt path's indexer keys through the pool's table
+    target_link_libraries(hip_prefill_paged_keys PRIVATE strata_prefill strata_hip_runtime)
+    add_test(NAME hip_prefill_paged_keys COMMAND hip_prefill_paged_keys)
+    set_tests_properties(hip_prefill_paged_keys PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_prefill_paged_keys)
     list(APPEND _strata_hip_tests hip_prefill_kv_head_pages)
     # S6: the AMD fast router against the portable kernel, bitwise
     add_executable(hip_router_fast tests/hip/router_fast.cpp)

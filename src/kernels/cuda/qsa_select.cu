@@ -60,6 +60,13 @@
 #include <vector>   // [claude] qsa-wmma: qsa_selrec
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_KEYPAGE_PASS , key_page
+#define STRATA_KEYROW(b) (key_page != nullptr ? (int64_t) key_page[b] : (int64_t) (b))
+#else
+#define STRATA_KEYPAGE_PASS
+#define STRATA_KEYROW(b) (b)
+#endif
 namespace strata::kernels {
 namespace {
 
@@ -401,7 +408,7 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out) {
+                                                                float* __restrict__ out STRATA_KEYPAGE_ARG) {
     __shared__ __align__(16) uint16_t sq[3][IDX_HEADS][WQT][WQS];   // hi / mid / lo, [head][query][dim]
     __shared__ int s_nbid[WQT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
@@ -431,7 +438,7 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
         if (b0 >= reach || b0 >= hi_nbid) break;          // warp-uniform; later tiles start higher
         const int64_t row = b0 + l16;
         const bool rv = row < hi_nbid && row < max_blocks;
-        const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+        const float* kp = pooled + (rv ? STRATA_KEYROW(row) : 0) * IDX_DIM + SEL_KOFF(g);
         // acc: the hi*hi products; cor: the five smaller ones (<= 2^-8 of it). Kept apart and added once at the end: a
         // correction summed into the big accumulator is rounded to ITS ulp at every one of the 48 steps (measured: 8e-7
         // of the score scale; apart, near the warp kernel's)
@@ -2153,9 +2160,14 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
 }
 
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks STRATA_KEYPAGE_ARG) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    const bool paged = key_page != nullptr;   // only the WMMA kernel below reads keys through the table
+#else
+    constexpr bool paged = false;
+#endif
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
@@ -2169,7 +2181,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const char* v = std::getenv("STRATA_SELECT_SIMT");
         return v != nullptr && v[0] == '1';
     }();
-    if (simt_on && !(wmma_on && sel_gfx12_device())) {
+    if (simt_on && !paged && !(wmma_on && sel_gfx12_device())) {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const bool rdna2 = sel_gfx103_device();
         static std::atomic<bool> said{false};
@@ -2182,7 +2194,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t per = (int64_t) 4 * WITER * 16;
         const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
-        block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores STRATA_KEYPAGE_PASS);
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { strata::kernels::launch_failed("qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); }
@@ -2190,7 +2202,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         if (!said12) { said12 = 1; std::fprintf(stderr, "strata select: prompt scorer arm = wmma (gfx12, opt-in)\n"); }
         return true;
     }
-    if (wmma_on &&
+    if (wmma_on && !paged &&
         qsa_block_scores_wmma(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks)) {
         static int said11 = 0;
         if (!said11) { said11 = 1; std::fprintf(stderr, "strata select: prompt scorer arm = wmma (gfx1100, opt-in)\n"); }
@@ -2998,7 +3010,7 @@ template <int QT_ = QT, bool SW = false>
 __global__ void __launch_bounds__(NW * 32) approx_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                                                          const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
                                                          int64_t reach, float* __restrict__ out, float* __restrict__ kn,
-                                                         float* __restrict__ qn) {
+                                                         float* __restrict__ qn STRATA_KEYPAGE_ARG) {
 #if STRATA_SEL_GFX11
     constexpr int QT = QT_;   // [claude 12-13] queries per CTA / 16 (STRATA_PFSEL_QT)
     // [claude 12-13] SW: the query tile in blockIdx.x, so a key range's query tiles run back to back (the keys read once from DRAM)
@@ -3035,7 +3047,7 @@ __global__ void __launch_bounds__(NW * 32) approx_kernel(const float* __restrict
         if (b0 >= reach || b0 >= hi_nbid) break;
         const int64_t row = b0 + l16;
         const bool rv = row < hi_nbid && row < max_blocks;
-        const float* kp = pooled + (rv ? row : 0) * IDX_DIM;
+        const float* kp = pooled + (rv ? STRATA_KEYROW(row) : 0) * IDX_DIM;
         sel_f8 acc[QT][IDX_HEADS];
 #pragma unroll
         for (int a = 0; a < QT; ++a)
@@ -3193,7 +3205,7 @@ __global__ void __launch_bounds__(TT) list_kernel(const uint32_t* __restrict__ b
 __global__ void __launch_bounds__(128) rescore_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
                                                       const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
                                                       float* __restrict__ out, const int32_t* __restrict__ list,
-                                                      const int32_t* __restrict__ cnt, int64_t list_stride) {
+                                                      const int32_t* __restrict__ cnt, int64_t list_stride STRATA_KEYPAGE_ARG) {
 #if STRATA_SEL_GFX11
     __shared__ __align__(16) uint16_t sq[3][IDX_HEADS][WQT][WQS];
     __shared__ int s_nbid[WQT];
@@ -3224,7 +3236,7 @@ __global__ void __launch_bounds__(128) rescore_kernel(const float* __restrict__ 
         if (b0 >= n_rows) break;
         const bool rv = b0 + l16 < n_rows;
         const int64_t row = rv ? lst[b0 + l16] : 0;
-        const float* kp = pooled + row * IDX_DIM + SEL_KOFF(g);
+        const float* kp = pooled + (rv ? STRATA_KEYROW(row) : 0) * IDX_DIM + SEL_KOFF(g);
         sel_f8 acc[IDX_HEADS], cor[IDX_HEADS];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h) acc[h] = cor[h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -3897,7 +3909,7 @@ static int64_t qsapf_llc_bytes() {
 }
 bool qsa_block_select_prefilter(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                                 int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids, void* stream,
-                                int64_t active_blocks) {
+                                int64_t active_blocks STRATA_KEYPAGE_ARG) {
     static const int env = [] { const char* v = std::getenv("STRATA_QSA_PREFILTER"); return v ? std::atoi(v) : 1; }();
     static const long long min_blocks = [] { const char* v = std::getenv("STRATA_QSA_PREFILTER_MIN"); return v ? std::atoll(v) : 20480LL; }();
     if (env == 0 || nq <= 0 || active_blocks < min_blocks || active_blocks > max_blocks) return false;
@@ -3971,16 +3983,16 @@ bool qsa_block_select_prefilter(const float* pooled, const float* dead, const fl
         const bool swp = sw && (qsapf_llc_bytes() == 0 || reach * IDX_DIM * (int64_t) sizeof(float) > qsapf_llc_bytes());
         if (swp && qt == 2)
             qsapf::approx_kernel<2, true><<<dim3((unsigned) ((n + 2 * 16 - 1) / (2 * 16)), (unsigned) ((reach + per - 1) / per)),
-                                            qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+                                            qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn STRATA_KEYPAGE_PASS);
         else if (qt == 4)
             qsapf::approx_kernel<4><<<dim3((unsigned) ((reach + per - 1) / per), (unsigned) ((n + 4 * 16 - 1) / (4 * 16))),
-                                      qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+                                      qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn STRATA_KEYPAGE_PASS);
         else if (qt == 1)
             qsapf::approx_kernel<1><<<dim3((unsigned) ((reach + per - 1) / per), (unsigned) ((n + 16 - 1) / 16)),
-                                      qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+                                      qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn STRATA_KEYPAGE_PASS);
         else
         qsapf::approx_kernel<<<dim3((unsigned) ((reach + per - 1) / per), (unsigned) ((n + qsapf::QT * 16 - 1) / (qsapf::QT * 16))),
-                               qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn);
+                               qsapf::NW * 32, 0, st>>>(pooled, q, stp, n, max_blocks, reach, scr, x.kn, x.qn STRATA_KEYPAGE_PASS);
         pm();
         block_scores_tail_kernel<<<(unsigned) n, 32, 0, st>>>(dead, q, stp, max_blocks, scr);
         pm();
@@ -3993,7 +4005,7 @@ bool qsa_block_select_prefilter(const float* pooled, const float* dead, const fl
         pm();
         const int64_t rper = (int64_t) 4 * WITER * 16;
         qsapf::rescore_kernel<<<dim3((unsigned) ((reach + rper - 1) / rper), (unsigned) ng), 128, 0, st>>>(
-            pooled, q, stp, n, max_blocks, scr, x.list, x.cnt, max_blocks);
+            pooled, q, stp, n, max_blocks, scr, x.list, x.cnt, max_blocks STRATA_KEYPAGE_PASS);
         pm();
         qsapf::topk_kernel<<<(unsigned) n, qsapf::ST, 0, st>>>(scr, stp, max_blocks, cap, x.list, x.cnt, max_blocks, out);
         pm();
@@ -4095,7 +4107,7 @@ bool qsa_decode_select_dpf(const float* pooled, const float* dead, uint8_t* shad
 }
 #else
 bool qsa_block_select_prefilter(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t, const QsaShapes&,
-                                float*, int32_t*, void*, int64_t) {
+                                float*, int32_t*, void*, int64_t STRATA_KEYPAGE_ARG) {
     return false;
 }
 bool qsa_decode_select_dpf(const float*, const float*, uint8_t*, const float*, const int32_t*, int64_t, int64_t,

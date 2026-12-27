@@ -59,12 +59,22 @@ bool qsa_block_scores_window(const float* const* pooled, const float* const* dea
 bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 
+/// [claude 12-27] the prompt path's keys in the shared K/V pool: block b's key lies in row key_page[b] of `pooled` (QsaIndexerBuffers::key_page; null: row b).
+/// The selected geometries only.
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_KEYPAGE_ARG , const int32_t* key_page
+#define STRATA_KEYPAGE_DEF , const int32_t* key_page = nullptr
+#else
+#define STRATA_KEYPAGE_ARG
+#define STRATA_KEYPAGE_DEF
+#endif
+
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 /// On AMD it is the gfx12 (RDNA4) WMMA kernel (a three-way bf16 split, six products); false on any other AMD target.
 /// On CUDA below sm_80 (no TF32 tensor cores) it is an FP32 tiled kernel, also not bitwise, and only with STRATA_SELECT_SIMT=1 (otherwise false).
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks STRATA_KEYPAGE_DEF);
 
 /// The same scores on AMD tensor cores (ROCWMMA 16x16x16, FP16 operands with FP32 accumulation: FP16-level input
 /// accuracy and another summation order; the tail block n_bid is still the warp kernel's arithmetic).  HIP/gfx1100
@@ -114,7 +124,7 @@ void qsa_selrec(const float* pooled, const float* dead, const float* q_idx, cons
 /// STRATA_QSA_PREFILTER=0.  `scores` [nq, max_blocks] is used as scratch (it ends holding exact scores for the candidates).
 bool qsa_block_select_prefilter(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                                 int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids, void* stream,
-                                int64_t active_blocks);
+                                int64_t active_blocks STRATA_KEYPAGE_DEF);
 /// [claude lctx-20261211] DPF: the decode selection (scores of the candidates + ids) with an exact int8 pre-filter: a per-state
 /// shadow of the pooled keys (`shadow` [max_blocks][144 B]: 128 int8 codes, float scale, float sum |code|) bounds every block's
 /// score, and only the blocks that can reach a row's top-k (bounded with the exact scores of `list`, the previous window's

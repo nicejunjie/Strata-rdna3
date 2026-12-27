@@ -201,12 +201,24 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d) 
     square_sum = warp_sum(square_sum);
     return square_sum;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-27] QsaIndexerBuffers::key_page in the prompt path's batched append
+#define STRATA_KP_ARG , const int32_t* __restrict__ key_page
+#define STRATA_KP_PASS , b.key_page
+#define STRATA_KP_ON (key_page != nullptr)
+#define STRATA_KP_ROW(b) (key_page != nullptr ? (int64_t) key_page[b] : (b))
+#else
+#define STRATA_KP_ARG
+#define STRATA_KP_PASS
+#define STRATA_KP_ON false
+#define STRATA_KP_ROW(b) (b)
+#endif
 // cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
 template <bool TAB>
 __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
-                             const int32_t* __restrict__ mtab, RopeTab rt) {
+                             const int32_t* __restrict__ mtab, RopeTab rt STRATA_KP_ARG) {
     const int d = threadIdx.x;
     __shared__ float values[D];
     __shared__ float partials[32];
@@ -225,7 +237,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
     if (d >= D) return;
     const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                  mtab, true, rt);
-    pooled[d] = y;
+    if (!STRATA_KP_ON) pooled[d] = y;   // (the pool's key arena holds completed blocks only)
     dead[d] = y;
 }
 template <bool TAB>
@@ -234,7 +246,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                               int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,
                               float corr_low, float corr_high, float ext_factor, float mscale,
-                              const int32_t* __restrict__ mtab, RopeTab rt) {
+                              const int32_t* __restrict__ mtab, RopeTab rt STRATA_KP_ARG) {
     const int64_t b = first_block + blockIdx.x;
     const int d = threadIdx.x;
     __shared__ float values[D];
@@ -256,10 +268,10 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
     __syncthreads();
     if (d >= D) return;
     const int rope_pos = pos_base + R * (int) b;
-    pooled[std::size_t(b) * D + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+    pooled[std::size_t(STRATA_KP_ROW(b)) * D + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
                                                   ext_factor, mscale, mtab, false, rt);
     if (b == last_block) {
-        pooled[std::size_t(b + 1) * D + d] = dead[d];
+        if (!STRATA_KP_ON) pooled[std::size_t(b + 1) * D + d] = dead[d];
         if (d == 0) *block_pos = rope_pos;
     }
 }
@@ -379,20 +391,20 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     if (p0 == 0) {
         if (rt.cos != nullptr)
             append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
-                                                      fsf, cl, ch, ef, ms, mtab, rt);
+                                                      fsf, cl, ch, ef, ms, mtab, rt STRATA_KP_PASS);
         else
             append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
-                                                       fsf, cl, ch, ef, ms, mtab, rt);
+                                                       fsf, cl, ch, ef, ms, mtab, rt STRATA_KP_PASS);
     }
     // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;       // the smallest b with 4b+3 >= p0
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
     if (hi >= first && rt.cos != nullptr)
         append_blocks<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
+            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt STRATA_KP_PASS);
     else if (hi >= first)
         append_blocks<false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
+            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt STRATA_KP_PASS);
     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
