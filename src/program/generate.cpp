@@ -17147,8 +17147,10 @@ int main(int argc, char** argv) {
                 if (wok) { const strata::core::OnDevice on(stages[0]->dev); wok = stages[0]->sp.tp_warm(we); }
                 if (!wok) std::fprintf(stderr, "strata serve: %s (made at the first prompt read instead)\n", we.c_str());
             }
-            sp.tp_settle();
-            { const strata::core::OnDevice on(stages[0]->dev); stages[0]->sp.tp_settle(); }
+            // [claude 12-27] on the adapt stream's queue when one request is answered at a time (Q8 128K: 12.2 s; on a queue of its own 12.7 s)
+            const bool one_user = o.batch <= 0;
+            sp.tp_settle(one_user ? adapt_stream : nullptr);
+            { const strata::core::OnDevice on(stages[0]->dev); stages[0]->sp.tp_settle(one_user ? stages[0]->adapt_stream : nullptr); }
         }
         strata_streams::report(stderr, "at READY");   // [claude 12-21] rel21b K1: queues shared by more than one stream
 #endif

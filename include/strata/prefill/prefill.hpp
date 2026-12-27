@@ -390,7 +390,9 @@ public:
     bool tp_warm(std::string& err);
     /// [claude 12-23] after the streams' queues are probed (READY): tp_warm's exchange stream leaves the hardware queue of this card's prompt
     /// stream (an exchange behind the next layer's kernels waits for them) and stays, instead of a new one with a new queue at every read
-    void tp_settle();
+    /// [claude 12-27] beside: (one request at a time) the card's expert-adapt stream, whose hardware queue the exchange stream then takes: that queue is
+    /// apart from the windows', the prompt's and the drafter's already, and idle while a prompt is read
+    void tp_settle(cudaStream_t beside = nullptr);
     /// STRATA_TP_PREFILL=1 (default off)
     static bool tp_prefill_env();
 #if __has_include("strata/core/geometry_selected.hpp")

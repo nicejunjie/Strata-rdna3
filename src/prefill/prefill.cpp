@@ -8948,11 +8948,16 @@ bool Prefill::tp_gdn_back(std::string& err) {
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
-void Prefill::tp_settle() {   // [claude 12-23] see prefill.hpp
+void Prefill::tp_settle(cudaStream_t beside) {   // [claude 12-23] see prefill.hpp
     Impl& xm = *impl_;
     static const bool on = [] { const char* v = std::getenv("STRATA_TP_PREFILL_SETTLE"); return !(v && v[0] == '0'); }();
     if (!on || xm.tp_cs == nullptr) return;
     const core::OnDevice od(xm.device);
+    if (beside != nullptr && strata_streams::queue_of(beside) != strata_streams::queue_of(xm.cs) && strata_streams::settle_onto(&xm.tp_cs, beside, "prefill.cpp", __LINE__)) {
+        xm.tp_cs_stays = true;
+        std::fprintf(stderr, "strata prefill TP: CUDA%d's exchange stream is on the expert-adapt stream's hardware queue\n", xm.device);
+        return;
+    }
     const hipStream_t apart[1] = {xm.cs};
     const int r = strata_streams::settle(&xm.tp_cs, apart, 1, "prefill.cpp", __LINE__);
     xm.tp_cs_stays = true;

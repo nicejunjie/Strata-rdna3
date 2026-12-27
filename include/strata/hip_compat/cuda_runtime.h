@@ -275,6 +275,20 @@ inline int settle(hipStream_t* s, const hipStream_t* apart, int n_apart, const c
     for (hipStream_t h : held) { drop(h); (void) hipStreamDestroy(h); }
     return left ? -made - 1 : made;
 }
+// [claude 12-27] after READY: makes `s` again until it is on `with`'s hardware queue (at most `tries` times); true when it is
+inline bool settle_onto(hipStream_t* s, hipStream_t with, const char* file, int line, int tries = 12) {
+    const unsigned long long want = queue_of(with);
+    if (!g_ready || *s == nullptr || want <= 2) return false;
+    std::vector<hipStream_t> held;
+    while (queue_of(*s) != want && (int) held.size() < tries) {
+        hipStream_t t = nullptr;
+        if (hipStreamCreateWithFlags(&t, hipStreamNonBlocking) != hipSuccess) { (void) hipGetLastError(); break; }
+        note(t, file, line);
+        held.push_back(*s); *s = t;
+    }
+    for (hipStream_t h : held) { drop(h); (void) hipStreamDestroy(h); }
+    return queue_of(*s) == want;
+}
 // [claude 12-25] a critical stream nothing has been captured on yet (the expert-adapt streams), at READY and with its card current: made again
 // until its queue is apart from every other critical stream's.  The caller hands the new handle to whoever kept the old one
 inline int settle_critical(hipStream_t* s, const char* file, int line) {
