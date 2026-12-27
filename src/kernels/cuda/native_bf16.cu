@@ -728,8 +728,16 @@ bool q8xl_bf16_mmvf_mapped(const float* x, int64_t ldx, const uint16_t* w, const
     if (map_rows) {   // [claude 12-18] RPB = 4 output rows a block (bitwise the one-row kernel; see the kernel)
         constexpr int RPB = 4;
         const int nb = (int) ((n_out + RPB - 1) / RPB), nb2 = (int) ((n_aux + RPB - 1) / RPB);
-        for (int c0 = 0; c0 < n_tok; c0 += 8) {
-            const int nc = n_tok - c0 < 8 ? n_tok - c0 : 8;
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-27] 9..16 rows in one pass over the weights (8 and the rest read them twice): 9 rows of the qkv slice 45.9 -> 29.7 us,
+        // 16 rows 56.2 -> 45.6, the same bytes.  STRATA_BF16_MAP_WIDE=0: passes of 8
+        static const bool wide_on = [] { const char* v = std::getenv("STRATA_BF16_MAP_WIDE"); return v == nullptr || v[0] != '0'; }();
+        const int bs = mmvf_block_size(n_in), cmax = wide_on && (bs == 128 || bs == 256) ? 16 : 8;
+#else
+        const int cmax = 8;
+#endif
+        for (int c0 = 0, nc = 0; c0 < n_tok; c0 += nc) {
+            nc = n_tok - c0 < cmax ? n_tok - c0 : cmax;
             const float* xc = x + (size_t) c0 * (size_t) ldx;
             float* yc = y + (size_t) c0 * (size_t) ldy;
             float* y2c = w2 != nullptr ? y2 + (size_t) c0 * (size_t) ldy2 : nullptr;
@@ -737,6 +745,15 @@ bool q8xl_bf16_mmvf_mapped(const float* x, int64_t ldx, const uint16_t* w, const
                                              xc, ldx, w, m, yc, ldy, (int) n_in, (int) n_out, w2, m2, y2c, ldy2, (int) n_aux, nb); break
 #define STRATA_MAPR_N(N) case N: switch (nc) { STRATA_MAPR(N, 1); STRATA_MAPR(N, 2); STRATA_MAPR(N, 3); STRATA_MAPR(N, 4); \
                                                STRATA_MAPR(N, 5); STRATA_MAPR(N, 6); STRATA_MAPR(N, 7); default: STRATA_MAPR(N, 8); } break
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_MAPR_W(N) switch (nc) { STRATA_MAPR(N, 9); STRATA_MAPR(N, 10); STRATA_MAPR(N, 11); STRATA_MAPR(N, 12); \
+                                       STRATA_MAPR(N, 13); STRATA_MAPR(N, 14); STRATA_MAPR(N, 15); default: STRATA_MAPR(N, 16); }
+            if (nc > 8) {
+                if (bs == 256) { STRATA_MAPR_W(256) } else { STRATA_MAPR_W(128) }
+                continue;
+            }
+#undef STRATA_MAPR_W
+#endif
             switch (mmvf_block_size(n_in)) {
                 STRATA_MAPR_N(32); STRATA_MAPR_N(64); STRATA_MAPR_N(96); STRATA_MAPR_N(128);
                 STRATA_MAPR_N(160); STRATA_MAPR_N(192); STRATA_MAPR_N(224); STRATA_MAPR_N(256);
