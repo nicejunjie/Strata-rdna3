@@ -255,6 +255,9 @@ struct QsaState {
     /// [claude 12-22] SHARED POOL: the K/V arrays above are a card's pool that several states use (KvSharedPool); this state's cells are
     /// where `kv_pages` (host, n_pages entries: logical page -> physical page, the device table's copy) says.  null: the state's own cells, in order
     const int32_t* kv_pages = nullptr;
+    /// [claude 12-27] the K and V arrays share memory with the pool (the lane): other streams' cells may lie in them, so a new sequence clears only this
+    /// state's scales (a cell it has not written then reads as 0 whatever its bytes are)
+    bool kv_shared_cells = false;
 #endif
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;

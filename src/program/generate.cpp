@@ -7418,6 +7418,9 @@ int main(int argc, char** argv) {
                     ok = open_both();
                 }
                 g_kvp_lane = ok ? lane : 0;
+                for (int r = 0; g_kvp_lane > 0 && r < 2; ++r)   // the pair's session and the one that shares its cells never clear a stream's
+                    for (strata::core::SessionState* u : {&tp_ss[r], dp_on ? &dp_ss[r] : nullptr})
+                        for (int64_t q = 0; u != nullptr && u->qsa_states != nullptr && q < u->qsa_alloc; ++q) u->qsa_states[u->qsa_ord0 + q].kv_shared_cells = true;
                 if (g_kvp_lane > 0)
                     std::fprintf(stderr, "strata generate: shared K/V pool: the solo session's first %lld cells are the pool's runs %lld..%lld (%.0f MiB a card, read back "
                                          "through both)\n", (long long) lane, (long long) (kvp_mem[0].lane_page / kvp_rp),
@@ -18294,10 +18297,17 @@ int main(int argc, char** argv) {
             kvp_lane_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             return 1;
         };
-        auto kvp_lane_end = [&] { if (!kvp.lane_lent.empty()) kvp.lane_back(); };
+        auto kvp_lane_end = [&]() -> bool {   // only once nothing on either card can write the pair's session any more
+            if (kvp.lane_lent.empty()) return true;
+            for (PfPart& p : pf_parts)
+                if (p.first_now == -4 && !p.sp->settle()) { err = "a prompt read's stream failed as its cells went back to the K/V pool"; return false; }
+            std::string we;
+            if (!tpv[0].wait_commit(we)) { err = we; return false; }
+            kvp.lane_back();
+            return true;
+        };
         auto kvp_admit = [&](int b, int64_t cells, int64_t most, double waited) -> int {
-            if (!kvp_loan_end()) return -1;
-            kvp_lane_end();
+            if (!kvp_loan_end() || !kvp_lane_end()) return -1;
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }   // the last window's commit has landed
             if (!kvp_sync(-1)) return -1;
             const int64_t had = kvp.held((size_t) b), lane = kvp_lane_need(cells);
@@ -20025,7 +20035,7 @@ int main(int argc, char** argv) {
             line_drain_ms = 0.0;
             admit_slot = -1;   // (a request refused after its admission: its slot gives the pool's cells back before the next window, not at the next line)
 #if __has_include("strata/core/geometry_selected.hpp")
-            if (kvp_given < 0) kvp_lane_end();   // (the request before is over: its prompt is in its slot, or the stages hold it.  given: this one's, just lent)
+            if (kvp_given < 0 && !kvp_lane_end()) { std::printf("ERR %s\n", err.c_str()); return 1; }   // (the request before is over: its prompt is in its slot, or the stages hold it.  given: this one's, just lent)
             if (!kvp_held.empty()) {
                 bool leave = false;
                 { std::lock_guard<std::mutex> lk(in_mu); leave = in_eof && in_lines.empty(); }
@@ -20734,9 +20744,14 @@ int main(int argc, char** argv) {
                     if (!kvp_loan_end() || !tpv[0].wait_commit(we) || !kvp_sync(admit_slot)) { std::printf("ERR %s\n", we.empty() ? err.c_str() : we.c_str()); return 1; }
                     std::vector<char> keep(bs.size(), 0);
                     if (admit_slot >= 0) keep[(size_t) admit_slot] = 1;
-                    const int got = kvp_lane_begin(need, keep);
+                    int got = kvp_lane_begin(need, keep);
+                    while (got == 0 && batch_on()) {   // the running streams have the cells: they go on until there is room, the request waits
+                        if (!batch_step()) return 1;
+                        if (!kvp_loan_end() || !tpv[0].wait_commit(we) || !kvp_sync(admit_slot)) { std::printf("ERR %s\n", we.empty() ? err.c_str() : we.c_str()); return 1; }
+                        got = kvp_lane_begin(need, keep);
+                    }
                     if (got < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                    if (got == 0) { std::printf("ERR no room for this prompt beside the running requests now\n"); continue; }
+                    if (got == 0) { std::printf("ERR the request is larger than the K/V pool\n"); continue; }
                 }
             }
 #endif

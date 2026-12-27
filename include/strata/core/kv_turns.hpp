@@ -196,7 +196,8 @@ struct KvTurns {
         if (in(i) || max > total || now + extra > total) return false;
         for (const Stream& x : s) if (x.at == At::parked && t - x.since >= starve) return false;
         const int64_t sum = reserved() + max;
-        if (sum > total && sum > host) return false;
+        // (while a prompt is read the lane is not the streams': beside others the maxima fit what is left, or host RAM holds whoever goes out)
+        if (sum > (admitted() > 0 ? total - lane_n : total) && sum > host) return false;
         const int64_t share = total / (admitted() + 1);
         std::vector<size_t> go;
         if (!room(i, now + extra, share, now <= share || waited >= quantum, now > share && waited >= starve, waited >= quantum, t, go)) return false;

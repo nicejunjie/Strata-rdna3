@@ -1846,7 +1846,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
 #if __has_include("strata/core/geometry_selected.hpp")
     if (st.kv_pages != nullptr) {}   // the pool holds other streams' cells
-    else
+    else if (st.kv_shared_cells && st.kv_int8 && !st.kv_hybrid && !st.kv_q4) {
+        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        cudaMemsetAsync(st.v_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+    } else
 #endif
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);

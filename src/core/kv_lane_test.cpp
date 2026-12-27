@@ -15,7 +15,8 @@ int main() {
         const int64_t n = rnd(40, 300), lane = std::min<int64_t>(n / 2, 8 * rnd(1, 8));
         const size_t N = (size_t) rnd(2, 8);
         T k;
-        k.init(1, n, rnd(0, 1) ? 4 * n : 0, N, seed % 3 == 0 ? seed : 0, 8, lane);
+        const int64_t hosts[3] = {0, n / 4, 4 * n};
+        k.init(1, n, hosts[rnd(0, 2)], N, seed % 3 == 0 ? seed : 0, 8, lane);
         std::map<int32_t, long> mem;                     // physical run -> what is in it
         std::vector<std::vector<long>> mine(N), out(N);  // what each stream wrote, by logical run
         long tag = 0;
@@ -38,6 +39,7 @@ int main() {
                 for (size_t q = 0; q < k.s[b].runs.size() && q < mine[b].size(); ++q) CHECK(mem[k.s[b].runs[q]] == mine[b][q]);
             }
             CHECK((int64_t) all.size() == n);
+            CHECK(k.host_used() <= k.host);   // whoever goes out has room in host RAM, also while a read holds the lane
             int32_t want = 1;
             for (const int32_t r : all) CHECK(r == want++);
         };
