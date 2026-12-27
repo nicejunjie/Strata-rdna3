@@ -99,11 +99,8 @@ How these were measured:
 - Speculative drafting with DFlash2 (8 draft tokens) on 1 and 2 GPUs.
 - The standard [`benchmarks/`](benchmarks/README.md) context sweep, prompt set v2. All 672 trials return the 3 audit numbers.
 
-Changes since the 2026-12-21 chart (mean over the 14 lengths; single points vary by the text of the reply):
-- **UD-IQ3_XXS decodes 9 to 17 % faster.** Its three expert products now run in one kernel (after #53). It is now about as fast as UD-IQ4_XS (4 % slower for code on 2 GPUs).
-- **UD-IQ4_XS decodes 5 % (English) and 13 % (code) faster** on 2 GPUs, 4 and 6 % on 1 GPU. UD-Q4_K_M gains 2 and 5 % on 2 GPUs.
-- **Prompts are read 2 to 3 % faster on 2 GPUs** (UD-Q8_K_XL: 5 to 16 % from 2K to 96K), and about 7 % faster at ≈1M on 1 GPU (UD-Q8_K_XL: 3 %).
-- **Slower:** UD-Q8_K_XL reads prompts of 128K and more 2 to 4 % slower on 2 GPUs, and 96K 3 % slower on 1 GPU. UD-Q4_K_M and UD-IQ4_XS read 1K 2 % slower on 1 GPU. The Q8 case is next on the list.
+Changes since the 2026-12-21 chart: UD-IQ3_XXS and UD-IQ4_XS decode faster. The two charts were measured five days apart, so small differences
+between them are not all the engine's. In same-day runs UD-Q8_K_XL on 2 GPUs reads prompts slower than the previous release; this is being looked at.
 
 On 2 GPUs, UD-Q8_K_XL steps down between 128K and 192K. Above 128K its K/V no longer fits next to the BF16 weights and the experts, so some
 experts are read from RAM.
