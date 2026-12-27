@@ -489,6 +489,7 @@ static constexpr int64_t kSoloResidentCells = 131072;
 static constexpr int64_t kReuseFloor = 64;   // --batch: a checkpoint of fewer tokens is not gone on from (a read's smallest chunk)
 static uint64_t g_kvp_cell_bytes = 0;
 static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for parked streams
+static constexpr int64_t kReadAheadMost = 2047;   // the longest prompt read ahead of its turn (the drafter taps from token 0 on)
 static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return " queue_len=2";   // (the queue is told without a shared pool too)
@@ -21024,7 +21025,10 @@ int main(int argc, char** argv) {
                         else { kvp.s[k].busy = true; if (!kvp_apply(ev, mv)) got = -1; }
                     }
                     if (got == 1 && g_kvv.cap > 0) {   // both heads on the cards where free cells suffice and the running streams keep room to grow
-                        static const bool always = [] { const char* v = std::getenv("STRATA_TEST_KV_HOST_READ"); return v != nullptr && v[0] == '1'; }();   // test only
+                        // [claude 12-27] a prompt too long for the read-ahead is read from host RAM too: the other card's head then takes no cells, so the pool's end can hold the read's
+                        // buffers (8K prompts in one piece instead of 2,048 tokens at a time).  A short one fits its own buffers either way, and the read-ahead needs the cells
+                        static const int test = [] { const char* v = std::getenv("STRATA_TEST_KV_HOST_READ"); return v == nullptr ? -1 : std::atoi(v); }();   // test only: 1 always, 0 only for want of cells
+                        const bool always = test == 1 || (test != 0 && n > kReadAheadMost);
                         const int64_t st = strata::core::KvTurns::runs_for(n);
                         int64_t more = 0;
                         for (size_t x = 0; x < kvp.s.size(); ++x) if (x != k && kvp.s[x].at == KvAt::live) more += kvp.growth(kvp.s[x]);
@@ -23232,7 +23236,7 @@ int main(int argc, char** argv) {
                 auto read_ahead_ok = [&]() -> bool {
                     return ahead_env && !g_kvv.host && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && req_imgs.empty() && fs_swap == nullptr &&
                            std::none_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return p.first_now == -4; }) &&   // (what it leaves in the buffers outlives the loan)
-                           stages.size() == 1 && n <= 2047 &&   // (2047: the drafter taps from token 0 on, for both prompts)
+                           stages.size() == 1 && n <= kReadAheadMost &&   // (2047: the drafter taps from token 0 on, for both prompts)
                            (!kvg.on || kvg.cells >= 4096);           // (cells below its floor never leave the elastic K/V)
                 };
                 auto read_ahead = [&](int64_t got) {
@@ -23263,7 +23267,7 @@ int main(int argc, char** argv) {
                             if ((sl.cached || sl.active) && !sl.ids.empty() && sl.ids.size() < nx.size() && sl.ids.size() >= 256 &&
                                 std::equal(sl.ids.begin(), sl.ids.end(), nx.begin())) return skip("a slot holds its conversation");
                     }
-                    if (m < 512 || m + 1 > 2047 || !sp.ahead_ready(m)) return skip("its length or the buffers");
+                    if (m < 512 || m + 1 > kReadAheadMost || !sp.ahead_ready(m)) return skip("its length or the buffers");
                     // every expert in VRAM: an expert from RAM goes through the stage's ring, which the help of the prompt before would still use
                     const auto have = [](const std::vector<int32_t>& t) { return (int64_t) std::count_if(t.begin(), t.end(), [](int32_t r) { return r >= 0; }); };
                     if (have(host_res) + have(host_res1) < g.n_layers * g.n_expert) return skip("experts in RAM");
