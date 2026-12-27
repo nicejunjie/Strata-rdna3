@@ -195,7 +195,7 @@ public:
 #if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-27] sessions that are views of the shared K/V pool (docs/MULTISTREAM-SOLO-POOL.md 14, 15): called on a quiet pair before a read of [a, b) begins
     /// (what the read needs of the other card's K/V head comes over) and after a layer-split one (what the other card needs of it goes there).  `pair`: run_tp.
-    enum class ViewStep { split_begin, split_end, pair_begin };
+    enum class ViewStep { split_begin, split_end, pair_begin, pair_end };   // (an _end also after a read that failed: b = a)
     static std::function<bool(ViewStep, int64_t a, int64_t b, std::string&)> on_view;
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -390,6 +390,10 @@ public:
     /// `exact`: chunks of `chunk` as it is (a part of a read whose chunk was evened out over the whole: segment_plan::tp_even_chunk).
     static bool run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                        int64_t min_last, std::string& err, bool exact = false);
+#if __has_include("strata/core/geometry_selected.hpp")
+    static bool run_tp_pair(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
+                       int64_t min_last, std::string& err, bool exact);   // run_tp without on_view
+#endif
     /// [claude 12-21] the TP read's exchange stream and its events, made now (run_tp made them at the first read: a first
     /// read at 256K with streamed batch slots came after the K/V switch had taken the VRAM, and hipStreamCreate
     /// crashed inside the runtime, SIGSEGV).  Called once at serve start-up, on the card's device.

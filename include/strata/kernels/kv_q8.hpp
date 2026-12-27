@@ -47,5 +47,9 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
 /// [claude 12-23] shared K/V pool: `bytes` (a multiple of 16) from every one of `n_layers` arrays, `pitch` bytes apart from `pool` on, packed one after
 /// the other `packed_pitch` bytes apart at `packed` - or back (`out` false).  One launch, on the default stream.
 void kv_run_pack(uint8_t* pool, uint64_t pitch, uint8_t* packed, uint64_t packed_pitch, uint64_t bytes, int n_layers, bool out);
+/// [claude 12-27] One array of one K/V head between a card's shared pool and a request's image in host RAM (its cells in order, `heads` heads a page), pages
+/// [q0, q0 + n) of `table`: `per` bytes a page and head, n_layers layers `pitch` / `ipitch` apart.  `out`: to host RAM.  On the default stream.
+void kv_image_move(uint8_t* pool, uint64_t pitch, uint8_t* image, uint64_t ipitch, const int32_t* table, int64_t q0, int64_t n, uint64_t per, int head, int heads,
+                   int n_layers, bool out);
 #endif
 }  // namespace strata::kernels

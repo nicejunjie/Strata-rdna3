@@ -375,6 +375,17 @@ void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink
 bool kv_view_open(QsaState& st, const KvSharedPool& pool, int64_t layer, const int32_t* host, int32_t* dev, int64_t stride, const int32_t* keys);
 /// The device tables' pages [p0, p1) of one state from its host table (on the state's device).
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1);
+/// [claude 12-27] A request's K/V in host RAM while its prompt is read and the cards have no room for both heads twice: every layer, both heads, cells in order
+/// (the layout of a streamed session's host copy, so the reader's own staging path reads and writes it).  Pinned once at the start.
+struct KvHostImage {
+    uint8_t* base = nullptr;
+    int64_t pages = 0;
+    uint64_t off[4] = {}, per[4] = {}, pitch = 0;   ///< k_q, v_q, k_scale, v_scale of a layer; bytes a page and head; bytes a layer
+};
+uint64_t kv_host_image_bytes(const ModelGeometry& g, int64_t n_layers, int64_t pages, KvHostImage* im);
+strata::kernels::KvHostPools kv_host_image_layer(const KvHostImage& im, int64_t layer);
+/// Pages [q0, q1) of one head of layers [lo, hi) between the current card's pool (through the device `table`) and the image; quiet card before, done after.
+bool kv_host_image_move(const KvSharedPool& pool, const int32_t* table, const KvHostImage& im, int head, int64_t q0, int64_t q1, int64_t lo, int64_t hi, bool out);
 /// [claude 12-23] Bytes of one run of `unit` pages over all layers (its image in host RAM).
 uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit);
 /// Queues on the current device's default stream: `n` runs (physical numbers, in units of `unit` pages) out of the pool into the host images `at`

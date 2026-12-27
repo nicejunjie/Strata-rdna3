@@ -1508,6 +1508,38 @@ bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from
         }
     return true;
 }
+uint64_t kv_host_image_bytes(const ModelGeometry& g, int64_t n_layers, int64_t pages, KvHostImage* im) {
+    const QsaShapes s = qsa_shapes(g);
+    const uint64_t cells = (uint64_t) s.page_size, codes = cells * (uint64_t) s.head_dim, scales = cells * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+    const uint64_t per[4] = {codes, codes, scales, scales};
+    uint64_t at = 0;
+    for (int a = 0; a < 4; ++a) {
+        if (im) { im->off[a] = at; im->per[a] = per[a]; }
+        at += (per[a] * (uint64_t) s.n_head_kv * (uint64_t) pages + 4095) / 4096 * 4096;
+    }
+    if (im) { im->pages = pages; im->pitch = at; }
+    return at * (uint64_t) n_layers;
+}
+strata::kernels::KvHostPools kv_host_image_layer(const KvHostImage& im, int64_t layer) {
+    uint8_t* const b = im.base + (uint64_t) layer * im.pitch;
+    strata::kernels::KvHostPools h;
+    h.k_q = (int8_t*) (b + im.off[0]); h.v_q = (int8_t*) (b + im.off[1]);
+    h.k_scale = (uint16_t*) (b + im.off[2]); h.v_scale = (uint16_t*) (b + im.off[3]);
+    return h;
+}
+bool kv_host_image_move(const KvSharedPool& pool, const int32_t* table, const KvHostImage& im, int head, int64_t q0, int64_t q1, int64_t lo, int64_t hi, bool out) {
+    if (q1 <= q0 || hi <= lo) return true;
+    if (im.base == nullptr || q0 < 0 || q1 > im.pages || lo < 0 || hi > (int64_t) pool.layers.size()) return false;
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    const uint64_t pitch = pool.layers.size() > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0;
+    for (size_t a = 0; a < 4; ++a) {
+        const uint64_t w = pool.arrays[a].second;   // a pool page (one head on the pair)
+        if (w != im.per[a] || w % 16 != 0) return false;
+        strata::kernels::kv_image_move(pool.range->base() + pool.arrays[(size_t) (kKvsArrays * lo) + a].first, pitch, im.base + (uint64_t) lo * im.pitch + im.off[a], im.pitch,
+                                       table, q0, q1 - q0, w, head, 2, (int) (hi - lo), out);
+    }
+    return cudaDeviceSynchronize() == cudaSuccess && cudaPeekAtLastError() == cudaSuccess;
+}
 bool kv_shared_send(const KvSharedPool& src, int sdev, const KvSharedPool& dst, int ddev, int64_t unit, const int32_t* from, const int32_t* to, int n,
                     int64_t lo, int64_t hi, bool cells, bool keys, uint8_t* sstage, uint8_t* dstage) {
     const int64_t L = (int64_t) src.layers.size();

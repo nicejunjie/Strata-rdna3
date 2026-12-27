@@ -242,6 +242,27 @@ void kv_run_pack(uint8_t* pool, uint64_t pitch, uint8_t* packed, uint64_t packed
     kv_run_pack_kernel<<<dim3(x, (unsigned) n_layers), 256>>>(pool, pitch, packed, packed_pitch, quads, out);
     check("kv_run_pack launch");
 }
+namespace {
+__global__ void kv_image_move_kernel(uint8_t* pool, uint64_t pitch, uint8_t* image, uint64_t ipitch, const int32_t* table, long long q0, uint64_t quads, uint64_t pq,
+                                     int head, int heads, bool out) {
+    uint4* const a = (uint4*) (pool + (uint64_t) blockIdx.y * pitch);
+    uint4* const b = (uint4*) (image + (uint64_t) blockIdx.y * ipitch);
+    for (uint64_t i = (uint64_t) blockIdx.x * 256 + threadIdx.x; i < quads; i += (uint64_t) gridDim.x * 256) {
+        const uint64_t q = (uint64_t) q0 + i / pq, in = i % pq;
+        uint4* const x = a + (uint64_t) table[q] * pq + in;
+        uint4* const y = b + (q * (uint64_t) heads + (uint64_t) head) * pq + in;
+        if (out) *y = *x; else *x = *y;
+    }
+}
+}  // namespace
+void kv_image_move(uint8_t* pool, uint64_t pitch, uint8_t* image, uint64_t ipitch, const int32_t* table, int64_t q0, int64_t n, uint64_t per, int head, int heads,
+                   int n_layers, bool out) {
+    if (n <= 0 || n_layers <= 0) return;
+    const uint64_t pq = per / 16, quads = (uint64_t) n * pq;
+    const unsigned x = (unsigned) std::min<uint64_t>((quads + 255) / 256, 64);
+    kv_image_move_kernel<<<dim3(x, (unsigned) n_layers), 256>>>(pool, pitch, image, ipitch, table, (long long) q0, quads, pq, head, heads, out);
+    check("kv_image_move launch");
+}
 #endif
 
 }  // namespace strata::kernels
