@@ -17138,7 +17138,15 @@ int main(int argc, char** argv) {
                                  "MTP drafter's%s (made again %d time(s), %.1f ms)\n", left > 0 ? ": NOT possible, still shared" : "", made,
                          std::chrono::duration<double, std::milli>(Clock::now() - s0).count());
         }
-        if (tp2 && !stages.empty() && o.batch > 0) {   // [claude 12-23] who shares a queue is decided by role, not by the queue count
+        if (tp2 && !stages.empty()) {   // [claude 12-23] who shares a queue is decided by role, not by the queue count
+            // [claude 12-26] one request at a time too: a new exchange stream at every read took the next hardware queue in turn, and in some starts that was
+            // the prompt's own.  An exchange then waits for the kernels ahead of it: UD-Q8_K_XL read 128K 13 % slower (13.7 s, not 12.1)
+            if (o.batch <= 0) {
+                std::string we;
+                bool wok = sp.tp_warm(we);
+                if (wok) { const strata::core::OnDevice on(stages[0]->dev); wok = stages[0]->sp.tp_warm(we); }
+                if (!wok) std::fprintf(stderr, "strata serve: %s (made at the first prompt read instead)\n", we.c_str());
+            }
             sp.tp_settle();
             { const strata::core::OnDevice on(stages[0]->dev); stages[0]->sp.tp_settle(); }
         }
