@@ -21117,9 +21117,13 @@ int main(int argc, char** argv) {
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
-            // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
-            // start of this prompt wins as before)
-            bool borrow = stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
+            // (a batch slot that holds a longer start of this prompt wins as before)
+#if __has_include("strata/core/geometry_selected.hpp")
+            constexpr bool stage_borrow = true;    // [claude 12-27] every stage's part up to the checkpoint
+#else
+            constexpr bool stage_borrow = false;   // (a layer split restores whole stage images only)
+#endif
+            bool borrow = (stage_borrow || stages.empty()) && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
             if (parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
@@ -21152,9 +21156,16 @@ int main(int argc, char** argv) {
             }
             if (borrow) {
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);
-                if (donor == nullptr ||
-                    !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                                                  err)) {
+                bool good = donor != nullptr && donor->stage_images.size() == stages.size() &&
+                            strata::core::conversation_snapshot_validate(
+                                *donor, ss, g, use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err);
+                for (size_t i = 0; good && i < stages.size(); ++i) {
+                    const strata::core::OnDevice on(stages[i]->dev);
+                    good = donor->stage_images[i].checkpoints.size() == donor->checkpoints.size() &&
+                           strata::core::conversation_snapshot_validate(donor->stage_images[i], stages[i]->ss, g,
+                        use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err);
+                }
+                if (!good) {
                     std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
                                          "(%s)\n", err.empty() ? "gone" : err.c_str());
                     borrow = false;
@@ -21315,7 +21326,7 @@ int main(int argc, char** argv) {
             // checkpoint come back.  This request writes the cells past it anyway, and growing the K/V for them could fail and end the engine
             bool part = false;
 #if __has_include("strata/core/geometry_selected.hpp")
-            part = incoming && stages.empty() && !parked.live && kvg.on && (int64_t) incoming->live.ids.size() + 256 > kvg.cells;
+            part = incoming && !parked.live && kvg.on && (int64_t) incoming->live.ids.size() + 256 > kvg.cells;
 #endif
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             if (incoming && !part && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
@@ -21327,18 +21338,40 @@ int main(int argc, char** argv) {
                 const strata::core::SavedConversation* donor = part ? &*incoming : conversations.find(parked.serial);   // (borrowed: still parked)
                 if (donor == nullptr ||
                     strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
-                                                                       use_mtp ? &mtp.kv_state() : nullptr, err) !=
+                                                                       use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
                     std::printf("ERR restoring a borrowed conversation prefix: %s\n",
                                 err.empty() ? "gone" : err.c_str());
                     return 1;
                 }
+                for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
+                    const strata::core::OnDevice on(stages[i]->dev);
+                    if (strata::core::conversation_snapshot_restore_prefix(donor->stage_images[i], parked.tokens, stages[i]->ss, g,
+                            use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
+                        strata::core::ConversationRestore::restored) {
+                        std::printf("ERR restoring a borrowed conversation prefix (stage CUDA%d): %s\n", stages[i]->dev, err.c_str());
+                        return 1;
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
+                }
                 // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
                 // parked.tokens is mounted below, as for any checkpoint resume)
                 checks.clear();
-                for (const ConvCheckpoint& c : donor->checkpoints)
-                    if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                if (stages.empty()) {
+                    for (const ConvCheckpoint& c : donor->checkpoints)
+                        if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                } else {   // each with its stage parts
+                    strata::core::ConversationCheckpointSplit cs;
+                    cs.parts.resize(stages.size());
+                    for (size_t k = 0; k < donor->checkpoints.size(); ++k) {
+                        const ConvCheckpoint& c = donor->checkpoints[k];
+                        if ((int64_t) c.ids.size() > parked.tokens || !starts_with(c.ids, c.imgs)) continue;
+                        cs.stage0.push_back(c);
+                        for (size_t i = 0; i < stages.size(); ++i) cs.parts[i].push_back(donor->stage_images[i].checkpoints[k]);
+                    }
+                    if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+                }
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
