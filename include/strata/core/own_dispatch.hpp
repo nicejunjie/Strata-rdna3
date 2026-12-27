@@ -289,7 +289,9 @@ private:
                 t.run[i] += (double) (t.ps[i].end_ts - t.ps[i].start_ts) / 100.0;
                 if (i > 0) t.gap[i] += ((double) t.ps[i].start_ts - (double) t.ps[i - 1].end_ts) / 100.0;
             }
-            if (++t.pn == 200) {
+            // STRATA_OWN_DISPATCH_PROF_N: windows a graph is summed over (batch windows change their layout often: few of each)
+            static const int most = [] { const char* v = std::getenv("STRATA_OWN_DISPATCH_PROF_N"); return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 200; }();
+            if (++t.pn == most) {
                 static int id = 0;
                 const std::string f = std::string(own_dispatch_prof()) + ".card" + std::to_string(device_) + ".g" + std::to_string(id++) + ".csv";
                 if (FILE* o = std::fopen(f.c_str(), "w")) {
