@@ -365,6 +365,9 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 }
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (m.slot_block == nullptr || m.n_slots <= 0) return;   // a state that is only read (its K/V in host RAM, no blocks of its own in VRAM)
+#endif
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
 }
