@@ -8413,7 +8413,19 @@ bool Prefill::run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::str
     return ok;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
 bool Prefill::run_rest(std::string& err) {
+    const int64_t a = held_.p0, b = held_.p0 + held_.T;
+    if (on_view && !on_view(ViewStep::split_begin, a, b, err)) return false;
+    const bool ok = run_rest_stages(err);
+    std::string e;
+    if (on_view && !on_view(ViewStep::split_end, a, b, e)) { if (ok) err = e; return false; }
+    return ok;
+}
+bool Prefill::run_rest_stages(std::string& err) {
+#else
+bool Prefill::run_rest(std::string& err) {
+#endif
     if (!held_.on) { err = "prefill: nothing is read ahead"; return false; }
     held_.on = false;
     Impl& m = *impl_;

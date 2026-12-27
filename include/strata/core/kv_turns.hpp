@@ -53,7 +53,7 @@ struct KvTurns {
     /// A loan that is out already is made longer when `from` is lower; a refusal leaves it as it was.
     bool lend(int32_t from) {
         if (!lent.empty() && lent_from <= from) { ++lend_n[0]; return true; }
-        for (const int32_t r : staged) if (r >= from) { ++lend_n[3]; return false; }
+        for (const std::vector<int32_t>* v : {&staged, &next_own, &next_staged}) for (const int32_t r : *v) if (r >= from) { ++lend_n[3]; return false; }
         int64_t tail = (int64_t) lent.size(), more = 0;
         const int64_t all = (int64_t) (free_runs.size() + lent.size());
         for (const Stream& x : s) {
@@ -84,7 +84,7 @@ struct KvTurns {
     /// suffice the ended conversations that are oldest go (`keep`[k]: not this one).  The caller copies every shift's bytes and writes the tables of `moved`.
     /// false: not possible, nothing changed.
     bool clear_end(int32_t from, const std::vector<char>& keep, std::vector<size_t>& evicted, std::vector<Shift>& shifts, std::vector<size_t>& moved) {
-        for (const int32_t r : staged) if (r >= from) return false;   // (the read that would borrow the end is writing there)
+        for (const std::vector<int32_t>* v : {&staged, &next_own, &next_staged}) for (const int32_t r : *v) if (r >= from) return false;   // (the read that would borrow the end is writing there)
         int64_t low = 0, there = 0, more = 0;
         for (const int32_t r : free_runs) low += r < from;
         for (const Stream& x : s) {
@@ -142,6 +142,26 @@ struct KvTurns {
         return true;
     }
     void stage_back() { free_runs.insert(free_runs.begin(), staged.begin(), staged.end()); staged.clear(); }
+    /// [claude 12-27] the next prompt, read ahead while the one before is still being read: runs that are nobody's yet, its own and its staging ones.  Free ones only.
+    std::vector<int32_t> next_own, next_staged;
+    int64_t next_held() const { return (int64_t) (next_own.size() + next_staged.size()); }
+    bool next_take(int64_t n) {
+        next_back();
+        if ((int64_t) free_runs.size() < 2 * n) return false;
+        for (int64_t i = 0; i < n; ++i) { next_own.push_back(pop_run()); next_staged.push_back(pop_run()); }
+        return true;
+    }
+    void next_back() {
+        for (std::vector<int32_t>* v : {&next_own, &next_staged}) { free_runs.insert(free_runs.begin(), v->begin(), v->end()); v->clear(); }
+    }
+    /// Its request came and has stream k: what was read ahead becomes the first runs of k and of what is staged for k.  false: k has too few of either
+    bool next_becomes(size_t k) {
+        if (next_own.empty() || s[k].runs.size() < next_own.size() || staged.size() < next_staged.size()) return false;
+        std::swap_ranges(next_own.begin(), next_own.end(), s[k].runs.begin());
+        std::swap_ranges(next_staged.begin(), next_staged.end(), staged.begin());
+        next_back();
+        return true;
+    }
     /// Stream `from`'s place, runs and turn become stream `to`'s (what `to` had left is given up): no cell moves.
     void hand_over(size_t from, size_t to) {
         if (from == to) return;

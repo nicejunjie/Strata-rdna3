@@ -7464,7 +7464,7 @@ int main(int argc, char** argv) {
                                 strata::core::QsaState& st = u->qsa_states[u->qsa_ord0 + q];
                                 const bool half = u == &tp_ss[r];
                                 good = st.n_pages == V.pages && strata::core::kv_view_open(st, kvp_mem[r], u->qsa_ord0 + q, half ? V.one[r].data() : V.two[r].data(),
-                                                                                          half ? V.d_one[r] : V.d_two[r], half ? 0 : V.pages, half ? nullptr : V.d_one[r]);
+                                                                                          half ? V.d_one[r] : V.d_two[r], half ? 0 : V.pages, half ? nullptr : V.d_two[r] + r * V.pages);
                             }
                     }
                     if (!good) {   // (some of them may be views already: no way back)
@@ -18419,6 +18419,31 @@ int main(int argc, char** argv) {
             tp_clean_turn = false;
             return true;
         };
+        // The first stage goes to the next prompt while the later one still reads this: card 0's two-head table names the runs taken for it (the pair's session
+        // on card 0 has the other table and stays with this request)
+        auto kvv_ahead_drop = [&] {
+            if (kvp.next_held() == 0) return;
+            { const strata::core::OnDevice on_0(tp_dev[0]); (void) cudaDeviceSynchronize(); }   // (its read may still be writing there)
+            kvp.next_back();
+        };
+        auto kvv_ahead = [&](int64_t m) -> bool {
+            KvViews& V = g_kvv;
+            kvv_ahead_drop();
+            if (!kvp.next_take(strata::core::KvTurns::runs_for(m))) return false;
+            const strata::core::OnDevice on_0(tp_dev[0]);
+            const int64_t ext = std::max<int64_t>(V.extent, (int64_t) kvp.next_own.size() * kvp_rp);
+            for (int64_t q = 0; q < ext; ++q) {
+                const size_t i = (size_t) (q / kvp_rp);
+                const bool in = i < kvp.next_own.size();
+                V.two[0][(size_t) q] = (int32_t) ((in ? (int64_t) kvp.next_own[i] * kvp_rp : 0) + q % kvp_rp);
+                V.two[0][(size_t) (V.pages + q)] = (int32_t) ((in ? (int64_t) kvp.next_staged[i] * kvp_rp : 0) + q % kvp_rp);
+            }
+            V.extent = ext;
+            const bool ok = cudaDeviceSynchronize() == cudaSuccess && cudaMemcpy(V.d_two[0], V.two[0].data(), (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                            cudaMemcpy(V.d_two[0] + V.pages, V.two[0].data() + V.pages, (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (!ok) kvp.next_back();
+            return ok;
+        };
         // runs [c0 / 1024, c1 / 1024) of `from` on card a -> of `to` on card b, layers [lo, hi) of the pool
         auto kvv_send = [&](int a, const std::vector<int32_t>& from, int b, const std::vector<int32_t>& to, int64_t c0, int64_t c1, int64_t lo, int64_t hi, bool cells, bool keys,
                             std::string& e) -> bool {
@@ -18469,6 +18494,7 @@ int main(int argc, char** argv) {
             const int64_t had = kvp.held((size_t) b), lane = kvp_lane_need(cells);
             std::vector<size_t> ev;
             std::vector<strata::core::KvTurns::Move> mv;
+            if (kvp.next_held() > 0 && kvp.admitted() == 0 && strata::core::KvTurns::runs_for(most) + lane + kvp.next_held() > kvp.total) kvv_ahead_drop();   // (nobody else would ever make room)
             if (!kvp.admit((size_t) b, strata::core::KvTurns::runs_for(cells), strata::core::KvTurns::runs_for(most), kvp_now(), waited, ev, mv, lane)) return 0;
             if (!kvp_apply(ev, mv) || !kvp_map((size_t) b, had > 0 && bs[(size_t) b].cached ? had : 0)) return -1;
             if (lane > 0) {
@@ -20896,6 +20922,7 @@ int main(int argc, char** argv) {
             if (g_kvv.on) {   // [claude 12-27] the request's cells: its seat's (admitted at its line), or a stream of its own for all it may write
                 const size_t k = admit_slot >= 0 ? (size_t) admit_slot : g_kvv.self;
                 const int64_t need = kvp_lane_need(n), all = strata::core::KvTurns::runs_for(n + max_new + 64);
+                if (admit_slot < 0) kvv_ahead_drop();
                 std::vector<char> keep(kvp.s.size(), 0);
                 keep[k] = 1;
                 if (admit_slot >= 0 && live_ok && g_kvv.owner == (int) g_kvv.self) keep[g_kvv.self] = 1;   // (it may go on from there)
@@ -21844,6 +21871,7 @@ int main(int argc, char** argv) {
                 sp.ahead_drop();
                 ra.on = false;
             }
+            if (g_kvv.on && resume != 0) kvv_ahead_drop();
 #endif
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
@@ -21851,7 +21879,9 @@ int main(int argc, char** argv) {
                 static const bool ra_drop = [] { const char* v = std::getenv("STRATA_TEST_AHEAD_DROP"); return v != nullptr && v[0] == '1'; }();   // test only: every second one
                 ra.use = ra.on && ra.cvec == want_cvec && admit_slot >= 0 && req_imgs.empty() && ra.ids.size() == cur.size() && std::equal(cur.begin(), cur.end(), ra.ids.begin()) &&
                          sp.ahead_held() && !(ra_drop && (ra.done + ra.dropped) % 2 == 1);
+                if (g_kvv.on && ra.use) ra.use = kvp.next_becomes((size_t) admit_slot) && kvv_bind((size_t) admit_slot);   // what was read ahead is its cells
                 if (ra.on && !ra.use) { ++ra.dropped; sp.ahead_drop(); }
+                if (!ra.use) kvv_ahead_drop();
                 ra.on = false;
                 if (!ra.use)
 #endif
@@ -23102,7 +23132,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 static const bool ahead_env = [] { const char* v = std::getenv("STRATA_READ_AHEAD"); return v == nullptr || v[0] != '0'; }();
                 auto read_ahead_ok = [&]() -> bool {
-                    return ahead_env && !g_kvv.on && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && req_imgs.empty() && fs_swap == nullptr &&
+                    return ahead_env && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && req_imgs.empty() && fs_swap == nullptr &&
                            std::none_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return p.first_now == -4; }) &&   // (what it leaves in the buffers outlives the loan)
                            stages.size() == 1 && n <= 2047 &&   // (2047: the drafter taps from token 0 on, for both prompts)
                            (!kvg.on || kvg.cells >= 4096);           // (cells below its floor never leave the elastic K/V)
@@ -23160,6 +23190,7 @@ int main(int argc, char** argv) {
                         if (!mv) { std::fprintf(stderr, "strata batch: read-ahead: %s\n", ae.c_str()); return; }   // A goes on as usual
                     }
                     ra.moved = true;
+                    if (g_kvv.on && !kvv_ahead(m)) return skip("no free cells");   // (the stages' own state is the next request's to start: ra.moved)
                     const auto ra1 = Clock::now();
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     cudaStreamSynchronize(main_stream);

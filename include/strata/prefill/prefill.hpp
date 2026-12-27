@@ -480,6 +480,7 @@ private:
     bool tp_active_ = false;
 #if __has_include("strata/core/geometry_selected.hpp")
     bool run_stages(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);   // run() without on_view
+    bool run_rest_stages(std::string& err);
 #endif
     int64_t tp_chunk_ = 0;
     int64_t tp_report_from_ = 0;            // the first prompt position the drafter's path reports (n - min_last)
