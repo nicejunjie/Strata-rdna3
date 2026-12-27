@@ -21154,15 +21154,21 @@ int main(int argc, char** argv) {
                 incoming.reset();
                 err.clear();
             }
+            // every stage's image holds the same checkpoints in the same order: only then can a prefix's be merged again
+            auto lined_up = [](const strata::core::SavedConversation& im) {
+                for (const auto& si : im.stage_images)
+                    if (!std::equal(si.checkpoints.begin(), si.checkpoints.end(), im.checkpoints.begin(), im.checkpoints.end(),
+                                    [](const auto& x, const auto& y) { return x.ids == y.ids; })) return false;
+                return true;
+            };
             if (borrow) {
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);
-                bool good = donor != nullptr && donor->stage_images.size() == stages.size() &&
+                bool good = donor != nullptr && donor->stage_images.size() == stages.size() && lined_up(*donor) &&
                             strata::core::conversation_snapshot_validate(
                                 *donor, ss, g, use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err);
                 for (size_t i = 0; good && i < stages.size(); ++i) {
                     const strata::core::OnDevice on(stages[i]->dev);
-                    good = donor->stage_images[i].checkpoints.size() == donor->checkpoints.size() &&
-                           strata::core::conversation_snapshot_validate(donor->stage_images[i], stages[i]->ss, g,
+                    good = strata::core::conversation_snapshot_validate(donor->stage_images[i], stages[i]->ss, g,
                         use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err);
                 }
                 if (!good) {
@@ -21326,7 +21332,7 @@ int main(int argc, char** argv) {
             // checkpoint come back.  This request writes the cells past it anyway, and growing the K/V for them could fail and end the engine
             bool part = false;
 #if __has_include("strata/core/geometry_selected.hpp")
-            part = incoming && !parked.live && kvg.on && (int64_t) incoming->live.ids.size() + 256 > kvg.cells;
+            part = incoming && !parked.live && kvg.on && lined_up(*incoming) && (int64_t) incoming->live.ids.size() + 256 > kvg.cells;
 #endif
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             if (incoming && !part && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
