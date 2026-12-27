@@ -1508,6 +1508,48 @@ bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from
         }
     return true;
 }
+bool kv_shared_send(const KvSharedPool& src, int sdev, const KvSharedPool& dst, int ddev, int64_t unit, const int32_t* from, const int32_t* to, int n,
+                    int64_t lo, int64_t hi, bool cells, bool keys, uint8_t* sstage, uint8_t* dstage) {
+    const int64_t L = (int64_t) src.layers.size();
+    if (n <= 0 || lo >= hi || (!cells && !keys)) return true;
+    if (lo < 0 || hi > L || dst.layers.size() != src.layers.size() || src.range == nullptr || dst.range == nullptr || sstage == nullptr || dstage == nullptr) return false;
+    for (int i = 0; i < n; ++i)
+        if (from[i] < 0 || to[i] < 0 || ((int64_t) from[i] + 1) * unit > src.pages || ((int64_t) to[i] + 1) * unit > dst.pages) return false;
+    const size_t a0 = cells ? 0 : 4, a1 = keys ? 5 : 4;
+    uint64_t one = 0;   // a layer's share of one run
+    for (size_t a = a0; a < a1; ++a) {
+        const uint64_t w = src.arrays[a].second * (uint64_t) unit;
+        if (w % 16 != 0 || dst.arrays[a].second != src.arrays[a].second) return false;
+        one += w;
+    }
+    const uint64_t R = one * (uint64_t) (hi - lo);
+    auto pack = [&](const KvSharedPool& pool, const int32_t* runs, uint8_t* stage, bool out) {
+        const uint64_t pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0;
+        for (int i = 0; i < n; ++i) {
+            uint64_t in = 0;
+            for (size_t a = a0; a < a1; ++a) {
+                const uint64_t w = pool.arrays[a].second * (uint64_t) unit;
+                strata::kernels::kv_run_pack(pool.range->base() + pool.arrays[(size_t) (kKvsArrays * lo) + a].first + (uint64_t) runs[i] * w, pitch,
+                                             stage + (uint64_t) i * R + in, one, w, (int) (hi - lo), out);
+                in += w;
+            }
+        }
+    };
+    {
+        const OnDevice on(sdev);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;   // (the reader's own stream wrote them)
+        pack(src, from, sstage, true);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    }
+    const OnDevice on(ddev);
+    uint8_t* at = sstage;
+    if (sdev != ddev) {
+        if (cudaMemcpyAsync(dstage, sstage, R * (uint64_t) n, cudaMemcpyDefault, nullptr) != cudaSuccess) return false;
+        at = dstage;
+    }
+    pack(dst, to, at, false);
+    return cudaDeviceSynchronize() == cudaSuccess && cudaPeekAtLastError() == cudaSuccess;
+}
 #endif
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {

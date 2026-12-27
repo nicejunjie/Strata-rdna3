@@ -382,6 +382,11 @@ uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit);
 bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out);
 /// [claude 12-25] The same, within the pool: `n` runs `from` to the runs `to` (none of them among `from`), by way of `stage`; no host memory.
 bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from, const int32_t* to, int n, uint8_t* stage);
+/// [claude 12-27] docs/MULTISTREAM-SOLO-POOL.md 14/15: runs `from` of the pool on card `sdev` -> runs `to` of the pool on card `ddev` (which may be the same card),
+/// layers [lo, hi) only; `cells`: K, V and their scales, `keys`: the block keys.  `sstage` / `dstage`: a buffer on each card for n whole runs.  Everything
+/// written to the source runs before the call is copied; the copy is complete on return.
+bool kv_shared_send(const KvSharedPool& src, int sdev, const KvSharedPool& dst, int ddev, int64_t unit, const int32_t* from, const int32_t* to, int n,
+                    int64_t lo, int64_t hi, bool cells, bool keys, uint8_t* sstage, uint8_t* dstage);
 #endif
 bool qsa_kv_elastic();
 #if __has_include("strata/core/geometry_selected.hpp")

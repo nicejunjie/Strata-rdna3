@@ -1156,6 +1156,11 @@ endif()
     target_link_libraries(hip_prefill_paged_keys PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_prefill_paged_keys COMMAND hip_prefill_paged_keys)
     set_tests_properties(hip_prefill_paged_keys PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(hip_kv_shared_send tests/hip/kv_shared_send.cpp)   # runs of the shared K/V pool between the cards
+    target_link_libraries(hip_kv_shared_send PRIVATE strata_core strata_hip_runtime)
+    add_test(NAME hip_kv_shared_send COMMAND hip_kv_shared_send)
+    set_tests_properties(hip_kv_shared_send PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_kv_shared_send)
     list(APPEND _strata_hip_tests hip_prefill_paged_keys)
     list(APPEND _strata_hip_tests hip_prefill_kv_head_pages)
     # S6: the AMD fast router against the portable kernel, bitwise
