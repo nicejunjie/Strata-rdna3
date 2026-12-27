@@ -17003,7 +17003,11 @@ int main(int argc, char** argv) {
                     }
                 // [claude 12-25] not for the pool's last third: a seat is worth 1 stream of 16 and gives back less than 1 % of the pool (Q4_K_M ended at 10
                 // seats for the last 4 %); streams whose contexts do not fit together change places through host RAM
-                while (n > std::max<size_t>(longs, 2) && reach(back) < want / 100 * enough) {
+                // [claude 12-27] owner: the requests asked for run side by side on every quant, none waits for a seat; contexts that do not fit together take turns
+                // in the pool.  STRATA_KV_POOL_QUEUE=1: the rule before (fewer seats, each with more of the pool; the other requests queue).  Without it seats go
+                // only where the pool could not even hold what every seat needs to work at all: a run and the one it grows into
+                static const bool queue = [] { const char* v = std::getenv("STRATA_KV_POOL_QUEUE"); return v != nullptr && v[0] == '1'; }();
+                while (n > 2 && (queue ? n > longs && reach(back) < want / 100 * enough : reach(back) < (int64_t) n * 2 * RC)) {
                     --n;
                     back[0] += seat_b[0][n];
                     back[1] += seat_b[1][n] + ring;
