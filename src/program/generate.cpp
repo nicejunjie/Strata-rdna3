@@ -18286,6 +18286,28 @@ int main(int argc, char** argv) {
         int64_t kvp_shifted = 0, kvp_shift_n = 0, kvp_too_large = 0;   // (reads whose buffers the lendable end cannot hold)
         uint64_t kvp_need_mib = 0;
         double kvp_shift_ms = 0;
+        // [claude 12-27] docs/MULTISTREAM-SOLO-POOL.md 14, 15.  The sessions' tables: stream k's runs and the staging runs.  Nothing of a read is in flight
+        auto kvv_tables = [&](size_t k) -> bool {
+            KvViews& V = g_kvv;
+            const std::vector<int32_t>&own = kvp.s[k].runs, &stg = kvp.staged;
+            const int64_t upto = std::min<int64_t>(V.pages, (int64_t) std::max(own.size(), stg.size()) * kvp_rp), ext = std::max(V.extent, upto);
+            auto at = [&](const std::vector<int32_t>& runs, int64_t q) { const size_t i = (size_t) (q / kvp_rp); return (int32_t) (i < runs.size() ? (int64_t) runs[i] * kvp_rp + q % kvp_rp : q % kvp_rp); };
+            for (int r = 0; r < 2; ++r) {
+                const strata::core::OnDevice on_r(tp_dev[r]);
+                for (int64_t q = 0; q < ext; ++q) {
+                    V.one[r][(size_t) q] = V.two[r][(size_t) (r * V.pages + q)] = at(own, q);
+                    V.two[r][(size_t) ((1 - r) * V.pages + q)] = at(stg, q);
+                }
+                bool ok = cudaDeviceSynchronize() == cudaSuccess;
+                if (ok && ext > 0)
+                    ok = cudaMemcpy(V.d_one[r], V.one[r].data(), (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                         cudaMemcpy(V.d_two[r], V.two[r].data(), (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                         cudaMemcpy(V.d_two[r] + V.pages, V.two[r].data() + V.pages, (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                if (!ok) { err = "K/V pool: a request's tables did not reach the cards"; return false; }
+            }
+            V.extent = upto;
+            return true;
+        };
         auto kvp_clear_end = [&](int32_t from) -> int {
             static const int mode = [] { const char* v = std::getenv("STRATA_KV_POOL_CLEAR"); return v && v[0] ? std::atoi(v) : 2; }();   // 0: never, 1: no conversation is dropped for it
             const bool on = mode != 0, shift_only = mode == 1;
@@ -18314,7 +18336,10 @@ int main(int argc, char** argv) {
             }
             if (!sync_all() || !ok) { err = "K/V pool: moving streams within the pool failed"; return -1; }
             if (!kvp_evicted(ev)) return -1;
-            for (const size_t b : moved) if (!kvp_map(b, 0)) return -1;
+            for (const size_t b : moved) {   // (index bs.size(): the request without a seat, which has the sessions' tables only)
+                if (b < bs.size() && !kvp_map(b, 0)) return -1;
+                if (g_kvv.on && g_kvv.owner == (int) b && !kvv_tables(b)) return -1;
+            }
             if (!sync_all()) { err = "K/V pool: device sync failed"; return -1; }
             ++kvp_shift_n;
             kvp_shifted += (int64_t) sh.size();
@@ -18392,26 +18417,9 @@ int main(int argc, char** argv) {
             g_kvv.pair_open = false;
             return true;
         };
-        // [claude 12-27] docs/MULTISTREAM-SOLO-POOL.md 14, 15.  The sessions' tables: stream k's runs and the staging runs.  Nothing of a read is in flight
         auto kvv_bind = [&](size_t k) -> bool {
+            if (!kvv_tables(k)) return false;
             KvViews& V = g_kvv;
-            const std::vector<int32_t>&own = kvp.s[k].runs, &stg = kvp.staged;
-            const int64_t upto = std::min<int64_t>(V.pages, (int64_t) std::max(own.size(), stg.size()) * kvp_rp), ext = std::max(V.extent, upto);
-            auto at = [&](const std::vector<int32_t>& runs, int64_t q) { const size_t i = (size_t) (q / kvp_rp); return (int32_t) (i < runs.size() ? (int64_t) runs[i] * kvp_rp + q % kvp_rp : q % kvp_rp); };
-            for (int r = 0; r < 2; ++r) {
-                const strata::core::OnDevice on_r(tp_dev[r]);
-                for (int64_t q = 0; q < ext; ++q) {
-                    V.one[r][(size_t) q] = V.two[r][(size_t) (r * V.pages + q)] = at(own, q);
-                    V.two[r][(size_t) ((1 - r) * V.pages + q)] = at(stg, q);
-                }
-                bool ok = cudaDeviceSynchronize() == cudaSuccess;
-                if (ok && ext > 0)
-                    ok = cudaMemcpy(V.d_one[r], V.one[r].data(), (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-                         cudaMemcpy(V.d_two[r], V.two[r].data(), (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-                         cudaMemcpy(V.d_two[r] + V.pages, V.two[r].data() + V.pages, (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess;
-                if (!ok) { err = "K/V pool: a request's tables did not reach the cards"; return false; }
-            }
-            V.extent = upto;
             V.owner = (int) k;
             V.both = V.own = 0;
             V.pair_open = false;
