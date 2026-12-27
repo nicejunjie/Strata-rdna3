@@ -258,6 +258,10 @@ struct QsaState {
     /// [claude 12-27] the K and V arrays share memory with the pool (the lane): other streams' cells may lie in them, so a new sequence clears only this
     /// state's scales (a cell it has not written then reads as 0 whatever its bytes are)
     bool kv_shared_cells = false;
+    /// [claude 12-27] A VIEW (kv_view_open): > 0: `page_table` / `kv_pages` hold one entry per (page, K/V head), a page there being one head wide
+    /// (QsaAttnPools::head_stride), and `key_table` (device) says where each block's key lies.  0: one entry a page
+    int32_t kv_head_stride = 0;
+    const int32_t* key_table = nullptr;
 #endif
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
@@ -306,6 +310,11 @@ inline void flat_keys_only(const QsaState& st, const char* where) {
     (void) st; (void) where;
 #endif
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+/// The device table that says in which row a block's key lies (null: row = block).
+inline const int32_t* qsa_key_table(const QsaState& st) { return st.kv_pages == nullptr ? nullptr : st.key_table != nullptr ? st.key_table : st.page_table; }
+#endif
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
@@ -359,6 +368,11 @@ bool kv_shared_tail(KvSharedPool& pool, int64_t first_page);
 int64_t kv_shared_tail_page(const KvSharedPool& pool, uint64_t bytes);
 /// The states initialised from now on take their K/V from `pool` (layer by layer) and `table` as their page table's host copy; null: their own again.
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages);
+/// [claude 12-27] docs/MULTISTREAM-SOLO-POOL.md 14: an elastic resident state gives its own K/V, keys and shadow back (its RoPE tables stay) and becomes a
+/// view of the pool's `layer`: only tables, no cell of its own.  Before anything is captured over the state.  `dev` / `host`: its table and the table's host
+/// copy, fixed addresses, st.n_pages entries (one-head states), or n_head_kv x st.n_pages (`stride` = st.n_pages: an entry per (page, head)); `keys`: the
+/// device table of its block keys (null: `dev`).  States that map another's chunks go first.  false: not such a state, nothing changed.
+bool kv_view_open(QsaState& st, const KvSharedPool& pool, int64_t layer, const int32_t* host, int32_t* dev, int64_t stride, const int32_t* keys);
 /// The device tables' pages [p0, p1) of one state from its host table (on the state's device).
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1);
 /// [claude 12-23] Bytes of one run of `unit` pages over all layers (its image in host RAM).

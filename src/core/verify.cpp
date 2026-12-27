@@ -126,7 +126,7 @@ strata::kernels::QsaIndexerBuffers indexer_of(const strata::core::QsaState& st) 
     strata::kernels::QsaIndexerBuffers b;
     b.tail = st.idx_tail; b.dead = st.idx_dead; b.pooled = st.idx_pooled; b.block_pos = st.idx_block_pos;
 #if __has_include("strata/core/geometry_selected.hpp")
-    if (st.kv_pages != nullptr) b.key_page = st.page_table;
+    b.key_page = strata::core::qsa_key_table(st);
 #endif
     return b;
 }

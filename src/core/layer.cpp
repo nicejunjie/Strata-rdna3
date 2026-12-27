@@ -679,6 +679,7 @@ struct ElasticPool {
     // pool, expert cache) owns and frees that chunk.  Freed here too, every run that reached the destructors released
     // it twice ("double free or corruption (!prev)" in libamdhip64 at exit, VmmRange::release from ~KvCard).
     std::vector<uint8_t> borrowed;
+    bool rope_only = false;                // [claude 12-27] its state is a view of the shared pool (kv_view_open): only the RoPE tables are here
     ElasticPool() = default;
     ElasticPool(const ElasticPool&) = delete;
     ~ElasticPool() {
@@ -689,6 +690,7 @@ struct ElasticPool {
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 #if STRATA_ELASTIC_IDX
+inline bool arr_gone(const ElasticPool& p, size_t a) { return p.rope_only && (a >= p.fill.size() || p.fill[a] == nullptr); }
 int32_t g_group_next = 0;   // [claude 12-17] the group the next session_init's pools join (qsa_kv_elastic_group_next)
 #endif
 /// [claude 12-17] a batch slot's pool (group >= 1): the calls without a group leave it alone
@@ -726,6 +728,7 @@ int64_t live_chunks(const ElasticPool& p, size_t a) {
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
     const uint64_t G = strata::core::vmm_granularity();
 #if STRATA_ELASTIC_IDX
+    if (arr_gone(p, a)) return 0;
     if (p.kv_cap >= 0 && a < p.n_kv) slots = p.kv_cap;   // [claude] C3: a streamed state's K/V arrays keep their slots
     if (a < p.extra.size()) slots += p.extra[a];
 #endif
@@ -745,7 +748,7 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
     int64_t slots = p.n_slots;
     for (size_t a = 0; a < p.off.size(); ++a) {
 #if STRATA_ELASTIC_IDX
-        if (kv_only ? a >= p.n_kv : (p.kv_cap >= 0 && a < p.n_kv)) continue;
+        if (arr_gone(p, a) || (kv_only ? a >= p.n_kv : (p.kv_cap >= 0 && a < p.n_kv))) continue;
 #endif
 #if STRATA_ELASTIC_IDX
         const int64_t c = live_chunks(p, a);
@@ -1135,6 +1138,7 @@ std::vector<KvPlanPos> qsa_kv_elastic_unmapped_grp(int dev, int32_t group) {
         const ElasticPool& p = *g_pools[pi];
         if (p.dev != dev || p.alias || p.group != group) continue;
         for (size_t a = 0; a < p.off.size(); ++a) {
+            if (arr_gone(p, a)) continue;
             const int64_t c0 = (int64_t) (p.off[a] / G);
             const int64_t extra = a < p.extra.size() ? p.extra[a] : 0;
             auto chunks_at = [&](int64_t s) { return (int64_t) (((uint64_t) (s + extra) * p.per_slot[a] + G - 1) / G); };
@@ -1426,6 +1430,35 @@ bool kv_shared_tail(KvSharedPool& pool, int64_t first_page) {
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages) {
     if (table != nullptr && sink_pages < 1) throw std::invalid_argument("kv_shared_bind: a shared K/V pool needs a sink run of a page at least");   // (a page number is taken modulo it)
     g_kvs_pool = pool; g_kvs_table = table; g_kvs_sink = sink_pages; g_kvs_layer = 0;
+}
+bool kv_view_open(QsaState& st, const KvSharedPool& pool, int64_t layer, const int32_t* host, int32_t* dev, int64_t stride, const int32_t* keys) {
+    if (st.kv_elastic < 0 || st.kv_mode != 0 || st.kv_pages != nullptr || !st.kv_int8 || st.kv_hybrid || st.kv_q4 || layer < 0 || (size_t) layer >= pool.layers.size() ||
+        host == nullptr || dev == nullptr || (stride != 0 && stride != st.n_pages) || cudaDeviceSynchronize() != cudaSuccess) return false;
+    const uint64_t G = vmm_granularity();
+    ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    p.rope_only = true;
+    for (size_t a = 0; a < p.off.size(); ++a) {
+        if (!arr_gone(p, a)) continue;
+        for (int64_t c = (int64_t) (p.off[a] / G); c < arr_end(p, a); ++c) {
+            const bool theirs = p.alias || ((size_t) c < p.borrowed.size() && p.borrowed[(size_t) c] != 0);
+            if (!p.range.mapped(c)) continue;
+            const VmmChunk h = p.range.unmap(c);
+            if (h != 0 && !theirs) vmm_chunk_free(h);
+        }
+        if (a < p.live.size()) p.live[a] = 0;
+    }
+    const KvSharedPool::Layer& l = pool.layers[(size_t) layer];
+    st.k_q = l.k_q; st.v_q = l.v_q; st.k_scale = l.k_scale; st.v_scale = l.v_scale; st.idx_pooled = l.key;
+#if STRATA_QSA_DPF_LAYOUT
+    st.idx_shadow = nullptr;
+#endif
+    st.kv_elastic = -1;
+    st.kv_pages = host;
+    st.page_table = dev;
+    st.map.page_table = dev;
+    st.kv_head_stride = (int32_t) stride;
+    st.key_table = keys;
+    return true;
 }
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1) {
     if (st.kv_pages == nullptr || p0 < 0 || p1 > st.n_pages || p0 > p1) return false;
@@ -1893,6 +1926,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
+#if __has_include("strata/core/geometry_selected.hpp")
+    pools.head_stride = st.kv_head_stride;
+#endif
     if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }

@@ -153,6 +153,11 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
 }  // namespace strata::metal_engine
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_PF_HEAD_STRIDE(st) , (st).kv_head_stride   // kv_append: a view of the shared K/V pool
+#else
+#define STRATA_PF_HEAD_STRIDE(st)
+#endif
 namespace strata::prefill {
 #if __has_include("strata/core/geometry_selected.hpp")
 static int64_t g_sel_reach = 0;   // [claude] q4ctx C6: Prefill::set_sel_reach
@@ -5743,7 +5748,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         else
                             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                      host_w, staged ? &m.stage : nullptr);
+                                      host_w, staged ? &m.stage : nullptr STRATA_PF_HEAD_STRIDE(st));
                         if (host_by_dma)
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
@@ -5753,8 +5758,10 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
 
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    strata::core::flat_keys_only(st, "prefill");
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+#if __has_include("strata/core/geometry_selected.hpp")
+                    ib.key_page = core::qsa_key_table(st);   // [claude 12-27] a view of the shared pool
+#endif
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
@@ -5792,16 +5799,18 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         // [claude] qsa-wmma: long calls on gfx1100 - the exact pre-filter (the same ids, qsa_select.hpp)
                         if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
                                                                                     steps0, nb, rows, m.cap, s, m.sel_scores,
-                                                                                    si_o + (t0 - o0) * m.cap, m.cs, active)) {
+                                                                                    si_o + (t0 - o0) * m.cap, m.cs, active, ib.key_page)) {
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
                                                                              steps0, nb, rows, s, m.sel_scores,
-                                                                             m.cs, active))
+                                                                             m.cs, active, ib.key_page)) {
+                            if (ib.key_page != nullptr) { err = "prefill: only the WMMA scorer reads the shared K/V pool's block keys (STRATA_SELECT_WMMA=1)"; return false; }
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb,
                                                               rows, s, m.sel_scores, m.cs, active);
+                        }
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
                                                         si_o + (t0 - o0) * m.cap, m.cs, active);
                         }
-                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb, rows, m.cap,
+                        if (ib.key_page == nullptr) strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb, rows, m.cap,
                                                     si_o + (t0 - o0) * m.cap, active, m.cs);   // [claude] qsa-wmma: env-gated
                     }
 #else
@@ -5916,7 +5925,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         else
                             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                      host_w, staged ? &m.stage : nullptr);
+                                      host_w, staged ? &m.stage : nullptr STRATA_PF_HEAD_STRIDE(st));
                         if (host_by_dma)
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
@@ -5931,8 +5940,10 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    strata::core::flat_keys_only(st, "prefill");
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+#if __has_include("strata/core/geometry_selected.hpp")
+                    ib.key_page = core::qsa_key_table(st);   // [claude 12-27] a view of the shared pool
+#endif
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
@@ -5970,16 +5981,18 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         // [claude] qsa-wmma: long calls on gfx1100 - the exact pre-filter (the same ids, qsa_select.hpp)
                         if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                                     steps0, nb, rows, m.cap, s, m.sel_scores,
-                                                                                    m.sel_ids + t0 * m.cap, m.cs, active)) {
+                                                                                    m.sel_ids + t0 * m.cap, m.cs, active, ib.key_page)) {
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                              steps0, nb, rows, s, m.sel_scores,
-                                                                             m.cs, active))
+                                                                             m.cs, active, ib.key_page)) {
+                            if (ib.key_page != nullptr) { err = "prefill: only the WMMA scorer reads the shared K/V pool's block keys (STRATA_SELECT_WMMA=1)"; return false; }
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                               rows, s, m.sel_scores, m.cs, active);
+                        }
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
                         }
-                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb, rows, m.cap,
+                        if (ib.key_page == nullptr) strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb, rows, m.cap,
                                                     m.sel_ids + t0 * m.cap, active, m.cs);   // [claude] qsa-wmma: env-gated
                     }
 #else
