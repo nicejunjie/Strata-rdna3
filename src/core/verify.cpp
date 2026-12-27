@@ -2707,6 +2707,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                 };
                 auto idx_select = [&](cudaStream_t ns) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (st.kv_pages != nullptr) {   // [claude 12-27] a view of the shared pool: the same scores, the keys found through its table
+                        const float *kp[strata::kernels::kScoreRowsMax], *kd[strata::kernels::kScoreRowsMax];
+                        const int32_t* pg[strata::kernels::kScoreRowsMax];
+                        for (int i = 0; i < n; ++i) { kp[i] = st.idx_pooled; kd[i] = st.idx_dead; pg[i] = qsa_key_table(st); }
+                        if (!qsa_block_scores_window(kp, kd, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, pg))
+                            throw std::runtime_error("verify: the shared pool's block keys cannot be scored");
+                        qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
+                        return;
+                    }
+#endif
                     flat_keys_only(st, "solo selection");
 #if STRATA_QSA_DPF_LAYOUT
                     // [claude lctx-20261211] DPF: the long windows' selection through the int8 shadow (the same ids)

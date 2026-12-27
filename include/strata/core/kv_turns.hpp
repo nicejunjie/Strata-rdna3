@@ -53,6 +53,7 @@ struct KvTurns {
     /// A loan that is out already is made longer when `from` is lower; a refusal leaves it as it was.
     bool lend(int32_t from) {
         if (!lent.empty() && lent_from <= from) { ++lend_n[0]; return true; }
+        for (const int32_t r : staged) if (r >= from) { ++lend_n[3]; return false; }
         int64_t tail = (int64_t) lent.size(), more = 0;
         const int64_t all = (int64_t) (free_runs.size() + lent.size());
         for (const Stream& x : s) {
@@ -83,6 +84,7 @@ struct KvTurns {
     /// suffice the ended conversations that are oldest go (`keep`[k]: not this one).  The caller copies every shift's bytes and writes the tables of `moved`.
     /// false: not possible, nothing changed.
     bool clear_end(int32_t from, const std::vector<char>& keep, std::vector<size_t>& evicted, std::vector<Shift>& shifts, std::vector<size_t>& moved) {
+        for (const int32_t r : staged) if (r >= from) return false;   // (the read that would borrow the end is writing there)
         int64_t low = 0, there = 0, more = 0;
         for (const int32_t r : free_runs) low += r < from;
         for (const Stream& x : s) {

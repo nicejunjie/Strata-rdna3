@@ -459,6 +459,23 @@ static int64_t g_kvp_cells = 0;   // the pool's cells (0: off)
 static bool g_kvp_asked = false;   // (set once, right after the defaults of the card and the pair)
 static int64_t g_kvp_lane = 0;   // [claude 12-23] cells of the pool that are the solo TP session's own first cells (0: none)
 static int64_t g_kvp_most = 0;    // the cells it has addresses for
+// [claude 12-27] NO K/V BESIDE THE POOL (docs/MULTISTREAM-SOLO-POOL.md 14, 15; STRATA_KV_VIEWS=1 while it is being built): the pair's own sessions - the two
+// stages', the two foreign ones, the pair's two - hold no cell; they are tables over the pool.  A request is read into its own runs; the other card's K/V head
+// goes into staging runs, given back when it has been read.  A request without a seat is one more stream of the ledger (`self`).
+struct KvViews {
+    bool on = false;
+    int64_t pages = 0, reach = 0;                       // entries a table; cells the RoPE tables hold
+    std::vector<int32_t> one[2], two[2];                // host: page -> run page (card r's head) | (head, page) -> page
+    int32_t *d_one[2] = {nullptr, nullptr}, *d_two[2] = {nullptr, nullptr};
+    uint8_t* stage[2] = {nullptr, nullptr};             // kKvpStage runs on their way
+    size_t self = 0;                                    // the ledger's stream for a request without a seat
+    int owner = -1;                                     // whose runs the tables name
+    int64_t extent = 0;                                 // pages of the tables that are not the sink's
+    int64_t both = 0, own = 0;                          // cells [0, x) whose other head is in this card's staging runs: every layer's | the card's own stage's
+    bool pair_open = false;                             // a pair read began at `both`: where the next step starts, all before it is there
+    int64_t fetched = 0, settled = 0; double ms = 0;    // runs brought over
+};
+static KvViews g_kvv;
 // [claude 12-22] The pool is filled last, from what is left; so what takes "the free VRAM" before it has a measure of its own while a pool is on: the
 // prompt path borrows cache slots (never buffers of its own), the prompt's expert pool and the solo session together take what 128K cells of
 // solo K/V need (the first is the second's donor) - as much as the 4-slot build before the pool gave them.
@@ -7426,6 +7443,37 @@ int main(int argc, char** argv) {
                                          "through both)\n", (long long) lane, (long long) (kvp_mem[0].lane_page / kvp_rp),
                                  (long long) ((kvp_mem[0].lane_page + kvp_mem[0].lane_pages) / kvp_rp - 1),
                                  (double) kvp_mem[0].lane_pages * (double) (kvp_mem[0].arrays[0].second + kvp_mem[0].arrays[1].second) * (double) nq / 1048576.0);
+                if (ok && num("STRATA_KV_VIEWS", 0) == 1 && lane == 0 && tp_on && stages.size() == 1) {   // before anything is captured over these sessions
+                    KvViews& V = g_kvv;
+                    strata::core::SessionState* own[2] = {&ss, &stages[0]->ss};
+                    V.pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+                    bool good = tp_dev[0] == 0 && tp_dev[1] == stages[0]->dev;
+                    for (int r = 0; r < 2 && good; ++r) {
+                        const strata::core::OnDevice on_r(tp_dev[r]);
+                        V.one[r].resize((size_t) V.pages); V.two[r].resize((size_t) (2 * V.pages));
+                        for (int64_t q = 0; q < V.pages; ++q) V.one[r][(size_t) q] = V.two[r][(size_t) q] = V.two[r][(size_t) (V.pages + q)] = (int32_t) (q % kvp_rp);
+                        good = cudaMalloc((void**) &V.d_one[r], V.one[r].size() * 4) == cudaSuccess && cudaMalloc((void**) &V.d_two[r], V.two[r].size() * 4) == cudaSuccess &&
+                               cudaMalloc((void**) &V.stage[r], kKvpStage * strata::core::kv_shared_run_bytes(kvp_mem[r], kvp_rp)) == cudaSuccess &&
+                               cudaMemcpy(V.d_one[r], V.one[r].data(), V.one[r].size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                               cudaMemcpy(V.d_two[r], V.two[r].data(), V.two[r].size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                    }
+                    for (int r = 0; r < 2 && good; ++r) {   // the foreign session first: its chunks are the pair session's
+                        const strata::core::OnDevice on_r(tp_dev[r]);
+                        for (strata::core::SessionState* u : {dp_on ? &dp_ss[r] : nullptr, own[r], &tp_ss[r]})
+                            for (int64_t q = 0; good && u != nullptr && u->qsa_states != nullptr && q < u->qsa_alloc; ++q) {
+                                strata::core::QsaState& st = u->qsa_states[u->qsa_ord0 + q];
+                                const bool half = u == &tp_ss[r];
+                                good = st.n_pages == V.pages && strata::core::kv_view_open(st, kvp_mem[r], u->qsa_ord0 + q, half ? V.one[r].data() : V.two[r].data(),
+                                                                                          half ? V.d_one[r] : V.d_two[r], half ? 0 : V.pages, half ? nullptr : V.d_one[r]);
+                            }
+                    }
+                    if (!good) {   // (some of them may be views already: no way back)
+                        std::fprintf(stderr, "strata generate: the pair's sessions could not become views of the shared K/V pool%s\n", vram_free_note().c_str());
+                        return 1;
+                    }
+                    V.on = true;
+                    std::fprintf(stderr, "strata generate: shared K/V pool: no K/V beside it: every request is read into its own cells\n");
+                }
                 if (ok) { g_kvp_cells = open; g_kvp_most = cells; }
                 else for (int r = 0; r < 2; ++r) { const strata::core::OnDevice on_r(tp_dev[r]); strata::core::kv_shared_close(kvp_mem[r]); }
                 if (g_kvp_cells > 0) {
@@ -14102,6 +14150,9 @@ int main(int argc, char** argv) {
 #endif
             tp_moved_cells = want_tp ? cells : -1;
             tp_state_tp = want_tp;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (want_tp && std::exchange(g_kvv.pair_open, false)) g_kvv.both = g_kvv.own = std::max(g_kvv.both, cells);   // (the windows write one head a card)
+#endif
             static const bool tp_say = std::getenv("STRATA_TP_TIMING") != nullptr;
             if (tp_say) std::fprintf(stderr, "strata tp: state %s in %.1f ms (%lld cells)\n", want_tp ? "to the TP sessions" : "back to the stages",
                                      std::chrono::duration<double, std::milli>(Clock::now() - h0).count(), (long long) cells);
@@ -14406,6 +14457,9 @@ int main(int argc, char** argv) {
 #endif
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (g_kvv.on) return true;   // [claude 12-27] its cells are the pool's, and an image of them is not written yet: they stay there until someone needs the room
+#endif
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
             // Named, so a stall report says "parking"; its copies beat (conversation_copy.hpp), so the watchdog
@@ -16657,6 +16711,19 @@ int main(int argc, char** argv) {
             }
         }
         // [claude] q4ctx: the elastic K/V on the pair starts here, each card's cache giving room below its loan
+        if (g_kvv.on) {   // [claude 12-27] nothing grows: the sessions' only elastic tables are RoPE's, all of a request's length at once
+            const int64_t to = std::min<int64_t>(o.max_context, std::max<int64_t>(g_ms_slot_ctx + 1024, g_q4ctx_kv_floor));
+            bool ok = true;
+            for (int r = 0; r < 2 && ok; ++r) {
+                const strata::core::OnDevice on_r(tp_dev[r]);
+                ok = strata::core::qsa_kv_elastic_grow_dev(to, [] { return (strata::core::VmmChunk) 0; }, tp_dev[r]);
+            }
+            ok = ok && strata::core::qsa_kv_elastic_plan_close();
+            if (!ok) { std::fprintf(stderr, "strata serve: shared K/V pool: the RoPE tables did not fit%s\n", vram_free_note().c_str()); return 1; }
+            g_kvv.reach = kvg.cells = to;
+            g_ms_solo_cap = to;
+            if (kvs_on_cells) kvs_on_cells();
+        } else
         if (tp2 && stages.size() == 1 && strata::core::qsa_kv_elastic() && !host_res.empty() && !host_res1.empty() &&
             srcp != nullptr && d_res != nullptr && stages[0]->d_res != nullptr && xcache.vmm_range() != nullptr &&
             stages[0]->cache.vmm_range() != nullptr) {
@@ -16995,14 +17062,25 @@ int main(int argc, char** argv) {
                 ok = strata::core::kv_shared_extend(kvp_mem[r], (to + RC + g_kvp_lane) / page, poison);
             }
             if (ok) g_kvp_cells = std::max(g_kvp_cells, to);   // (else the cells both cards have had from the start)
+            if (g_kvv.on) {   // [claude 12-27] while a prompt is read it takes its cells twice (staging)
+                const int64_t most = g_kvp_cells / 2 / RC * RC;
+                if (most < g_ms_slot_ctx) {
+                    std::fprintf(stderr, "strata serve: shared K/V pool: a request holds up to %lld cells (half the pool: its prompt's staging is as large)\n", (long long) most);
+                    g_ms_slot_ctx = most;
+                    for (int64_t& c : g_ms_seat_ctx) c = std::min<int64_t>(c, most);
+                }
+                g_ms_solo_cap = std::min<int64_t>(g_kvv.reach, most);
+            }
             if (g_kvp_cells < g_ms_slot_ctx) {   // [claude 12-27] one request can have the whole pool, no more: the server sends a longer one alone
                 std::fprintf(stderr, "strata serve: shared K/V pool: a seat holds %lld cells, all of the pool, instead of %lld; a longer request runs alone\n",
                              (long long) g_kvp_cells, (long long) g_ms_slot_ctx);
                 g_ms_slot_ctx = g_kvp_cells;
                 for (int64_t& c : g_ms_seat_ctx) c = std::min<int64_t>(c, g_kvp_cells);
             }
-            kvp.init(1, (g_kvp_cells + g_kvp_lane) / RC, host_runs, bslot_ss[0].size(), poison ? 20261222u : 0u,
+            kvp.init(1, (g_kvp_cells + g_kvp_lane) / RC, host_runs, bslot_ss[0].size() + (g_kvv.on ? 1 : 0), poison ? 20261222u : 0u,
                      (int32_t) (kvp_mem[0].lane_page / kvp_rp), g_kvp_lane / RC);
+            g_kvv.self = bslot_ss[0].size();
+            kvp.lanes = (int64_t) bslot_ss[0].size();
             // [claude 12-24] a long prompt's read buffers at the pool's end while no stream needs it: the read lends no expert slots, so none is copied
             // back behind it (57 of 440 ms at 2.8K, 99 of 815 ms at 6.7K).  Mapped here once.  STRATA_KV_POOL_LEND=0: always the expert cache's slots
             if (const char* v = std::getenv("STRATA_KV_POOL_LEND"); !(v != nullptr && v[0] == '0')) {
@@ -18098,6 +18176,7 @@ int main(int argc, char** argv) {
         };
         auto kvp_evicted = [&](const std::vector<size_t>& ev) -> bool {
             for (const size_t v : ev) {
+                if (v >= bs.size()) continue;   // (the request without a seat that ended: the next one sees that its cells are gone)
                 BSlot& x = bs[v];
                 x.cached = false; x.partial = false; x.ids.clear(); x.checks.clear();
                 if (!kvp_map(v, 0)) return false;
@@ -18250,6 +18329,7 @@ int main(int argc, char** argv) {
         // how many of the lane's runs a request of `cells` cells writes: whole chunks of the mapping (the pair read's two halves share them chunk by chunk);
         // all of them where the session's K/V streams from host RAM or changes its form (then every resident page is written)
         auto kvp_lane_need = [&](int64_t cells) -> int64_t {
+            if (g_kvv.on) return strata::core::KvTurns::runs_for(cells);   // the staging runs of its read
             const int64_t all = g_kvp_lane / strata::core::KvTurns::kRunCells;
             if (all == 0) return 0;
             const bool streamed = kvs_at > 0 && tp_ss[0].qsa_states[tp_ss[0].qsa_primary()].kv_mode == 1;
@@ -18263,6 +18343,7 @@ int main(int argc, char** argv) {
             if (n <= 0) return 1;
             const auto t0 = Clock::now();
             std::vector<size_t> ev, moved;
+            if (g_kvv.on) return !kvp.stage(n, keep, ev) ? 0 : kvp_evicted(ev) ? 1 : -1;
             std::vector<strata::core::KvTurns::Shift> sh;
             if (!kvp.lane_lend(n, keep, ev, sh, moved)) return 0;
             // what the pair's session holds from the request before is not relied on: streams may have written there since
@@ -18298,12 +18379,87 @@ int main(int argc, char** argv) {
             return 1;
         };
         auto kvp_lane_end = [&]() -> bool {   // only once nothing on either card can write the pair's session any more
-            if (kvp.lane_lent.empty()) return true;
+            const bool self = g_kvv.on && kvp.s[g_kvv.self].at == KvAt::live;
+            if (kvp.lane_lent.empty() && kvp.staged.empty() && !self) return true;
             for (PfPart& p : pf_parts)
                 if (p.first_now == -4 && !p.sp->settle()) { err = "a prompt read's stream failed as its cells went back to the K/V pool"; return false; }
             std::string we;
             if (!tpv[0].wait_commit(we)) { err = we; return false; }
             kvp.lane_back();
+            kvp.stage_back();
+            if (self) { kvp.s[g_kvv.self].busy = false; kvp.idle(g_kvv.self, kvp_now()); }   // (its conversation stays until someone needs the cells)
+            g_kvv.both = g_kvv.own = 0;
+            g_kvv.pair_open = false;
+            return true;
+        };
+        // [claude 12-27] docs/MULTISTREAM-SOLO-POOL.md 14, 15.  The sessions' tables: stream k's runs and the staging runs.  Nothing of a read is in flight
+        auto kvv_bind = [&](size_t k) -> bool {
+            KvViews& V = g_kvv;
+            const std::vector<int32_t>&own = kvp.s[k].runs, &stg = kvp.staged;
+            const int64_t upto = std::min<int64_t>(V.pages, (int64_t) std::max(own.size(), stg.size()) * kvp_rp), ext = std::max(V.extent, upto);
+            auto at = [&](const std::vector<int32_t>& runs, int64_t q) { const size_t i = (size_t) (q / kvp_rp); return (int32_t) (i < runs.size() ? (int64_t) runs[i] * kvp_rp + q % kvp_rp : q % kvp_rp); };
+            for (int r = 0; r < 2; ++r) {
+                const strata::core::OnDevice on_r(tp_dev[r]);
+                for (int64_t q = 0; q < ext; ++q) {
+                    V.one[r][(size_t) q] = V.two[r][(size_t) (r * V.pages + q)] = at(own, q);
+                    V.two[r][(size_t) ((1 - r) * V.pages + q)] = at(stg, q);
+                }
+                bool ok = cudaDeviceSynchronize() == cudaSuccess;
+                if (ok && ext > 0)
+                    ok = cudaMemcpy(V.d_one[r], V.one[r].data(), (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                         cudaMemcpy(V.d_two[r], V.two[r].data(), (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                         cudaMemcpy(V.d_two[r] + V.pages, V.two[r].data() + V.pages, (size_t) ext * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                if (!ok) { err = "K/V pool: a request's tables did not reach the cards"; return false; }
+            }
+            V.extent = upto;
+            V.owner = (int) k;
+            V.both = V.own = 0;
+            V.pair_open = false;
+            tp_turn_clean = tp_clean_cells = tp_moved_cells = -1;
+            tp_clean_turn = false;
+            return true;
+        };
+        // runs [c0 / 1024, c1 / 1024) of `from` on card a -> of `to` on card b, layers [lo, hi) of the pool
+        auto kvv_send = [&](int a, const std::vector<int32_t>& from, int b, const std::vector<int32_t>& to, int64_t c0, int64_t c1, int64_t lo, int64_t hi, bool cells, bool keys,
+                            std::string& e) -> bool {
+            const int64_t RC = strata::core::KvTurns::kRunCells, i1 = strata::core::KvTurns::runs_for(c1);
+            if (c1 <= c0) return true;
+            if (i1 > (int64_t) from.size() || i1 > (int64_t) to.size()) { e = "K/V pool: a prompt read is past its cells"; return false; }
+            const auto t0 = Clock::now();
+            for (int64_t i = c0 / RC; i < i1; i += (int64_t) kKvpStage) {
+                const int n = (int) std::min<int64_t>((int64_t) kKvpStage, i1 - i);
+                if (!strata::core::kv_shared_send(kvp_mem[a], tp_dev[a], kvp_mem[b], tp_dev[b], kvp_rp, from.data() + i, to.data() + i, n, lo, hi, cells, keys, g_kvv.stage[a], g_kvv.stage[b])) {
+                    e = "K/V pool: cells did not get from card to card";
+                    return false;
+                }
+            }
+            g_kvv.ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            return true;
+        };
+        if (g_kvv.on) strata::prefill::Prefill::on_view = [&](strata::prefill::Prefill::ViewStep step, int64_t a, int64_t b, std::string& e) -> bool {
+            using VS = strata::prefill::Prefill::ViewStep;
+            KvViews& V = g_kvv;
+            if (V.owner < 0) { e = "K/V pool: a read without cells"; return false; }
+            const std::vector<int32_t>&own = kvp.s[(size_t) V.owner].runs, &stg = kvp.staged;
+            const int64_t cut = ss.qsa_ord0 + ss.qsa_alloc, all = (int64_t) kvp_mem[0].layers.size();   // the first stage's layers come first
+            const int64_t lo[2] = {0, cut}, hi[2] = {cut, all};
+            if (step == VS::split_end) {   // what card r read alone: the other card's head, and the keys
+                for (int r = 0; r < 2; ++r)
+                    if (!kvv_send(r, stg, 1 - r, own, a, b, lo[r], hi[r], true, false, e) || !kvv_send(r, own, 1 - r, own, a, b, lo[r], hi[r], false, true, e)) return false;
+                V.settled += strata::core::KvTurns::runs_for(b - a);
+                V.own = b;
+                return true;
+            }
+            if (std::exchange(V.pair_open, false)) V.both = V.own = std::max(V.both, a);
+            V.both = std::min(V.both, a);
+            V.own = std::max(V.both, std::min(V.own, a));
+            const bool pair = step == VS::pair_begin;
+            const int64_t from = pair ? V.both : V.own;
+            for (int r = 0; r < 2; ++r)   // card r lacks the other's head of the cells before a
+                if (!kvv_send(1 - r, own, r, stg, from, a, pair ? 0 : lo[r], pair ? all : hi[r], true, false, e)) return false;
+            if (a > from) V.fetched += strata::core::KvTurns::runs_for(a - from);
+            V.own = a;
+            if (pair) { V.both = a; V.pair_open = true; }
             return true;
         };
         auto kvp_admit = [&](int b, int64_t cells, int64_t most, double waited) -> int {
@@ -18327,7 +18483,7 @@ int main(int argc, char** argv) {
             using strata::core::KvTurns;
             if (!in_prompt_read && !kvp_loan_end()) return false;
             if (!kvp_sync(admit_slot)) return false;
-            std::vector<int64_t> need(bs.size(), 0), had(bs.size(), 0);
+            std::vector<int64_t> need(kvp.s.size(), 0), had(kvp.s.size(), 0);
             for (size_t b = 0; b < bs.size(); ++b) {
                 had[b] = kvp.held(b);
                 if (bs[b].active) need[b] = KvTurns::runs_for(bs[b].p + strata::kernels::kVerifyMaxT + 1);
@@ -20737,6 +20893,40 @@ int main(int argc, char** argv) {
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
 #if __has_include("strata/core/geometry_selected.hpp")
+            if (g_kvv.on) {   // [claude 12-27] the request's cells: its seat's (admitted at its line), or a stream of its own for all it may write
+                const size_t k = admit_slot >= 0 ? (size_t) admit_slot : g_kvv.self;
+                const int64_t need = kvp_lane_need(n), all = strata::core::KvTurns::runs_for(n + max_new + 64);
+                std::vector<char> keep(kvp.s.size(), 0);
+                keep[k] = 1;
+                if (admit_slot >= 0 && live_ok && g_kvv.owner == (int) g_kvv.self) keep[g_kvv.self] = 1;   // (it may go on from there)
+                int got = 0;
+                while (got == 0) {
+                    std::string we;
+                    if (!kvp_loan_end() || !tpv[0].wait_commit(we) || !kvp_sync(admit_slot)) { std::printf("ERR %s\n", we.empty() ? err.c_str() : we.c_str()); return 1; }
+                    got = 1;
+                    if (admit_slot < 0 && kvp.s[k].at != KvAt::live) {
+                        std::vector<size_t> ev;
+                        std::vector<strata::core::KvTurns::Move> mv;
+                        if (!kvp.admit(k, all, all, kvp_now(), 1e9, ev, mv, need)) got = 0;
+                        else { kvp.s[k].busy = true; if (!kvp_apply(ev, mv)) got = -1; }
+                    }
+                    if (got == 1) got = kvp_lane_begin(need, keep);
+                    if (got == 0 && keep[g_kvv.self] != 0 && admit_slot >= 0) { keep[g_kvv.self] = 0; got = kvp_lane_begin(need, keep); }
+                    if (got == 0) {
+                        if (!batch_on()) break;
+                        if (!batch_step()) return 1;
+                    }
+                }
+                if (got < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (got == 0) { std::printf("ERR the request is larger than the K/V pool\n"); continue; }
+                // the conversation the sessions were left with is there only while its own cells are: a seat's belong to the seat
+                if (g_kvv.owner != (int) g_kvv.self || kvp.s[g_kvv.self].at == KvAt::none) {
+                    live_ok = live_promo = false;
+                    checks.clear();
+                    tail_ckpt_len = -1;
+                }
+                if (!kvv_bind(k)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+            }
             if (g_kvp_lane > 0) {   // [claude 12-27] the lane for all this request writes: a request without a slot runs its windows there too, so all of it
                 const int64_t need = admit_slot >= 0 ? kvp_lane_need(n) : g_kvp_lane / strata::core::KvTurns::kRunCells;
                 if ((int64_t) kvp.lane_lent.size() < need) {
@@ -21374,6 +21564,14 @@ int main(int argc, char** argv) {
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
             gap_mark("the outgoing conversation parked");
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (g_kvv.on && slot_source < 0 && resume > 0 && g_kvv.owner != (int) g_kvv.self) {   // it goes on from the request without a seat: those cells, inside each card
+                const std::vector<int32_t>&from = kvp.s[g_kvv.self].runs, &to = kvp.s[(size_t) g_kvv.owner].runs;
+                for (int r = 0; r < 2; ++r)
+                    if (!kvv_send(r, from, r, to, 0, resume, 0, (int64_t) kvp_mem[r].layers.size(), true, true, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+            }
+            if (g_kvv.on && admit_slot >= 0 && admit_slot != slot_source) bs[(size_t) admit_slot].cached = false;   // (its cells are this request's now)
 #endif
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
@@ -22904,7 +23102,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 static const bool ahead_env = [] { const char* v = std::getenv("STRATA_READ_AHEAD"); return v == nullptr || v[0] != '0'; }();
                 auto read_ahead_ok = [&]() -> bool {
-                    return ahead_env && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && req_imgs.empty() && fs_swap == nullptr &&
+                    return ahead_env && !g_kvv.on && tp_on && admit_slot >= 0 && resume == 0 && !tp_state_tp && !piped && req_imgs.empty() && fs_swap == nullptr &&
                            std::none_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return p.first_now == -4; }) &&   // (what it leaves in the buffers outlives the loan)
                            stages.size() == 1 && n <= 2047 &&   // (2047: the drafter taps from token 0 on, for both prompts)
                            (!kvg.on || kvg.cells >= 4096);           // (cells below its floor never leave the elastic K/V)

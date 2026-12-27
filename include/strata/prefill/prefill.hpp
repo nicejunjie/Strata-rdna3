@@ -193,6 +193,12 @@ public:
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 #if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-27] sessions that are views of the shared K/V pool (docs/MULTISTREAM-SOLO-POOL.md 14, 15): called on a quiet pair before a read of [a, b) begins
+    /// (what the read needs of the other card's K/V head comes over) and after a layer-split one (what the other card needs of it goes there).  `pair`: run_tp.
+    enum class ViewStep { split_begin, split_end, pair_begin };
+    static std::function<bool(ViewStep, int64_t a, int64_t b, std::string&)> on_view;
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
     /// [claude 12-24] read-ahead of a layer split: run_ahead reads a one-chunk prompt through this (first) stage only and keeps
     /// its rows; run_rest hands them to the stage after it and waits for the end.  Together they are run().  In between the
     /// session of this stage holds that prompt's layers, and the later stage may still be reading the prompt before it.
@@ -472,6 +478,9 @@ private:
     // [claude] TP prefill (run_tp): this run's mode, the chunk counter the exchanges are numbered by, the drafter's tail,
     // which experts this GPU computes ([l * n_expert + e] = 1), the GDN head halves' hand-back
     bool tp_active_ = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool run_stages(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);   // run() without on_view
+#endif
     int64_t tp_chunk_ = 0;
     int64_t tp_report_from_ = 0;            // the first prompt position the drafter's path reports (n - min_last)
 #if STRATA_QSA_DPF_LAYOUT

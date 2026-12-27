@@ -8451,7 +8451,20 @@ bool Prefill::run_rest(std::string& err) {
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+std::function<bool(Prefill::ViewStep, int64_t, int64_t, std::string&)> Prefill::on_view;
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    const bool view = on_view && stage_lb_ == 0 && next_ != nullptr && !tp_active_ && !dp_active_;
+    if (view && !on_view(ViewStep::split_begin, pos0, pos0 + n, err)) return false;
+    const bool ok = run_stages(tokens, n, pos0, err);
+    std::string e;
+    if (view && !on_view(ViewStep::split_end, pos0, pos0 + n, e)) { if (ok) err = e; return false; }
+    return ok;
+}
+bool Prefill::run_stages(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+#else
+bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+#endif
 #if defined(STRATA_GPU_METAL)
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -9271,6 +9284,9 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         a.impl_->pause_n = b.impl_->pause_n = 0;
 #endif
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (on_view && !on_view(ViewStep::pair_begin, pos0, pos0 + n, err)) { restore(); return false; }
+#endif
     // the foreign sessions start from the owners' state at pos0 (as run_dp)
     for (int i = 0; i < 2; ++i) {
         Prefill& X = *P[i];
