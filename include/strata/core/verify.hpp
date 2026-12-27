@@ -782,6 +782,11 @@ private:
     double prof_t_sum_[strata::kernels::kVerifyMaxT + 1][2][kProfPer] = {};   // the same per window size T (1..8), for profile_by_t_report
     int64_t prof_t_win_[strata::kernels::kVerifyMaxT + 1] = {};
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
+#if __has_include("strata/core/geometry_selected.hpp")
+    static constexpr int kRouteLogMost = 65536;
+    uint32_t* rl_log_ = nullptr;              // STRATA_ROUTE_LOG=FILE (with STRATA_ROUTE_STATS=1): [n_layers][windows][8 words] in pinned host RAM
+    int* rl_n_ = nullptr;                     // [n_layers] windows logged
+#endif
     unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
     int64_t rs_win_[strata::kernels::kVerifyMaxT + 1] = {};
 #if __has_include("strata/core/geometry_selected.hpp")

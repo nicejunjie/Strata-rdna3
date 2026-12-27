@@ -1405,6 +1405,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
             cudaMemset(rs_dev_, 0, nrs * 8);
             rs_on_ = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (const char* f = std::getenv("STRATA_ROUTE_LOG"); f != nullptr && f[0] != 0 && g.n_expert == 256 &&
+                cudaHostAlloc((void**) &rl_log_, (size_t) g.n_layers * kRouteLogMost * 32, cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostAlloc((void**) &rl_n_, (size_t) g.n_layers * sizeof(int), cudaHostAllocPortable) == cudaSuccess)
+                std::memset(rl_n_, 0, (size_t) g.n_layers * sizeof(int));
+            else { rl_log_ = nullptr; rl_n_ = nullptr; }
+#endif
         } else {
             rs_dev_ = nullptr;
             cudaGetLastError();
@@ -3593,6 +3600,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= kRsRows && T <= kRsRows)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * kRsRows, cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (rl_log_ != nullptr && rl_n_ != nullptr && G == 1) strata::kernels::route_log(ids_ + tb * K, n * (int) K, rl_log_ + (size_t) l * kRouteLogMost * 8, rl_n_ + l, kRouteLogMost, cs);
+#endif
 #if defined(STRATA_Q4TPX_UNION)
         if (tp_gpu_only_ || tp_r0_union(tp_dev_plan_, ar_off_)) {   // TP by id: this card's resident experts planned on the device (the rest are the other card's)
 #else
@@ -4237,6 +4247,18 @@ std::string Verifier::profile_by_t_report() {
 
 std::string Verifier::route_stats_report() {
     if (!rs_on_ || rs_dev_ == nullptr || g_ == nullptr) return std::string();
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (rl_log_ != nullptr && rl_n_ != nullptr) {   // int32: layers, windows; then [layer][window][8 words] (all of the process so far)
+        int32_t h2[2] = {(int32_t) g_->n_layers, kRouteLogMost};
+        for (int64_t l = 0; l < g_->n_layers; ++l) h2[1] = std::min(h2[1], (int32_t) rl_n_[l]);
+        const std::string fn = std::string(std::getenv("STRATA_ROUTE_LOG")) + "." + std::to_string(device_);
+        if (FILE* f = std::fopen(fn.c_str(), "wb")) {
+            std::fwrite(h2, 4, 2, f);
+            for (int64_t l = 0; l < g_->n_layers; ++l) std::fwrite(rl_log_ + (size_t) l * kRouteLogMost * 8, 32, (size_t) h2[1], f);
+            std::fclose(f);
+        }
+    }
+#endif
     const int64_t L = g_->n_layers;
     std::vector<unsigned long long> h((size_t) (kRsRows + 1) * (size_t) L * kRsRows);
     cudaMemcpy(h.data(), rs_dev_, h.size() * 8, cudaMemcpyDeviceToHost);

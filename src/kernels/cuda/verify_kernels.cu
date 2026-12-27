@@ -707,6 +707,18 @@ __global__ void route_marginal_stats_kernel(const int32_t* __restrict__ ids, int
     atomicAdd(acc + r, (unsigned long long) fresh);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-27] STRATA_ROUTE_LOG: the set of experts a layer's window routed to, 256 bits, into window `*count` of a host log
+__global__ void route_log_kernel(const int32_t* __restrict__ ids, int n, uint32_t* log, int* count, int cap) {
+    const int w = *(volatile int*) count, t = threadIdx.x;
+    uint32_t bits = 0;
+    if (t < 8) for (int i = 0; i < n; ++i) if ((ids[i] >> 5) == t) bits |= 1u << (ids[i] & 31);
+    if (t < 8 && w < cap) log[(size_t) w * 8 + t] = bits;
+    __syncthreads();
+    if (t == 0) *(volatile int*) count = w + 1;
+}
+#endif
+
 __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t stride,
                                     const int32_t* __restrict__ index, int64_t n) {
     const int idx = *index;
@@ -2201,6 +2213,12 @@ void hc_mean_streams(const float* R, float* out, int64_t n_embd, int hc, void* s
     check("hc_mean_streams");
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+void route_log(const int32_t* ids, int n, uint32_t* log, int* count, int cap, void* stream) {
+    route_log_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, n, log, count, cap);
+    check("route_log");
+}
+#endif
 void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* acc, void* stream) {
     route_marginal_stats_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, n, k, acc);
     check("route_marginal_stats");

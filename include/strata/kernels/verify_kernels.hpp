@@ -209,6 +209,10 @@ void hc_mean_streams(const float* R, float* out, int64_t n_embd, int hc, void* s
 /// STRATA_ROUTE_STATS only: acc[r] += the number of ids of row r (k per row, n rows <= 8) that no earlier row of the window holds
 /// (duplicates inside a row count once).
 void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* acc, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-27] the experts (of 256) the `n` ids name, as 8 words at log[*count * 8], then ++*count (host-mapped memory; a measurement)
+void route_log(const int32_t* ids, int n, uint32_t* log, int* count, int cap, void* stream);
+#endif
 /// dst[:n] = src[(*index) * stride + :n]  (index read from device memory; a negative index copies nothing).
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream);
 
