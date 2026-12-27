@@ -25,6 +25,29 @@ Branches: `main` is the release, `dev` the newest code, not fully tested. Tested
 wheels `7.10.0a20251120` in the `.venv`), gfx1100 (RX 7900 XTX), rocWMMA headers at `1ab208f4`, AVX2 or AVX-512 CPUs.
 Windows builds are community-maintained (issue #25); other RDNA3 cards and ROCm versions are untested here.
 
+## One request at a time (v2.0.0)
+
+The numbers behind the chart in the [README](../../README.md#qwen4-35b-a3b), measured 2026-12-26.
+
+| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs | UD-IQ4_XS 1 GPU | UD-IQ4_XS 2 GPUs | UD-IQ3_XXS 1 GPU | UD-IQ3_XXS 2 GPUs |
+|---|---|---|---|---|---|---|---|---|
+| Prefill 16K / 256K / ≈1M | 7,149 / 6,320 / 4,333 | 12,721 / 11,195 / 8,190 | 5,434 / 4,438 / 3,146 | 10,494 / 8,964 / 6,621 | 7,146 / 6,309 / 4,298 | 12,737 / 11,182 / 8,175 | 6,861 / 6,073 / 4,164 | 12,509 / 11,022 / 8,130 |
+| Decode, Python code, at 4K / 256K / ≈1M | 349 / 270 / 253 | 484 / 440 / 342 | 202 / 171 / 171 | 324 / 249 / 234 | 348 / 298 / 266 | 468 / 458 / 356 | 398 / 322 / 280 | 506 / 385 / 363 |
+| Decode, English, at 4K / 256K / ≈1M | 243 / 206 / 200 | 315 / 280 / 249 | 146 / 129 / 129 | 230 / 176 / 169 | 262 / 234 / 204 | 324 / 298 / 272 | 272 / 219 / 200 | 327 / 275 / 252 |
+| Time to first token, 4K / ≈1M prompt | 0.63 s / 242 s | 0.41 s / 128 s | 1.38 s / 334 s | 0.53 s / 159 s | 0.63 s / 244 s | 0.41 s / 129 s | 0.68 s / 252 s | 0.42 s / 129 s |
+
+How these were measured:
+- Release v2.0.0, one request at a time.
+- Median of 3 trials at every length.
+- 256 output tokens, temperature 0, no prompt cache.
+- Speculative drafting with DFlash2 (8 draft tokens) on 1 and 2 GPUs.
+- The standard [`benchmarks/`](../../benchmarks/README.md) context sweep, prompt set v2. All 672 trials return the 3 audit numbers.
+
+On 2 GPUs, UD-Q8_K_XL steps down between 128K and 192K. Above 128K its K/V no longer fits next to the BF16 weights and the experts, so some
+experts are read from RAM.
+
+On one GPU, UD-Q8_K_XL reads short prompts slowly: 821 tokens/s at 1K, rising to about 5,200 at 8K. The fix is planned.
+
 ## Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-11
 
 > [!NOTE]
@@ -190,11 +213,29 @@ engine. On one XTX about 6,000 of the 10,240 experts fit in VRAM, so 1-GPU decod
 | One card: decode-time cache misses computed by the CPU pool (`STRATA_Q8_CPU_MISS`, default on for an all-Q8_0 pack; the CPU gets Q8_0 activation rows, the GPU kernel's rounding) | 1 GPU decode 86.7 -> ~125 tok/s (6 cells 4K - 128K, +40 - 47 %, every cell faster); 2 GPUs unchanged |
 | Two cards, past 225K: the streamed K/V's tables take expert slots (480 / 684 a card at 1M); a card that lost more than 64 (`STRATA_Q8_VIRT_MAX`) reads them through the host rings instead of over PCIe at their virtual slots | 2 GPU decode 512K code 155 -> 242, English 133 -> 190; 1M code 82 -> 236, English 84 -> 190 tok/s; 256K and below the same replies and speed |
 
+Q8_0 on one GPU fits only about 6K of its 10K experts, so the expert cache warms up over the first requests. The first-request
+numbers are included in the medians.
+
+**Reproducible Q8 on one GPU (since release claude-20261216b-main).** On one card, expert-cache misses are computed by the CPU,
+and which experts miss depends on timing. The CPU now computes those rows bitwise equal to the GPU's: the same summation order,
+the same Q8_1 rounding, and the GPU's own `v_exp_f32`. That instruction is not correctly rounded; it differs from the exact
+result by 1 ulp on 31,877,362 inputs. A table of those inputs is checked exhaustively against the card over all 2^32 values.
+So one-card Q8_0 / UD-Q8_K_XL replies are the same on every run and with any draft setting. Decode speed is unchanged.
+
+The table (159 MB) is made once per GPU architecture by [`tools/exp2tab`](../../tools/exp2tab/exp2tab.cpp), in 1-2 minutes on the card.
+It is written to `$XDG_CACHE_HOME/strata/exp2-<arch>.bin`, or `~/.cache/strata/...`; `STRATA_EXP2_TABLE` names another path.
+On first use the engine validates the table against every card and writes a stamp, so later starts check it in under 1 ms.
+Without the table the engine prints a warning and keeps the earlier, non-reproducible rows. `STRATA_Q8_GPU_ORDER=0` turns the
+feature off.
+
+Two cases are not reproducible yet:
+- 2-GPU Q8 above about 192K, where experts leave both cards; the fix is in progress.
+- 1-GPU UD-Q6_K_XL beyond short contexts.
 
 ## UD-Q8_K_XL (2026-12-14)
 
 unsloth's `UD-Q8_K_XL` (Q8_0 experts, BF16 dense and attention weights) replaced `Q8_0` as the 8-bit build here. The BF16 dense
-weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers are in the README table.
+weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers are in [One request at a time](#one-request-at-a-time-v200).
 
 | Change | Result |
 |---|---|
@@ -206,6 +247,15 @@ weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers ar
 
 unsloth's `UD-Q6_K_XL` (Q6_K experts, Q8_0 dense, 30 GB). KL divergence against BF16: 0.032 (wiki) / 0.022 (code), about
 `Q8_0`'s (0.030 / 0.021) at 18 % less size.
+
+Measured 2026-12-15, same sweep: 1 GPU on release claude-20261215a-main, 2 GPUs on claude-20261214d-main.
+
+| tokens/s | UD-Q6_K_XL 1 GPU | UD-Q6_K_XL 2 GPUs |
+|---|---|---|
+| Prefill 16K / 256K / ≈1M | 6,904 / 5,556 / 3,847 | 12,612 / 11,040 / 7,478 |
+| Decode, Python code, at 4K / 256K / ≈1M | 261 / 206 / 218 | 351 / 312 / 250 |
+| Decode, English, at 4K / 256K / ≈1M | 193 / 168 / 160 | 281 / 248 / 188 |
+| Time to first token, 4K / ≈1M prompt | 0.71 s / 273 s | 0.41 s / 141 s |
 
 | Change | Result |
 |---|---|
