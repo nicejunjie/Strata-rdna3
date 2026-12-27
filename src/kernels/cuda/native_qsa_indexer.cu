@@ -453,7 +453,11 @@ __device__ __forceinline__ void q4f_kv_q8_body(int bx, int by, int bz, int8_t* _
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
     if (host.k_q != nullptr) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        const long long row = ((pos / page_size) * host.head_step * kv_heads + h) * page_size + (pos % page_size);
+#else
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+#endif
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
     }

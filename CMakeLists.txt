@@ -1161,6 +1161,11 @@ endif()
     add_test(NAME hip_kv_shared_send COMMAND hip_kv_shared_send)
     set_tests_properties(hip_kv_shared_send PROPERTIES SKIP_RETURN_CODE 77)
     list(APPEND _strata_hip_tests hip_kv_shared_send)
+    add_executable(hip_kv_stream_runs tests/hip/kv_stream_runs.cpp)   # a streamed seat over runs of the shared K/V pool
+    target_link_libraries(hip_kv_stream_runs PRIVATE strata_core strata_hip_runtime)
+    add_test(NAME hip_kv_stream_runs COMMAND hip_kv_stream_runs)
+    set_tests_properties(hip_kv_stream_runs PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_kv_stream_runs)
     list(APPEND _strata_hip_tests hip_prefill_paged_keys)
     list(APPEND _strata_hip_tests hip_prefill_kv_head_pages)
     # S6: the AMD fast router against the portable kernel, bitwise

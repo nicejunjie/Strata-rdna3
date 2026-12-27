@@ -7406,7 +7406,9 @@ int main(int argc, char** argv) {
             if (num("STRATA_KV_POOL", 0) == 1 && slot_res == 0 && strata::core::kv_shared_usable()) {
                 const int64_t RC = KvRunLedger::kRunCells, ctx = g_ms_slot_ctx / RC * RC, page = strata::core::qsa_shapes(tp_g[0]).page_size;
                 const int64_t longs = std::min<int64_t>(fit, num("STRATA_KV_POOL_LONG", 4));
-                int64_t cells = std::max<int64_t>(ctx, num("STRATA_KV_POOL_CELLS", longs * ctx)) / RC * RC;
+                // [claude 12-27] addresses for every seat's whole context (they cost nothing); the memory behind them is what the cards turn out to have, on
+                // any card.  `longs` only says how many whole contexts come before the number of seats
+                int64_t cells = std::max<int64_t>(ctx, num("STRATA_KV_POOL_CELLS", (int64_t) fit * ctx)) / RC * RC;
                 const bool poison = num("STRATA_KV_POOL_SCRAMBLE", 0) != 0;
                 const int64_t nq = tp_g[0].n_qsa_layers();
                 kvp_rp = RC / page;
@@ -7487,7 +7489,7 @@ int main(int argc, char** argv) {
                     // [claude 12-24] a seat has no length of its own: its cells AND its block keys are the pool's, a seat holds only their table, so any mix of
                     // short and long requests that fits the pool runs (four seats of a whole context and brief others held 8 streams of 64K to four at a time)
                     g_kvp_longs = longs;
-                    g_kvp_host_most = longs * ctx + (fit - longs) * std::min<int64_t>(ctx, std::max<int64_t>(8 * RC, ctx / 8 / RC * RC));
+                    g_kvp_host_most = (int64_t) fit * ctx;   // (at most: half the free RAM, below)
                     for (int b = 0; b < fit; ++b) g_ms_seat_ctx.push_back(ctx);
                     g_kvp_cell_bytes = std::max(strata::core::kv_shared_cell_bytes(tp_g[0], nq), strata::core::kv_shared_cell_bytes(tp_g[1], nq));
                     kvp_table.resize((size_t) fit);
