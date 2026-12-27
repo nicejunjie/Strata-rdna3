@@ -70,8 +70,7 @@ Plans, not promises. Wishes and reports are welcome as [issues](https://github.c
 
 | Status | What |
 |---|---|
-| 🔨 Testing | Faster decode for UD-IQ3_XXS (#53) |
-| 🔨 Testing | Faster engine start on one GPU (#57) |
+| ⏭️ Next | Faster prompt reading with UD-Q8_K_XL: short prompts on one GPU, 128K and more on two |
 | ⏭️ Next | Concurrent requests with UD-Q8_K_XL |
 | ⏭️ Next | Fast kernels for all common GGUF types (#41) |
 | ⏭️ Next | Steadier long conversations on one GPU (#48) |
@@ -82,39 +81,34 @@ Plans, not promises. Wishes and reports are welcome as [issues](https://github.c
 
 ## Speed
 
-### Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL, UD-IQ4_XS and UD-IQ3_XXS (2026-12-21 / 12-22)
+### Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL, UD-IQ4_XS and UD-IQ3_XXS (2026-12-26)
 
 <p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-q4-q8-iq4-iq3.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M, UD-Q8_K_XL, UD-IQ4_XS and UD-IQ3_XXS: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
 
 | tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs | UD-IQ4_XS 1 GPU | UD-IQ4_XS 2 GPUs | UD-IQ3_XXS 1 GPU | UD-IQ3_XXS 2 GPUs |
 |---|---|---|---|---|---|---|---|---|
-| Prefill 16K / 256K / ≈1M | 7,053 / 6,298 / 4,068 | 11,945 / 11,106 / 8,097 | 5,439 / 4,385 / 3,049 | 9,708 / 9,232 / 6,802 | 7,066 / 6,217 / 4,011 | 11,971 / 11,116 / 8,088 | 6,804 / 5,971 / 3,890 | 11,836 / 10,935 / 8,029 |
-| Decode, Python code, at 4K / 256K / ≈1M | 333 / 268 / 253 | 423 / 347 / 354 | 200 / 172 / 174 | 322 / 244 / 243 | 370 / 278 / 260 | 433 / 368 / 319 | 316 / 268 / 246 | 422 / 346 / 309 |
-| Decode, English, at 4K / 256K / ≈1M | 243 / 209 / 193 | 307 / 280 / 256 | 146 / 128 / 130 | 230 / 183 / 182 | 253 / 214 / 203 | 324 / 270 / 264 | 255 / 195 / 193 | 310 / 255 / 252 |
-| Time to first token, 4K / ≈1M prompt | 0.64 s / 258 s | 0.43 s / 130 s | 1.37 s / 344 s | 0.60 s / 154 s | 0.64 s / 262 s | 0.43 s / 130 s | 0.68 s / 270 s | 0.44 s / 131 s |
+| Prefill 16K / 256K / ≈1M | 7,149 / 6,320 / 4,333 | 12,721 / 11,195 / 8,190 | 5,434 / 4,438 / 3,146 | 10,494 / 8,964 / 6,621 | 7,146 / 6,309 / 4,298 | 12,737 / 11,182 / 8,175 | 6,861 / 6,073 / 4,164 | 12,509 / 11,022 / 8,130 |
+| Decode, Python code, at 4K / 256K / ≈1M | 349 / 270 / 253 | 484 / 440 / 342 | 202 / 171 / 171 | 324 / 249 / 234 | 348 / 298 / 266 | 468 / 458 / 356 | 398 / 322 / 280 | 506 / 385 / 363 |
+| Decode, English, at 4K / 256K / ≈1M | 243 / 206 / 200 | 315 / 280 / 249 | 146 / 129 / 129 | 230 / 176 / 169 | 262 / 234 / 204 | 324 / 298 / 272 | 272 / 219 / 200 | 327 / 275 / 252 |
+| Time to first token, 4K / ≈1M prompt | 0.63 s / 242 s | 0.41 s / 128 s | 1.38 s / 334 s | 0.53 s / 159 s | 0.63 s / 244 s | 0.41 s / 129 s | 0.68 s / 252 s | 0.42 s / 129 s |
 
 How these were measured:
-- Release claude-20261221d-main, the same build the single-user profiles run. UD-IQ3_XXS was measured on 2026-12-22 on the same release.
+- Release v2.0.0, one request at a time.
 - Median of 3 trials at every length.
 - 256 output tokens, temperature 0, no prompt cache.
 - Speculative drafting with DFlash2 (8 draft tokens) on 1 and 2 GPUs.
 - The standard [`benchmarks/`](benchmarks/README.md) context sweep, prompt set v2. All 672 trials return the 3 audit numbers.
 
-Changes since the 2026-12-14 chart:
-- **Q8 is now UD-Q8_K_XL.** The earlier chart showed Q8_0. UD-Q8_K_XL (unsloth) keeps 250 dense projections in BF16. They run as BF16
-  weights times FP32 activations (exact), so its dense layers read about twice the bytes of Q8_0's: decode is about 20% slower.
-- **UD-IQ4_XS is new.** On one card it is the fastest quant for code.
-- **UD-IQ3_XXS is new, measured to ≈1M.** It is the smallest file, but its IQ3 weights take more work to unpack,
-  so it decodes a little below UD-IQ4_XS.
-- **Decode is faster on most cells.** The main gains came from 8-column GEMV kernels that the compiler had slowed down (release 21d) and from
-  experts that never fit getting a GPU path on one card (release 20f). Every reply is bitwise the same as before those changes.
-- **2-GPU Q4 prefill at 16K reads 11,945 instead of 12,766.** The engine is not slower. The earlier figure came from a fast load; over many
-  loads of the 12-14 build the median is about 11,950. 2-GPU UD-Q8_K_XL prefill also varies by up to 10% from load to load.
+Changes since the 2026-12-21 chart (mean over the 14 lengths; single points vary by the text of the reply):
+- **UD-IQ3_XXS decodes 9 to 17 % faster.** Its three expert products now run in one kernel (after #53). It is now about as fast as UD-IQ4_XS (4 % slower for code on 2 GPUs).
+- **UD-IQ4_XS decodes 5 % (English) and 13 % (code) faster** on 2 GPUs, 4 and 6 % on 1 GPU. UD-Q4_K_M gains 2 and 5 % on 2 GPUs.
+- **Prompts are read 2 to 3 % faster on 2 GPUs** (UD-Q8_K_XL: 5 to 16 % from 2K to 96K), and about 7 % faster at ≈1M on 1 GPU (UD-Q8_K_XL: 3 %).
+- **Slower:** UD-Q8_K_XL reads prompts of 128K and more 2 to 4 % slower on 2 GPUs, and 96K 3 % slower on 1 GPU. UD-Q4_K_M and UD-IQ4_XS read 1K 2 % slower on 1 GPU. The Q8 case is next on the list.
 
 On 2 GPUs, UD-Q8_K_XL steps down between 128K and 192K. Above 128K its K/V no longer fits next to the BF16 weights and the experts, so some
 experts are read from RAM.
 
-On one GPU, UD-Q8_K_XL reads short prompts slowly: 822 tokens/s at 1K, rising to about 5,400 from 8K. The fix is planned.
+On one GPU, UD-Q8_K_XL reads short prompts slowly: 821 tokens/s at 1K, rising to about 5,200 at 8K. The fix is planned.
 
 ### Qwen4-35B-A3B UD-Q6_K_XL (2026-12-15)
 
