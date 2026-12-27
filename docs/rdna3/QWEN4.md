@@ -53,9 +53,10 @@ On one GPU, UD-Q8_K_XL reads short prompts slowly: 821 tokens/s at 1K, rising to
 > [!NOTE]
 > **The long-context path is exact on one and two cards (`main`, 2026-12-10).** Replies are identical to the all-resident
 > path on the 46-prompt set (1 GPU and 2 GPUs, each also forced onto the streamed K/V path), needles 4/4 and long-document
-> QA 8/8. Known open issue: on a few long one-card runs (>~500K prompts) the host kernel reported a corrupted free page
-> (`Bad page state`); not reproduced since and still under investigation - on one card, prefer prompts under ~500K until
-> it is closed.
+> QA 8/8. On 2026-12-10 and 12-11 the host
+> kernel reported corrupted memory pages (`Bad page state`) around long one-card runs (prompts over ~500K). The cause was
+> never proven. It has not come back in more than 120 measured one-card runs of 512K and ≈1M since 12-14. If you see
+> `Bad page` in `dmesg`, please open an issue.
 
 <!-- Every number in this section comes from these files (localLLM production/results/):
      perf-20261211/sweeps-final/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_final.sh and charts/NOTES.md): 1 GPU =

@@ -33,9 +33,6 @@ Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for
 > By hand: [`rdna3/README.md`](rdna3/README.md). Set the OS settings in [docs/SYSTEM_SETUP.md](docs/SYSTEM_SETUP.md) first; without them the engine can stall 0.4-1.4 s at random.
 > Qwen4 build and configs: [docs/rdna3/QWEN4.md](docs/rdna3/QWEN4.md#build-and-tested-setup).
 
-> [!WARNING]
-> **Known issue.** On a few long one-card runs (prompts over about 500K), the host kernel reported a corrupted free page. It has not been reproduced since and is still being investigated. On one card, prefer prompts under about 500K ([details](docs/rdna3/QWEN4.md)).
-
 ## Supported and optimized
 
 | Model | Quantization | 1 GPU | 2 GPUs | Context | Concurrency |
