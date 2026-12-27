@@ -442,7 +442,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
     __shared__ float xd[T][H / 32];
     __shared__ float sq[WV][T];
-    constexpr bool LEAF = GR_LEAF_ORDER && !INJ;
+    constexpr bool LEAF = GR_LEAF_ORDER;   // [claude 12-27] (beside a BF16 up matrix, INJ, too: the order of rdna_gr_once<.., true>)
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
     if constexpr (!INJ) {
@@ -527,12 +527,13 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
             const float ad = xd[k][ch >> 2];
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
-                if (LEAF) isum[r] = dot8i(wq[r][q], av, isum[r]);
+                if (LEAF && !inj[r]) isum[r] = dot8i(wq[r][q], av, isum[r]);
                 else if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
                 else if (INJ && any_inj) {
                     if constexpr (INJ) {
-                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                    const int ci = lane + 32 * q;
+                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ci * 8]);
+                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ci * 8 + 4]);
                     acc[r] = dot8(wb[r][q], x0, x1, acc[r]);
                     }
                 }
@@ -541,7 +542,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = (rg * WV + wv) * RW + r;
-            const float v = wsum(LEAF ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
+            const float v = wsum(LEAF && !inj[r] ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
             if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
         }
     }
@@ -557,7 +558,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
     __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
     __shared__ float xd[T][H / 32];
     __shared__ float sq[WV][T];
-    constexpr bool LEAF = GR_LEAF_ORDER && !INJ;
+    constexpr bool LEAF = GR_LEAF_ORDER;   // [claude 12-27] (beside a BF16 up matrix, INJ, too: the order of rdna_gr_once<.., true>)
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
     if constexpr (!INJ) {
@@ -646,12 +647,13 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
             const float ad = xd[k][ch >> 2];
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
-                if (LEAF) isum[r] = dot8i(wq[r][q], av, isum[r]);
+                if (LEAF && !inj[r]) isum[r] = dot8i(wq[r][q], av, isum[r]);
                 else if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
                 else if (INJ && any_inj) {
                     if constexpr (INJ) {
-                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                    const int ci = lane + 32 * q;
+                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ci * 8]);
+                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ci * 8 + 4]);
                     acc[r] = dot8(wb[r][q], x0, x1, acc[r]);
                     }
                 }
@@ -660,7 +662,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = (rg * WV + wv) * RW + r;
-            const float v = wsum(LEAF ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
+            const float v = wsum(LEAF && !inj[r] ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
             if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
         }
     }
@@ -2076,6 +2078,28 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
             }
             gr_receive_settle(stream);
             rdna_gr_once<GrNoRecv><<<ONCE_GRID, TH, 0, st>>>(m, GrNoRecv{});
+            return true;
+        }
+    }
+    // [claude 12-27] an 8-bit down with a BF16 up matrix (unsloth UD-Q8_K_XL): rdna_gr_once's form of it from STRATA_GR_ONCE_UF rows on (0: never),
+    // bitwise the down and up launches it replaces, which read both matrices once per 8 rows and the BF16 one with 128 small blocks
+    static const int uf = [] { const char* v = std::getenv("STRATA_GR_ONCE_UF"); return v && v[0] ? std::atoi(v) : 4; }();   // (1..3 rows: the two launches are as fast or faster)
+    if (uf > 0 && once && a8 && only == 0 && (n_tok >= uf || t_recv_mine != nullptr) && n_tok <= 16 && scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up == nullptr &&
+        a[0].w_up != nullptr && GR_ROOM(ONCE_GRID, rdna_gr_once<GrNoRecv, true>)) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr && g_gr_fold[dev] != nullptr) {
+            RdnaGrOnce m{};
+            for (int t = 0; t < kGrWideT; ++t) m.a[t] = a[t < n_tok ? t : 0];
+            m.n = n_tok; m.fold = g_gr_fold[dev]; m.bar = g_gr_bar[dev];
+            cudaStream_t st = (cudaStream_t) stream;
+            g_wide_q8 = a[0].q8_mixed != nullptr;
+            if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE_GRID, rdna_gr_once<GrRecv, true>)) {
+                rdna_gr_once<GrRecv, true><<<ONCE_GRID, TH, 0, st>>>(m, t_recv);
+                t_recv_mine = nullptr;
+                return true;
+            }
+            gr_receive_settle(stream);
+            rdna_gr_once<GrNoRecv, true><<<ONCE_GRID, TH, 0, st>>>(m, GrNoRecv{});
             return true;
         }
     }

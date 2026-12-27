@@ -2255,7 +2255,8 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         }
         return false;
     }
-    if (gr_receive_pending() && n_tok >= 1 && xn_scratch != nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr) {   // [claude 12-24] a narrow window whose
+    // [claude 12-27] (a BF16 up matrix beside the 8-bit down: the one-launch read at every width)
+    if ((gr_receive_pending() || (a[0].r8_down != nullptr && a[0].r8_up == nullptr)) && n_tok >= 1 && n_tok <= kFusedGrMaxT && xn_scratch != nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr) {   // [claude 12-24] a narrow window whose
         // sum is still coming: the one-launch read takes it in (its count is an argument)
         FusedGrArgs b[kFusedGrMaxT];
         bool q8 = a[0].q8_cnt != nullptr;
