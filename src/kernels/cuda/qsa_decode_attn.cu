@@ -181,10 +181,10 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         long long r = -1;
         if (t < n_here) {
             const int cell = ids[c0 + t];
-            const long long page = (long long) p.page_table[cell / page_size];
+            const long long page = STRATA_KV_HEAD_PAGE(p, cell / page_size, kvh, n_kv_heads);
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (page >= 0) r = page * page_size + (cell % page_size);
         }
         srow[t] = r;
     }
@@ -393,8 +393,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         long long r = -1;
         if (t < n_here) {
             const int cell = ids[c0 + t];
-            const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            const long long page = STRATA_KV_HEAD_PAGE(p, cell / page_size, kvh, n_kv_heads);
+            if (page >= 0) r = page * page_size + (cell % page_size);
         }
         srow[t] = r;
     }
@@ -601,10 +601,10 @@ __device__ __forceinline__ void attn_pre75_body(const float* __restrict__ q, Qsa
         long long r = -1;
         if (t < n_here) {
             const int cell = ids[c0 + t];
-            const long long page = (long long) p.page_table[cell / page_size];
+            const long long page = STRATA_KV_HEAD_PAGE(p, cell / page_size, kvh, n_kv_heads);
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (page >= 0) r = page * page_size + (cell % page_size);
         }
         srow[t] = r;
     }

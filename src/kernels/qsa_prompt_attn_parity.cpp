@@ -243,6 +243,52 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         for (float x : nw) { uint32_t u; std::memcpy(&u, &x, 4); hh = (hh ^ u) * 1099511628211ull; }
         std::printf("NEWHASH %016llx\n", (unsigned long long) hh);
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (fmt == 1) {   // [claude 12-27] one table entry per (page, head), every one-head page anywhere: the same bytes out of both kernels
+        const int64_t np = (int64_t) table.size(), W = PS * HD, Ws = PS * 4;
+        std::vector<int32_t> t2((size_t) (np * NKV));
+        for (size_t i = 0; i < t2.size(); ++i) t2[i] = (int32_t) i;
+        std::shuffle(t2.begin(), t2.end(), std::mt19937(7));
+        std::vector<int8_t> k2(kq.size()), v2(vq.size());
+        std::vector<uint16_t> ks2(ks.size()), vs2(vs.size());
+        for (int64_t h = 0; h < NKV; ++h)
+            for (int64_t g = 0; g < np; ++g) {
+                const int64_t a = (int64_t) table[(size_t) g] * NKV + h, b = t2[(size_t) (h * np + g)];
+                std::copy_n(kq.begin() + a * W, W, k2.begin() + b * W);
+                std::copy_n(vq.begin() + a * W, W, v2.begin() + b * W);
+                std::copy_n(ks.begin() + a * Ws, Ws, ks2.begin() + b * Ws);
+                std::copy_n(vs.begin() + a * Ws, Ws, vs2.begin() + b * Ws);
+            }
+        const k::QsaAttnPools was = pl;
+        pl.k_q = up(k2); pl.v_q = up(v2); pl.k_scale = up(ks2); pl.v_scale = up(vs2); pl.page_table = up(t2); pl.head_stride = (int32_t) np;
+        float ms[2] = {0, 0};
+        cudaEvent_t a0, a1;
+        cudaEventCreate(&a0); cudaEventCreate(&a1);
+        for (int way = 0; way < 2; ++way) {
+            const k::QsaAttnPools mine = pl;
+            if (way == 1) pl = was;
+            new_run();
+            ck(cudaDeviceSynchronize(), "warm");
+            cudaEventRecord(a0);
+            for (int r = 0; r < reps; ++r) new_run();
+            cudaEventRecord(a1);
+            ck(cudaEventSynchronize(a1), "time");
+            cudaEventElapsedTime(&ms[way], a0, a1);
+            pl = mine;
+        }
+        old_run();
+        new_run();
+        ck(cudaDeviceSynchronize(), "run");
+        std::vector<float> o2(o.size()), n2(o.size());
+        ck(cudaMemcpy(o2.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
+        ck(cudaMemcpy(n2.data(), d_new, o.size() * 4, cudaMemcpyDeviceToHost), "down");
+        const bool so = std::memcmp(o.data(), o2.data(), o.size() * 4) == 0, sn = std::memcmp(nw.data(), n2.data(), o.size() * 4) == 0;
+        std::printf("HEADPAGES ctx %lld nq %lld: decode kernel %s, prompt kernel %s; prompt kernel ms %.3f shuffled heads, %.3f one table\n", (long long) ctx, (long long) nq,
+                    so ? "same bytes" : "DIFFERS", sn ? "same bytes" : "DIFFERS", ms[0] / reps, ms[1] / reps);
+        if (!so || !sn) std::exit(3);
+        pl = was;
+    }
+#endif
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, err_im = 0, ref_scale = 0;
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {

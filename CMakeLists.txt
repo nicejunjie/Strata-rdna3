@@ -1148,6 +1148,10 @@ endif()
     target_link_libraries(hip_prefill_gr_write_bench PRIVATE strata_prefill strata_hip_runtime)
     add_executable(hip_prefill_hc_bench tests/hip/prefill_hc_bench.cpp)   # [claude] the prompt HC kernels one by one
     target_link_libraries(hip_prefill_hc_bench PRIVATE strata_prefill strata_hip_runtime)
+    add_executable(hip_prefill_kv_head_pages tests/hip/prefill_kv_head_pages.cpp)   # one K/V table entry per (page, head)
+    target_link_libraries(hip_prefill_kv_head_pages PRIVATE strata_prefill strata_hip_runtime)
+    add_test(NAME hip_prefill_kv_head_pages COMMAND hip_prefill_kv_head_pages)
+    list(APPEND _strata_hip_tests hip_prefill_kv_head_pages)
     # S6: the AMD fast router against the portable kernel, bitwise
     add_executable(hip_router_fast tests/hip/router_fast.cpp)
     target_link_libraries(hip_router_fast PRIVATE strata_kernels strata_hip_runtime)

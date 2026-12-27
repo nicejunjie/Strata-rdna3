@@ -2011,8 +2011,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
         long long r = -1;
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
-            const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            const long long page = STRATA_KV_HEAD_PAGE(p, cell / page_size, kvh, n_kv_heads);
+            if (page >= 0) r = page * page_size + (cell % page_size);
         }
         return r;
     };
@@ -2424,8 +2424,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pair_kernel(const fl
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
             f = __ldg(flg + c0 + lane);
-            const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            if (page >= 0) row = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            const long long page = STRATA_KV_HEAD_PAGE(p, cell / page_size, kvh, n_kv_heads);
+            if (page >= 0) row = page * page_size + (cell % page_size);
         }
         d.row = row;
         d.f = row >= 0 ? f : 0;
@@ -2764,6 +2764,9 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     }
     return false;
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (pools.head_stride > 0) return false;   // [claude 12-27] (the kernels below take one entry a page; the caller's decode kernel takes both forms)
 #endif
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
