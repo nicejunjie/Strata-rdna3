@@ -1,6 +1,6 @@
 # Strata standard benchmarks
 
-One place for the measurements we publish and decide with. Three suites, one set of frozen inputs, one metadata block in every result file.
+One place for the measurements we publish and decide with. A few suites, one set of frozen inputs, one metadata block in every result file.
 Everything here is Python and data: no engine change, no dependency on a router. It runs against a **Strata run config** (the suite starts its own
 server from this repo's `serve/server.py`) or, for the context sweep, any **OpenAI-compatible endpoint** that is already running.
 
@@ -11,6 +11,7 @@ python -m strata_benchmarks <suite> ...        (run from this folder, or put ben
 | suite | what it measures | use it for |
 |---|---|---|
 | `context-sweep` | prefill tok/s, TTFT, decode tok/s on **English prose** and on **Python code**, draft tokens offered / accepted, tokens per window, for 8-9 input lengths | **published numbers**, charts, release-to-release tables |
+| `concurrency` | total decode tok/s, with and without prompt reading, at 1 to 16 concurrent requests and 4 prompt lengths; replies compared with the same prompt alone | **published concurrency numbers** |
 | `strata-bench` | `tools/strata_bench.py` (chat, 4K / 16K prompt, coding-agent session, `--long`, `--clients`) with a pinned nonce and corpus | the number a user gets from `BENCH.bat`; agent-session decode |
 | `ab-window` | 46 fixed prompts, greedy, **ms per verify window**, replies identical?, drafts | **change-by-change A/B decisions** (keep / drop a kernel or setting) |
 
@@ -70,6 +71,23 @@ Several conversations at once (total tok/s and speedup against the same requests
 ```
 python -m strata_benchmarks chart-multistream --run <ms result .json>=<label> [--run ...] --out <folder> --title "..." [--date YYYY-MM-DD] [--no-speedup]
 ```
+
+## concurrency (`concurrency-v1`)
+
+```
+python -m strata_benchmarks concurrency --config docs/qwen4/strata-qwen4-parallel-tp.json --out results/<date>-concurrency/ --quant UD-Q4_K_M
+python -m strata_benchmarks concurrency --url http://127.0.0.1:8080 --model NAME --out ...                                  # endpoint mode
+python -m strata_benchmarks concurrency --config ... --out ... --lengths 1K --streams 1,4,16                                # a short run
+```
+
+16 different prompts (8 code, 8 prose), each behind its own filler text: 1.0K, 7.5K, 30K and 122K tokens on Qwen4. 768 output tokens each, temperature 0, no prompt cache.
+Every point sends the same 16 prompts in rounds of N at once (3 at once: 15). Two speeds, all replies together:
+- `decode_tps`: tokens per second in the time no prompt is being read.
+- `total_tps`: all output tokens over the time from the first request to the last reply, prompt reading included.
+
+With 1 among `--streams` each concurrent reply is compared with the same prompt's reply alone (`same_as_alone`). A failed request stops the run.
+In config mode the suite switches the prompt cache off and makes every reply run to 768 tokens. In endpoint mode it asks for that with `ignore_eos`, which costs some speed on
+this engine; switch the cache off yourself. Writes `concurrency.json`, `summary.md` and one file per point with every reply.
 
 ## strata-bench (`stdbench-v1`)
 

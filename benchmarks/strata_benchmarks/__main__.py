@@ -1,4 +1,4 @@
-"""python -m strata_benchmarks <suite> ...   suites: context-sweep, strata-bench, ab-window, robustness, chart, chart-multi, freeze-prompts"""
+"""python -m strata_benchmarks <suite> ...   suites: context-sweep, concurrency, strata-bench, ab-window, robustness, chart, chart-multi, freeze-prompts"""
 import argparse
 import sys
 from pathlib import Path
@@ -29,6 +29,16 @@ def main(argv=None):
     c.add_argument('--warmups', type=int, default=0, help='exactly this many warm-up requests (default 0: until two decode speeds agree within 5 %%, '
                    'at most 6 - a count that follows timing, so replies of two runs are comparable only with --warmups N)')
     c.add_argument('--rotate-repeats', action='store_true', help='length i reads repeats (i + r) %% 3 (one trial per length: no two lengths in a row share a prompt prefix)')
+    k = sub.add_parser('concurrency', help='total speed at 1 to 16 concurrent requests, by prompt length')
+    k.add_argument('--out', type=Path, required=True)
+    g = k.add_mutually_exclusive_group(required=True)
+    g.add_argument('--config', type=Path, help='Strata run config JSON with --batch (docs/qwen4/strata-qwen4-parallel-tp.json); starts its own server')
+    g.add_argument('--url', help='an OpenAI-compatible endpoint that is already running (prompt cache must be off, and it must honour ignore_eos)')
+    k.add_argument('--streams', default='1,2,3,4,8,16', help='requests at once'); k.add_argument('--lengths', default='1K,8K,32K,128K', help='of 1K, 8K, 32K, 128K')
+    k.add_argument('--exe'); k.add_argument('--port', type=int, default=18463); k.add_argument('--key', default=''); k.add_argument('--model', default='strata')
+    k.add_argument('--quant', default=''); k.add_argument('--model-label', default=''); k.add_argument('--output-tokens', type=int, default=768)
+    k.add_argument('--python'); k.add_argument('--server-src'); k.add_argument('--arg', action='append', default=[], help='extra engine argument "--flag value"')
+    k.add_argument('--dry-run', action='store_true', help='write meta.json, start nothing')
     s = sub.add_parser('strata-bench', help='tools/strata_bench.py with the pinned nonce and agent corpus')
     s.add_argument('rest', nargs=argparse.REMAINDER)
     a = sub.add_parser('ab-window', help='46-prompt greedy A/B: ms/window, replies, drafts')
@@ -75,6 +85,11 @@ def main(argv=None):
                           repeats=args.repeats, output_tokens=args.output_tokens, config=args.config, exe=args.exe, port=args.port, url=args.url,
                           key=args.key, model=args.model, quant=args.quant, model_label=args.model_label, python=args.python, server_src=args.server_src,
                           extra_args=args.arg, dry_run=args.dry_run, rotate_repeats=args.rotate_repeats, prompt_set=args.prompt_set, warmups=args.warmups)
+    elif args.suite == 'concurrency':
+        from . import concurrency
+        concurrency.run(out=args.out, streams=[int(x) for x in args.streams.split(',')], lengths=args.lengths.split(','), output_tokens=args.output_tokens,
+                        config=args.config, exe=args.exe, port=args.port, url=args.url, key=args.key, model=args.model, quant=args.quant, model_label=args.model_label,
+                        python=args.python, server_src=args.server_src, extra_args=args.arg, dry_run=args.dry_run)
     elif args.suite == 'strata-bench':
         from . import strata_bench
         return strata_bench.main(args.rest)

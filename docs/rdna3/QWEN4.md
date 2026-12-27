@@ -327,7 +327,14 @@ python tools/mtp_rt.py --gguf mtp-q4_0.gguf --out /models/qwen4-35b-a3b/mtp-batc
 
 The same 16 different prompts at every point (15 with 3 concurrent; 8 code, 8 prose), up to 768 output tokens each, temperature 0, no prompt cache. Mean of 2 runs
 (3 for UD-Q4_K_M at 128K with 2 to 4 concurrent: decode there varies by up to 15 % from run to run). The prompts are 1.0K, 7.5K, 30K and 122K tokens long. Measured 2026-12-25/26, 2x RX 7900 XTX.
-To run replies to a fixed length as here, start the engine with `--eos-ids 999999999` and the server with `STRATA_BENCH_NO_EOS=1`. A request's own `ignore_eos: true` works too, but it bans the end tokens in every step and costs about 10 % of the decode speed at 16 concurrent (UD-Q4_K_M, 1K). Ordinary requests do not pay that.
+Run the same test on your cards ([what it does](../../benchmarks/README.md#concurrency-concurrency-v1); `--lengths 1K --streams 1,4,16` is a short run):
+
+```bash
+PYTHONPATH=benchmarks python -m strata_benchmarks concurrency --config docs/qwen4/strata-qwen4-parallel-tp.json --out results/concurrency
+```
+
+It sends the same prompts as the runs above and computes the speeds the same way.
+To run replies to a fixed length yourself, start the engine with `--eos-ids 999999999` and the server with `STRATA_BENCH_NO_EOS=1`. A request's own `ignore_eos: true` works too, but it bans the end tokens in every step and costs about 10 % of the decode speed at 16 concurrent (UD-Q4_K_M, 1K). Ordinary requests do not pay that.
 Prompts are read one after another, not together. With long prompts most of the time is reading, so the number in brackets does not grow with more requests; at 128K it falls a little.
 
 **Against Radiance 2.13.0**, on one and the same second machine (2x RX 7900 XTX): our UD-IQ4_XS, its IQ4R-V4 with MTP. Mean of 6 alternating rounds, ours ahead in every round.

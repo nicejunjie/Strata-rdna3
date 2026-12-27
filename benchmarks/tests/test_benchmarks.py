@@ -274,6 +274,18 @@ class Chart(unittest.TestCase):
                 protocol.measured([meta])
             self.assertEqual(protocol.measured([dict(measured='2026-12-01'), dict(measured='2026-12-03')]), '2026-12-03')
 
+    def test_concurrency(self):
+        from strata_benchmarks import concurrency as c
+        texts = [c.prompt(i, '1K') for i in range(16)]
+        self.assertEqual(len({t[:45] for t in texts}), 16)                     # no two prompts share a beginning
+        self.assertEqual(protocol.texts_sha256(texts), 'a70e68dfcc2b2e8e81428664ba5fc2279bab81d92903b693a55b824bda3ec80e')                 # the prompts are part of the protocol
+        # two requests sent at 0 s: prompts read one after the other (0-1 s, 1-2 s), then both write until 4 s
+        reply = lambda first, at: dict(sent=0., first=first, end=4., n=len(at), pieces=[(t, 1) for t in at], timings=dict(prompt_ms=1000.))
+        p = c.point([[reply(1., [1., 1.5, 3., 4.]), reply(2., [2., 2.5, 3.5, 4.])]])
+        self.assertEqual(p['total_tps'], 2.0)                                  # 8 tokens in 4 s
+        self.assertEqual(p['decode_tps'], 2.5)                                 # 5 tokens in the 2 s without reading
+        self.assertIn('| 1K prompts | 2 (2) |', c.table(dict(points=[dict(p, length='1K', streams=2)])))
+
     def test_a_failed_exactness_check_is_on_the_chart(self):
         try:
             from strata_benchmarks import chart_multistream

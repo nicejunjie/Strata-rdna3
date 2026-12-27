@@ -94,6 +94,8 @@ Plans, not promises. Wishes and reports are welcome as [issues](https://github.c
 - With the same settings and the same conversation history, a reply is the same alone and among others. In rare cases a conversation that had to make room and is read again continues differently.
 - More requests than fit wait in a queue; none is refused for lack of VRAM.
 
+Both tests are in [`benchmarks/`](benchmarks/README.md): run them on your own cards.
+
 Known: UD-Q8_K_XL reads prompts slower than the previous release on two cards, and short prompts slowly on one. Both are next on the list.
 
 ### Qwen3.8-Flash-Next
