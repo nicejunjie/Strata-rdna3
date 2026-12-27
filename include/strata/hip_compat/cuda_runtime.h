@@ -11,11 +11,11 @@
 #endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
-#include "host_lock.hpp"   // cudaHostAlloc / cudaMallocHost blocks are mlock'ed (Fable review-fable-memlock Q1)
 // Do not let HIP's legacy macro corrupt libstdc++ attribute names.
 #ifdef __noinline__
 #undef __noinline__
 #endif
+#include "host_lock.hpp"   // cudaHostAlloc / cudaMallocHost blocks are mlock'ed; after the #undef above: it includes libstdc++ headers (#65)
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
