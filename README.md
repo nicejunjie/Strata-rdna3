@@ -17,8 +17,21 @@
 
 Strata-rdna3 is a fork of [Strata](https://github.com/Niko1221/Strata) tuned for RDNA3 (gfx1100). This page describes only what the fork adds and how fast it runs. To learn about the original Strata, see **[UPSTREAM_README.md](UPSTREAM_README.md)**.
 
+## Contents
+
+- [Install](#install)
+- [Supported and optimized](#supported-and-optimized)
+- [Work in progress](#work-in-progress)
+- [Speed](#speed)
+  - [Qwen4-35B-A3B](#qwen4-35b-a3b): one request at a time, concurrent requests
+  - [Qwen3.8-Flash-Next](#qwen38-flash-next)
+- [What makes it fast](#what-makes-it-fast)
+- [Details](#details): full numbers, settings, system setup, benchmarks
+
 > [!NOTE]
 > **Thank you, [Niko1221/Strata](https://github.com/Niko1221/Strata).** This fork is built on upstream Strata's work. We will give back by sending our improvements upstream as much as we can.
+
+## Install
 
 > [!TIP]
 > **Install with an AI agent.** A coding agent (Claude Code, Codex, Cursor, ...) can build this fork for your PC, pick the config and tune it. Paste this into it:
