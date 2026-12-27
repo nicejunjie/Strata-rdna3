@@ -491,6 +491,36 @@ static uint64_t g_kvp_cell_bytes = 0;
 static int64_t g_kvp_host_cells = 0;         // [claude 12-23] host RAM for parked streams
 static constexpr int64_t kReadAheadMost = 2047;   // the longest prompt read ahead of its turn (the drafter taps from token 0 on)
 static constexpr uint64_t kKvpStage = 8;     // runs on their way at a time (device memory)
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-27] STRATA_KV_TRACE=FILE (a measurement: it syncs a stream every window): the K/V blocks each window of a streamed single user named, for a replay of
+// cache sizes on the CPU.  Per layer and window, int32: epoch, layer, prompt tokens, rows, count, the blocks.  A new request starts the epochs again.
+static void kv_trace_window(const strata::core::SessionState& ss, int dev, int64_t n, int64_t rows) {
+    static FILE* f = [] { const char* v = std::getenv("STRATA_KV_TRACE"); return v != nullptr && v[0] != 0 ? std::fopen(v, "wb") : nullptr; }();
+    if (f == nullptr) return;
+    const strata::core::OnDevice on(dev);
+    static cudaStream_t cs = nullptr;
+    if (cs == nullptr && cudaStreamCreate(&cs) != cudaSuccess) return;
+    static std::vector<int32_t> last, block, stamp, out;
+    last.resize((size_t) ss.qsa_alloc, 0);
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
+        if (q.kv_mode != 1 || q.map.runs != nullptr) continue;
+        int32_t ctl[strata::kernels::kKvCtlInts] = {};
+        block.resize((size_t) q.map.n_slots); stamp.resize((size_t) q.map.n_slots);
+        if (cudaMemcpyAsync(ctl, q.map.ctl, sizeof ctl, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaMemcpyAsync(stamp.data(), q.map.slot_stamp, stamp.size() * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaMemcpyAsync(block.data(), q.map.slot_block, block.size() * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess) return;
+        int32_t& l = last[(size_t) j];
+        if (ctl[0] < l) l = 0;
+        out.assign({ctl[0], (int32_t) j, (int32_t) n, (int32_t) rows, 0});
+        for (size_t i = 0; i < block.size(); ++i) if (stamp[i] > l && block[i] >= 0) out.push_back(block[i]);
+        out[4] = (int32_t) out.size() - 5;
+        l = ctl[0];
+        std::fwrite(out.data(), 4, out.size(), f);
+    }
+    std::fflush(f);
+}
+#endif
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return " queue_len=2";   // (the queue is told without a shared pool too)
     std::string t = " slot_move=1 read_ahead=1 read_yields=1 queue_len=2 kv_pool_cells=" + std::to_string(g_kvp_cells + g_kvp_lane) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
@@ -26282,6 +26312,9 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (tp_on) kv_trace_window(tp_ss[0], tp_dev[0], n, T);
+#endif
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
