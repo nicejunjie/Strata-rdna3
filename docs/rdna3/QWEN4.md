@@ -46,7 +46,9 @@ How these were measured:
 On 2 GPUs, UD-Q8_K_XL steps down between 128K and 192K. Above 128K its K/V no longer fits next to the BF16 weights and the experts, so some
 experts are read from RAM.
 
-On one GPU, UD-Q8_K_XL reads short prompts slowly: 821 tokens/s at 1K, rising to about 5,200 at 8K. The fix is planned.
+On one GPU, v2.0.0 reads short prompts of UD-Q8_K_XL slowly (821 tokens/s at 1K): it copied every expert that is not in VRAM, about 1.2 s for any prompt.
+Since v2.0.1 a prompt below about 4,000 tokens copies only the experts it uses. First token: 210 tokens 1,220 -> 395 ms, 970 tokens 1,247 -> 655 ms, 1,930 tokens
+1,290 -> 845 ms, 3,700 tokens 1,353 -> 1,117 ms. The first prompt of a length after a start takes longer (970 tokens: 872 ms). The chart still shows v2.0.0.
 
 ## Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-11
 
@@ -230,7 +232,7 @@ Without the table the engine prints a warning and keeps the earlier, non-reprodu
 feature off.
 
 One case is not reproducible yet: 1-GPU UD-Q6_K_XL beyond short contexts. (2-GPU Q8, where a reply could depend on when the experts a prompt
-read had moved out were back, is fixed on the `dev` branch since 2026-12-27: the same replies over 5 starts, and over 3 starts with 340K-token prompts.)
+read had moved out were back, is fixed in v2.0.1: the same replies over 5 starts, and over 3 starts with 340K-token prompts.)
 
 ## UD-Q8_K_XL (2026-12-14)
 
@@ -242,10 +244,11 @@ weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers ar
 | Two cards: the K/V stays resident through 128K (`STRATA_Q4_TP_RESIDENT`, default 139264 cells), borrowing expert-cache slots; before, UD-Q8 streamed it from RAM past 84K | 96K / 128K prefill +11 %, code decode +14 % to +21 %; `Q8_0` and UD-Q4_K_M were already resident there (unchanged) |
 | The lost-expert ring limit (`STRATA_Q8_VIRT_MAX`) applies to every tensor-parallel pair, not only all-Q8_0 packs | Q4 TP 1M the same replies and speed; Q6 TP 1M code 129 -> 238, English 102 -> 191 tok/s |
 | Two cards: the prompt path's streamed ring is 96 slots when the pair holds every expert (it kept the TP default of 384; UD-Q8 is the one pack whose TP read borrows expert slots, 732 -> 503 per card at 8K). Once a request's K/V streams from RAM (past `STRATA_Q4_STREAM_AT`) the ring goes back to 384: that stream shares the PCIe link and the deeper ring is faster there. The start-up loan region stays sized for the default ring, and a loan can no longer start below the K/V's region (the first version did at 256K: non-finite logits, fixed the same day) | prefill 8K +8.5..9.5 %, 16K +2.6..5 %, 32K..64K +1.6 %, 1M unchanged; other quants unchanged; same replies (2026-12-20) |
-| Experts that a prompt read moved out and that are on their way back are read at their virtual slots; only experts that stay out count for `STRATA_Q8_VIRT_MAX` (2026-12-27, `dev`) | replies no longer depend on the copies' timing; first token at 256K / 512K +0.2 to 0.4 %, decode unchanged |
-| The hyper-connection read in one launch also with a BF16 up matrix (`STRATA_GR_ONCE_UF`, from 4 rows on; 0: off), and BF16 products read their weights once for 9 to 16 rows (`STRATA_BF16_MAP_WIDE`) (2026-12-27, `dev`) | two cards, 4 concurrent requests, decode only / with prompt reading: 8K 421 -> 474 / 277 -> 299 tok/s, 32K 412 -> 462 / 149 -> 157 tok/s; one request at a time unchanged. The sums are added in the order the other quants use, so single replies can differ from v2.0.0's by rounding |
+| Experts that a prompt read moved out and that are on their way back are read at their virtual slots; only experts that stay out count for `STRATA_Q8_VIRT_MAX` (v2.0.1) | replies no longer depend on the copies' timing; first token at 256K / 512K +0.2 to 0.4 %, decode unchanged |
+| The hyper-connection read in one launch also with a BF16 up matrix (`STRATA_GR_ONCE_UF`, from 4 rows on; 0: off), and BF16 products read their weights once for 9 to 16 rows (`STRATA_BF16_MAP_WIDE`) (v2.0.1) | two cards, 4 concurrent requests, decode only / with prompt reading: 8K 421 -> 474 / 277 -> 299 tok/s, 32K 412 -> 462 / 149 -> 157 tok/s; one request at a time unchanged. The sums are added in the order the other quants use, so single replies can differ from v2.0.0's by rounding |
+| One card: a prompt part below a length set at start-up (4,096 tokens here; `STRATA_PREFILL_COLD_MIN`, 0: never) copies only the experts its tokens route to (v2.0.1). The length follows from how many experts do not fit; packs that fit (nearly) all keep the old way | numbers in [One request at a time](#one-request-at-a-time-v200); the same replies over 3 starts |
 
-**Concurrent requests with UD-Q8_K_XL (2026-12-27, `dev`).** Two cards hold 4 requests at once at 64K tokens a request; more requests queue. With 128K or 256K a request
+**Concurrent requests with UD-Q8_K_XL (v2.0.1).** Two cards hold 4 requests at once at 64K tokens a request; more requests queue. With 128K or 256K a request
 they run one at a time, because the K/V would push experts out of VRAM. The start-up self-test finds this by itself.
 
 ## UD-Q6_K_XL (2026-12-15)
