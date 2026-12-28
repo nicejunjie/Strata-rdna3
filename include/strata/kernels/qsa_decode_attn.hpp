@@ -36,13 +36,15 @@ struct QsaAttnPools {
     int32_t head_stride = 0;
 #endif
 };
-/// The one-head page that holds `page` of K/V head `kvh` (-1: not resident).
+/// The one-head page that holds `page` of K/V head `kvh` (-1: not resident), and the row of its cell `off`.  Flash-Next: the page of all heads, as in v2.0.1
 #if __has_include("strata/core/geometry_selected.hpp")
 #define STRATA_KV_HEAD_PAGE(p, page, kvh, n_kv) \
     ((p).head_stride > 0 ? (long long) (p).page_table[(long long) (kvh) * (p).head_stride + (page)] \
                          : (p).page_table[page] < 0 ? -1LL : (long long) (p).page_table[page] * (n_kv) + (kvh))
+#define STRATA_KV_HEAD_ROW(hpage, kvh, n_kv, page_size, off) ((hpage) * (page_size) + (off))
 #else
-#define STRATA_KV_HEAD_PAGE(p, page, kvh, n_kv) ((p).page_table[page] < 0 ? -1LL : (long long) (p).page_table[page] * (n_kv) + (kvh))
+#define STRATA_KV_HEAD_PAGE(p, page, kvh, n_kv) ((long long) (p).page_table[page])
+#define STRATA_KV_HEAD_ROW(hpage, kvh, n_kv, page_size, off) (((hpage) * (n_kv) + (kvh)) * (page_size) + (off))
 #endif
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.

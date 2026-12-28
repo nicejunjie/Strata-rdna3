@@ -2259,15 +2259,24 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 __global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage, int32_t head_stride) {
+                                 strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage
+#if __has_include("strata/core/geometry_selected.hpp")
+                                 , int32_t head_stride
+#endif
+                                 ) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
     const int d = g * 64 + threadIdx.x;
     const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
     const int64_t pos = pos0 + t;
+#if __has_include("strata/core/geometry_selected.hpp")
     const int64_t page = head_stride > 0 ? table[(int64_t) kvh * head_stride + pos / page_size] : table[pos / page_size];
     const int64_t row = (head_stride > 0 ? page : page * 2 + kvh) * page_size + pos % page_size;
+#else
+    const int64_t page = table[pos / page_size];
+    const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
+#endif
     const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
     if (k_pool != nullptr) {
         const uint16_t h = hf(x);
@@ -2537,7 +2546,11 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
     if (T <= 0) return;
     kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{}, head_stride);
+        host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{}
+#if __has_include("strata/core/geometry_selected.hpp")
+        , head_stride
+#endif
+        );
     check("kv_append");
 }
 void set_act_f16(bool on) {

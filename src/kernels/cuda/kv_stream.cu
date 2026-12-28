@@ -32,13 +32,19 @@ struct Runs {
     uint8_t* dst[4];
     int len[4];
     int n;
+#if __has_include("strata/core/geometry_selected.hpp")
     int step;   // the source's blocks lie `step` lengths apart (an image with more heads a page than the slots)
+#endif
 };
+#if __has_include("strata/core/geometry_selected.hpp")
+#define KV_RUN_STEP(r) * (r).step
+#else
+#define KV_RUN_STEP(r)
+#endif
 
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
-    r.step = 1;
 #if __has_include("strata/core/geometry_selected.hpp")
     r.step = host.head_step;
 #endif
@@ -98,7 +104,7 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 #if __has_include("strata/core/geometry_selected.hpp")
 __device__ __forceinline__ int slot_page(const KvStreamMap& m, int j) { return m.runs == nullptr ? j : (int) (m.runs[j / (int) m.unit] * m.unit + j % (int) m.unit); }
 #else
-__device__ __forceinline__ int slot_page(const KvStreamMap&, int j) { return j; }
+template <class T> __device__ __forceinline__ T slot_page(const KvStreamMap&, T j) { return j; }
 #endif
 
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
@@ -185,7 +191,7 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.step * r.len[a]);
+            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b KV_RUN_STEP(r) * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
@@ -196,7 +202,7 @@ __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
     for (long long k = i0; k < m.n_slots; k += st) {
-        const int i = slot_page(m, (int) k);
+        const auto i = slot_page(m, k);
         m.slot_block[i] = -1;
         m.slot_stamp[i] = -1;
         m.slot_ref[i] = 0;
@@ -318,7 +324,7 @@ __global__ void copy_multi_kernel(MultiArgs A) {
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.step * r.len[a]);
+            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b KV_RUN_STEP(r) * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
@@ -332,12 +338,12 @@ __global__ void check_multi_kernel(MultiArgs A) {
     const Runs r = A.r[blockIdx.y];
     const int epoch = m.ctl[0];
     for (long long k = blockIdx.x; k < m.n_slots; k += gridDim.x) {
-        const long long j = slot_page(m, (int) k);
+        const long long j = slot_page(m, k);
         const int b = m.slot_block[j];
         if (m.slot_stamp[j] != epoch || b < 0) continue;   // (uniform across the block)
         int diff = 0;
         for (int a = 0; a < r.n; ++a) {
-            const uint4* h = reinterpret_cast<const uint4*>(r.src[a] + (long long) b * r.step * r.len[a]);
+            const uint4* h = reinterpret_cast<const uint4*>(r.src[a] + (long long) b KV_RUN_STEP(r) * r.len[a]);
             const uint4* d = reinterpret_cast<const uint4*>(r.dst[a] + j * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) {
                 const uint4 x = h[i], y = d[i];
@@ -443,7 +449,9 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {
     const Runs r = runs_of(slots, host, fmt, s);
+#if __has_include("strata/core/geometry_selected.hpp")
     if (r.step != 1) strata::kernels::launch_failed("kv_stream: a whole run is copied from an image with as many heads a page as the slots\n");
+#endif
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
@@ -458,7 +466,9 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
+#if __has_include("strata/core/geometry_selected.hpp")
     if (r.step != 1) strata::kernels::launch_failed("kv_stream: a whole run is copied from an image with as many heads a page as the slots\n");
+#endif
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
                             (cudaStream_t) stream) != cudaSuccess)
@@ -469,7 +479,9 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
+#if __has_include("strata/core/geometry_selected.hpp")
     if (r.step != 1) strata::kernels::launch_failed("kv_stream: a whole run is copied from an image with as many heads a page as the slots\n");
+#endif
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
                             cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)

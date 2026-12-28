@@ -2012,7 +2012,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
             const long long page = STRATA_KV_HEAD_PAGE(p, cell / page_size, kvh, n_kv_heads);
-            if (page >= 0) r = page * page_size + (cell % page_size);
+            if (page >= 0) r = STRATA_KV_HEAD_ROW(page, kvh, n_kv_heads, page_size, cell % page_size);
         }
         return r;
     };
@@ -2425,7 +2425,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_pair_kernel(const fl
             const int cell = __ldg(ids + c0 + lane);
             f = __ldg(flg + c0 + lane);
             const long long page = STRATA_KV_HEAD_PAGE(p, cell / page_size, kvh, n_kv_heads);
-            if (page >= 0) row = page * page_size + (cell % page_size);
+            if (page >= 0) row = STRATA_KV_HEAD_ROW(page, kvh, n_kv_heads, page_size, cell % page_size);
         }
         d.row = row;
         d.f = row >= 0 ? f : 0;
