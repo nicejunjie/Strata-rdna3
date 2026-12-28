@@ -192,6 +192,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include "strata/program/schedule_option.hpp"
 #endif
 #include "strata/program/tp_deal.hpp"
+#include "strata/program/vram_split.hpp"
 #include "strata/core/trace_clock.hpp"
 #include <vector>
 
@@ -482,6 +483,11 @@ struct KvViews {
     int64_t host_reads = 0;
 };
 static KvViews g_kvv;
+// [claude 12-27] STRATA_VRAM_SPLIT=1 (a test until it is measured; needs the views and pinned owners): the pool's room past the VRAM left free is the expert caches' own memory,
+// mapped here a second time at the start.  Each card's chunks below c1 go to the pool from the top down, as vram_split.hpp prices it; slots [top, ..) stay the prompt reads' loan
+struct VramSplitMap { bool on = false; int64_t c1[2] = {0, 0}, top[2] = {0, 0}, base = 0, reach = 0; };   // base / reach: runs without / with all of it
+static VramSplitMap g_split;
+static bool vram_split_asked() { static const bool v = [] { const char* e = std::getenv("STRATA_VRAM_SPLIT"); return e != nullptr && e[0] == '1'; }(); return v; }
 // [claude 12-22] The pool is filled last, from what is left; so what takes "the free VRAM" before it has a measure of its own while a pool is on: the
 // prompt path borrows cache slots (never buffers of its own), the prompt's expert pool and the solo session together take what 128K cells of
 // solo K/V need (the first is the second's donor) - as much as the 4-slot build before the pool gave them.
@@ -523,7 +529,7 @@ static void kv_trace_window(const strata::core::SessionState& ss, int dev, int64
 #endif
 static std::string kvp_info() {
     if (g_kvp_cells <= 0) return " queue_len=2";   // (the queue is told without a shared pool too)
-    std::string t = " slot_move=1 read_ahead=1 read_yields=1 queue_len=2 kv_pool_cells=" + std::to_string(g_kvp_cells + g_kvp_lane) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
+    std::string t = " slot_move=1 read_ahead=1 read_yields=1 queue_len=2 kv_pool_cells=" + std::to_string(std::max<int64_t>(g_kvp_cells + g_kvp_lane, g_split.reach * 1024)) + " kv_host_cells=" + std::to_string(g_kvp_host_cells) + " batch_seats=";
     for (size_t b = 0; b < g_ms_seat_ctx.size(); ++b) t += (b ? "," : "") + std::to_string(g_ms_seat_ctx[b]);
     return t;
 }
@@ -7450,7 +7456,7 @@ int main(int argc, char** argv) {
                 // addresses for `cells`, memory for the first `open`: the rest once everything else is loaded, from the VRAM then measured (kvp_fill)
                 // [claude 12-27] not a whole seat's context: a pair whose experts fill the cards (UD-Q8_K_XL) could then not start with seats past 64K at
                 // all.  A pool that ends below a seat's context limits the seats to itself (below, after the fill); a longer request runs alone
-                const int64_t open = std::min<int64_t>(ctx, std::max<int64_t>(8 * RC, num("STRATA_KV_POOL_OPEN", 65536) / RC * RC));
+                const int64_t open = std::min<int64_t>(ctx, std::max<int64_t>(8 * RC, num("STRATA_KV_POOL_OPEN", vram_split_asked() ? 0 : 65536) / RC * RC));
                 bool ok = true;
                 // [claude 12-23] STRATA_KV_POOL_LANE=1 (step 2 of docs/MULTISTREAM-SOLO-POOL.md): the solo TP session's first cells are pool memory too
                 int64_t lane = num("STRATA_KV_POOL_LANE", 0) == 1 && ms_el ? g_q4ctx_kv_floor / RC * RC : 0;
@@ -17074,7 +17080,8 @@ int main(int argc, char** argv) {
                 for (int r = 0; r < 2; ++r) {
                     const strata::core::OnDevice on_r(tp_dev[r]);
                     const uint64_t fr = strata::core::device_free_bytes(), f = fr > unseen[r] ? fr - unseen[r] : 0;
-                    cells = std::min<int64_t>(cells, (int64_t) (((f > leave ? f - leave : 0) + kvp_mem[r].bytes) / (cell + lay)));
+                    cells = std::min<int64_t>(cells, vram_split_asked() ? (int64_t) ((f > leave ? f - leave : 0) / lay)
+                                                                        : (int64_t) (((f > leave ? f - leave : 0) + kvp_mem[r].bytes) / (cell + lay)));
                 }
                 const uint64_t av = strata::core::available_host_bytes().value_or(0), keep = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
                 cells = std::min<int64_t>(cells, (int64_t) ((av > keep ? av - keep : 0) / 2 / std::max<uint64_t>(1, lay * (uint64_t) nq))) / RC * RC;
@@ -17142,8 +17149,33 @@ int main(int argc, char** argv) {
                 ok = strata::core::kv_shared_extend(kvp_mem[r], (to + RC + g_kvp_lane) / page, poison);
             }
             if (ok) g_kvp_cells = std::max(g_kvp_cells, to);   // (else the cells both cards have had from the start)
+            int64_t reach_cells = g_kvp_cells;
+            if (vram_split_asked() && g_kvv.on && tp2 && pin_owner.size() == host_res.size() && host_res1.size() == host_res.size() && virt_tbls.size() == 2 &&
+                tpv[0].usage_counts() != nullptr && xcache.vmm_range() != nullptr && stages[0]->cache.vmm_range() != nullptr) {
+                const uint64_t G = strata::core::vmm_granularity();
+                const auto tm = Clock::now();
+                bool got = true;
+                for (int c = 0; c < 2 && got; ++c) {
+                    strata::core::ExpertCache& xc = c == 0 ? xcache : stages[0]->cache;
+                    const strata::core::OnDevice on_c(tp_dev[c]);
+                    g_split.top[c] = xc.slots();
+                    for (const PfPart& p : pf_parts) if (p.cache == &xc && p.first >= 0) g_split.top[c] = std::min<int64_t>(g_split.top[c], p.first);
+                    g_split.c1[c] = (int64_t) (xc.slot_offset(g_split.top[c]) / G);
+                    std::vector<strata::core::VmmChunk> hs;
+                    for (int64_t k = g_split.c1[c] - 1, lo = (int64_t) ((xc.slot_offset(std::min<int64_t>(128, g_split.top[c])) + G - 1) / G); k >= lo; --k) hs.push_back(xc.vmm_range()->handle(k));
+                    got = strata::core::kv_shared_donors(kvp_mem[c], hs, kvp_rp);
+                }
+                if (got) {
+                    g_split.on = true;
+                    g_split.base = g_kvp_cells / RC;
+                    g_split.reach = std::min(kvp_mem[0].end(), kvp_mem[1].end()) / kvp_rp - 1;
+                    reach_cells = g_split.reach * RC;
+                }
+                std::fprintf(stderr, "strata serve: VRAM split: %s (%.0f ms)\n", got ? ("the K/V pool may take expert slots, up to " + std::to_string(reach_cells) + " cells").c_str()
+                             : "the expert caches' memory could not be mapped for the K/V pool; it keeps its own", std::chrono::duration<double, std::milli>(Clock::now() - tm).count());
+            }
             if (g_kvv.on) {   // [claude 12-27] while a prompt is read it takes its cells twice (staging)
-                const int64_t most = std::max<int64_t>(g_kvp_cells / 2, std::min<int64_t>(g_kvv.cap, g_kvp_cells)) / RC * RC;
+                const int64_t most = std::max<int64_t>(g_kvp_cells / 2, std::min<int64_t>(g_kvv.cap, reach_cells)) / RC * RC;
                 if (most < g_ms_slot_ctx) {
                     std::fprintf(stderr, "strata serve: shared K/V pool: a request holds up to %lld cells\n", (long long) most);
                     g_ms_slot_ctx = most;
@@ -17151,15 +17183,16 @@ int main(int argc, char** argv) {
                 }
                 g_ms_solo_cap = std::min<int64_t>(g_kvv.reach, most);
             }
-            if (g_kvp_cells < g_ms_slot_ctx) {   // [claude 12-27] one request can have the whole pool, no more: the server sends a longer one alone
+            if (reach_cells < g_ms_slot_ctx) {   // [claude 12-27] one request can have the whole pool, no more: the server sends a longer one alone
                 std::fprintf(stderr, "strata serve: shared K/V pool: a seat holds %lld cells, all of the pool, instead of %lld; a longer request runs alone\n",
-                             (long long) g_kvp_cells, (long long) g_ms_slot_ctx);
-                g_ms_slot_ctx = g_kvp_cells;
-                for (int64_t& c : g_ms_seat_ctx) c = std::min<int64_t>(c, g_kvp_cells);
+                             (long long) reach_cells, (long long) g_ms_slot_ctx);
+                g_ms_slot_ctx = reach_cells;
+                for (int64_t& c : g_ms_seat_ctx) c = std::min<int64_t>(c, reach_cells);
             }
             kvp.init(1, (g_kvp_cells + g_kvp_lane) / RC, host_runs, bslot_ss[0].size() + (g_kvv.on ? 1 : 0), poison ? 20261222u : 0u,
                      (int32_t) (kvp_mem[0].lane_page / kvp_rp), g_kvp_lane / RC);
             g_kvv.self = bslot_ss[0].size();
+            kvp.reach = g_split.reach;
             kvp.lanes = (int64_t) bslot_ss[0].size();
             // [claude 12-24] a long prompt's read buffers at the pool's end while no stream needs it: the read lends no expert slots, so none is copied
             // back behind it (57 of 440 ms at 2.8K, 99 of 815 ms at 6.7K).  Mapped here once.  STRATA_KV_POOL_LEND=0: always the expert cache's slots
@@ -18180,8 +18213,16 @@ int main(int argc, char** argv) {
             std::vector<int64_t> used_at;           // the window an expert was last used in (before the first: by its place in the cache)
             std::vector<Move> moves[2];
             int64_t now = 0, windows = 0, misses = 0, swaps = 0;
+            std::array<int64_t, 2> missed{};        // the last window's, a card
             double ms = 0;
         } cold;
+        struct Split {
+            bool on = false;
+            strata::program::VramSplit v;
+            int64_t lo[2] = {0, 0};                 // slots [lo, top) are the pool's
+            int64_t slots[2] = {0, 0}, takes = 0, gives = 0, refused = 0;
+            double emit_ms = 0, read_ms = 0, ms = 0;   // the last window's drafting; a run's reading time; time spent on moves
+        } split;
         {
             static const bool want = [] { const char* e = std::getenv("STRATA_COLD_FOLLOW"); return !(e && e[0] == '0'); }();
             if (want && tp_on && tp2 && virt_tbls.size() == 2 && pin_owner.size() == host_res.size() && host_res1.size() == host_res.size() && tpv[0].usage_counts() != nullptr) {
@@ -18195,8 +18236,43 @@ int main(int argc, char** argv) {
                     }
                     tpv[0].set_usage_tp(true);
                     static const bool copy = [] { const char* e = std::getenv("STRATA_COLD_COPY"); return e && e[0] == '1'; }();   // (a test until it is measured)
-                    for (int r = 0; r < 2; ++r) tpv[r].set_cold_copy(copy && virt_short[0] + virt_short[1] > 0);
+                    for (int r = 0; r < 2; ++r) tpv[r].set_cold_copy(copy && (g_split.on || virt_short[0] + virt_short[1] > 0));
                     cold.on = true;
+                    if (g_split.on) {
+                        bool good = true;
+                        for (int c = 0; c < 2 && good; ++c) {
+                            const strata::core::OnDevice on_c(tp_dev[c]);
+                            strata::core::ExpertCache& xc = c == 0 ? xcache : stages[0]->cache;
+                            const cudaStream_t cs = c == 0 ? adapt_stream : stages[0]->adapt_stream;
+                            const std::vector<int32_t>& tbl = c == 0 ? host_res : host_res1;
+                            std::vector<int32_t> own;
+                            for (size_t i = 0; i < tbl.size(); ++i) if (pin_owner[i] == c) own.push_back((int32_t) i);
+                            std::stable_sort(own.begin(), own.end(), [&](int32_t a, int32_t b) { return cold.used_at[(size_t) a] > cold.used_at[(size_t) b]; });
+                            // what a miss costs here: 16 experts from host RAM onto themselves, against 1 (the first copy wakes the engine)
+                            double t[2] = {0, 0};
+                            for (int pass = 0; pass < 2 && good; ++pass) {
+                                if (good = cudaStreamSynchronize(cs) == cudaSuccess; !good) break;
+                                const auto a0 = Clock::now();
+                                int n = 0;
+                                for (size_t k = 0; k < own.size() && n < (pass == 0 ? 1 : 16); ++k) {
+                                    const int32_t i = own[k], sl = tbl[(size_t) i];
+                                    const uint8_t* b = sl < 0 ? nullptr : srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                                    if (b == nullptr) continue;
+                                    good = good && cudaMemcpyAsync(xc.device_slot(sl), b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert), cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                                    ++n;
+                                }
+                                good = good && n > 0 && cudaStreamSynchronize(cs) == cudaSuccess;
+                                t[pass] = std::chrono::duration<double, std::milli>(Clock::now() - a0).count() / (double) std::max(1, n);
+                            }
+                            split.v.miss_ms[(size_t) c] = t[1];
+                            split.v.card[c].init(std::move(own));
+                            split.slots[c] = xc.slots();
+                            split.lo[c] = g_split.top[c];
+                        }
+                        if (!good) { std::fprintf(stderr, "strata serve: VRAM split: an expert could not be copied\n"); return 1; }
+                        split.on = true;
+                        std::fprintf(stderr, "strata serve: VRAM split: an expert out of host RAM takes %.3f / %.3f ms\n", split.v.miss_ms[0], split.v.miss_ms[1]);
+                    }
                     std::fprintf(stderr, "strata serve: cold experts follow the use: one read from RAM takes the slot of its card's least recently used (STRATA_COLD_FOLLOW=0: off)\n");
                 } else (void) cudaGetLastError();
             }
@@ -18204,10 +18280,11 @@ int main(int argc, char** argv) {
         const auto cold_ms = [](Clock::time_point a0) { return std::chrono::duration<double, std::milli>(Clock::now() - a0).count(); };
         auto cold_begin = [&](bool may_swap) -> bool {
             if (!cold.on) return true;
+            cold.missed = {};
             const auto t0 = Clock::now();
             bool out = false;
             for (size_t i = 0; i < host_res.size() && !out; ++i) out = (pin_owner[i] == 0 ? host_res[i] : host_res1[i]) < 0;
-            if (!out) return true;
+            if (!out && !split.on) return true;
             {
                 const strata::core::OnDevice on0(tp_dev[0]);
                 if (cudaMemcpyAsync(cold.host, tpv[0].usage_counts(), cold.seen.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess ||
@@ -18224,8 +18301,10 @@ int main(int argc, char** argv) {
                 cold.seen[i] = cold.host[i];
                 cold.used_at[i] = cold.now;
                 const int c = pin_owner[i];
-                if ((c == 0 ? host_res[i] : host_res1[i]) < 0) { want[c].emplace_back(n, (int32_t) i); ++cold.misses; }
+                if ((c == 0 ? host_res[i] : host_res1[i]) < 0) { want[c].emplace_back(n, (int32_t) i); ++cold.misses; ++cold.missed[(size_t) c]; }
             }
+            if (split.on)
+                for (int c = 0; c < 2; ++c) split.v.card[c].window([&](int32_t i) { return cold.used_at[(size_t) i] == cold.now; });
             if (may_swap)
                 for (int c = 0; c < 2; ++c) {
                     if (want[c].empty()) continue;
@@ -18714,6 +18793,122 @@ int main(int argc, char** argv) {
             if (pair) { V.both = a; V.pair_open = true; }
             return true;
         };
+        // [claude 12-27] THE VRAM SPLIT.  The pool gets `runs` runs (more, or fewer: those must be free): each card's expert slots over the chunks that change
+        // hands are emptied or filled, the experts used last stay in VRAM wherever there is a slot.  Between two windows, no read under way.
+        auto split_lo = [&](int c, int64_t runs) -> int64_t {
+            const strata::core::ExpertCache& xc = c == 0 ? xcache : stages[0]->cache;
+            const uint64_t B = (uint64_t) (g_split.c1[c] - kvp_mem[c].donors((runs + 1) * kvp_rp)) * strata::core::vmm_granularity();
+            int64_t lo = g_split.top[c];
+            while (lo > 0 && xc.slot_offset(lo) > B) --lo;
+            return kvp_mem[c].donors((runs + 1) * kvp_rp) == 0 ? g_split.top[c] : lo;
+        };
+        auto split_slots = [&](int64_t runs) { strata::program::VramSplit::Slots n{}; for (int c = 0; c < 2; ++c) n[(size_t) c] = split.slots[c] - (g_split.top[c] - split_lo(c, runs)); return n; };
+        auto split_quiet = [&] {
+            if (in_prompt_read || !kvp.lent.empty() || !late.empty() || !pending.empty()) return false;
+            for (const PfPart& p : pf_parts) if (!p.lent.empty()) return false;
+            return true;
+        };
+        auto split_set = [&](int64_t runs) -> bool {
+            const auto t0 = Clock::now();
+            strata::core::progress_at("VRAM split: moving experts");
+            { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return false; } }
+            for (int c = 0; c < 2; ++c) { const strata::core::OnDevice on_c(tp_dev[c]); if (cudaDeviceSynchronize() != cudaSuccess) { err = "VRAM split: device sync failed"; return false; } }
+            const int64_t had = kvp.total;
+            if (runs < had && !kvp.resize(1, runs)) { err = "VRAM split: cells still in use were to go back"; return false; }
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            int64_t moved = 0, out = 0, in = 0;
+            for (int c = 0; c < 2; ++c) {
+                const int64_t lo = split_lo(c, runs), was = split.lo[c];
+                if (lo == was) continue;
+                const strata::core::OnDevice on_c(tp_dev[c]);
+                strata::core::ExpertCache& xc = c == 0 ? xcache : stages[0]->cache;
+                std::vector<int32_t>& tbl = c == 0 ? host_res : host_res1;
+                bool ok = true;
+                if (lo < was) {
+                    std::vector<int32_t> res;   // the experts held, the one used last first
+                    int64_t go = 0;
+                    for (const int32_t i : split.v.card[c].order())
+                        if (const int32_t sl = tbl[(size_t) i]; sl >= 0) { res.push_back(i); go += sl >= lo && sl < was; }
+                    const size_t stay = res.size() - (size_t) go;
+                    std::vector<int32_t> room;   // colder ones elsewhere: their slots, the coldest last
+                    for (size_t k = stay; k < res.size(); ++k) if (const int32_t sl = tbl[(size_t) res[k]]; sl < lo || sl >= was) room.push_back(res[k]);
+                    for (size_t k = 0; k < res.size() && ok; ++k) {
+                        const int32_t i = res[k], sl = tbl[(size_t) i];
+                        if (sl < lo || sl >= was) continue;
+                        tbl[(size_t) i] = strata::core::kNotResident;
+                        if (k >= stay) { ++out; continue; }
+                        const int64_t nb = (int64_t) lay.blob_bytes(i / g.n_expert);
+                        size_t q = room.size();
+                        while (q > 0 && (int64_t) xc.slot_room(tbl[(size_t) room[q - 1]]) < nb) --q;
+                        if (q == 0) { ++out; continue; }
+                        const int32_t v = room[q - 1], to = tbl[(size_t) v];
+                        room.erase(room.begin() + (std::ptrdiff_t) (q - 1));
+                        ok = cudaMemcpyAsync(xc.device_slot(to), xc.device_slot(sl), (size_t) nb, cudaMemcpyDeviceToDevice, nullptr) == cudaSuccess;
+                        tbl[(size_t) v] = strata::core::kNotResident;
+                        tbl[(size_t) i] = to;
+                        ++moved; ++out;
+                    }
+                } else {
+                    int64_t sl = was;
+                    for (const int32_t i : split.v.card[c].order()) {
+                        if (sl >= lo || !ok) break;
+                        if (tbl[(size_t) i] >= 0) continue;
+                        const int64_t nb = (int64_t) lay.blob_bytes(i / g.n_expert);
+                        const uint8_t* b = (int64_t) xc.slot_room((int32_t) sl) < nb ? nullptr : srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                        if (b == nullptr) continue;
+                        ok = cudaMemcpyAsync(xc.device_slot((int32_t) sl), b, (size_t) nb, cudaMemcpyHostToDevice, nullptr) == cudaSuccess;
+                        tbl[(size_t) i] = (int32_t) sl++;
+                        ++in;
+                    }
+                }
+                ok = cudaDeviceSynchronize() == cudaSuccess && ok;
+                split.lo[c] = lo;
+                if (!ok || res_put_tbl(c == 0 ? d_res : stages[0]->d_res, tbl) != cudaSuccess) { err = "VRAM split: moving experts failed"; return false; }
+            }
+            if (runs > had && !kvp.resize(1, runs)) { err = "VRAM split: the pool did not take its new cells"; return false; }
+            ++(runs > had ? split.takes : split.gives);
+            split.v.needed();
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            split.ms += ms;
+            std::fprintf(stderr, "strata batch: VRAM split: K/V pool %lld -> %lld cells; experts %lld out, %lld kept in other slots, %lld back (%.1f ms)\n", (long long) had * 1024,
+                         (long long) runs * 1024, (long long) out, (long long) moved, (long long) in, ms);
+            return true;
+        };
+        // `want` runs are missing for one stream more beside `n` running ones.  1: the pool has them now, 0: not worth it or not now, -1: err
+        auto split_more = [&](int64_t want, int64_t n) -> int {
+            if (!split.on || want <= 0 || kvp.total + want > kvp.reach || !split_quiet()) return 0;
+            if (!split.v.worth(n, split_slots(kvp.total), split_slots(kvp.total + want))) { ++split.refused; return 0; }
+            return split_set(kvp.total + want) ? 1 : -1;
+        };
+        // before a window: room for the streams that run and the first that waits; or back what nobody needs once that has paid for itself
+        auto split_window = [&](const std::vector<int64_t>& need) -> bool {
+            if (!split.on || !split_quiet()) return true;
+            int64_t have = (int64_t) kvp.free_runs.size(), grow = 0, wait = 0, live = 0, keep = 0, ended = 0;
+            double since = 0;
+            for (size_t b = 0; b < kvp.s.size(); ++b) {
+                const auto& x = kvp.s[b];
+                if (x.at == KvAt::idle) ended += kvp.held(b);
+                if (x.at == KvAt::live) { ++live; grow += std::max<int64_t>(0, std::min(need[b], x.max) - kvp.held(b)); keep += kvp.growth(x); }
+                if (x.at == KvAt::parked && (wait == 0 || x.since < since)) { wait = std::min(x.max, x.out + 1); since = x.since; }
+            }
+            if (const int64_t miss = grow + wait - have - ended; miss > 0) {
+                split.v.needed();
+                int r = wait > 0 ? split_more(miss, live) : 0;
+                if (r == 0 && grow > have + ended) r = split_more(grow - have - ended, live - 1);
+                return r >= 0;
+            }
+            if (wait > 0 || kvp.total <= g_split.base) return true;
+            int64_t spare = have - keep;
+            double again = 0;
+            if (spare <= 0) { spare += ended; again = (double) ended * split.read_ms; }   // (nothing free: the ended conversations, for the price of reading them again)
+            const int64_t to = std::max(g_split.base, kvp.total - std::max<int64_t>(0, spare));
+            if (to >= kvp.total) return true;
+            const auto now = split_slots(kvp.total), then = split_slots(to);
+            const double move = std::max((double) (then[0] - now[0]) * split.v.miss_ms[0], (double) (then[1] - now[1]) * split.v.miss_ms[1]);
+            if (then == now || !split.v.back(now, then, move + again)) return true;
+            const int r = kvp_clear_end((int32_t) (to + 1));
+            return r < 0 ? false : r == 0 ? true : split_set(to);
+        };
         auto kvp_admit = [&](int b, int64_t cells, int64_t most, double waited) -> int {
             if (!kvp_loan_end() || !kvp_lane_end()) return -1;
             { std::string we; if (!tpv[0].wait_commit(we)) { err = we; return -1; } }   // the last window's commit has landed
@@ -18722,7 +18917,11 @@ int main(int argc, char** argv) {
             std::vector<size_t> ev;
             std::vector<strata::core::KvTurns::Move> mv;
             if (kvp.next_held() > 0 && kvp.admitted() == 0 && strata::core::KvTurns::runs_for(most) + lane + kvp.next_held() > kvp.total) kvv_ahead_drop();   // (nobody else would ever make room)
-            if (!kvp.admit((size_t) b, strata::core::KvTurns::runs_for(cells), strata::core::KvTurns::runs_for(most), kvp_now(), waited, ev, mv, lane)) return 0;
+            if (!kvp.admit((size_t) b, strata::core::KvTurns::runs_for(cells), strata::core::KvTurns::runs_for(most), kvp_now(), waited, ev, mv, lane)) {
+                const int r = split_more(kvp.short_of(strata::core::KvTurns::runs_for(cells) + lane), kvp.live());
+                if (r <= 0) return r;
+                if (!kvp.admit((size_t) b, strata::core::KvTurns::runs_for(cells), strata::core::KvTurns::runs_for(most), kvp_now(), waited, ev, mv, lane)) return 0;
+            }
             if (!kvp_apply(ev, mv) || !kvp_map((size_t) b, had > 0 && bs[(size_t) b].cached ? had : 0)) return -1;
             if (lane > 0) {
                 const int got = kvp_lane_begin(lane, std::vector<char>(bs.size(), 1));   // (the admission left room for it: nobody is dropped)
@@ -18741,6 +18940,7 @@ int main(int argc, char** argv) {
                 had[b] = kvp.held(b);
                 if (bs[b].active) need[b] = KvTurns::runs_for(bs[b].p + strata::kernels::kVerifyMaxT + 1);
             }
+            if (!split_window(need)) return false;
             std::vector<size_t> ev;
             std::vector<KvTurns::Move> mv;
             const int64_t parks = kvp.parks;
@@ -19475,6 +19675,12 @@ int main(int argc, char** argv) {
                 bool lent = !late.empty() || !pending.empty();
                 for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
                 if (!cold_begin(!in_prompt_read && !lent)) { std::printf("ERR moving a cold expert into VRAM failed\n"); return false; }
+                if (split.on) {   // (not a window that recorded its layout first, nor one beside a read)
+                    static uint64_t made = 0;
+                    const uint64_t m = tpv[0].made_tapes + tpv[1].made_tapes + tpv[0].made_graphs + tpv[1].made_graphs;
+                    if (m == made && !in_prompt_read && !lent) split.v.window(A, std::chrono::duration<double, std::milli>(w1 - w0).count() + split.emit_ms, cold.missed);
+                    made = m;
+                }
             }
 #endif
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
@@ -20039,6 +20245,9 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             bt_emit += msd(w2, Clock::now());
 #if __has_include("strata/core/geometry_selected.hpp")
+            split.emit_ms = msd(w2, Clock::now());
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
             WinEvt::get().mark(0);
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -20091,6 +20300,11 @@ int main(int argc, char** argv) {
                 if (cold.windows > 0) {
                     std::fprintf(stderr, "strata batch: cold experts: %.2f read from RAM a window, %.2f moved into VRAM, %.3f ms of the host's time (%lld windows)\n",
                                  (double) cold.misses / (double) cold.windows, (double) cold.swaps / (double) cold.windows, cold.ms / (double) cold.windows, (long long) cold.windows);
+                    if (split.on)
+                        std::fprintf(stderr, "strata batch: VRAM split: K/V pool %lld cells, expert slots %lld / %lld; by the use so far %.2f / %.2f misses a window; %lld times to the K/V, %lld back, "
+                                             "%lld not worth it, %.1f ms\n", (long long) kvp.total * 1024, (long long) split_slots(kvp.total)[0], (long long) split_slots(kvp.total)[1],
+                                     split.v.card[0].misses(split_slots(kvp.total)[0]), split.v.card[1].misses(split_slots(kvp.total)[1]), (long long) split.takes, (long long) split.gives,
+                                     (long long) split.refused, split.ms);
                     cold.windows = cold.misses = cold.swaps = 0;
                     cold.ms = 0;
                 }
@@ -21177,7 +21391,10 @@ int main(int argc, char** argv) {
                     if (admit_slot < 0 && kvp.s[k].at != KvAt::live) {
                         std::vector<size_t> ev;
                         std::vector<strata::core::KvTurns::Move> mv;
-                        if (!kvp.admit(k, all, all, kvp_now(), 1e9, ev, mv, need)) got = 0;
+                        if (!kvp.admit(k, all, all, kvp_now(), 1e9, ev, mv, need)) {
+                            got = split_more(kvp.short_of(all + need), kvp.live());
+                            if (got == 1) { got = 0; continue; }   // (asked again, with the room)
+                        }
                         else { kvp.s[k].busy = true; if (!kvp_apply(ev, mv)) got = -1; }
                     }
                     if (got == 1 && g_kvv.cap > 0) {   // both heads on the cards where free cells suffice and the running streams keep room to grow
@@ -23193,6 +23410,7 @@ int main(int argc, char** argv) {
                             int64_t kv_top = 0;
                             for (const KvCard& c : kvc)
                                 if (c.cache == p.cache && c.top > 0) kv_top = std::max<int64_t>(kv_top, c.top);
+                            if (g_split.on) kv_top = std::max<int64_t>(kv_top, g_split.top[p.cache == &xcache ? 0 : 1]);
                             if (kv_top > 0) {
                                 const int64_t room = p.cache->slots() - kv_top;
                                 const int64_t want0 = want_p;
@@ -24904,6 +25122,7 @@ int main(int argc, char** argv) {
                                      (long long) strata::prefill::Prefill::stream_all_min_tokens(), (long long) strata::prefill::Prefill::walk_max_tokens(),
                                      g_plan_forced ? " forced" : "", part_ms);
 #if __has_include("strata/core/geometry_selected.hpp")
+                        if (to - at >= strata::core::KvTurns::kRunCells) split.read_ms = part_ms / (double) strata::core::KvTurns::runs_for(to - at);
                         strata::core::qsa_kv_ledger_written((int64_t) to);
 #endif
                         // [claude] planner rev 5 SHADOW: a canned start read (PLAN_PROBE).  It counts only if it ran staged, at the pack's

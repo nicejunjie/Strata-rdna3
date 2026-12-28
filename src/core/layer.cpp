@@ -1327,6 +1327,7 @@ bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages,
             at += (per * (uint64_t) max_pages + G - 1) / G * G;
         }
     auto theirs = std::make_shared<std::vector<int64_t>>();   // chunks mapped here that the solo session's pools own and free
+    pool.theirs = theirs;
     pool.range = std::shared_ptr<VmmRange>(new VmmRange, [theirs](VmmRange* r) { for (const int64_t c : *theirs) (void) r->unmap(c); delete r; });
     if (!pool.range->reserve(at)) { pool = KvSharedPool{}; return false; }
     uint8_t* const b = pool.range->base();
@@ -1390,6 +1391,34 @@ bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison) {
     }
     pool.pages = pages;
     pool.bytes = kv_shared_chunks(pool, pages) * G;
+    return true;
+}
+bool kv_shared_donors(KvSharedPool& pool, const std::vector<VmmChunk>& chunks, int64_t unit) {
+    const uint64_t G = vmm_granularity();
+    if (G == 0 || pool.range == nullptr || pool.theirs == nullptr || pool.reach > 0 || unit < 1 || chunks.empty()) return false;
+    std::vector<std::pair<int64_t, int64_t>> need;   // (the first page in it, the chunk)
+    for (const auto& a : pool.arrays) {
+        const int64_t lo = (int64_t) (a.first / G), hi = lo + (int64_t) ((a.second * (uint64_t) pool.max_pages + G - 1) / G);
+        for (int64_t c = lo; c < hi; ++c)
+            if (!pool.range->mapped(c)) need.emplace_back((int64_t) (((uint64_t) (c - lo) * G) / a.second), c);
+    }
+    std::stable_sort(need.begin(), need.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    const size_t n = std::min(need.size(), chunks.size());
+    const int64_t reach = (n < need.size() ? need[n].first : pool.max_pages) / unit * unit;
+    if (reach <= pool.pages) return false;
+    const size_t had = pool.theirs->size();
+    for (size_t k = 0; k < n && need[k].first < reach; ++k) {
+        const VmmChunk h = chunks[k];
+        if (h == 0 || !pool.range->map_range(need[k].second, need[k].second + 1, [h] { return h; })) {
+            (void) cudaGetLastError();
+            while (pool.theirs->size() > had) { (void) pool.range->unmap(pool.theirs->back()); pool.theirs->pop_back(); }
+            pool.donor_from.clear();
+            return false;
+        }
+        pool.theirs->push_back(need[k].second);
+        pool.donor_from.push_back(need[k].first);
+    }
+    pool.reach = reach;
     return true;
 }
 void kv_shared_close(KvSharedPool& pool) {
@@ -1474,7 +1503,7 @@ bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs,
     const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
     if (L == 0 || pool.range == nullptr) return false;
     for (int i = 0; i < n; ++i) {
-        if (runs[i] < 0 || ((int64_t) runs[i] + 1) * unit > pool.pages) return false;
+        if (runs[i] < 0 || ((int64_t) runs[i] + 1) * unit > pool.end()) return false;
         if (!out && cudaMemcpyAsync(stage + (uint64_t) i * R, at[i], R, cudaMemcpyHostToDevice, nullptr) != cudaSuccess) return false;
     }
     for (int i = 0; i < n; ++i) {
@@ -1495,7 +1524,7 @@ bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from
     const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
     if (L == 0 || pool.range == nullptr || stage == nullptr) return false;
     for (int i = 0; i < n; ++i)
-        for (const int32_t r : {from[i], to[i]}) if (r < 0 || ((int64_t) r + 1) * unit > pool.pages) return false;
+        for (const int32_t r : {from[i], to[i]}) if (r < 0 || ((int64_t) r + 1) * unit > pool.end()) return false;
     for (const bool out : {true, false})
         for (int i = 0; i < n; ++i) {
             uint64_t in = 0;
@@ -1546,7 +1575,7 @@ bool kv_shared_send(const KvSharedPool& src, int sdev, const KvSharedPool& dst, 
     if (n <= 0 || lo >= hi || (!cells && !keys)) return true;
     if (lo < 0 || hi > L || dst.layers.size() != src.layers.size() || src.range == nullptr || dst.range == nullptr || sstage == nullptr || dstage == nullptr) return false;
     for (int i = 0; i < n; ++i)
-        if (from[i] < 0 || to[i] < 0 || ((int64_t) from[i] + 1) * unit > src.pages || ((int64_t) to[i] + 1) * unit > dst.pages) return false;
+        if (from[i] < 0 || to[i] < 0 || ((int64_t) from[i] + 1) * unit > src.end() || ((int64_t) to[i] + 1) * unit > dst.end()) return false;
     const size_t a0 = cells ? 0 : 4, a1 = keys ? 5 : 4;
     uint64_t one = 0;   // a layer's share of one run
     for (size_t a = a0; a < a1; ++a) {

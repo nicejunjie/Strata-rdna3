@@ -33,6 +33,7 @@ struct KvTurns {
     struct Move { bool park; size_t s; std::vector<int32_t> runs; };   ///< to be done in this order: park (bytes out of `runs`, others have them next), or resume (into `runs`)
 
     int64_t total = 0, host = 0;
+    int64_t reach = 0;               ///< [claude 12-27] runs the pool can be given (resize); a request may declare that many.  0: `total` is all there is
     int64_t lanes = 0;               ///< streams that may be live at once
     double quantum = 2.0, starve = 10.0;
     double run_copy = 0.0;           ///< seconds to move one run out or in (measured by the caller): a turn is at least 10 round trips long
@@ -119,6 +120,30 @@ struct KvTurns {
         free_runs = std::move(rest);
         free_runs.insert(free_runs.end(), below.begin(), below.end());
         return true;
+    }
+    /// [claude 12-27] The pool gets runs [first + total, first + to) more, or gives those from first + to on back: only when they are free (clear_end), no loan is out.
+    bool resize(int32_t first, int64_t to) {
+        if (!lent.empty()) return false;
+        if (to > total) {
+            std::vector<int32_t> more;
+            for (int64_t i = to; i-- > total;) more.push_back(first + (int32_t) i);
+            free_runs.insert(free_runs.begin(), more.begin(), more.end());   // (the lowest are handed out first)
+        } else {
+            const int32_t from = first + (int32_t) to;
+            if (std::count_if(free_runs.begin(), free_runs.end(), [&](int32_t r) { return r >= from; }) != total - to) return false;
+            free_runs.erase(std::remove_if(free_runs.begin(), free_runs.end(), [&](int32_t r) { return r >= from; }), free_runs.end());
+        }
+        total = to;
+        return true;
+    }
+    /// Runs still missing for `want` more: beyond the free ones and those of ended conversations, the running streams' room to grow kept.
+    int64_t short_of(int64_t want) const {
+        int64_t have = (int64_t) free_runs.size(), more = 0;
+        for (const Stream& x : s) {
+            if (x.at == At::idle) have += (int64_t) x.runs.size();
+            if (x.at == At::live) more += growth(x);
+        }
+        return std::max<int64_t>(0, want + more - have);
     }
     void lend_back() { free_runs.insert(free_runs.begin(), lent.begin(), lent.end()); lent.clear(); }
 
@@ -244,7 +269,7 @@ struct KvTurns {
     bool admit(size_t i, int64_t now, int64_t max, double t, double waited, std::vector<size_t>& evicted, std::vector<Move>& moves, int64_t extra = 0) {
         now = std::max<int64_t>({now, 1, s[i].at == At::idle ? held(i) : 0});
         max = std::max(max, now);
-        if (in(i) || max > total || now + extra > total) return false;
+        if (in(i) || max > std::max(total, reach) || now + extra > total) return false;
         for (const Stream& x : s) if (x.at == At::parked && t - x.since >= starve) return false;
         const int64_t sum = reserved() + max;
         // (while a prompt is read the lane is not the streams': beside others the maxima fit what is left, or host RAM holds whoever goes out)
