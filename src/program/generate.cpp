@@ -17072,7 +17072,8 @@ int main(int argc, char** argv) {
         if (g_kvp_cells > 0) {
             using strata::core::KvRunLedger;
             const int64_t RC = KvRunLedger::kRunCells, page = RC / kvp_rp;
-            constexpr uint64_t leave0 = strata::core::Verifier::kGraphFloorBytes + strata::core::Verifier::kBatchGraphsBytes;
+            // [claude 12-28] one card: the desktop is often on it too, and a card without room pages what the engine uses (#20): 256 MiB more stay free
+            const uint64_t leave0 = strata::core::Verifier::kGraphFloorBytes + strata::core::Verifier::kBatchGraphsBytes + (tp_on ? 0ull : 256ull << 20);
             uint64_t leave = leave0;
             {   // [claude 12-24] STRATA_BATCH_GRAPHS=N (measurement): how many window layouts are kept
                 static const size_t keep = [] { const char* e = std::getenv("STRATA_BATCH_GRAPHS"); return e && std::atoi(e) > 0 ? (size_t) std::atoi(e) : (size_t) strata::core::Verifier::kBatchGraphs; }();
