@@ -3926,20 +3926,8 @@ __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict_
                                                      float* __restrict__ g, int gcpb) { STRATA_KACQ();
     q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g, gcpb);
 }
-// SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
-// before its wait)
-template<int NC, bool SPLIT = false, int RPW = 1>
-__device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
-                                              const float* __restrict__ g, float* __restrict__ out, int n_embd,
-                                              int n_ff, int scale, const SplitW<Q4sF, 16>* pre = nullptr) {
-    __shared__ Q81Block s_x[NC * 16];   // n_ff 512: 16 q8_1 blocks a column
-    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
-    const int hb = n_ff / Q8K;
-    SplitW<Q4sF, 16> wpre;
-    if constexpr (SPLIT) {
-        if (pre != nullptr) wpre = *pre;
-        else split_load<Q4sF, 16>(wpre, wd + std::size_t(bid * 8 + w) * hb, lane);
-    }
+template<int NC>
+__device__ __forceinline__ void q4s_quant_hidden(const float* h, Q81Block* s_x, int hb, int lane, int w) {
     constexpr int PB = (NC * 16 + 7) / 8;   // q8_1 blocks a wave (n_ff 512), their values loaded first
     float hv[PB];
 #pragma unroll
@@ -3959,6 +3947,22 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
         if (lane == 0) s_x[b].ds = q8_1_ds(d, sum);
     }
     __syncthreads();
+}
+// SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
+// before its wait)
+template<int NC, bool SPLIT = false, int RPW = 1>
+__device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
+                                              const float* __restrict__ g, float* __restrict__ out, int n_embd,
+                                              int n_ff, int scale, const SplitW<Q4sF, 16>* pre = nullptr) {
+    __shared__ Q81Block s_x[NC * 16];   // n_ff 512: 16 q8_1 blocks a column
+    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
+    const int hb = n_ff / Q8K;
+    SplitW<Q4sF, 16> wpre;
+    if constexpr (SPLIT) {
+        if (pre != nullptr) wpre = *pre;
+        else split_load<Q4sF, 16>(wpre, wd + std::size_t(bid * 8 + w) * hb, lane);
+    }
+    q4s_quant_hidden<NC>(h, s_x, hb, lane, w);
     // [claude 12-15] RPW > 1 (not SPLIT): a wave takes RPW consecutive rows - the block's h quantization above (the same
     // values in every block) is shared by 8 x RPW rows instead of 8; each row's dot is unchanged (bitwise)
 #pragma unroll
@@ -4032,7 +4036,100 @@ struct Q4sJob {
 struct Q4rsCtr { unsigned ticket, rows, gu, done; };
 constexpr int kQ4rsSlots = 64;
 __device__ Q4rsCtr g_q4rs_ctr[kQ4rsSlots];
-template<int NC, bool SPLIT = false>
+#if defined(STRATA_Q80_SUM32)
+// An opt-in 16-row tile for the Qwen4 shared expert. Use kern32's integer blocks,
+// eight FMA chains and tree for BOTH products. The down input stays finite Q8_1
+// like q4s_down_body, even for rows with values outside the finite half range.
+template<int NC, bool GU>
+__device__ __forceinline__ void q4s_wmma_tile(int tile, Q4sJob j, Q4rsCtr* c, int sgu) {
+#if defined(__gfx1100__)
+    using q80w::i4;
+    using q80w::i8;
+    typedef i4 unaligned4 __attribute__((aligned(2)));
+    constexpr int NM = GU ? 2 : 1, blocks = GU ? 64 : 16;
+    const int lane = threadIdx.x % 32, b = threadIdx.x / 32, col = lane % 16, hi = lane / 16;
+    const int row = 16 * tile + col;
+    const Q81Block* x = static_cast<const Q81Block*>(j.xq);
+    const Q80Block* w[NM];
+    w[0] = static_cast<const Q80Block*>(GU ? j.wg : j.wd) + row * blocks;
+    if constexpr (GU) w[1] = static_cast<const Q80Block*>(j.wu) + row * blocks;
+    if constexpr (!GU) {
+        __shared__ Q81Block hidden[NC * 16];
+        wave_wait_ge<false>(&c->gu, unsigned(sgu));
+        __syncthreads();
+        __threadfence();
+        q4s_quant_hidden<NC>(j.h, hidden, 16, lane, b);
+        x = hidden;
+    }
+    float acc[NM][8] = {};
+#pragma unroll 2
+    for (int k = b; k < blocks; k += 8) {
+        i4 lo = {}, up = {};
+        float dx = 0.0f;
+        if (col < NC) {
+            const Q81Block& xb = x[col * blocks + k];
+            const int* q = reinterpret_cast<const int*>(xb.qs);
+            lo = i4{q[0], q[1], q[2], q[3]};
+            up = i4{q[4], q[5], q[6], q[7]};
+            dx = __low2float(xb.ds);
+        }
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const Q80Block& wb = w[m][k];
+            const i4 a = *reinterpret_cast<const unaligned4*>(wb.qs);
+            const i4 z = *reinterpret_cast<const unaligned4*>(wb.qs + 16);
+            const float dw = __half2float(wb.d);
+            const i8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, z, true, up,
+                           __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, lo, i8{}, false), false);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                acc[m][i] = __fmaf_rn(__shfl(dw, 2 * i + hi, 32) * dx, float(dot[i]), acc[m][i]);
+        }
+    }
+    __shared__ float sums[NM][8][16][NC];
+    if (col < NC) {
+#pragma unroll
+        for (int m = 0; m < NM; ++m)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sums[m][b][2 * i + hi][col] = acc[m][i];
+    }
+    __syncthreads();
+    if (threadIdx.x < 16 * NC) {
+        const int r = threadIdx.x / NC, n = threadIdx.x % NC;
+        float v[NM];
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const auto& p = sums[m];
+            v[m] = ((p[0][r][n] + p[1][r][n]) + (p[2][r][n] + p[3][r][n])) +
+                   ((p[4][r][n] + p[5][r][n]) + (p[6][r][n] + p[7][r][n]));
+        }
+        if constexpr (GU)
+            j.h[n * 512 + 16 * tile + r] = __fmul_rn(__fdividef(v[0], __fadd_rn(1.0f, __expf(-v[0]))), v[1]);
+        else {
+            if (j.scale) v[0] *= __fdividef(1.0f, 1.0f + __expf(-j.g[n]));
+            j.out[n * 2048 + 16 * tile + r] = v[0];
+        }
+    }
+#endif
+}
+
+// Do not infer the number of devices from the router plan. TP may route on
+// just one rank. Leave the multi-device path unchanged, even with the opt-in.
+static bool q4s_wmma_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_Q4_RSHARED_WMMA");
+        if (!v || std::strcmp(v, "1") != 0 || !q80w::on()) return false;
+        int count = 0;
+        hipDeviceProp_t p{};
+        if (hipGetDeviceCount(&count) != hipSuccess || count != 1 ||
+            hipGetDeviceProperties(&p, 0) != hipSuccess) return false;
+        return std::strncmp(p.gcnArchName, "gfx1100", 7) == 0 &&
+               (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+    }();
+    return enabled;
+}
+#endif
+template<int NC, bool SPLIT = false, bool WMMA = false>
 __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __restrict__ logits, int* __restrict__ ids,
                                                               float* __restrict__ weights, RouterPlanArgs pa, Q4sJob j,
                                                               Q4rsCtr* __restrict__ c, int sgu) { STRATA_KACQ();
@@ -4052,20 +4149,34 @@ __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __res
             q4_plan_body(pa);
         }
     } else if (t < NC + sgu) {
-        q4s_gu_body<NC, SPLIT>(t - NC, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
-                        static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff, j.xf, j.wgi, j.g);
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (WMMA) {
+            if (t - NC < 32) q4s_wmma_tile<NC, true>(t - NC, j, c, sgu);
+            // The last block computes the scalar gate, exactly as in the dot launch.
+            else q4s_gu_body<NC>(j.n_ff / 4, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
+                                 static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff, j.xf, j.wgi, j.g);
+        } else
+#endif
+            q4s_gu_body<NC, SPLIT>(t - NC, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
+                                   static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff, j.xf, j.wgi, j.g);
         __threadfence();
         __syncthreads();
         if (tid == 0) atomicAdd(&c->gu, 1u);
     } else {
-        // [claude] q4split (SPLIT): the down tile's weights are loaded before it waits for the gate/up tiles
-        SplitW<Q4sF, 16> wpre;
-        if constexpr (SPLIT) split_load<Q4sF, 16>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * (j.n_ff / Q8K), tid & 31);
-        wave_wait_ge<false>(&c->gu, unsigned(sgu));
-        __syncthreads();
-        __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
-        q4s_down_body<NC, SPLIT>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0,
-                                 SPLIT ? &wpre : nullptr);
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (WMMA) q4s_wmma_tile<NC, false>(t - NC - sgu, j, c, sgu);
+        else
+#endif
+        {
+            // [claude] q4split (SPLIT): the down tile's weights are loaded before it waits for the gate/up tiles
+            SplitW<Q4sF, 16> wpre;
+            if constexpr (SPLIT) split_load<Q4sF, 16>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * (j.n_ff / Q8K), tid & 31);
+            wave_wait_ge<false>(&c->gu, unsigned(sgu));
+            __syncthreads();
+            __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
+            q4s_down_body<NC, SPLIT>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0,
+                                     SPLIT ? &wpre : nullptr);
+        }
     }
     if (tid == 0) {
         __threadfence();
@@ -4159,6 +4270,22 @@ bool q4_route_shared_launch(const float* logits, int n_tokens, int* ids, float* 
     const int sgu = j.n_ff / 4 + (j.xf != nullptr ? 1 : 0), sdn = j.n_embd / 8;
     const unsigned nb = unsigned(n_tokens + sgu + sdn);
     const auto s = static_cast<cudaStream_t>(stream);
+#if defined(STRATA_Q80_SUM32)
+    // A 16-row tile pays for itself from five columns on gfx1100. Keep narrower windows on the dot path.
+    if (n_tokens >= 5 && n_tokens <= 8 && j.n_embd == 2048 && j.n_ff == 512 &&
+        !plan->partial && !plan->xsend && q4s_wmma_enabled()) {
+        const int tiles = 32 + (j.xf != nullptr ? 1 : 0);
+        const unsigned grid = unsigned(n_tokens + tiles + 128);
+        switch (n_tokens) {
+#define Q4RSW(NC) case NC: q4_route_shared_kernel<NC, false, true><<<grid, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, tiles); break;
+            Q4RSW(5) Q4RSW(6) Q4RSW(7) Q4RSW(8)
+#undef Q4RSW
+        }
+        t_q4s_have = false;
+        launch_check();
+        return true;
+    }
+#endif
     switch (n_tokens) {
 #define Q4RS(NC) case NC: \
         if (q4s_split(j.n_embd, j.n_ff, NC)) q4_route_shared_kernel<NC, true><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
