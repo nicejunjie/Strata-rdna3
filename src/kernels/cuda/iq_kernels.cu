@@ -5551,6 +5551,17 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
     const bool any_ok = on && q4f && q4f_any && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0;
     if (any_ok && (q4f_any == 2 || L.u_type != L.gu_type))
         if (q4f_any_launch(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)) return true;
+    // [claude 12-28] one tile for all: the K types (and Q8_0) compiled from the formats of expert_any.cuh too, in place of q4f_kernel's own
+    // (STRATA_Q4F_ONE=0: that one; the sums' order differs in the last bits)
+    static const int q4f_one = q4e_env("STRATA_Q4F_ONE", 1);
+    if (any_ok && q4f_one) {
+        bool ok = false;
+#define Q4F_K(TG, TD) else if (L.gu_type == TG && L.d_type == TD) ok = q4f_iq_launch_rg<TG, TD>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (false) {} Q4F_K(12, 12) Q4F_K(12, 13) Q4F_K(12, 14) Q4F_K(13, 12) Q4F_K(13, 13) Q4F_K(13, 14) Q4F_K(23, 12) Q4F_K(23, 13) Q4F_K(23, 14) Q4F_K(8, 8) Q4F_K(14, 14)
+        Q4F_K(11, 11) Q4F_K(11, 12) Q4F_K(11, 13) Q4F_K(10, 10) Q4F_K(10, 11) Q4F_K(10, 12)
+#undef Q4F_K
+        if (ok) return true;
+    }
 #endif
     // IQ3/IQ2/IQ1_M/IQ4_XS-down persistent single-launch path (all 40/40 layers of Heretic-v2/v3 & 30/40 IQ3_S/IQ4_XS layers of AD3)
     if (on && q4f && q4f_iq3 && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
