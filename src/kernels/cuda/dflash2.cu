@@ -2295,15 +2295,88 @@ __global__ void __launch_bounds__(128) head_q6k_wmma_kernel(const uint8_t* __res
     }
 #endif
 }
+// [claude 12-28] the same for the K types with a minimum (Q4_K, Q5_K heads: the IQ1 and IQ2 files): 32 values take one scale and one
+// minimum, and the minimum's term needs the sum of a column's 32 activations - each lane holds its own column, so it sums it itself
+template <int TY>
+__global__ void __launch_bounds__(128) head_kq_wmma_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ x0, int64_t xgs,
+                                                           uint8_t* __restrict__ y0, int64_t ygs, int64_t ld_y, int rows, int nsb, int ncols, int cpg,
+                                                           unsigned full_mask, int64_t ld_full, int rows_part) { STRATA_KACQ();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    static_assert(TY == 12 || TY == 13, "Q4_K or Q5_K");
+    constexpr int NW = TY == 12 ? 36 : 44, QS = TY == 12 ? 4 : 12;   // {d, dmin}, scales[12], (Q5_K: qh[32],) qs[128]: words, the first of qs
+    const int l = threadIdx.x & 31, r16 = l & 15, hi = l >> 4;
+    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 16;
+    if (row0 >= rows) return;
+    const int row = row0 + r16 < rows ? row0 + r16 : rows - 1;
+    const uint8_t* wrow = w + (size_t) row * nsb * (4 * NW);
+    const bool cv = r16 < ncols;
+    const int c = cv ? r16 : 0;
+    const uint8_t* xc = x0 + (int64_t) (c / cpg) * xgs + (int64_t) (c % cpg) * nsb * 8 * 36;
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        uint32_t u[NW];
+#pragma unroll
+        for (int k = 0; k < NW / 4; ++k) {
+            const df2h_u4a v = *reinterpret_cast<const df2h_u4a*>(wrow + (size_t) sb * (4 * NW) + 16 * k);
+            u[4 * k] = v[0]; u[4 * k + 1] = v[1]; u[4 * k + 2] = v[2]; u[4 * k + 3] = v[3];
+        }
+        float dr[8], mr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t dm = __shfl(u[0], 2 * i + hi, 32);
+            __half_raw a, b; a.x = (unsigned short) dm; b.x = (unsigned short) (dm >> 16);
+            dr[i] = __half2float(__half(a)); mr[i] = __half2float(__half(b));
+        }
+#pragma unroll
+        for (int hg = 0; hg < 8; ++hg) {
+            __builtin_amdgcn_sched_barrier(0);
+            int q[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                q[k] = (int) ((u[QS + 8 * (hg >> 1) + k] >> (4 * (hg & 1))) & 0x0f0f0f0fu);
+                if constexpr (TY == 13) q[k] |= (int) (((u[4 + k] >> hg) & 0x01010101u) << 4);
+            }
+            const int b = 8 * (hg & 3);   // the 6-bit scale and minimum (ggml's get_scale_min_k4)
+            const uint32_t s0 = (u[1] >> b) & 255, s4 = (u[2] >> b) & 255, s8 = (u[3] >> b) & 255;
+            const uint32_t sm = hg < 4 ? (s0 & 63) | ((s4 & 63) << 8) : ((s8 & 15) | ((s0 >> 6) << 4)) | (((s8 >> 4) | ((s4 >> 6) << 4)) << 8);
+            uint32_t sr[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sr[i] = __shfl(sm, 2 * i + hi, 32);
+            const uint8_t* xb = xc + (size_t) (sb * 8 + hg) * 36;
+            const df2h_u4a x1 = *reinterpret_cast<const df2h_u4a*>(xb + 4), x2 = *reinterpret_cast<const df2h_u4a*>(xb + 20);
+            const float dx = cv ? __low2float(*reinterpret_cast<const __half2*>(xb)) : 0.0f;
+            int sx = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sx = __builtin_amdgcn_sudot4(true, (int) x1[k], false, 0x01010101u, __builtin_amdgcn_sudot4(true, (int) x2[k], false, 0x01010101u, sx, false), false);
+            df2h_i8 D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, df2h_i4{q[0], q[1], q[2], q[3]}, true, df2h_i4{(int) x1[0], (int) x1[1], (int) x1[2], (int) x1[3]},
+                                                                   df2h_i8{0, 0, 0, 0, 0, 0, 0, 0}, false);
+            D = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, df2h_i4{q[4], q[5], q[6], q[7]}, true, df2h_i4{(int) x2[0], (int) x2[1], (int) x2[2], (int) x2[3]}, D, false);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {   // |D| <= 32 x 31 x 127 and the scales < 64: 24-bit products
+                acc[i] = fmaf(dr[i] * dx, (float) __mul24(D[i], (int) (sr[i] & 255)), acc[i]);
+                acc[i] = fmaf(-(mr[i] * dx), (float) __mul24(sx, (int) (sr[i] >> 8)), acc[i]);
+            }
+        }
+    }
+    if (!cv) return;
+    const bool full = (full_mask >> (c / cpg)) & 1u;
+    const int lim = full ? rows : rows_part;
+    float* yc = reinterpret_cast<float*>(y0 + (int64_t) (c / cpg) * ygs) + (int64_t) (c % cpg) * (full ? ld_full : ld_y);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { const int r = row0 + 2 * i + hi; if (r < lim) yc[r] = acc[i]; }
+#endif
+}
 }  // namespace
 
-bool df2_head_wide_takes(int type) { return type == 8 || (type == 14 && head_wmma_gfx11()); }
+bool df2_head_wide_takes(int type) { return type == 8 || ((type == 14 || type == 12 || type == 13) && head_wmma_gfx11()); }
 
 bool df2_head_wide_mixed_t(int type, const void* w, const void* x0, int64_t x_group_bytes, float* y0, int64_t y_group_bytes, int64_t ld_part, int rows,
                            int n_in, int groups, int cols_per_group, unsigned full_mask, int64_t ld_full, int rows_part, void* stream) {
     if (type == 8) return df2_head_wide_mixed(w, x0, x_group_bytes, y0, y_group_bytes, ld_part, rows, n_in, groups, cols_per_group, full_mask, ld_full, rows_part, stream);
     const int ncols = groups * cols_per_group;
-    if (type != 14 || !head_wmma_gfx11() || ncols < 1 || ncols > 64 || groups > 32 || rows <= 0 || n_in % 512 != 0 || cols_per_group < 1 || rows_part > rows) return false;
+    if ((type != 14 && type != 12 && type != 13) || !head_wmma_gfx11() || ncols < 1 || ncols > 64 || groups > 32 || rows <= 0 || n_in % 512 != 0 || cols_per_group < 1 || rows_part > rows) return false;
     const int nsb = n_in / 256;
     const auto* wp = static_cast<const uint8_t*>(w);
     const auto* x = static_cast<const uint8_t*>(x0);
@@ -2316,8 +2389,12 @@ bool df2_head_wide_mixed_t(int type, const void* w, const void* x0, int64_t x_gr
     for (int g0 = 0; g0 < groups; g0 += per) {
         const int ng = groups - g0 < per ? groups - g0 : per;
         const unsigned fm = (full_mask >> g0) & ((1u << ng) - 1u);
-        head_q6k_wmma_kernel<1><<<g, 128, 0, cs>>>(wp, x + (size_t) g0 * (size_t) x_group_bytes, x_group_bytes, y + (size_t) g0 * (size_t) y_group_bytes, y_group_bytes,
-                                                   ld_part, fm != 0 ? rows : rows_part, nsb, ng * cols_per_group, cols_per_group, fm, ld_full, rows_part);
+#define STRATA_HEAD_K(KERNEL) KERNEL<<<g, 128, 0, cs>>>(wp, x + (size_t) g0 * (size_t) x_group_bytes, x_group_bytes, y + (size_t) g0 * (size_t) y_group_bytes, y_group_bytes, \
+                                                   ld_part, fm != 0 ? rows : rows_part, nsb, ng * cols_per_group, cols_per_group, fm, ld_full, rows_part)
+        if (type == 14) STRATA_HEAD_K(head_q6k_wmma_kernel<1>);
+        else if (type == 12) STRATA_HEAD_K(head_kq_wmma_kernel<12>);
+        else STRATA_HEAD_K(head_kq_wmma_kernel<13>);
+#undef STRATA_HEAD_K
     }
     check("df2_head_q6k_wmma");
     return true;

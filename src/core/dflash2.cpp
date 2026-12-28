@@ -1552,7 +1552,7 @@ void Dflash2Drafter::leave_batch() {   // [claude 12-23] (~Dflash2Drafter)
 #define DF2_KD kDrafts
 #endif
 bool Dflash2Drafter::set_wide(int idx, uint64_t stride, int64_t max_rows, std::string& err) {
-    if (!shared_ || !DF2_HEAD_TAKES(head_type_) || hs_on_ || N_ % 64 != 0 || kRing <= 0) { err = "dflash2: the wide head needs a Q8_0 or Q6_K head on a clone"; return false; }
+    if (!shared_ || !DF2_HEAD_TAKES(head_type_) || hs_on_ || N_ % 64 != 0 || kRing <= 0) { err = "dflash2: the wide head takes Q8_0, Q6_K, Q5_K and Q4_K heads, on a clone"; return false; }
     if (n_dvocab_ > max_rows || n_full_ > max_rows || ring_bytes() + wide_bytes(max_rows) > stride) { err = "dflash2: the wide head's area does not fit the slot"; return false; }
     const OnDevice on_device(device_);
     uint8_t* area = reinterpret_cast<uint8_t*>(kring_[0]) + ring_bytes();
