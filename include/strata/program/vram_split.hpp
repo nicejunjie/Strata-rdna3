@@ -61,9 +61,12 @@ public:
     UseOrder card[2];
     std::array<double, 2> miss_ms{};        ///< one expert out of host RAM, measured at the start
 
-    /// A window over `n` streams took `ms`, `missed` of which experts of each card were read from RAM.
-    void window(int64_t n, double ms, const std::array<int64_t, 2>& missed) {
+    /// A window over `n` streams took `ms`; `missed` experts of each card were read from RAM, with `s` slots a card.
+    void window(int64_t n, double ms, const std::array<int64_t, 2>& missed, const Slots& s) {
         if (n <= 0) return;
+        // (the set in VRAM follows the use a few experts a window, not at once as the order does: the misses there really were against the order's)
+        for (size_t c = 0; c < 2; ++c) { real_ += (double) missed[c]; told_ += card[c].misses(s[c]); }
+        if (told_ > 4096.0) { real_ *= 0.5; told_ *= 0.5; }
         if ((int64_t) t_.size() <= n) t_.resize((size_t) n + 1);
         Mean& m = t_[(size_t) n];
         m.sum += std::max(0.0, ms - std::max((double) missed[0] * miss_ms[0], (double) missed[1] * miss_ms[1]));
@@ -71,7 +74,8 @@ public:
         n_ = n;
     }
     /// The misses' time in a window; the cards work side by side, the slower one counts.
-    double cold_ms(const Slots& s) const { return std::max(card[0].misses(s[0]) * miss_ms[0], card[1].misses(s[1]) * miss_ms[1]); }
+    double cold_ms(const Slots& s) const { return lag() * std::max(card[0].misses(s[0]) * miss_ms[0], card[1].misses(s[1]) * miss_ms[1]); }
+    double lag() const { return told_ >= 1.0 ? std::max(1.0, real_ / told_) : 1.0; }
     /// A window's time over n streams without misses: measured, else along the line through the nearest measured widths (one only: that one's).
     double window_ms(int64_t n) const {
         int64_t a = -1, b = -1;   // the two nearest
@@ -108,7 +112,7 @@ private:
     double mean(int64_t k) const { return t_[(size_t) k].sum / t_[(size_t) k].n; }
     std::vector<Mean> t_;
     int64_t n_ = 0;
-    double saved_ = 0;
+    double saved_ = 0, real_ = 0, told_ = 0;
 };
 
 }  // namespace strata::program

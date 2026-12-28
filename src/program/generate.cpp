@@ -18917,6 +18917,10 @@ int main(int argc, char** argv) {
             std::vector<size_t> ev;
             std::vector<strata::core::KvTurns::Move> mv;
             if (kvp.next_held() > 0 && kvp.admitted() == 0 && strata::core::KvTurns::runs_for(most) + lane + kvp.next_held() > kvp.total) kvv_ahead_drop();   // (nobody else would ever make room)
+            // a request that began without a seat goes on in this one from the cells it has: they must not go for its own new ones (they were read again: 62K
+            // tokens, 5.5 s, and the token it had generated came out of a read's arithmetic this time - another reply; docs 17.9)
+            if (split.on && g_kvv.on && kvp.s[g_kvv.self].at == KvAt::idle && kvp.held(g_kvv.self) > 0)
+                if (split_more(std::max<int64_t>(0, strata::core::KvTurns::runs_for(cells) + 2 + lane - had - (int64_t) kvp.free_runs.size()), kvp.live()) < 0) return -1;
             if (!kvp.admit((size_t) b, strata::core::KvTurns::runs_for(cells), strata::core::KvTurns::runs_for(most), kvp_now(), waited, ev, mv, lane)) {
                 const int r = split_more(kvp.short_of(strata::core::KvTurns::runs_for(cells) + lane), kvp.live());
                 if (r <= 0) return r;
@@ -19678,7 +19682,7 @@ int main(int argc, char** argv) {
                 if (split.on) {   // (not a window that recorded its layout first, nor one beside a read)
                     static uint64_t made = 0;
                     const uint64_t m = tpv[0].made_tapes + tpv[1].made_tapes + tpv[0].made_graphs + tpv[1].made_graphs;
-                    if (m == made && !in_prompt_read && !lent) split.v.window(A, std::chrono::duration<double, std::milli>(w1 - w0).count() + split.emit_ms, cold.missed);
+                    if (m == made && !in_prompt_read && !lent) split.v.window(A, std::chrono::duration<double, std::milli>(w1 - w0).count() + split.emit_ms, cold.missed, split_slots(kvp.total));
                     made = m;
                 }
             }
@@ -20301,9 +20305,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: cold experts: %.2f read from RAM a window, %.2f moved into VRAM, %.3f ms of the host's time (%lld windows)\n",
                                  (double) cold.misses / (double) cold.windows, (double) cold.swaps / (double) cold.windows, cold.ms / (double) cold.windows, (long long) cold.windows);
                     if (split.on)
-                        std::fprintf(stderr, "strata batch: VRAM split: K/V pool %lld cells, expert slots %lld / %lld; by the use so far %.2f / %.2f misses a window; %lld times to the K/V, %lld back, "
+                        std::fprintf(stderr, "strata batch: VRAM split: K/V pool %lld cells, expert slots %lld / %lld; by the use so far %.2f / %.2f misses a window (x %.2f); %lld times to the K/V, %lld back, "
                                              "%lld not worth it, %.1f ms\n", (long long) kvp.total * 1024, (long long) split_slots(kvp.total)[0], (long long) split_slots(kvp.total)[1],
-                                     split.v.card[0].misses(split_slots(kvp.total)[0]), split.v.card[1].misses(split_slots(kvp.total)[1]), (long long) split.takes, (long long) split.gives,
+                                     split.v.card[0].misses(split_slots(kvp.total)[0]), split.v.card[1].misses(split_slots(kvp.total)[1]), split.v.lag(), (long long) split.takes, (long long) split.gives,
                                      (long long) split.refused, split.ms);
                     cold.windows = cold.misses = cold.swaps = 0;
                     cold.ms = 0;
