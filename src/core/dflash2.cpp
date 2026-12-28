@@ -2288,6 +2288,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
         if (tsplit) cudaEventRecord(tev[1], cs);
 #if __has_include("strata/core/geometry_selected.hpp")
         cudaGraphExec_t& blk = bt->blk[n][br / 2];
+        // [claude 12-28] a stress test of captures beside other threads: every STRATA_DF2_RECAPTURE'th round records its graph again (the old one is left, not freed)
+        static const int again = [] { const char* e = std::getenv("STRATA_DF2_RECAPTURE"); return e ? std::atoi(e) : 0; }();
+        if (static int rounds = 0; again > 0 && ++rounds % again == 0) blk = nullptr;
 #else
         cudaGraphExec_t& blk = cmask != 0 ? bt->blkm[cmask] : bt->blk[G];
 #endif
