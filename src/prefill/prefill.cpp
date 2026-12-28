@@ -407,7 +407,7 @@ inline bool fused_ring() {
     // its covered layers still take the fused kernels.
     static const bool all = [&lay] {
         for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type)) return false;
+            if (!fused::native_covers(f)) return false;
         return !lay.fmt.empty();
     }();
     return all;
@@ -1988,9 +1988,10 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: N rows), else the FP16 path
-            if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
+            const bool mixed = lay.native && lay.fmt[(size_t) l].mixed_gu();   // [claude 12-28] MMQ's product takes gate and up as one matrix
+            if (mixed || !mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
                 // pf_wmma: a format dq_dispatch takes (IQ1_M, an IQ4_NL down) rides the MMQ grouping, computed by the WMMA tiles only
-                if (pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, N) > 0) {
+                if (!mixed && pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, N) > 0) {
                     p.layer[(size_t) l] = 1;
                     p.wmma_only[(size_t) l] = 1;
                     p.any = true;
@@ -2000,7 +2001,7 @@ const MmqPlan& mmq_plan() {
                 }
                 p.fallback = true;
                 // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
-                if (on && lay.native && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; }
+                if (on && lay.native && fused::native_covers(lay.fmt[(size_t) l])) { p.fo[(size_t) l] = 1; p.any = true; }
                 continue;
             }
             p.layer[(size_t) l] = 1;
@@ -2922,7 +2923,7 @@ bool fused_help_pack() {
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || !mmq_plan().any) return false;
     for (const auto& f : lay.fmt)
-        if (fused::native_supported(f.gu_type, f.d_type)) return true;
+        if (fused::native_covers(f)) return true;
     return false;
 }
 
@@ -3040,7 +3041,7 @@ bool Prefill::bind_fused_helper(int64_t T) {
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {   // the layers the loop runs fused (fused_nat there)
         const MmqPlan& mp = mmq_plan();
         fl[(size_t) l] = mp.any && (mp.layer[(size_t) l] || mp.fo[(size_t) l]) &&
-                         fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type);
+                         fused::native_covers(lay.fmt[(size_t) l]);
         any |= fl[(size_t) l] != 0;
     }
     if (!any) return no("no layer of this stage runs the fused kernels");
@@ -3178,7 +3179,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
         if (!(mmq_plan().any && mmq_plan().layer[(size_t) l])) return false;   // the peer computes on MMQ only
-        if (lay.native && fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type)) return false;
+        if (lay.native && fused::native_covers(lay.fmt[(size_t) l])) return false;
     }
     Impl& h = *helper_->impl_;
     if (h.loan) return false;   // [claude] loan-20261128 (F3): a compact TP loan helps no stage
@@ -4656,7 +4657,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 const MmqPlan& mp = mmq_plan();
                 for (int64_t l = LB; l < LE; ++l) {
                     const auto& f = lay0.fmt[(size_t) l];
-                    if (!(mp.any && (mp.layer[(size_t) l] || mp.fo[(size_t) l]) && fused::native_supported(f.gu_type, f.d_type)))
+                    if (!(mp.any && (mp.layer[(size_t) l] || mp.fo[(size_t) l]) && fused::native_covers(f)))
                         continue;
                     ds_layer[(size_t) l] = 1;
                     int64_t cnt = 0, n_me = 0, n_peer = 0;   // what each path streams of this layer
@@ -5163,7 +5164,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 cudaStreamWaitEvent(hs, m.copied[mine.back() % (size_t) m.ring], 0);
             }
             const auto& f = lay0.fmt[(size_t) l];
-            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+            const fused::NativeGeom ng = fused::native_geom(f);
             const int ne1 = (int) m.g->n_expert + 1;
             const size_t rb = fused::f16_on() ? (size_t) N * 2 : fused::act_bytes(1, N);   // one token's activations
             for (int64_t t0 = 0; t0 < r.T; t0 += m.ds_th) {
@@ -6213,7 +6214,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         }
                         // this GPU's experts in id order, in batches of at most kMaxBatch experts of which at most a third of the
                         // ring is streamed (as the one-card walk); the other GPU's are not here (no rows: the dummy expert)
-                        const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                        const fused::NativeGeom ng = fused::native_geom(f);
                         size_t per = (size_t) std::max(1, m.ring / 3);
                         if (m.stager) per = std::min(per, (size_t) std::max(1, m.stager->kRing));
                         size_t k = seq_start[(size_t) l];
@@ -6457,7 +6458,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     const bool no_peer = !core::peer_portable();
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
-                                           fused::native_supported(mmq_gt, mmq_dt);
+                                           fused::native_covers(lay.fmt[(size_t) l]);
                     const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
                     // #583 / #954: the fused layout's GU/H/Xq hold the grouping tables and the int8 rows, sized for
                     // stream_all_min() - 1 tokens of MMQ's rows, so a layer that takes MMQ or the FP16 path at the FULL
@@ -6553,7 +6554,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             help_remap(P.hids, P.flag_h + (size_t) l * NE, 1, P.ids_rh, T * K, (int) NE, ps);
                             fused::group(P.ids_rh, T * K, (int) K, ne_grp, P.hGU, P.hslot, P.hsrc, ps);
                             const auto& f = lay.fmt[(size_t) l];
-                            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                            const fused::NativeGeom ng = fused::native_geom(f);
                             const size_t RP = (size_t) P.RP, pper = std::max<size_t>(1, RP / 3);
                             size_t pk = P.pseq_start[(size_t) l];
                             const size_t pend = P.pseq_start[(size_t) l + 1];
@@ -6674,7 +6675,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                 struct MidCtx { PfTimer* pt; cudaStream_t cs; } mid{&pt, cs};
                                 if (pt.on) fused::set_mid_hook([](void* c) { auto* x = (MidCtx*) c; x->pt->mark(kPfGemmD, x->cs); }, &mid);
                                 const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                const fused::NativeGeom ng = fused::native_geom(f);
                                 if (fused::f16_on())
                                     fused::experts_native_f16(b, ng, ne_grp, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 else
@@ -7708,7 +7709,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
-                                strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                strata::kernels::iq_dequant_gu_f16(f.mixed_gu() ? f.gu_type | (f.u_type + 1) << 16 : f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,
                                                                    f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
                                 strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
@@ -9140,7 +9141,7 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         }
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            if (!(mp.layer[(size_t) l] || mp.fo[(size_t) l]) || f.had_gu || f.had_d || !fused::native_supported(f.gu_type, f.d_type) ||
+            if (!(mp.layer[(size_t) l] || mp.fo[(size_t) l]) || f.had_gu || f.had_d || !fused::native_covers(f) ||
                 strata::kernels::cvec().covers(l)) {
                 err = "prefill TP: layer " + std::to_string((long long) l) + " is not on the fused native expert kernels (or is steered)";
                 return false;

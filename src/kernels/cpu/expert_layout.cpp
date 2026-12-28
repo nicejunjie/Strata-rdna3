@@ -377,7 +377,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
 #if !defined(STRATA_NATIVE_EXPERTS)
 // Without ggml-cpu no native pack loads (expert_layout_load refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
-bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
+bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err, int) { err = "built without native experts"; return false; }
 void native_quant_act(const NativeFmt&, const float*, void*) { std::abort(); }
 void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }
 int native_gu_mt_min(int) { return 2; }
@@ -436,14 +436,23 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             continue;
         }
         std::istringstream ss(line);
-        long long l = -1, gt = -1, dt = -1;
+        long long l = -1, gt = -1, ut = -1, dt = -1;
+        std::string gu;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers) {
+        // v6: the type column is one type for gate and up, or "gate,up"
+        if (ss >> l >> gu) {
+            const char* c = gu.c_str();
+            char* end = nullptr;
+            gt = ut = std::strtoll(c, &end, 10);
+            if (*end == ',') { c = end + 1; ut = std::strtoll(c, &end, 10); }
+            if (end == c || *end != 0) ss.setstate(std::ios::failbit);
+        }
+        if (!(ss >> dt >> off >> blob) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
         }
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
+        if (!native_fmt((int) gt, (int) dt, H, FF, f, err, (int) ut)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);
@@ -500,11 +509,11 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     {
         std::ifstream probe(pack_dir + "/hadamard.txt");
         const bool have = (bool) probe;
-        if (L.version >= 5 && !have) {
+        if (L.version == 5 && !have) {
             err = "native_experts.txt v5 declares Hadamard-folded experts, but " + pack_dir + "/hadamard.txt is missing";
             return false;
         }
-        if (have && L.version < 5) {
+        if (have && L.version != 5) {
             err = pack_dir + "/hadamard.txt exists but native_experts.txt is v" + std::to_string(L.version) +
                   ": the pack is inconsistent (repack with tools/iq_pack.py)";
             return false;

@@ -3359,6 +3359,14 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-28] one matrix into every other row of y (gate and up of two types)
+__global__ void dequant_every2_kernel(int ty, const void* __restrict__ m, int64_t per_row, __half* __restrict__ y) {
+    const int64_t i = blockIdx.x, r = i / per_row, c = i % per_row;
+    dq_dispatch<__half>(ty, m, i, y + (2 * r * per_row + c) * QK_K, threadIdx.x);
+}
+#endif
+
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -5520,6 +5528,9 @@ bool q4f_iq_launch_rg(int rg_mode, const NativeExpertLayout& L, int64_t cap_grou
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "expert_any.cuh"
+#endif
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
@@ -5533,6 +5544,13 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
     static const bool kQ4fQ4kDown = q4e_env("STRATA_Q4F_Q4KD", 1) != 0;
 #else
     constexpr bool kQ4fQ4kDown = false;
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-28] STRATA_Q4F_ANY: the tile that takes any three types: 1 (default) where no tile is compiled for the pair, 2 for every pair, 0 never
+    static const int q4f_any = q4e_env("STRATA_Q4F_ANY", 1);
+    const bool any_ok = on && q4f && q4f_any && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0;
+    if (any_ok && (q4f_any == 2 || L.u_type != L.gu_type))
+        if (q4f_any_launch(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)) return true;
 #endif
     // IQ3/IQ2/IQ1_M/IQ4_XS-down persistent single-launch path (all 40/40 layers of Heretic-v2/v3 & 30/40 IQ3_S/IQ4_XS layers of AD3)
     if (on && q4f && q4f_iq3 && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
@@ -5586,6 +5604,7 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
 #undef Q4F_K
         if (ok) return true;
     }
+    if (any_ok && q4f_any_launch(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)) return true;
     // [claude 12-28] a slow path is never silent: once a pair of types that fits the tile's shape has no tile of its own
     if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512) {
         static std::atomic<uint64_t> said[64];   // a bit a down type, a word a gate/up type
@@ -5962,8 +5981,19 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_embd % 256 != 0 || !is_iq(t)) { strata::kernels::launch_failed("iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); }
     const int64_t per_row = n_embd / 256;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (t >> 16) {   // [claude 12-28] gate type | (up type + 1) << 16: each matrix by itself, rows 2 r and 2 r + 1
+        const int tt[2] = {t & 0xffff, (t >> 16) - 1};
+        for (int k = 0; k < 2; ++k) {
+            if (n_embd % 256 != 0 || !is_iq(tt[k])) { strata::kernels::launch_failed("iq_dequant_gu_f16: type %d / %lld\n", tt[k], (long long) n_embd); }
+            dequant_every2_kernel<<<(unsigned) (n_ff * per_row), 32, 0, (cudaStream_t) stream>>>(tt[k], k ? up : gate, per_row, (__half*) dst + (size_t) k * n_embd);
+        }
+        check("iq_dequant_gu_f16");
+        return;
+    }
+#endif
+    if (n_embd % 256 != 0 || !is_iq(t)) { strata::kernels::launch_failed("iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); }
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
@@ -6025,6 +6055,9 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (n_embd == 2048 && n_ff == 512 && q4f_any_type(gu_type) && q4f_any_type(d_type)) return true;   // [claude 12-28] expert_any.cuh
+#endif
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -6041,6 +6074,9 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;
     L.down_off = 2 * L.up_off;
+#if __has_include("strata/core/geometry_selected.hpp")
+    L.u_type = gu_type; L.u_row = L.gu_row;
+#endif
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
     // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
@@ -6051,6 +6087,21 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     return L;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-28] gate and up of two types (expert_any.cuh): the blob is gate rows, up rows, down rows, each as the file has them
+bool native_expert_supported3(int g, int u, int d, int64_t n_embd, int64_t n_ff) noexcept {
+    if (g == u) return native_expert_supported(g, d, n_embd, n_ff);
+    return n_embd == 2048 && n_ff == 512 && q4f_any_type(g) && q4f_any_type(u) && q4f_any_type(d);
+}
+NativeExpertLayout native_expert_layout3(int g, int u, int d, int64_t n_embd, int64_t n_ff) {
+    NativeExpertLayout L = native_expert_layout(g, d, n_embd, n_ff);
+    if (g == u) return L;
+    L.u_type = u; L.u_row = iq_row_bytes(u, n_embd);
+    L.down_off = L.up_off + (size_t) n_ff * L.u_row;
+    L.bytes = L.down_off + (size_t) n_embd * L.d_row;
+    return L;
+}
+#endif
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
     return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
@@ -6799,6 +6850,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped (q4e)");
         return;
     }
+    // the kernels below take one type for gate and up: never let them read the up rows as the gate's type
+    if (L.u_type >= 0 && L.u_type != L.gu_type) strata::kernels::launch_failed("native_expert_grouped: gate %d and up %d need the persistent tile (%lld groups, STRATA_Q4F / STRATA_Q4F_ANY)\n", L.gu_type, L.u_type, (long long) cap_groups);
 #endif
     // stream B: UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down (see S27 above)
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved

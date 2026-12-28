@@ -4896,11 +4896,16 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
-                std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
+#if __has_include("strata/core/geometry_selected.hpp")
+            const bool have_tile = strata::kernels::native_expert_supported3(f.gu_type, f.u_type, f.d_type, f.n_embd, f.n_ff);
+#else
+            const bool have_tile = !f.mixed_gu() && strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+#endif
+            if (!have_tile) {
+                std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s/%s (ggml types %d/%d/%d), which this "
                                      "engine has no GPU kernels for\n", (long long) l,
-                             strata::ggml_type_name((uint32_t) f.gu_type), strata::ggml_type_name((uint32_t) f.d_type),
-                             f.gu_type, f.d_type);
+                             strata::ggml_type_name((uint32_t) f.gu_type), strata::ggml_type_name((uint32_t) f.u_type),
+                             strata::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.u_type, f.d_type);
                 return 1;
             }
 #if defined(STRATA_PREFILL_MMQ)
@@ -5052,8 +5057,8 @@ int main(int argc, char** argv) {
         const bool q6_ok = q6v == nullptr || q6v[0] != '0';
         bool all8 = true, all14 = true;
         for (const auto& f : lay.fmt) {
-            if (f.gu_type != 8 || f.d_type != 8) all8 = false;
-            if (f.gu_type != 14 || f.d_type != 14) all14 = false;
+            if (f.gu_type != 8 || f.u_type != 8 || f.d_type != 8) all8 = false;
+            if (f.gu_type != 14 || f.u_type != 14 || f.d_type != 14) all14 = false;
         }
         return all8 || (all14 && q6_ok);
     }();
@@ -5068,7 +5073,7 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         bool all_q8 = !lay.fmt.empty();
         for (const auto& f : lay.fmt)
-            if (f.gu_type != 8 || f.d_type != 8) all_q8 = false;
+            if (f.gu_type != 8 || f.u_type != 8 || f.d_type != 8) all_q8 = false;
         if (all_q8 && o.tensor_parallel == 0 && !o.short_read_set && o.short_read == 64) {
             o.short_read = 160;
             std::fprintf(stderr, "strata generate: short read 160: Q8_0 experts on one card - a new part of a prompt up to this "
@@ -8371,7 +8376,7 @@ int main(int argc, char** argv) {
         bool all8 = !lay.fmt.empty();
         // [claude 12-21] Q6G: an all-Q6_K pack too (q8_gpu_order type 14 = row_dot<14>'s order; harness rel21b q6g/q6exact: 0
         // mismatches over the chain), with the Q8_0 activation rows STRATA_Q6_CPU_Q80 gives it; one kind per pack
-        int q8g_kind = lay.fmt.empty() ? 0 : strata::kernels::cpu::q8g_type(lay.fmt[0].gu_type, lay.fmt[0].d_type);
+        int q8g_kind = lay.fmt.empty() ? 0 : strata::kernels::cpu::q8g_type(lay.fmt[0].gu_type, lay.fmt[0].u_type == lay.fmt[0].gu_type ? lay.fmt[0].d_type : -1);
         if (q8g_kind == 14) { const char* q6v = std::getenv("STRATA_Q6_CPU_Q80"); if (q6v != nullptr && q6v[0] == '0') q8g_kind = 0; }
         // q8_gpu_order.cpp is AVX-512 F/BW/VL/DQ + VNNI (its own translation unit): a CPU without them keeps the old rows
         // (not bitwise, as before 12-16) instead of an illegal instruction in the first miss
@@ -8381,7 +8386,7 @@ int main(int argc, char** argv) {
             q8g_kind = 0;
         }
         for (const auto& f : lay.fmt)
-            if (strata::kernels::cpu::q8g_type(f.gu_type, f.d_type) != q8g_kind || q8g_kind == 0 || f.had_gu || f.had_d ||
+            if (strata::kernels::cpu::q8g_type(f.gu_type, f.u_type == f.gu_type ? f.d_type : -1) != q8g_kind || q8g_kind == 0 || f.had_gu || f.had_d ||
                 f.n_embd % 256 != 0 || f.n_ff % 256 != 0 || f.tail_off != 0) all8 = false;
         const char* ev = std::getenv("STRATA_Q8_GPU_ORDER");
         // one card only for now: a TP pair's long-context windows switch between the AR and the doorbell graph, whose MoE combines

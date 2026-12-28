@@ -118,8 +118,33 @@ static void q6k_q80_rows(const uint8_t* rows, size_t row_bytes, int n, const voi
 
 bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
 
-bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err, int u_type) {
     init_once();
+    if (u_type >= 0 && u_type != gu_type) {   // [claude 12-28] gate and up of two types: the up matrix described as a layer of its own
+        NativeFmt u;
+        if (tq_supported(gu_type) || tq_supported(u_type) || gu_type == kNvfp4Type || u_type == kNvfp4Type || d_type == kNvfp4Type ||
+            q2_native_kernels(gu_type) || q2_native_kernels(u_type)) {
+            err = "native experts: gate and up differ in type, which formats with their own kernels (NVFP4, trellis, Q2_0) do not take";
+            return false;
+        }
+        if (!native_fmt(u_type, d_type, n_embd, n_ff, u, err) || !native_fmt(gu_type, d_type, n_embd, n_ff, f, err)) return false;
+        f.u_type = u_type;
+        f.u_act = u.gu_act;
+        f.u_row = u.gu_row;
+        f.d_act = traits(d_type)->vec_dot_type;   // (the GPU-order rule of Q6_K pairs is for whole experts of one type)
+        f.h_bytes = ggml_row_size((ggml_type) f.d_act, n_ff);
+        f.down_off = f.up_off + f.u_row * (size_t) n_ff;
+        f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+        if (f.u_act != f.gu_act) {
+            f.u_act_off = (f.act_bytes + 15) / 16 * 16;
+            f.act_bytes = f.u_act_off + u.act_bytes;
+            if (f.act_bytes > kNativeActBytes) {
+                err = "native experts: the two activations of a gate and an up of different types do not fit the pool's buffers";
+                return false;
+            }
+        }
+        return true;
+    }
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
@@ -151,14 +176,16 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
-    f.gu_type = gu_type;
+    f.gu_type = f.u_type = gu_type;
     f.d_type = d_type;
-    f.gu_act = (int) vdt_g;
+    f.gu_act = f.u_act = (int) vdt_g;
     f.d_act = (int) vdt_d;
     f.n_embd = n_embd;
     f.n_ff = n_ff;
     f.gu_row = tq_g ? (size_t) (n_embd / kTqBlock) * tq_block_bytes(gu_type) : ggml_row_size((ggml_type) gu_type, n_embd);
     f.d_row = tq_d ? (size_t) (n_ff / kTqBlock) * tq_block_bytes(d_type) : ggml_row_size((ggml_type) d_type, n_ff);
+    f.u_row = f.gu_row;
+    f.u_act_off = 0;
     f.up_off = f.gu_row * (size_t) n_ff;
     f.down_off = 2 * f.up_off;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
@@ -284,6 +311,12 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+    if (f.u_act_off != 0) {   // the up rows' activation first, then the gate's below
+        void* du = (uint8_t*) dst + f.u_act_off;
+        if (q8k_avx2(f.u_act)) q8k_quant_avx2(x, du, f.n_embd);
+        else if (q8k_avx1(f.u_act)) q8k_quant_avx1(x, du, f.n_embd);
+        else traits(f.u_act)->from_float(x, du, f.n_embd);
+    }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act)->from_float(x, dst, f.n_embd);
@@ -323,6 +356,18 @@ int native_gu_mt_min(int gu_type) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.mixed_gu()) {   // [claude 12-28] two types: ggml's dot row by row, each matrix with its own activation
+        const int n = (int) f.n_embd;
+        const ggml_vec_dot_t dg = traits(f.gu_type)->vec_dot, du = traits(f.u_type)->vec_dot;
+        for (int r = r0; r < r1; ++r)
+            for (int t = 0; t < nt; ++t) {
+                float g = 0.f, u = 0.f;
+                dg(n, &g, 0, blob + (size_t) r * f.gu_row, 0, act[t], 0, 1);
+                du(n, &u, 0, blob + f.up_off + (size_t) r * f.u_row, 0, (const uint8_t*) act[t] + f.u_act_off, 0, 1);
+                ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+            }
+        return;
+    }
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the

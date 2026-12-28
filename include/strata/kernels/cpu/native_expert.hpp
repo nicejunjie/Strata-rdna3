@@ -19,7 +19,11 @@ namespace strata::kernels::cpu {
 /// format at 36 bytes per 32 (Q8_1 and friends).
 constexpr size_t native_act_bytes_for(int64_t n) {
     const size_t q8k = (size_t) (n / 256) * 292, q81 = (size_t) (n / 32) * 36;
+#if __has_include("strata/core/geometry_selected.hpp")
+    return q8k + q81;   // [claude 12-28] a layer whose gate and up take different activations holds both
+#else
     return q8k > q81 ? q8k : q81;
+#endif
 }
 /// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292); never below the
 /// 4096 of the Flash-Next engine, and it grows with the compiled hidden size (4096 values need 4672).
@@ -37,6 +41,11 @@ struct NativeFmt {
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;       ///< bytes per weight row
     size_t up_off = 0, down_off = 0;    ///< inside the blob
+    /// [claude 12-28] the up rows' own type (gu_type, gu_row, gu_act: the gate's; equal in most files), its activation
+    /// format, and where that activation begins in the token's buffer (0: the gate's serves both)
+    int u_type = -1, u_act = -1;
+    size_t u_row = 0, u_act_off = 0;
+    bool mixed_gu() const { return u_type != gu_type; }
     size_t bytes = 0;                   ///< the whole blob
     size_t act_bytes = 0, h_bytes = 0;  ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
     /// NVFP4 (ggml type 40) only: the blob ends with {s_gate, s_up, s_down, 0} at this offset, the per-expert
@@ -58,7 +67,7 @@ constexpr size_t kNvfp4Tail = 16;
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
-bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
+bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err, int u_type = -1);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);

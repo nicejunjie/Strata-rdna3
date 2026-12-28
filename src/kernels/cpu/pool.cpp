@@ -1416,11 +1416,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
 #if __has_include("strata/core/geometry_selected.hpp")
-                    if (q8g_active() && q8g_type(nfmt->gu_type, nfmt->d_type) != 0) {   // [claude 12-16] the GPU's order (12-21: + Q6_K)
+                    if (q8g_active() && q8g_type(nfmt->gu_type, nfmt->u_type == nfmt->gu_type ? nfmt->d_type : -1) != 0) {   // [claude 12-16] the GPU's order (12-21: + Q6_K)
                         float *hl[MAXT], *hh[MAXT], *tt[MAXT];
                         for (int t = 0; t < mjobs_[e].nt; ++t) { hl[t] = sb.hl[t]; hh[t] = sb.hh[t]; tt[t] = sb.tt[t]; }
                         q8g_gu_rows(mjobs_[e].blob, nfmt->gu_row, nfmt->up_off, (int) nfmt->n_embd, mjobs_[e].nact, mjobs_[e].nt,
-                                    ff, hl, hh, tt, r0, r1, q8g_type(nfmt->gu_type, nfmt->d_type));
+                                    ff, hl, hh, tt, r0, r1, q8g_type(nfmt->gu_type, nfmt->u_type == nfmt->gu_type ? nfmt->d_type : -1));
                         // the whole 32-row blocks of this range: quantized here, in parallel (the host takes the blocks split
                         // between two workers).  Same function, same bytes.
                         // a block split between two workers goes to the one that completes it (acq_rel: it sees the other's rows)
@@ -1445,9 +1445,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     const void* hq[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
 #if __has_include("strata/core/geometry_selected.hpp")
-                    if (q8g_active() && q8g_type(nfmt->gu_type, nfmt->d_type) != 0)   // [claude 12-16] the GPU's order (12-21: + Q6_K)
+                    if (q8g_active() && q8g_type(nfmt->gu_type, nfmt->u_type == nfmt->gu_type ? nfmt->d_type : -1) != 0)   // [claude 12-16] the GPU's order (12-21: + Q6_K)
                         q8g_rows(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) nfmt->n_ff, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1,
-                                 q8g_type(nfmt->gu_type, nfmt->d_type));
+                                 q8g_type(nfmt->gu_type, nfmt->u_type == nfmt->gu_type ? nfmt->d_type : -1));
                     else
 #endif
                     native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
@@ -1548,8 +1548,8 @@ void ExpertPool::prefetch_slice(int id) {
     const NativeFmt& f = pf_fmt_;
     const int cf = (FF * st.cores0 / st.parts / 32) * 32, ch = (H * st.cores0 / st.parts / 32) * 32;
     const int g0 = d ? cf : 0, g1 = d ? FF : cf, h0 = d ? ch : 0, h1 = d ? H : ch;
-    const uint64_t gu = (uint64_t) (g1 - g0) * f.gu_row, dn = (uint64_t) (h1 - h0) * f.d_row;
-    const uint64_t per = 2 * gu + dn, total = per * (uint64_t) pf_n_;
+    const uint64_t gu = (uint64_t) (g1 - g0) * f.gu_row, uu = (uint64_t) (g1 - g0) * f.u_row, dn = (uint64_t) (h1 - h0) * f.d_row;
+    const uint64_t per = gu + uu + dn, total = per * (uint64_t) pf_n_;
     uint64_t a = total * (uint64_t) rank / (uint64_t) w;
     const uint64_t b = total * (uint64_t) (rank + 1) / (uint64_t) w;
     uint64_t sink = 0;
@@ -1560,8 +1560,8 @@ void ExpertPool::prefetch_slice(int id) {
         const uint8_t* base;
         uint64_t seg_end;
         if (o < gu) { base = pf_blobs_[e] + (size_t) g0 * f.gu_row + o; seg_end = gu; }
-        else if (o < 2 * gu) { base = pf_blobs_[e] + f.up_off + (size_t) g0 * f.gu_row + (o - gu); seg_end = 2 * gu; }
-        else { base = pf_blobs_[e] + f.down_off + (size_t) h0 * f.d_row + (o - 2 * gu); seg_end = per; }
+        else if (o < gu + uu) { base = pf_blobs_[e] + f.up_off + (size_t) g0 * f.u_row + (o - gu); seg_end = gu + uu; }
+        else { base = pf_blobs_[e] + f.down_off + (size_t) h0 * f.d_row + (o - gu - uu); seg_end = per; }
         const uint64_t n = (std::min)(b - a, seg_end - o);
         const uintptr_t p0 = (uintptr_t) base & ~(uintptr_t) 63, p1 = (uintptr_t) base + n;
         for (uintptr_t p = p0; p < p1; p += 64) {
@@ -1671,7 +1671,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
 #if __has_include("strata/core/geometry_selected.hpp")
-                else if (q8g_active() && q8g_type(f.gu_type, f.d_type) != 0) {   // [claude 12-16] the GPU's q8_1_store + exp2 table
+                else if (q8g_active() && q8g_type(f.gu_type, f.u_type == f.gu_type ? f.d_type : -1) != 0) {   // [claude 12-16] the GPU's q8_1_store + exp2 table
                     SplitBufMulti& sb = split_multi_[(size_t) e];
                     q8g_quant_h(sb.ff[t], sb.hl[t], sb.hh[t], sb.tt[t], split_multi_[(size_t) e].hq[t], (int) f.n_ff, sb.qdone[t]);
                     std::memset(split_multi_[(size_t) e].qdone[t], 0, sizeof(sb.qdone[t]));

@@ -24,10 +24,26 @@ struct NativeGeom {
     int gu_type = -1, d_type = -1;    ///< ggml types
     size_t gu_row = 0, d_row = 0;     ///< bytes per gate/up row and per down row
     size_t up_off = 0, down_off = 0;  ///< inside the blob
+#if __has_include("strata/core/geometry_selected.hpp")
+    int u_type = -1;                  ///< [claude 12-28] the up rows' own type and bytes a row (gu_type, gu_row: the gate's)
+    size_t u_row = 0;
+#endif
 };
+/// a layer's geometry out of its cpu::NativeFmt
+template <class F> NativeGeom native_geom(const F& f) {
+    NativeGeom g;
+    g.gu_type = f.gu_type; g.d_type = f.d_type; g.gu_row = f.gu_row; g.d_row = f.d_row; g.up_off = f.up_off; g.down_off = f.down_off;
+#if __has_include("strata/core/geometry_selected.hpp")
+    g.u_type = f.u_type; g.u_row = f.u_row;
+#endif
+    return g;
+}
 
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
 bool native_supported(int gu_type, int d_type);
+/// the same for a layer whose up rows may have a type of their own
+bool native_supported3(int g_type, int u_type, int d_type);
+template <class F> bool native_covers(const F& f) { return native_supported3(f.gu_type, f.u_type, f.d_type); }
 
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);

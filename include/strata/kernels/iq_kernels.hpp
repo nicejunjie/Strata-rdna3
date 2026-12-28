@@ -52,8 +52,16 @@ struct NativeExpertLayout {
     // quantizing it (hadamard_rows).  had_block 0 = none; d_signs is a DEVICE vector of n_ff signs or nullptr.
     int had_block = 0;
     const float* d_signs = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    int u_type = -1;                    // [claude 12-28] the up rows' own type and bytes a row (gu_type, gu_row: the gate's); most files have one for both
+    size_t u_row = 0;
+#endif
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+#if __has_include("strata/core/geometry_selected.hpp")
+NativeExpertLayout native_expert_layout3(int g_type, int u_type, int d_type, int64_t n_embd, int64_t n_ff);
+bool native_expert_supported3(int g_type, int u_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
+#endif
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
