@@ -473,6 +473,10 @@ class EngineFault(ValueError):
 
 # todo 7: the engine's words for a request it failed for a reason of its own (it keeps serving)
 ENGINE_FAULT_PREFIX = "prompt read failed:"
+# [claude 12-28] #48: no VRAM for this prompt's K/V now (another program holds it), nothing was read: the request goes back to the queue
+# and is tried again.  Never an error to the client (owner)
+ENGINE_NO_ROOM = "prompt read failed: this prompt needs more VRAM"
+NO_ROOM_WAIT_S = (1.0, 2.0, 5.0)     # before the next tries (the last one repeats)
 
 
 class SessionRefused(ValueError):
@@ -6575,7 +6579,8 @@ class Service:
                         if deadline is not None and time.monotonic() >= deadline:
                             self.fifo.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        turn.callback(self.fifo.release)
+                        turn_held = [True]
+                        turn.callback(lambda: self.fifo.release() if turn_held[0] else None)
                     else:
                         yield "ping", None
             with turn:
@@ -6645,6 +6650,7 @@ class Service:
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
+                    no_room = 0                         # #48: how often this pass found no VRAM
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -6657,6 +6663,7 @@ class Service:
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
+                        wait_room = False               # #48: no VRAM for this prompt now
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
@@ -6751,12 +6758,16 @@ class Service:
                             timed_out = True
                             raise
                         except EngineError as e:            # the engine's ERR line (it may have ended after it)
-                            finish = "error"
-                            print(f"[strata] the engine reported an error: {e}", flush=True)
-                            if str(e).startswith(ENGINE_FAULT_PREFIX):   # todo 7: it failed this request only: a 503
+                            wait_room = str(e).startswith(ENGINE_NO_ROOM) and not seg
+                            if not wait_room:
+                                finish = "error"
+                                print(f"[strata] the engine reported an error: {e}", flush=True)
+                            if wait_room:
+                                pass                    # #48: back to the queue (below, once this pass is closed)
+                            elif str(e).startswith(ENGINE_FAULT_PREFIX):   # todo 7: it failed this request only: a 503
                                 raise EngineFault(str(e)) from e
                             ended = getattr(self.engine, "ended_after_err", None)
-                            if ended is not None and ended(str(e)):
+                            if not wait_room and ended is not None and ended(str(e)):
                                 # todo 7: it ended after its ERR: a server fault (503, not 400), and the start begins
                                 # now instead of with the next request (which met the dying engine and got a 503)
                                 died = EngineDied(f"the engine stopped after it reported: {e} "
@@ -6764,7 +6775,8 @@ class Service:
                                 self._say_died(died)
                                 self._restart_soon()
                                 raise died from e
-                            raise
+                            if not wait_room:
+                                raise
                         except ValueError as e:             # a request the engine was never sent (logit_bias ...)
                             finish = "error"
                             print(f"[strata] the engine reported an error: {e}", flush=True)
@@ -6785,6 +6797,40 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if wait_room:
+                            # [claude 12-28] #48: nothing was read.  The turn goes to the requests behind it, and this one asks for it again
+                            del segments[segments_before:]
+                            wait_s = NO_ROOM_WAIT_S[min(no_room, len(NO_ROOM_WAIT_S) - 1)]
+                            if no_room == 0:
+                                print(f"[strata] no VRAM for a prompt of {len(prompt)} tokens now (another program may hold it): it waits "
+                                      "in the queue and is tried again until there is", flush=True)
+                            no_room += 1
+                            if not par:
+                                turn_held[0] = False
+                                self.fifo.release()
+                            until, beat = time.monotonic() + wait_s, time.monotonic()
+                            while True:
+                                if cancel.is_set():
+                                    raise QueueCancelled("the client disconnected while waiting for the engine")
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                if time.monotonic() - beat >= min(QUEUE_BEAT_S, 5.0):
+                                    beat = time.monotonic()
+                                    yield "ping", None
+                                left = until - time.monotonic()
+                                if left > 0:
+                                    cancel.wait(min(0.25, left))
+                                elif par:
+                                    break
+                                elif self.fifo.acquire(timeout=0.25):
+                                    turn_held[0] = True
+                                    break
+                            if not par:
+                                self.ensure_loaded()    # (a request in between may have ended the engine)
+                            continue
+                        if no_room:
+                            print(f"[strata] the prompt that waited for VRAM was read (try {no_room + 1})", flush=True)
+                            no_room = 0
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client

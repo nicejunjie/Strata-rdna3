@@ -12,6 +12,8 @@ import urllib.request
 from serve.server import StrataEngine, Service, ChatTemplate, EngineDied, EngineFault, serve
 from serve.test_server import ByteTokenizer
 
+import serve.server as server_mod
+from unittest import mock
 FAKE=r'''
 import sys
 from pathlib import Path
@@ -27,6 +29,7 @@ for line in sys.stdin:
    elif mode=='dies':   # todo 7: a prefill error the engine cannot go on from: ERR, then it unwinds and exits
     print('ERR prefill: growing the hand-off buffer to 16384 rows: no error',flush=True)
     import time;time.sleep(0.2);sys.exit(1)
+   elif mode=='noroom':print('ERR prompt read failed: this prompt needs more VRAM than is free now (another program may hold it); try again later',flush=True)
    elif mode=='fault':print('ERR prompt read failed: prefill: the hand-off buffer could not grow to 16384 rows (no RAM)',flush=True)
    else:
     kind='verify batch' if mode=='batch' else 'verify'
@@ -131,6 +134,32 @@ class FatalRecovery(unittest.TestCase):
         self.assertTrue(e.alive());self.assertEqual(e.proc.pid,pid)
         self.assertEqual(self.run_request(svc)[-1][1]['completion_tokens'],1)
         self.assertEqual(e.proc.pid,pid,'the next request is served by the same engine process')
+    def test_a_prompt_without_vram_waits_and_is_read_later(self):
+        # #48, owner 12-28: never an error to the client; the turn goes to the others meanwhile
+        e=self.engine('noroom');svc=self.service(e);pid=e.proc.pid;got=[]
+        with mock.patch.object(server_mod,'NO_ROOM_WAIT_S',(1.0,)):
+            t=threading.Thread(target=lambda:got.append((self.run_request(svc),time.monotonic())));t.start()
+            end=time.monotonic()+5
+            while not (self.root/'state').exists() and time.monotonic()<end:time.sleep(.01)
+            time.sleep(.2)
+            other=self.run_request(svc);t_other=time.monotonic();t.join(10)
+        self.assertFalse(t.is_alive());self.assertEqual(other[-1][1]['completion_tokens'],1)
+        self.assertEqual(got[0][0][-1][1]['completion_tokens'],1)
+        self.assertLess(t_other,got[0][1],'the request behind the waiting one goes first')
+        self.assertEqual(e.proc.pid,pid);self.assertTrue(svc.fifo.acquire(timeout=1),'the turn is free afterwards');svc.fifo.release()
+    def test_a_client_that_leaves_while_waiting_for_vram_frees_the_queue(self):
+        e=self.engine('noroom');svc=self.service(e);cancel=threading.Event();end=[]
+        def go():
+            try:list(svc.run([1],False,[],8,{},cancel))
+            except Exception as x:end.append(type(x).__name__)
+        with mock.patch.object(server_mod,'NO_ROOM_WAIT_S',(30.0,)):
+            t=threading.Thread(target=go);t.start()
+            until=time.monotonic()+5
+            while not (self.root/'state').exists() and time.monotonic()<until:time.sleep(.01)
+            time.sleep(.3);cancel.set();t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.run_request(svc)[-1][1]['completion_tokens'],1)
+        self.assertEqual(svc.status['queued'],0)
     def test_http_status_of_an_engine_error(self):
         for mode,code in (('dies',503),('fault',503),('invalid',400)):
             (self.root/'state').unlink(missing_ok=True)

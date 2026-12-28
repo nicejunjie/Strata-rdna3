@@ -14539,19 +14539,19 @@ int main(int argc, char** argv) {
             if (o.serve && o.prompt_cache > 0 && o.conversation_cache_slots > 0) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude 12-23] an evicted conversation is read again from token 0 (125K: 17 s) and may be answered in other words: with --batch the
-                // share of the free RAM decides, not the 8 GiB of a single agent (six-minute soaks evicted 167 and 310 conversations); an eighth of
-                // the free RAM at most (owner 12-28: never half; the pool's host room takes another eighth)
-                // owner 12-28: min(what is needed, an eighth of the free RAM) - needed = every parked conversation at the slots' context, K/V of both cards
-                auto conv_need_or_eighth = [&]() -> int64_t {
-                    const int64_t eighth = (int64_t) (strata::core::available_host_bytes().value_or(0) >> 23);
-                    if (g_kvp_cell_bytes == 0) return std::min<int64_t>(8192, eighth);
+                // share of the free RAM decides, not the 8 GiB of a single agent (six-minute soaks evicted 167 and 310 conversations); a quarter of
+                // the free RAM at most (owner 12-28; ordinary memory, taken as it fills; the pool's pinned host room has its own eighth)
+                // owner 12-28: min(what is needed, a quarter of the free RAM) - needed = every parked conversation at the slots' context, K/V of both cards
+                auto conv_need_or_quarter = [&]() -> int64_t {
+                    const int64_t quarter = (int64_t) (strata::core::available_host_bytes().value_or(0) >> 22);
+                    if (g_kvp_cell_bytes == 0) return std::min<int64_t>(8192, quarter);
                     const int64_t ctx = o.batch_context > 0 ? std::min(o.batch_context, o.max_context) : o.max_context;
                     const double need = (double) o.conversation_cache_slots * (double) ctx * (double) g_kvp_cell_bytes * 2.0 / 1048576.0;
-                    return std::min<int64_t>((int64_t) std::min(need, 9.0e15), eighth);
+                    return std::min<int64_t>((int64_t) std::min(need, 9.0e15), quarter);
                 };
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
                                                                                     o.conversation_cache_min_free_mib,
-                                                                                    o.batch > 0 ? conv_need_or_eighth() : 8192);
+                                                                                    o.batch > 0 ? conv_need_or_quarter() : 8192);
 #else
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
                                                                                     o.conversation_cache_min_free_mib);
@@ -21961,11 +21961,8 @@ int main(int argc, char** argv) {
 #endif
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
 #if __has_include("strata/core/geometry_selected.hpp")
-                    if (kvg_undo(cells_before)) {   // [claude 12-28] #48: this request alone is refused; the session is read again by the next one
-                        kvs_restore = false;
-                        live_ok = false;
-                        checks.clear();
-                        tail_ckpt_len = -1;
+                    if (kvg_undo(cells_before)) {   // [claude 12-28] #48: this prompt was not read.  The server puts it back in its queue; the session
+                        kvs_restore = false;        // (its cells were not touched, or a switch above parked it) stays for the requests in between
                         std::printf("ERR prompt read failed: this prompt needs more VRAM than is free now (another program may hold it); try again later\n");
                         std::fflush(stdout);
                         continue;
