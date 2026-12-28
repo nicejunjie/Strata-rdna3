@@ -207,7 +207,7 @@ namespace {
         const char* e = std::getenv("STRATA_BATCH_ROWS");
         if (!(e && *e)) e = std::getenv("STRATA_BATCH_ROWS_MAX");   // [claude 12-24] the most, the rows by batch_rows_for's rule (32 with the batched MTP drafter: main)
         const char* const ad = std::getenv("STRATA_BATCH_ADAPT");   // (batch_adapt below)
-        int v = e && *e ? std::atoi(e) : ad && ad[0] == '1' ? 32 : 16;   // [claude 12-15] auto (batch_rows_for): up to 16
+        int v = e && *e ? std::atoi(e) : !(ad && ad[0] == '0') ? 32 : 16;   // [claude 12-15] auto (batch_rows_for): up to 16
         if (v < 2) v = 2;
         if (v > strata::kernels::kVerifyMaxT) v = strata::kernels::kVerifyMaxT;
         return v;
