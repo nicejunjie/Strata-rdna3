@@ -19701,6 +19701,18 @@ int main(int argc, char** argv) {
                     static uint64_t made = 0;
                     const uint64_t m = tpv[0].made_tapes + tpv[1].made_tapes + tpv[0].made_graphs + tpv[1].made_graphs;
                     if (m == made && !in_prompt_read && !lent) split.v.window(A, std::chrono::duration<double, std::milli>(w1 - w0).count() + split.emit_ms, cold.missed, split_slots(kvp.total));
+                    // [claude 12-27] STRATA_VRAM_SPLIT_LOG=FILE (measurement): a line a window, for trying rules offline: ms since the start, streams, rows, window ms, drafting ms,
+                    // beside a read, slots lent, layout recorded, misses of both cards, expert slots of both, misses the order says, the pool's runs, streams that wait
+                    static FILE* const wl = [] { const char* e = std::getenv("STRATA_VRAM_SPLIT_LOG"); return e != nullptr && e[0] != 0 ? std::fopen(e, "w") : nullptr; }();
+                    if (wl != nullptr) {
+                        static const auto t0 = Clock::now();
+                        const auto sl = split_slots(kvp.total);
+                        int parked = 0;
+                        for (const auto& x : kvp.s) parked += x.at == KvAt::parked;
+                        std::fprintf(wl, "%.2f %d %d %.3f %.3f %d %d %d %lld %lld %lld %lld %.2f %.2f %lld %d\n", std::chrono::duration<double, std::milli>(w1 - t0).count(), A, (int) S,
+                                     std::chrono::duration<double, std::milli>(w1 - w0).count(), split.emit_ms, (int) in_prompt_read, (int) lent, (int) (m != made), (long long) cold.missed[0],
+                                     (long long) cold.missed[1], (long long) sl[0], (long long) sl[1], split.v.card[0].misses(sl[0]), split.v.card[1].misses(sl[1]), (long long) kvp.total, parked);
+                    }
                     made = m;
                 }
             }
