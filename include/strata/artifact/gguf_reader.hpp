@@ -198,6 +198,12 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 98;
         return true;
+#if __has_include("strata/core/geometry_selected.hpp")
+    case 19:   // IQ1_S
+        elems = 256;
+        bytes = 50;
+        return true;
+#endif
     case 20:
         elems = 32;
         bytes = 18;
