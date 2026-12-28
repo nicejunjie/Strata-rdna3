@@ -7628,7 +7628,7 @@ int main(int argc, char** argv) {
                     // [claude 12-24] a seat has no length of its own: its cells AND its block keys are the pool's, a seat holds only their table, so any mix of
                     // short and long requests that fits the pool runs (four seats of a whole context and brief others held 8 streams of 64K to four at a time)
                     g_kvp_longs = longs;
-                    g_kvp_host_most = (int64_t) fit * ctx;   // (at most: half the free RAM, below)
+                    g_kvp_host_most = (int64_t) fit * ctx;   // (at most an eighth of the free RAM, below)
                     for (int b = 0; b < fit; ++b) g_ms_seat_ctx.push_back(ctx);
                     g_kvp_cell_bytes = std::max(strata::core::kv_shared_cell_bytes(kvp_g(0), nq), strata::core::kv_shared_cell_bytes(kvp_g(kvp_cards - 1), nq));
                     kvp_table.resize((size_t) fit);
@@ -14519,9 +14519,19 @@ int main(int argc, char** argv) {
             if (o.serve && o.prompt_cache > 0 && o.conversation_cache_slots > 0) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude 12-23] an evicted conversation is read again from token 0 (125K: 17 s) and may be answered in other words: with --batch the
-                // share of the free RAM decides, not the 8 GiB of a single agent (six-minute soaks evicted 167 and 310 conversations)
+                // share of the free RAM decides, not the 8 GiB of a single agent (six-minute soaks evicted 167 and 310 conversations); an eighth of
+                // the free RAM at most (owner 12-28: never half; the pool's host room takes another eighth)
+                // owner 12-28: min(what is needed, an eighth of the free RAM) - needed = every parked conversation at the slots' context, K/V of both cards
+                auto conv_need_or_eighth = [&]() -> int64_t {
+                    const int64_t eighth = (int64_t) (strata::core::available_host_bytes().value_or(0) >> 23);
+                    if (g_kvp_cell_bytes == 0) return std::min<int64_t>(8192, eighth);
+                    const int64_t ctx = o.batch_context > 0 ? std::min(o.batch_context, o.max_context) : o.max_context;
+                    const double need = (double) o.conversation_cache_slots * (double) ctx * (double) g_kvp_cell_bytes * 2.0 / 1048576.0;
+                    return std::min<int64_t>((int64_t) std::min(need, 9.0e15), eighth);
+                };
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
-                                                                                    o.conversation_cache_min_free_mib, o.batch > 0 ? 262144 : 8192);
+                                                                                    o.conversation_cache_min_free_mib,
+                                                                                    o.batch > 0 ? conv_need_or_eighth() : 8192);
 #else
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
                                                                                     o.conversation_cache_min_free_mib);
@@ -17259,23 +17269,40 @@ int main(int argc, char** argv) {
                 const uint64_t av = strata::core::available_host_bytes().value_or(0), keep = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
                 uint64_t both = 0;
                 for (int r = 0; r < kvp_cards; ++r) both += kvp_run_bytes[r] = strata::core::kv_shared_run_bytes(kvp_mem[r], kvp_rp);
-                host_runs = std::min<int64_t>(host_runs, (int64_t) ((av > keep ? av - keep : 0) / 2 / std::max<uint64_t>(1, both)));
+                // [claude 12-28] owner: min(needed = every seat at its longest, above; an eighth of the free RAM) - never half
+                host_runs = std::min<int64_t>(host_runs, (int64_t) ((av > keep ? av - keep : 0) / 8 / std::max<uint64_t>(1, both)));
                 if (const char* v = std::getenv("STRATA_KV_POOL_HOST_CELLS"); v != nullptr && v[0]) host_runs = std::min<int64_t>(host_runs, std::atoll(v) / RC);
-                for (int r = 0; r < kvp_cards && host_runs > 0; ++r) {
-                    const strata::core::OnDevice on_r(kvp_dev(r));
-                    if (cudaHostAlloc((void**) &kvp_host[r], (size_t) host_runs * kvp_run_bytes[r], cudaHostAllocPortable) != cudaSuccess ||
-                        cudaMalloc((void**) &kvp_stage[r], kKvpStage * kvp_run_bytes[r]) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        host_runs = 0;
+                // [claude 12-28] pinned host memory has its own limit (the GPU driver's, ~half the RAM here), below the free RAM: two
+                // cards asked for half the free RAM, got none (25 of 27 loads) or got it all and the runtime then crashed making its
+                // queues (d1446: 25.6 and 40.9 GiB pinned, segfaults in libhsa-runtime64 / libamdhip64).  The pool now takes what
+                // still leaves kPinnedRoom pinnable for what loads after it, halving until it does.
+                static constexpr size_t kPinnedRoom = (size_t) 4 << 30;
+                const int64_t host_asked = host_runs;
+                while (host_runs > 0) {
+                    bool got = true;
+                    for (int r = 0; r < kvp_cards && got; ++r) {
+                        const strata::core::OnDevice on_r(kvp_dev(r));
+                        got = cudaHostAlloc((void**) &kvp_host[r], (size_t) host_runs * kvp_run_bytes[r], cudaHostAllocPortable) == cudaSuccess &&
+                              cudaMalloc((void**) &kvp_stage[r], kKvpStage * kvp_run_bytes[r]) == cudaSuccess;
                     }
-                }
-                if (host_runs == 0)
+                    if (got) {
+                        void* room = nullptr;
+                        got = cudaHostAlloc(&room, kPinnedRoom, cudaHostAllocPortable) == cudaSuccess;
+                        if (room != nullptr) cudaFreeHost(room);
+                    }
+                    (void) cudaGetLastError();
+                    if (got) break;
                     for (int r = 0; r < kvp_cards; ++r) {
                         const strata::core::OnDevice on_r(kvp_dev(r));
                         if (kvp_host[r] != nullptr) cudaFreeHost(kvp_host[r]);
                         if (kvp_stage[r] != nullptr) cudaFree(kvp_stage[r]);
                         kvp_host[r] = kvp_stage[r] = nullptr;
                     }
+                    host_runs /= 2;
+                }
+                if (host_runs < host_asked)
+                    std::fprintf(stderr, "strata serve: shared K/V pool: host room %lld of %lld runs: the rest would not leave %zu GiB pinnable\n",
+                                 (long long) host_runs, (long long) host_asked, kPinnedRoom >> 30);
                 for (int64_t i = host_runs; i-- > 0;) kvp_host_free.push_back((int32_t) i);
                 kvp_at.resize(bslot_ss[0].size());
             }
