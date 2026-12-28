@@ -872,6 +872,7 @@ def function_end(text: str) -> int:
             return -1
 
 
+_STR_PREFIX = re.compile(r"(?:^|\W)(?:[rbuf]|rb|br|fr|rf)$", re.IGNORECASE)   # r"...", f'...'
 _JSON_FENCE = re.compile(r"```[ \t]*(?:json)?[ \t]*\r?\n\s*", re.I)
 
 
@@ -1225,18 +1226,36 @@ class OutputParser:
         """The text so far leaves the next character inside a code fence or inline code."""
         return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1
 
-    def _quoted_think_end(self, i: int) -> bool | None:
+    def _quoted_think_end(self, i: int, final: bool = False) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
         thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
-        or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
-        tag has not arrived."""
+        or "</think>...".  A quote that closes one (`..."yes."</think>2`, `` `ls`</think>``), a code fence or a tool
+        call right after the tag is the end of the thinking.  None while the text after the tag does not decide;
+        `final`: no more text comes."""
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
         after = self.buf[i + len(THINK_END):]
-        if not after:
+        if not final and (after in ("", "`", "``") or (self.schemas and CALL_START.startswith(after))):
             return None
-        return after[0] not in "\r\n"
+        if self.schemas and after.startswith(CALL_START):
+            kind = self._follower(after[len(CALL_START):].lstrip())
+            if kind == "call":
+                return False
+            if kind == "wait" and not final:
+                return None
+        line = (self.line + self.buf[:i]).rsplit("\n", 1)[-1]
+        text = line.rstrip(before)
+        run, prev = len(line) - len(text), text[-1:]
+        count = (line if before == "`" else re.sub(r"\\.", "", line)).count(before)    # without escaped quotes
+        if after.startswith("```") or (before == "`" and run >= 3):
+            return False
+        glued = bool(prev) and not prev.isspace()
+        if count % 2 == 0:                           # the line's quotes are paired: this one closes
+            closes = glued or (run == 2 and (before != "`" or count > 2))
+        else:                                        # after `=`, a bracket or a string prefix (r"...") it opens
+            closes = glued and prev not in "([{<=:,;" and (before == "`" or not _STR_PREFIX.search(text))
+        return not closes and after[:1] not in ("\r", "\n")
 
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
@@ -1737,8 +1756,9 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
-            self.buf, self.state = "", "content"
+        if self.state == "reasoning" and self.buf.startswith(THINK_END) and (
+                self.buf == THINK_END or not self._quoted_think_end(0, final=True)):
+            self.buf, self.state = self.buf[len(THINK_END):], "content"    # the output ends on a held `</think>`: its end
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
