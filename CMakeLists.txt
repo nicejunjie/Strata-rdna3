@@ -2589,6 +2589,12 @@ if(STRATA_HIP_GFX906)
   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
 endif()
 
+# Needs a local Qwen4 expert pack and a HIP device. Run explicitly.
+if(STRATA_ENABLE_HIP AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+  add_executable(hip_iq_columns_test EXCLUDE_FROM_ALL tests/hip/iq_columns_test.cpp)
+  target_link_libraries(hip_iq_columns_test PRIVATE strata_engine)
+endif()
+
 # aibox experimental peer transport: mixed CPU/primary/remote result-row regression.
 if(STRATA_ENABLE_HIP)
   add_executable(hip_peer_rows_transport_test tests/hip/peer_rows_transport.cpp)
