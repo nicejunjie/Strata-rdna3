@@ -13969,13 +13969,17 @@ int main(int argc, char** argv) {
         // [claude 12-15] TP batch: each slot's DFlash2 drafter on the head card (beside the pair's drafter): its ring and wide-head area
         // in one VRAM block there (slot b at b * stride, as the cache slots hold them on one card), its taps buffer; the head card's
         // batch windows tap their rows.  STRATA_BATCH_DF2=0: no slot drafts.
-        if (tp_on && use_df2 && o.batch > 0 && bslot_ss.size() == 2 && o.draft_tap_block) {
+        // [claude 12-27] one card too, when its slots have their own VRAM: the head card is then the card
+        const bool own_df2 = tp_on ? bslot_ss.size() == 2 : (!g_ms_on_cache && bslot_ss.size() == 1 && stages.empty());
+        if (own_df2 && use_df2 && o.batch > 0 && o.draft_tap_block) {
             const char* v = std::getenv("STRATA_BATCH_DF2");
             batch_df2 = !(v != nullptr && v[0] == '0');
         }
-        if (tp_on && batch_df2) {
+        if (own_df2 && batch_df2) {
             make_slot_df2 = [&](size_t nslot) {
-            const strata::core::OnDevice on_h(tp_dev[1]);
+            strata::core::Verifier& hv = tp_on ? tpv[1] : ver;
+            const int hd = tp_on ? tp_dev[1] : 0;
+            const strata::core::OnDevice on_h(hd);
             const size_t nt = df2.tap_layers().size();
             const uint64_t stride = (df2.ring_bytes() + (strata::core::Dflash2Drafter::wide_on() ? df2.wide_bytes(g.n_vocab) : 0) + 65535) / 65536 * 65536;
             std::string why;
@@ -14002,23 +14006,23 @@ int main(int argc, char** argv) {
                 slot_df2.push_back(std::move(d));
             }
             if (!why.empty()) {
-                std::fprintf(stderr, "strata serve: --batch (tensor parallel): the slots' DFlash2 drafts are off: %s\n", why.c_str());
+                std::fprintf(stderr, "strata serve: --batch: the slots' DFlash2 drafts are off: %s\n", why.c_str());
                 slot_df2.clear();
                 for (float* t : slot_df2_taps) cudaFree(t);   // [claude 12-25] a second making can fail too: no taps for drafters that are gone
                 slot_df2_taps.clear();
                 if (slot_df2_mem != nullptr) cudaFree(slot_df2_mem);
                 slot_df2_mem = nullptr;
                 batch_df2 = false;
-                tpv[1].set_batch_taps(false);
+                hv.set_batch_taps(false);
             } else {
-                tpv[1].set_batch_taps(true);
-                std::fprintf(stderr, "strata serve: --batch %zu (tensor parallel): each slot drafts with DFlash2 on CUDA%d, the head card "
-                                     "(%.0f MiB of rings; one draft pass for all slots; STRATA_BATCH_DF2=0: off)\n", slot_df2.size(), tp_dev[1],
+                hv.set_batch_taps(true);
+                std::fprintf(stderr, "strata serve: --batch %zu%s: each slot drafts with DFlash2 on CUDA%d, the head card "
+                                     "(%.0f MiB of rings; one draft pass for all slots; STRATA_BATCH_DF2=0: off)\n", slot_df2.size(), tp_on ? " (tensor parallel)" : "", hd,
                              (double) (stride * nslot) / 1048576.0);
             }
             };
-            make_slot_df2(bslot_ss[1].size());
-            if (const char* md = std::getenv("STRATA_BATCH_MTP_DIR"); md != nullptr && *md && batch_df2 && bslot_ss[1].size() > 8) {
+            make_slot_df2(bslot_ss.back().size());
+            if (const char* md = std::getenv("STRATA_BATCH_MTP_DIR"); tp_on && md != nullptr && *md && batch_df2 && bslot_ss[1].size() > 8) {
                 const strata::core::OnDevice on_0(tp_dev[0]);
                 std::string why;
                 bmtp_layer = std::make_unique<strata::core::MtpDrafter>();
