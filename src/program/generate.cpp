@@ -24,6 +24,7 @@
 #include "strata/core/debug_report.hpp"   // --debug: what a bug report needs
 #include "strata/core/l3_prefetch.hpp"   // [claude] c2ship-20261203: the L3 prefetch auto-enable decision
 #include "strata/core/nv_defaults.hpp"
+#include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -4099,6 +4100,9 @@ int main(int argc, char** argv) {
             g_prefill_ring_user = std::getenv("STRATA_PREFILL_RING") != nullptr;   // before the TP pair's default (384) lands
 #endif
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, n_dev_all, o.tensor_parallel != 0);
+#if defined(STRATA_USE_HIP)
+            if (const char* mk = std::getenv("STRATA_MEGAKERNEL"); mk != nullptr && mk[0] == '1') (void) strata::kernels::mk_gdn_cards_ok();   // [claude 12-28] #18: said under the list above, not at the first request
+#endif
 #if __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
             // [claude 12-26] a pair for one request at a time: the registered expert arena.  Experts copied from the driver's memory (GTT) arrive later: UD-Q8_K_XL
             // reads 128K in 12.2 s from GTT, 11.8 s from the registered arena.  With --batch GTT stays (no stops of both cards while the kernel compacts memory).
@@ -7482,6 +7486,14 @@ int main(int argc, char** argv) {
     bool kvp_one = false;   // [claude 12-27] one card: the slots' cells come from the shared pool, as on the pair
     {
         const char* v = std::getenv("STRATA_MS_SLOTS_ON_CACHE");
+        // [claude 12-28] the pool is the default on one card too, where the card could hold every expert (IQ3, IQ4, Q4; bigger files read most of theirs from RAM and
+        // keep the way before).  STRATA_KV_POOL=0: as before
+        if (o.batch > 1 && ms_el && o.batch_context > 0 && !multi_gpu && stages.empty() && !o.batch_mtp && o.serve && std::getenv("STRATA_KV_POOL") == nullptr) {
+            uint64_t all = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) all += strata::kernels::cpu::expert_layout().blob_bytes(l) * (uint64_t) g.n_expert;
+            size_t fb = 0, tb = 0;
+            if (all > 0 && cudaMemGetInfo(&fb, &tb) == cudaSuccess && all < (uint64_t) tb) { setenv("STRATA_KV_POOL", "1", 0); g_kvp_asked = true; }
+        }
         kvp_one = o.batch > 1 && ms_el && o.batch_context > 0 && !multi_gpu && stages.empty() && !o.batch_mtp && o.serve && g_kvp_asked &&
                   strata::core::kv_shared_usable();
         g_ms_on_cache = !kvp_one && o.batch > 1 && ms_el && o.batch_context > 0 && !multi_gpu && stages.empty() && !o.batch_mtp &&
@@ -13476,7 +13488,9 @@ int main(int argc, char** argv) {
             if (on && !tp2 && stages.empty()) {   // [claude 12-20] q41g: also when the cache starts a few experts short (every_expert);
                 // a card far short (one-card Q8: thousands) keeps its measured miss path (the host rings, the CPU rows)
                 const int64_t short_n = std::count_if(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; });
-                on = short_n <= 64 && build(host_res, xcache, virt_own0, virt_off0, true);
+                // [claude 12-28] with the shared K/V pool: always, as on a pair (a batch window is wider than the CPU pool's 8 rows: Q4 with
+                // 5 to 8 % of its experts out ended every request once drafts made its windows wide)
+                on = (short_n <= 64 || g_kvp_cells > 0) && build(host_res, xcache, virt_own0, virt_off0, true);
             }
             else if (on && tp2 && stages.size() == 1 && host_res1.size() == N && stages[0]->d_res != nullptr) {
                 const bool pin = pin_owner.size() == N;
