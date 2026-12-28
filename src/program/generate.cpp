@@ -287,9 +287,10 @@ struct WinEvt {
     static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_UNEVEN"); return !(e && e[0] == '0'); }();
     return on && A >= 2 && A <= 4 && A <= batch_draft_slots() && rows / A >= 3;
 }
-// [claude 12-27] STRATA_BATCH_ADAPT=1: a draft is checked when it is expected to bring more than its row costs.  A row's time comes from the windows
-// themselves (a line through their rows and times), a token's from the rate they run at: a row is worth it while the chance that its draft holds is above
-// the tokens the card makes in the row's time.  Predictable text then fills the window (32 rows), prose does not.  Proposals only: replies stay the same
+// [claude 12-28] STRATA_BATCH_ADAPT=1: rows by how well the drafts hold.  2 streams: each takes 2 or 7 drafts, whichever is expected to bring more than its rows
+// cost (+17 % on mixed text, +58 % on lists, each of the two faster).  3 to 8 streams: the usual shares, or all of them wide (32 rows) - only while EVERY stream
+// is faster that way.  Rows given to single streams made those faster and the others slower (the slowest of 4 and 8 by 5 to 8 %; d1411).
+// Proposals only: replies stay the same
 [[maybe_unused]] static bool batch_adapt() {
     static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_ADAPT"); return e && e[0] == '1'; }();
     return on;
@@ -311,11 +312,42 @@ struct BatchRate {
 };
 // [claude 12-25] 2 and 3 streams: how many of its drafts a stream may have checked (ascending, then 0); it takes the one that is worth most, by the
 // drafter's probabilities.  Few steps, so few window layouts.  STRATA_BATCH_STEPS2 / STRATA_BATCH_STEPS3="2,4,7"; "0": equal shares as before
+struct BatchWide {
+    bool on = false;
+    double ms[9][2] = {};   // a window's time with A streams, usual shares and wide, as it was seen
+    int n[9][2] = {};
+    uint64_t windows = 0, turns = 0;
+    static BatchWide& get() { static BatchWide w; return w; }
+    static int drafts(int A) { return std::min(7, 32 / A - 1); }
+    void add(int A, double t) {
+        if (A < 3 || A > 8) return;
+        double& m = ms[A][on];
+        m = n[A][on]++ == 0 ? t : m + (t - m) * std::max(0.05, 1.0 / n[A][on]);
+        windows += on;
+    }
+    // hold[a]: the chance that a draft of stream a holds; usual: a stream's drafts at equal shares
+    void choose(int A, const double* hold, double usual) {
+        const bool was = on;
+        on = false;
+        if (A < 3 || A > 8) return;
+        const int k = drafts(A);
+        const double cost = n[A][0] >= 8 && n[A][1] >= 8 ? ms[A][1] / ms[A][0] : 1.0 + 0.5 * ((1.0 + k) / (1.0 + usual) - 1.0);
+        bool all = (1 + k) * A <= kMost && k > usual;
+        for (int a = 0; a < A && all; ++a) {
+            const double q = std::min(0.999, hold[a]);
+            auto tokens = [&](double d) { return (1.0 - std::pow(q, d + 1.0)) / (1.0 - q); };   // 1 + q + .. + q^d
+            all = tokens(k) >= tokens(usual) * cost * (was ? 1.0 : 1.04);   // (a set of streams seen the first time that way costs a capture)
+        }
+        on = all;
+        turns += on != was;
+    }
+    static constexpr int kMost = 32;
+};
 [[maybe_unused]] static const int* batch_steps(int A) {
-    if (batch_adapt()) {   // (5 to 8 streams: one number for all of them, or each set of choices would be a layout of its own; at the allocation)
+    if (batch_adapt()) {
         // two steps each: a set of choices seen for the first time costs 3 to 5 ms, and with 1, 3, 5 and 7 that ate what the better choice gave (d1408, replayed)
-        static const int few[] = {2, 7, 0}, many[] = {1, 3, 0};
-        return A < 2 || A > 8 ? nullptr : A <= 4 ? few : many;
+        static const int few[] = {2, 7, 0};
+        return A == 2 ? few : nullptr;
     }
     struct S { int v[2][8] = {}; };
     static const S st = [] {
@@ -337,7 +369,7 @@ struct BatchRate {
     return A == 2 || A == 3 ? st.v[A - 2] : nullptr;
 }
 #endif
-[[maybe_unused]] static int batch_rows_for(int A) {
+[[maybe_unused]] static int batch_rows_for(int A, bool usual = false) {
     static const bool fixed = [] { const char* e = std::getenv("STRATA_BATCH_ROWS"); return e && *e; }();
     if (fixed) return batch_rows_max();
     // [claude 12-17] C4: 8 rows (2 a stream) beats 16 - interleaved x2 (d8ab): 495 vs 482 agg, 8/8 identical each; 16-row windows
@@ -357,6 +389,7 @@ struct BatchRate {
         for (; *st > 0; ++st) most = *st;
         return std::min(batch_rows_max(), (1 + most) * A);
     }
+    if (!usual && A >= 3 && A <= 8 && BatchWide::get().on) return std::min(batch_rows_max(), (1 + BatchWide::drafts(A)) * A);
     if (A >= 3 && A <= 4) return std::min(batch_rows_max(), 4 * A);
     if (A == 5) return std::min(batch_rows_max(), 15);
     if (A > 5 && A <= batch_draft_slots()) return A > 8 ? batch_rows_max() : std::min(batch_rows_max(), 16);
@@ -18203,6 +18236,7 @@ int main(int argc, char** argv) {
         // ---- --batch: the slots of the batch windows
         struct BSlot {
             bool active = false, stop = false;
+            double held = 0, tried = 0;    ///< [claude 12-28] its drafts that held and those the target decided on, the last ten windows or so (BatchWide)
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP proposal
             bool draft_ready = false;
@@ -19546,6 +19580,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
             int nrow[strata::kernels::kVerifyMaxT] = {};   // [claude ms-20261214] G4b: rows per active slot
             bool plain_win = false;   // [claude 12-15] step 4: one row a stream, no draft round
+            const bool wide_now = BatchWide::get().on;
             for (int a = 0; a < A; ++a) nrow[a] = batch_mtp ? 2 : 1;
             // [claude ms-20261214] G4b: the window's spare rows go to the slots' DFlash2 drafts, one more row a slot in turn while a slot
             // has drafts left (its next window: its anchor, then its drafts at p + 1 ...), each within its room (max_new, the slot's cells)
@@ -19598,7 +19633,7 @@ int main(int argc, char** argv) {
                     // stay the same.  STRATA_BATCH_UNEVEN=0: equal shares; STRATA_BATCH_ROW_WORTH: tokens a row must bring
                     if (batch_uneven(A, W)) {
                         static const double worth0 = [] { const char* e = std::getenv("STRATA_BATCH_ROW_WORTH"); return e && e[0] ? std::atof(e) : 0.3; }();
-                        const double worth = batch_adapt() ? BatchRate::get().worth() : worth0;
+                        const double worth = batch_adapt() && A == 2 ? BatchRate::get().worth() : worth0;
                         const int* const steps = batch_steps(A);
                         for (int a = 0; a < A; ++a) {
                             if (extra[a] < 2 || bs[(size_t) active[a]].lk > 0) continue;
@@ -19618,21 +19653,6 @@ int main(int argc, char** argv) {
                             for (int q = 1; q < extra[a]; ++q) sum += p *= (double) bs[(size_t) active[a]].d2p[(size_t) q];
                             if (sum < worth * (extra[a] - 1)) extra[a] = 1;
                         }
-                    }
-                    if (batch_adapt() && A > 4 && A <= 8 && !plain_win) {
-                        const double worth = BatchRate::get().worth();
-                        int most = 0, take = 1;
-                        for (int a = 0; a < A; ++a) most = std::max(most, extra[a]);
-                        double best = -1e9, sum = 0.0, p[strata::kernels::kVerifyMaxT];
-                        for (int a = 0; a < A; ++a) p[a] = 1.0;
-                        int rows_k = 0;
-                        for (int k = 1; k <= most; ++k) {
-                            for (int a = 0; a < A; ++a)
-                                if (extra[a] >= k) { sum += p[a] *= (double) bs[(size_t) active[a]].d2p[(size_t) (k - 1)]; ++rows_k; }
-                            if (k == 2 && most > 2) continue;   // (batch_steps)
-                            if (sum - worth * rows_k > best) { best = sum - worth * rows_k; take = k; }
-                        }
-                        for (int a = 0; a < A; ++a) extra[a] = std::min(extra[a], take);
                     }
 #endif
                 } else if (rr) {
@@ -19982,7 +20002,23 @@ int main(int argc, char** argv) {
                 std::vector<CtxDefer> ctx_defer;   // [claude 12-19] slots whose full buffer passes after every tap copy is queued
                 // [claude 12-24] the batched MTP drafter's window: DFlash2 only keeps its rows (waiting rows of all slots in one pass, no host wait)
                 static const int mtp_from = [] { const char* e = std::getenv("STRATA_BATCH_MTP_FROM"); return e && *e ? std::atoi(e) : 5; }();   // (measurement)
-                const bool mtp16 = bmtp != nullptr && A >= mtp_from && !plain_win;
+                if (batch_adapt()) {   // the next window's shares, by what this one kept
+                    double hold[strata::kernels::kVerifyMaxT];
+                    int live = 0;
+                    for (int t = 0; t < A; ++t) {
+                        BSlot& sl = bs[(size_t) active[t]];
+                        const int used = nrow[t] - 1, kept = std::max(0, keep[active[t]] - 1);
+                        if (used > 0 && sl.lk == 0) {
+                            sl.held = sl.held * 0.9 + std::min(kept, used);
+                            sl.tried = sl.tried * 0.9 + std::min(kept + 1, used);
+                        }
+                        if (sl.active) hold[live++] = sl.tried < 3 ? 0.0 : (sl.held + 0.25) / (sl.tried + 0.5);
+                    }
+                    const double usual = std::max(1.0, bmtp != nullptr && live >= mtp_from ? 1.0 : (double) batch_rows_for(std::max(1, live), true) / std::max(1, live) - 1.0);
+                    if (batch_rows_max() >= BatchWide::kMost && !plain_win) BatchWide::get().choose(live, hold, usual);
+                    else BatchWide::get().on = false;
+                }
+                const bool mtp16 = bmtp != nullptr && A >= mtp_from && !plain_win && !BatchWide::get().on;
                 if (mtp16) {
                     int sum = 0;
                     bool full = false;
@@ -20362,7 +20398,10 @@ int main(int argc, char** argv) {
                 const uint64_t made = tp_on ? tpv[0].made_tapes + tpv[0].made_graphs : ver.made_tapes + ver.made_graphs;
                 int got = 0;
                 for (int a = 0; a < A; ++a) got += std::max<int>(0, keep[active[a]]);
-                if (made == seen && got > 0) BatchRate::get().add(S, got, msd(w0, Clock::now()));   // (a window whose layout was new says nothing about rows)
+                if (made == seen && got > 0) {
+                    BatchRate::get().add(S, got, msd(w0, Clock::now()));
+                    if (wide_now == BatchWide::get().on) BatchWide::get().add(A, msd(w0, Clock::now()));   // (its rows and its draft round alike)
+                }   // (a window whose layout was new says nothing about rows)
                 seen = made;
             }
 #endif
@@ -20515,6 +20554,10 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (bt_look > 0) std::fprintf(stderr, "strata batch: %lld drafts copied from the streams' own text, %lld accepted\n", (long long) bt_look, (long long) bt_look_kept);
                 bt_look = bt_look_kept = 0;
+                if (BatchWide& bw = BatchWide::get(); bw.turns > 0) {
+                    std::fprintf(stderr, "strata batch: wide windows: %llu, changed over %llu times\n", (unsigned long long) bw.windows, (unsigned long long) bw.turns);
+                    bw.windows = bw.turns = 0;
+                }
 #endif
                 bt_reused = 0;
                 bt_ctx_passes = 0;
