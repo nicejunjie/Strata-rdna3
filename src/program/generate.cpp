@@ -17529,6 +17529,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata streams: the expert-adapt streams have hardware queues apart from the windows', the prompt's and the "
                                  "MTP drafter's%s (made again %d time(s), %.1f ms)\n", left > 0 ? ": NOT possible, still shared" : "", made,
                          std::chrono::duration<double, std::milli>(Clock::now() - s0).count());
+            if (!tp2) {
+                bool apart = ver.settle_copy();
+                for (auto& st : stages) { const strata::core::OnDevice on(st->dev); apart = st->ver.settle_copy() && apart; }
+                if (!apart) std::fprintf(stderr, "strata streams: WARNING: the missed experts' copy stream shares a verify window's hardware queue: "
+                                                 "--pcie-mode direct reads them in place\n");
+            }
         }
         if (tp2 && !stages.empty()) {   // [claude 12-23] who shares a queue is decided by role, not by the queue count
             // [claude 12-26] one request at a time too: a new exchange stream at every read took the next hardware queue in turn, and in some starts that was

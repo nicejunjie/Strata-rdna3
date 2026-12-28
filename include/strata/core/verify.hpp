@@ -500,6 +500,10 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-28] at READY, this card current: the missed experts' copy stream on a hardware queue apart from the windows' (false: still shared)
+    bool settle_copy();
+#endif
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.

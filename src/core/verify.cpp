@@ -5759,6 +5759,20 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     cudaLaunchHostFunc(v->copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Verifier::settle_copy() {
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+    // a window spins on flag B until fetch_dma's copies are through: behind the window on one hardware queue they never start, and the
+    // first window with a missed expert ended the engine ("timed out at layer 1", a file larger than the card)
+    if (copy_ == nullptr || sink_.pcie_mode != 0) return true;
+    cudaStreamSynchronize(copy_);
+    return strata_streams::settle(&copy_, nullptr, 0, "verify.cpp", __LINE__) >= 0;
+#else
+    return true;
+#endif
+}
+#endif
+
 void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     _mm_sfence();
