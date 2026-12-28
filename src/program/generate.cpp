@@ -319,7 +319,7 @@ struct BatchWide {
     double ms[9][2] = {};   // a window's time with A streams, usual shares and wide, as it was seen
     int n[9][2] = {};
     uint64_t windows = 0, turns = 0;
-    int stay = 0, good = 0, need = 1;   // (a change of width costs a window or so: after a short stay it takes twice as many good windows in a row to try again)
+    int stay = 0, good = 0, need = 1, of = 0;   // (a change of width costs a window or so: after a stay that did not pay it takes more good windows in a row to try again)
     static BatchWide& get() { static BatchWide w; return w; }
     static int drafts(int A) { return std::min(7, 32 / A - 1); }
     void add(int A, double t) {
@@ -330,9 +330,10 @@ struct BatchWide {
     }
     // hold[a]: the chance that a draft of stream a holds; usual: a stream's drafts at equal shares
     void choose(int A, const double* hold, double usual) {
-        const bool was = on;
+        const bool was = on, same = A == of;   // (a stream that came or ended says nothing about how a stay went)
+        of = A;
         on = false;
-        if (A < 3 || A > 8) return;
+        if (A < 3 || A > 8) { turns += was; stay = good = 0; return; }
         const int k = drafts(A);
         const double cost = n[A][0] >= 8 && n[A][1] >= 8 ? ms[A][1] / ms[A][0] : 1.0 + 0.5 * ((1.0 + k) / (1.0 + usual) - 1.0);
         bool all = (1 + k) * A <= kMost && k > usual;
@@ -344,7 +345,8 @@ struct BatchWide {
         good = all ? good + 1 : 0;
         on = all && (was || good >= need);
         if (on) ++stay;
-        else if (was) { need = stay < 24 ? std::min(64, need * 4) : 1; stay = 0; }
+        else if (was) { if (same) need = stay < 24 ? std::min(16, need * 4) : 1; stay = 0; }
+        else if (!same) need = 1;
         turns += on != was;
     }
     static constexpr int kMost = 32;
