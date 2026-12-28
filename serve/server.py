@@ -1288,6 +1288,7 @@ class StrataEngine:
         spawned_at = time.monotonic()
         debugreport.engine_starting(exe, args, cwd, log, log_start, env)
         try:
+            self.closing = False   # [claude 12-28] a new process: a later death is a real one again
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1,
                               env=debugreport.engine_env(env), **pin)
@@ -2051,6 +2052,8 @@ class StrataEngine:
         that was ended for its silence gets the same EngineSilent."""
         if self.silenced is not None and self.silenced[0] == born:
             return EngineSilent(self.silenced[1])
+        if getattr(self, "closing", False):   # [claude 12-28] the server itself is ending the engine (Ctrl+C, a stop): not a crash
+            return EngineDied("the server is stopping, so this request ended with the engine")
         if self.gen != born:
             return EngineDied("the engine stopped unexpectedly and was started again; this request had already begun")
         return EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
@@ -3571,6 +3574,7 @@ class StrataEngine:
         EngineStuck when it still runs after all three."""
         if self.proc is None:
             return
+        self.closing = True
         debugreport.engine_closing(self.proc)
         try:
             if self.proc.poll() is None:
@@ -5622,6 +5626,9 @@ class Service:
 
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
+        if getattr(self.engine, "closing", False):   # [claude 12-28] a stop of the server, not a death: no RAM hint, no "unexpectedly"
+            print(f"[strata] {e}.", flush=True)
+            return
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
         log = getattr(self.engine, "log_path", None)
         print(f"[strata] {e}. {note} The next request starts the engine again."
