@@ -16990,7 +16990,15 @@ int main(int argc, char** argv) {
                     std::ifstream in(std::string("/sys/bus/pci/devices/") + id + "/" + n);
                     return in >> v ? (uint64_t) v : 0ull;
                 };
-                const uint64_t total = rd("mem_info_vram_total"), used = rd("mem_info_vram_used"), seen = strata::core::device_free_bytes();
+                // [claude 12-27] what the engine itself freed a moment ago is still counted for some tens of ms (0.5 and 1 GiB seen; 0 to 912 MiB "outside" from one start
+                // to the next, and with it 9 to 16 seats): the number is taken once it has not fallen for 100 ms
+                const uint64_t total = rd("mem_info_vram_total");
+                uint64_t used = rd("mem_info_vram_used");
+                for (auto t0 = Clock::now(), low = t0; used > 0 && Clock::now() - low < std::chrono::milliseconds(100) && Clock::now() - t0 < std::chrono::seconds(2);) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    if (const uint64_t u = rd("mem_info_vram_used"); u > 0 && u < used) { used = u; low = Clock::now(); }
+                }
+                const uint64_t seen = strata::core::device_free_bytes();
                 if (total > used && used > 0 && seen > total - used) unseen[r] = seen - (total - used);
             }
 #endif
@@ -17049,11 +17057,15 @@ int main(int argc, char** argv) {
                 // (with the VRAM split the pool takes its cells from the experts as the requests come: it only has to open.  Its size at the start decided the seats, and
                 // with that a start's free VRAM did: 9, 11 or 16 of 16 requests ran at once, 554 to 656 tok/s)
                 const int64_t work = vram_split_asked() ? 8 * RC : 0;
+                // (and beside it one layer of the longest request's K/V on each card, or requests would be held to a part of their context: rather a seat less)
+                const uint64_t keep_leave = leave;
+                if (work > 0 && g_kvv.on) leave += (strata::core::kv_host_image_bytes(g, 1, 1024, nullptr) / 1024 / (uint64_t) page + 1) * (uint64_t) g_ms_slot_ctx;
                 while (n > 2 && (queue ? n > longs && reach(back) < want / 100 * enough : reach(back) < (work > 0 ? work : (int64_t) n * 2 * RC))) {
                     --n;
                     back[0] += seat_b[0][n];
                     back[1] += seat_b[1][n] + ring;
                 }
+                leave = keep_leave;
                 if (n < have) {
                     for (int r = 0; r < 2; ++r) {
                         const strata::core::OnDevice on_r(tp_dev[r]);
