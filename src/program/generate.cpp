@@ -313,8 +313,9 @@ struct BatchRate {
 // drafter's probabilities.  Few steps, so few window layouts.  STRATA_BATCH_STEPS2 / STRATA_BATCH_STEPS3="2,4,7"; "0": equal shares as before
 [[maybe_unused]] static const int* batch_steps(int A) {
     if (batch_adapt()) {   // (5 to 8 streams: one number for all of them, or each set of choices would be a layout of its own; at the allocation)
-        static const int few[] = {1, 3, 5, 7, 0}, four[] = {1, 3, 7, 0}, many[] = {1, 2, 3, 0};
-        return A < 2 || A > 8 ? nullptr : A == 2 ? few : A <= 4 ? four : many;
+        // two steps each: a set of choices seen for the first time costs 3 to 5 ms, and with 1, 3, 5 and 7 that ate what the better choice gave (d1408, replayed)
+        static const int few[] = {2, 7, 0}, many[] = {1, 3, 0};
+        return A < 2 || A > 8 ? nullptr : A <= 4 ? few : many;
     }
     struct S { int v[2][8] = {}; };
     static const S st = [] {
@@ -19606,6 +19607,7 @@ int main(int argc, char** argv) {
                         for (int k = 1; k <= most; ++k) {
                             for (int a = 0; a < A; ++a)
                                 if (extra[a] >= k) { sum += p[a] *= (double) bs[(size_t) active[a]].d2p[(size_t) (k - 1)]; ++rows_k; }
+                            if (k == 2 && most > 2) continue;   // (batch_steps)
                             if (sum - worth * rows_k > best) { best = sum - worth * rows_k; take = k; }
                         }
                         for (int a = 0; a < A; ++a) extra[a] = std::min(extra[a], take);
