@@ -8657,7 +8657,8 @@ int main(int argc, char** argv) {
             const int64_t ring = (int64_t) (df2.ring_bytes() + (strata::core::Dflash2Drafter::wide_on() ? df2.wide_bytes(g.n_vocab) : 0) + 65536) +
                                  (int64_t) (strata::core::Dflash2Drafter::kRows + 1) * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4;
             const int64_t more = (int64_t) bslot_ss[0].size() * ring + (int64_t) (8 * strata::core::Dflash2Drafter::kRows) * (int64_t) g.n_embd * 4 * 40 +   // rings, the shared round
-                                 (int64_t) (kKvpStage * strata::core::kv_shared_run_bytes(kvp_mem[0], kvp_rp)) + (int64_t) strata::core::Verifier::kBatchGraphsBytes;
+                                 (int64_t) (kKvpStage * strata::core::kv_shared_run_bytes(kvp_mem[0], kvp_rp)) + (int64_t) strata::core::Verifier::kBatchGraphsBytes +
+                                 (384ll << 20);   // [claude 12-28] and what windows and copies allocate while they run: Q4 went from 320 MiB free at start to 69 (a pool above its minimum takes unused room back)
             std::fprintf(stderr, "strata generate: expert cache auto: %lld MiB kept for the streams' drafters, the K/V pool's copy buffer and the window graphs\n", (long long) (more >> 20));
             mtp_bind += more;
         }
