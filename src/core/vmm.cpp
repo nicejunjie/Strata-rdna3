@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -86,6 +88,7 @@ VmmChunk vmm_chunk_new() {
     return (VmmChunk) h;
 }
 
+uint64_t vmm_spare_bytes() { return 0; }
 void vmm_chunk_free(VmmChunk h) {
     if (h != 0 && api().ok) api().release((CUmemGenericAllocationHandle) h);
 }
@@ -167,7 +170,9 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
+#include <vector>
 
 #include "strata/core/address_book.hpp"
 #endif
@@ -267,24 +272,69 @@ void vmm_check_idle(const char* what) {
 }  // namespace
 #endif
 
+#if STRATA_VMM_PER_DEVICE
+namespace {
+// [claude 12-28] chunks given back wait here for the next one asked for on their card: the driver keeps an unmapped and released chunk's memory until its whole
+// address range is freed (HIP 7: 840 MiB released, not one of them free again before hipMemAddressFree), and the arena of ranges below never is
+struct Spares {
+    std::mutex m;
+    std::map<VmmChunk, int> dev;   // every chunk made here and its card
+    std::vector<std::vector<VmmChunk>> free;
+};
+Spares& spares() {
+    static Spares& s = *new Spares;   // never destroyed (the ranges release from static destructors)
+    return s;
+}
+}  // namespace
+uint64_t vmm_spare_bytes() {
+    int cur = 0;
+    if (!api().ok || hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); return 0; }
+    Spares& s = spares();
+    std::lock_guard<std::mutex> lk(s.m);
+    return (size_t) cur < s.free.size() ? (uint64_t) s.free[(size_t) cur].size() * api().gran : 0;
+}
+#else
+uint64_t vmm_spare_bytes() { return 0; }
+#endif
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
     if (!a.ok) return 0;
 #if STRATA_VMM_PER_DEVICE
     int cur = a.dev;
     if (hipGetDevice(&cur) != hipSuccess) { (void) hipGetLastError(); cur = a.dev; }
+    {
+        Spares& s = spares();
+        std::lock_guard<std::mutex> lk(s.m);
+        if ((size_t) cur < s.free.size() && !s.free[(size_t) cur].empty()) {
+            const VmmChunk h = s.free[(size_t) cur].back();
+            s.free[(size_t) cur].pop_back();
+            return h;
+        }
+    }
     const hipMemAllocationProp prop = alloc_prop(cur);
 #else
     const hipMemAllocationProp prop = alloc_prop(a.dev);
 #endif
     hipMemGenericAllocationHandle_t h = nullptr;
     if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess) { fail("hipMemCreate", e); return 0; }
+#if STRATA_VMM_PER_DEVICE
+    { std::lock_guard<std::mutex> lk(spares().m); spares().dev[(VmmChunk) (uintptr_t) h] = cur; }
+#endif
     return (VmmChunk) (uintptr_t) h;
 }
 
 void vmm_chunk_free(VmmChunk h) {
 #if STRATA_VMM_PER_DEVICE
     if (h != 0) vmm_check_idle("release");
+    if (h != 0) {
+        Spares& s = spares();
+        std::lock_guard<std::mutex> lk(s.m);
+        if (const auto it = s.dev.find(h); it != s.dev.end()) {
+            if (s.free.size() <= (size_t) it->second) s.free.resize((size_t) it->second + 1);
+            s.free[(size_t) it->second].push_back(h);
+            return;
+        }
+    }
 #endif
     if (h != 0 && api().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
 }
@@ -635,6 +685,7 @@ bool vmm_available() { return false; }
 uint64_t vmm_granularity() { return 0; }
 VmmChunk vmm_chunk_new() { return 0; }
 void vmm_chunk_free(VmmChunk) {}
+uint64_t vmm_spare_bytes() { return 0; }
 bool VmmRange::reserve(uint64_t) { return false; }
 void VmmRange::release() {}
 int64_t VmmRange::mapped_count() const { return 0; }

@@ -7529,11 +7529,14 @@ int main(int argc, char** argv) {
                 // [claude 12-23] STRATA_KV_POOL_LANE=1 (step 2 of docs/MULTISTREAM-SOLO-POOL.md): the solo TP session's first cells are pool memory too
                 int64_t lane = num("STRATA_KV_POOL_LANE", 0) == 1 && ms_el && tp_on ? g_q4ctx_kv_floor / RC * RC : 0;
                 for (int r = 0; tp_on && r < kvp_cards; ++r) if (tp_ss[r].qsa_states == nullptr || tp_ss[r].qsa_alloc != nq) lane = 0;
+                const bool views = num("STRATA_KV_VIEWS", 0) == 1 && lane == 0 && (tp_on ? stages.size() == 1 : kvp_one);
+                // [claude 12-28] the sessions' own cells become the pool's first ones: it starts small and grows once they are given back
+                const int64_t first = views ? std::min<int64_t>(open, 8 * RC) : open;
                 auto open_both = [&]() {
                     bool good = true;
                     for (int r = 0; r < kvp_cards && good; ++r) {
                         const strata::core::OnDevice on_r(kvp_dev(r));
-                        good = strata::core::kv_shared_open(kvp_g(r), nq, (cells + RC + lane) / page, (open + RC + lane) / page, poison, kvp_mem[r],   // + the sink run
+                        good = strata::core::kv_shared_open(kvp_g(r), nq, (cells + RC + lane) / page, (first + RC + lane) / page, poison, kvp_mem[r],   // + the sink run
                                                             lane > 0 ? &tp_ss[r].qsa_states[tp_ss[r].qsa_ord0] : nullptr, lane);
                     }
                     if (good && lane > 0) good = kvp_mem[0].lane_page == kvp_mem[1].lane_page && kvp_mem[0].lane_pages == lane / page && kvp_mem[1].lane_pages == lane / page &&
@@ -7556,7 +7559,7 @@ int main(int argc, char** argv) {
                                          "through both)\n", (long long) lane, (long long) (kvp_mem[0].lane_page / kvp_rp),
                                  (long long) ((kvp_mem[0].lane_page + kvp_mem[0].lane_pages) / kvp_rp - 1),
                                  (double) kvp_mem[0].lane_pages * (double) (kvp_mem[0].arrays[0].second + kvp_mem[0].arrays[1].second) * (double) nq / 1048576.0);
-                if (ok && num("STRATA_KV_VIEWS", 0) == 1 && lane == 0 && (tp_on ? stages.size() == 1 : kvp_one)) {   // before anything is captured over these sessions
+                if (ok && views) {   // before anything is captured over these sessions
                     KvViews& V = g_kvv;
                     strata::core::SessionState* own[2] = {&ss, tp_on ? &stages[0]->ss : nullptr};
                     V.pages = ss.qsa_states[ss.qsa_primary()].n_pages;
@@ -7579,6 +7582,10 @@ int main(int argc, char** argv) {
                                 good = st.n_pages == V.pages && strata::core::kv_view_open(st, kvp_mem[r], u->qsa_ord0 + q, half ? V.one[r].data() : V.two[r].data(),
                                                                                           half ? V.d_one[r] : V.d_two[r], half ? 0 : V.pages, half ? nullptr : V.d_two[r] + r * V.pages);
                             }
+                    }
+                    for (int r = 0; r < kvp_cards && good; ++r) {
+                        const strata::core::OnDevice on_r(kvp_dev(r));
+                        good = strata::core::kv_shared_extend(kvp_mem[r], (open + RC) / page, poison);
                     }
                     if (!good) {   // (some of them may be views already: no way back)
                         std::fprintf(stderr, "strata generate: the pair's sessions could not become views of the shared K/V pool%s\n", vram_free_note().c_str());
@@ -16846,7 +16853,10 @@ int main(int argc, char** argv) {
         }
         // [claude] q4ctx: the elastic K/V on the pair starts here, each card's cache giving room below its loan
         if (g_kvv.on) {   // [claude 12-27] nothing grows: the sessions' only elastic tables are RoPE's, all of a request's length at once
-            const int64_t to = std::min<int64_t>(o.max_context, std::max<int64_t>(g_ms_slot_ctx + 1024, g_q4ctx_kv_floor));
+            int64_t to = std::min<int64_t>(o.max_context, std::max<int64_t>(g_ms_slot_ctx + 1024, g_q4ctx_kv_floor));
+            if (!tp_on)   // one request may take the whole pool: the most cells the free VRAM can become
+                to = std::min<int64_t>(o.max_context, std::max<int64_t>(to, (int64_t) ((strata::core::device_free_bytes() + strata::core::vmm_spare_bytes() + kvp_mem[0].bytes) /
+                                                                                       std::max<uint64_t>(1, g_kvp_cell_bytes)) / 1024 * 1024));
             bool ok = true;
             for (int r = 0; r < kvp_cards && ok; ++r) {
                 const strata::core::OnDevice on_r(kvp_dev(r));
@@ -17240,7 +17250,7 @@ int main(int argc, char** argv) {
             }
             for (int r = 0; r < kvp_cards; ++r) {
                 const strata::core::OnDevice on_r(kvp_dev(r));
-                const uint64_t fr = strata::core::device_free_bytes(), f = fr > unseen[r] ? fr - unseen[r] : 0;
+                const uint64_t fr = strata::core::device_free_bytes(), f = (fr > unseen[r] ? fr - unseen[r] : 0) + strata::core::vmm_spare_bytes();
                 to = std::min<int64_t>(to, strata::core::kv_shared_pages_in(kvp_mem[r], f > leave ? f - leave : 0, kvp_rp) * page - RC - g_kvp_lane);
             }
             const char* const ps = std::getenv("STRATA_KV_POOL_SCRAMBLE");
@@ -17618,11 +17628,15 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
         host_canary("READY");
 #endif
+        int64_t ready_ctx = o.max_context;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (g_kvv.on && g_ms_solo_cap > 0) ready_ctx = std::min(ready_ctx, g_ms_solo_cap);   // [claude 12-28] no K/V beside the pool: what one request can have of it
+#endif
         char ready_buf[64];
 #if __has_include("strata/core/geometry_selected.hpp")
-        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb stopn\n", (long long) o.max_context);   // "stopn": STOP <n> ends the request sent with req=<n>
+        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb stopn\n", (long long) ready_ctx);   // "stopn": STOP <n> ends the request sent with req=<n>
 #else
-        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP
+        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) ready_ctx);   // "stop": this engine honours STOP
 #endif
         // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
         // staged limit configured at start (3072 keyless); production sizes it with its key (8705).  Once the planner has applied
