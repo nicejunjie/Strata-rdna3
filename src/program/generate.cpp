@@ -205,7 +205,8 @@ namespace {
     static const int w = [] {
         const char* e = std::getenv("STRATA_BATCH_ROWS");
         if (!(e && *e)) e = std::getenv("STRATA_BATCH_ROWS_MAX");   // [claude 12-24] the most, the rows by batch_rows_for's rule (32 with the batched MTP drafter: main)
-        int v = e && *e ? std::atoi(e) : 16;   // [claude 12-15] auto (batch_rows_for): up to 16
+        const char* const ad = std::getenv("STRATA_BATCH_ADAPT");   // (batch_adapt below)
+        int v = e && *e ? std::atoi(e) : ad && ad[0] == '1' ? 32 : 16;   // [claude 12-15] auto (batch_rows_for): up to 16
         if (v < 2) v = 2;
         if (v > strata::kernels::kVerifyMaxT) v = strata::kernels::kVerifyMaxT;
         return v;
@@ -286,9 +287,35 @@ struct WinEvt {
     static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_UNEVEN"); return !(e && e[0] == '0'); }();
     return on && A >= 2 && A <= 4 && A <= batch_draft_slots() && rows / A >= 3;
 }
+// [claude 12-27] STRATA_BATCH_ADAPT=1: a draft is checked when it is expected to bring more than its row costs.  A row's time comes from the windows
+// themselves (a line through their rows and times), a token's from the rate they run at: a row is worth it while the chance that its draft holds is above
+// the tokens the card makes in the row's time.  Predictable text then fills the window (32 rows), prose does not.  Proposals only: replies stay the same
+[[maybe_unused]] static bool batch_adapt() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_ADAPT"); return e && e[0] == '1'; }();
+    return on;
+}
+struct BatchRate {
+    double w = 0, r = 0, m = 0, rr = 0, rm = 0, tok = 0;   // decaying sums over the last hundred windows or so
+    void add(int rows, int tokens, double ms) {
+        const double keep = 0.99;
+        w = w * keep + 1; r = r * keep + rows; m = m * keep + ms; rr = rr * keep + (double) rows * rows; rm = rm * keep + rows * ms; tok = tok * keep + tokens;
+    }
+    double row_ms() const {   // too little spread to tell: the share of a window's time rows have been seen to take
+        const double var = w > 0 ? rr / w - r / w * r / w : 0;
+        const double avg = w > 0 && r > 0 ? m / r : 1.0;
+        if (w < 16 || var < 4) return 0.4 * avg;
+        return std::min(avg, std::max(0.15 * avg, (rm / w - r / w * m / w) / var));
+    }
+    double worth() const { return w < 4 ? 0.3 : std::min(0.95, row_ms() * tok / std::max(1e-6, m)); }
+    static BatchRate& get() { static BatchRate b; return b; }
+};
 // [claude 12-25] 2 and 3 streams: how many of its drafts a stream may have checked (ascending, then 0); it takes the one that is worth most, by the
 // drafter's probabilities.  Few steps, so few window layouts.  STRATA_BATCH_STEPS2 / STRATA_BATCH_STEPS3="2,4,7"; "0": equal shares as before
 [[maybe_unused]] static const int* batch_steps(int A) {
+    if (batch_adapt()) {   // (5 to 8 streams: one number for all of them, or each set of choices would be a layout of its own; at the allocation)
+        static const int few[] = {1, 3, 5, 7, 0}, four[] = {1, 3, 7, 0}, many[] = {1, 2, 3, 0};
+        return A < 2 || A > 8 ? nullptr : A == 2 ? few : A <= 4 ? four : many;
+    }
     struct S { int v[2][8] = {}; };
     static const S st = [] {
         S t;
@@ -19547,7 +19574,8 @@ int main(int argc, char** argv) {
                     // +1.6 % when every layout is new; a fourth draft for the likely ones cost more than it gave (d1042).  Proposals only: the replies
                     // stay the same.  STRATA_BATCH_UNEVEN=0: equal shares; STRATA_BATCH_ROW_WORTH: tokens a row must bring
                     if (batch_uneven(A, W)) {
-                        static const double worth = [] { const char* e = std::getenv("STRATA_BATCH_ROW_WORTH"); return e && e[0] ? std::atof(e) : 0.3; }();
+                        static const double worth0 = [] { const char* e = std::getenv("STRATA_BATCH_ROW_WORTH"); return e && e[0] ? std::atof(e) : 0.3; }();
+                        const double worth = batch_adapt() ? BatchRate::get().worth() : worth0;
                         const int* const steps = batch_steps(A);
                         for (int a = 0; a < A; ++a) {
                             if (extra[a] < 2 || bs[(size_t) active[a]].lk > 0) continue;
@@ -19567,6 +19595,20 @@ int main(int argc, char** argv) {
                             for (int q = 1; q < extra[a]; ++q) sum += p *= (double) bs[(size_t) active[a]].d2p[(size_t) q];
                             if (sum < worth * (extra[a] - 1)) extra[a] = 1;
                         }
+                    }
+                    if (batch_adapt() && A > 4 && A <= 8 && !plain_win) {
+                        const double worth = BatchRate::get().worth();
+                        int most = 0, take = 1;
+                        for (int a = 0; a < A; ++a) most = std::max(most, extra[a]);
+                        double best = -1e9, sum = 0.0, p[strata::kernels::kVerifyMaxT];
+                        for (int a = 0; a < A; ++a) p[a] = 1.0;
+                        int rows_k = 0;
+                        for (int k = 1; k <= most; ++k) {
+                            for (int a = 0; a < A; ++a)
+                                if (extra[a] >= k) { sum += p[a] *= (double) bs[(size_t) active[a]].d2p[(size_t) (k - 1)]; ++rows_k; }
+                            if (sum - worth * rows_k > best) { best = sum - worth * rows_k; take = k; }
+                        }
+                        for (int a = 0; a < A; ++a) extra[a] = std::min(extra[a], take);
                     }
 #endif
                 } else if (rr) {
@@ -20291,6 +20333,14 @@ int main(int argc, char** argv) {
             bt_emit += msd(w2, Clock::now());
 #if __has_include("strata/core/geometry_selected.hpp")
             split.emit_ms = msd(w2, Clock::now());
+            if (batch_adapt() && !in_prompt_read) {
+                static uint64_t seen = 0;
+                const uint64_t made = tp_on ? tpv[0].made_tapes + tpv[0].made_graphs : ver.made_tapes + ver.made_graphs;
+                int got = 0;
+                for (int a = 0; a < A; ++a) got += std::max<int>(0, keep[active[a]]);
+                if (made == seen && got > 0) BatchRate::get().add(S, got, msd(w0, Clock::now()));   // (a window whose layout was new says nothing about rows)
+                seen = made;
+            }
 #endif
 #if __has_include("strata/core/geometry_selected.hpp")
             WinEvt::get().mark(0);
