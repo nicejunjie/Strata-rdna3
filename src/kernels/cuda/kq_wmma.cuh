@@ -487,10 +487,12 @@ template <int FMT>
 inline void go32(const uint8_t* w, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s, const uint8_t* w2, float* y2, int n_out2) {
     // the fewest columns for matrix cores (harness kq32b, 2048 -> 1032 .. 4096)
     static const int least = [] { const char* e = std::getenv("STRATA_KQ_B32_MIN"); return e ? std::atoi(e) : FMT == 14 ? 7 : FMT == 23 ? 5 : FMT == 12 ? 3 : 2; }();
+    // [claude 12-28] a 6-bit output matrix (248,320 rows): matrix cores already win from 4 columns (4 / 5 / 6: 0.63 / 0.71 / 0.81 -> 0.60 / 0.61 / 0.61 ms)
+    const int from = FMT == 14 && n_out >= 16384 && least > 4 ? 4 : least;
     for (int c0 = 0; c0 < ncols;) {
-        const int left = ncols - c0, nc = left >= least ? (left < 32 ? left : 32) : (left < 8 ? left : 8);
+        const int left = ncols - c0, nc = left >= from ? (left < 32 ? left : 32) : (left < 8 ? left : 8);
         const Q81* xc = x + (size_t) c0 * (n_in / 32); float *yc = y + (size_t) c0 * n_out, *yc2 = y2 + (size_t) c0 * n_out2;
-        if (left >= least) {
+        if (left >= from) {
             // [claude 12-24] both matrices in one launch (qkv + z, 16 rows: 25.4 -> 22.5 us); four super-blocks a pass for the
             // 6-bit head (engine: 403 -> 378 us) and for qkv + z (25.7 -> 23.5); a 5-bit qkv alone was slower with four (17.9 -> 18.4)
             const unsigned g = (unsigned) ((n_out + 15) / 16 + (w2 != nullptr ? (n_out2 + 15) / 16 : 0));
