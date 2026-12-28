@@ -17046,7 +17046,10 @@ int main(int argc, char** argv) {
                 // in the pool.  STRATA_KV_POOL_QUEUE=1: the rule before (fewer seats, each with more of the pool; the other requests queue).  Without it seats go
                 // only where the pool could not even hold what every seat needs to work at all: a run and the one it grows into
                 static const bool queue = [] { const char* v = std::getenv("STRATA_KV_POOL_QUEUE"); return v != nullptr && v[0] == '1'; }();
-                while (n > 2 && (queue ? n > longs && reach(back) < want / 100 * enough : reach(back) < (int64_t) n * 2 * RC)) {
+                // (with the VRAM split the pool takes its cells from the experts as the requests come: it only has to open.  Its size at the start decided the seats, and
+                // with that a start's free VRAM did: 9, 11 or 16 of 16 requests ran at once, 554 to 656 tok/s)
+                const int64_t work = vram_split_asked() ? 8 * RC : 0;
+                while (n > 2 && (queue ? n > longs && reach(back) < want / 100 * enough : reach(back) < (work > 0 ? work : (int64_t) n * 2 * RC))) {
                     --n;
                     back[0] += seat_b[0][n];
                     back[1] += seat_b[1][n] + ring;
@@ -18919,8 +18922,11 @@ int main(int argc, char** argv) {
             if (kvp.next_held() > 0 && kvp.admitted() == 0 && strata::core::KvTurns::runs_for(most) + lane + kvp.next_held() > kvp.total) kvv_ahead_drop();   // (nobody else would ever make room)
             // a request that began without a seat goes on in this one from the cells it has: they must not go for its own new ones (they were read again: 62K
             // tokens, 5.5 s, and the token it had generated came out of a read's arithmetic this time - another reply; docs 17.9)
-            if (split.on && g_kvv.on && kvp.s[g_kvv.self].at == KvAt::idle && kvp.held(g_kvv.self) > 0)
-                if (split_more(std::max<int64_t>(0, strata::core::KvTurns::runs_for(cells) + 2 + lane - had - (int64_t) kvp.free_runs.size()), kvp.live()) < 0) return -1;
+            if (split.on && g_kvv.on && kvp.s[g_kvv.self].at == KvAt::idle && kvp.held(g_kvv.self) > 0) {
+                int64_t room = had + (int64_t) kvp.free_runs.size();   // (the other ended conversations go first, before experts do)
+                for (size_t k = 0; k < kvp.s.size(); ++k) if (k != (size_t) b && k != g_kvv.self && kvp.s[k].at == KvAt::idle && kvp.s[k].order < kvp.s[g_kvv.self].order) room += kvp.held(k);
+                if (split_more(std::max<int64_t>(0, strata::core::KvTurns::runs_for(cells) + 2 + lane - room), kvp.live()) < 0) return -1;
+            }
             if (!kvp.admit((size_t) b, strata::core::KvTurns::runs_for(cells), strata::core::KvTurns::runs_for(most), kvp_now(), waited, ev, mv, lane)) {
                 const int r = split_more(kvp.short_of(strata::core::KvTurns::runs_for(cells) + lane), kvp.live());
                 if (r <= 0) return r;
