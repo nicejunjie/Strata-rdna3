@@ -785,12 +785,20 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
 #if STRATA_ELASTIC_IDX
+    // test only: STRATA_TEST_KV_GROW_FAIL=CELLS:K - the K-th growth of a pool past CELLS finds no VRAM after its first array (#48)
+    static const std::pair<int64_t, int64_t> fail = [] { long long c = 0, k = 1; const char* v = std::getenv("STRATA_TEST_KV_GROW_FAIL");
+        if (v != nullptr) std::sscanf(v, "%lld:%lld", &c, &k); return std::pair<int64_t, int64_t>(c, k); }();
+    static int64_t fails = 0;
+    const bool fail_now = fail.first > 0 && cells > fail.first && pool_slots_mapped(p) * p.page_size < cells && ++fails == fail.second;
+#endif
+#if STRATA_ELASTIC_IDX
     if (kv_fixed() && p.live.size() != p.off.size()) p.live.assign(p.off.size(), 0);
 #endif
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
 #if STRATA_ELASTIC_IDX
+        if (fail_now && a == 1) { std::fprintf(stderr, "strata: test: this growth finds no VRAM (STRATA_TEST_KV_GROW_FAIL)\n"); return false; }
         auto filled = [&] { if (kv_fixed()) p.live[a] = c1 - c0; };   // live only once their content is: a failed fill is done again by the next grow
         auto lap = std::chrono::steady_clock::now();
         if (kv_fixed()) {   // the chunks past the live ones: mapped at load (the plan), only their content is new

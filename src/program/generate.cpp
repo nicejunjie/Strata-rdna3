@@ -11776,6 +11776,26 @@ int main(int argc, char** argv) {
         return ok;
     };
 #if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-28] #48: a growth that found no VRAM leaves the tier between two sizes.  With the fixed mapping both sizes are ownership only, so the
+    // size from before is set again (its chunks are all mapped) and the engine goes on; false: another mapping, or it failed too (the engine stops)
+    auto kvg_undo = [&](int64_t cells) -> bool {
+        bool ok = false;
+        if (kv_fixed && kvt_on && kvc[0].L.on && kvc[1].L.on) {
+            kvt_sync_both();
+            ok = true;
+            for (KvCard& c : kvc) ok = kvf_card_set(c, cells, kvf_stage_on) && ok;
+            kvt_sync_both();
+            kvg.cells = kvt_cells_now();
+        } else if (kv_fixed && !kvt_on && kvl1.on) {
+            (void) cudaDeviceSynchronize();
+            ok = kvf1_set(cells);
+        }
+        ok = ok && kvg.cells >= cells;
+        std::fprintf(stderr, "strata serve: the K/V found no VRAM to grow: %s %lld cells\n", ok ? "back at" : "could not go back to", (long long) cells);
+        return ok;
+    };
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
     // ---- [claude ms-20261214] G2-lite: the batch slots' sessions on the expert cache's first slots [0, ms.n) ----
     // At load (ms_carve): the cache gives those slots up, the sessions are carved and zeroed there, what they hold then is
     // kept on the host (the non-zero 64 KiB blocks: RoPE tables, page tables), and the slots take their experts back.  The
@@ -21936,7 +21956,21 @@ int main(int argc, char** argv) {
 #endif
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
+#if __has_include("strata/core/geometry_selected.hpp")
+                const int64_t cells_before = kvg.cells;
+#endif
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                    if (kvg_undo(cells_before)) {   // [claude 12-28] #48: this request alone is refused; the session is read again by the next one
+                        kvs_restore = false;
+                        live_ok = false;
+                        checks.clear();
+                        tail_ckpt_len = -1;
+                        std::printf("ERR prompt read failed: this prompt needs more VRAM than is free now (another program may hold it); try again later\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+#endif
                     std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
                     std::fflush(stdout);
                     return 1;
@@ -22194,6 +22228,11 @@ int main(int argc, char** argv) {
 #endif
             bool borrow = (stage_borrow || stages.empty()) && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
+#if __has_include("strata/core/geometry_selected.hpp")
+            // test only (#48): a parked conversation is always taken, and restored whole, as before 12-27
+            static const bool no_part = [] { const char* v = std::getenv("STRATA_TEST_KV_WHOLE"); return v != nullptr && v[0] == '1'; }();
+            if (no_part) borrow = false;
+#endif
             if (parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
@@ -22408,12 +22447,31 @@ int main(int argc, char** argv) {
             // checkpoint come back.  This request writes the cells past it anyway, and growing the K/V for them could fail and end the engine
             bool part = false;
 #if __has_include("strata/core/geometry_selected.hpp")
-            part = incoming && !parked.live && kvg.on && lined_up(*incoming) && (int64_t) incoming->live.ids.size() + 256 > kvg.cells;
+            part = !no_part && incoming && !parked.live && kvg.on && lined_up(*incoming) && (int64_t) incoming->live.ids.size() + 256 > kvg.cells;
 #endif
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
+#if __has_include("strata/core/geometry_selected.hpp")
+            const int64_t cells_before = kvg.cells;
+#endif
             if (incoming && !part && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (kvg_undo(cells_before)) {   // [claude 12-28] #48: it stays parked, and this prompt is read from its start (the outgoing one is parked by now)
+                    std::fprintf(stderr, "strata serve: conversation cache: %zu tokens stay parked (no VRAM for them now); this prompt is read from its start\n",
+                                 incoming->live.ids.size());
+                    (void) conversations.put(std::move(*incoming));
+                    incoming.reset();
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                    resume = 0;
+                    from_live = false;
+                } else {
+#endif
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
+#if __has_include("strata/core/geometry_selected.hpp")
+                }
+#endif
             }
             if (borrow || part) {
                 const auto t0 = Clock::now();
