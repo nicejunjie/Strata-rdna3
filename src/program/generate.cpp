@@ -287,12 +287,13 @@ struct WinEvt {
     static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_UNEVEN"); return !(e && e[0] == '0'); }();
     return on && A >= 2 && A <= 4 && A <= batch_draft_slots() && rows / A >= 3;
 }
-// [claude 12-28] STRATA_BATCH_ADAPT=1: rows by how well the drafts hold.  2 streams: each takes 2 or 7 drafts, whichever is expected to bring more than its rows
+// [claude 12-28] rows by how well the drafts hold.  2 streams: each takes 2 or 7 drafts, whichever is expected to bring more than its rows
 // cost (+17 % on mixed text, +58 % on lists, each of the two faster).  3 to 8 streams: the usual shares, or all of them wide (32 rows) - only while EVERY stream
 // is faster that way.  Rows given to single streams made those faster and the others slower (the slowest of 4 and 8 by 5 to 8 %; d1411).
+// Lists at 4 and 8: +25 to +28 % on one card, +21 to +25 % on the pair, mixed text level (d1413).  STRATA_BATCH_ADAPT=0: equal shares
 // Proposals only: replies stay the same
 [[maybe_unused]] static bool batch_adapt() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_ADAPT"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_ADAPT"); return !(e && e[0] == '0'); }();
     return on;
 }
 struct BatchRate {
@@ -317,6 +318,7 @@ struct BatchWide {
     double ms[9][2] = {};   // a window's time with A streams, usual shares and wide, as it was seen
     int n[9][2] = {};
     uint64_t windows = 0, turns = 0;
+    int stay = 0, good = 0, need = 1;   // (a change of width costs a window or so: after a short stay it takes twice as many good windows in a row to try again)
     static BatchWide& get() { static BatchWide w; return w; }
     static int drafts(int A) { return std::min(7, 32 / A - 1); }
     void add(int A, double t) {
@@ -338,7 +340,10 @@ struct BatchWide {
             auto tokens = [&](double d) { return (1.0 - std::pow(q, d + 1.0)) / (1.0 - q); };   // 1 + q + .. + q^d
             all = tokens(k) >= tokens(usual) * cost * (was ? 1.0 : 1.04);   // (a set of streams seen the first time that way costs a capture)
         }
-        on = all;
+        good = all ? good + 1 : 0;
+        on = all && (was || good >= need);
+        if (on) ++stay;
+        else if (was) { need = stay < 24 ? std::min(64, need * 4) : 1; stay = 0; }
         turns += on != was;
     }
     static constexpr int kMost = 32;
