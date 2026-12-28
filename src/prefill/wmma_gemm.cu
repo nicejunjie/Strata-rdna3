@@ -651,6 +651,90 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
         }
 #endif
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-28] the same products for few tokens.  The blocks above take 128 tokens each, so a prompt of 100 tokens ran on 2 to 8 of the card's
+// 192 SIMDs (kernel_hcdown 131 us, kernel_bk64 120 us).  Here one wave takes 16 RT x 16 CT outputs by itself, straight from the cache, the next 64 k
+// read while these 64 are multiplied; no local memory, no barrier.  Every output takes the same WMMAs in the same k order: the same bits.
+// Weight rows 0..n0-1 from W0, the rest from W1; output column n < n0 -> Y0[m * ld0 + n], else Y1[m * ld1 + n - n0]
+template <bool BF, int RT, int CT>
+__global__ void __launch_bounds__(32) kernel_small(const uint16_t* __restrict__ X, int ldx, const uint16_t* __restrict__ W0, const uint16_t* __restrict__ W1,
+                                                   int n0, int N, int ldw, float* __restrict__ Y0, int ld0, float* __restrict__ Y1, int ld1, int M, int K,
+                                                   int accumulate) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    const int lane = threadIdx.x, l16 = lane & 15, hi = lane >> 4;
+    const int num_m = (M + 16 * RT - 1) / (16 * RT), mb = (blockIdx.x % num_m) * 16 * RT, nb = (blockIdx.x / num_m) * 16 * CT;
+    const uint16_t *xr[RT], *wr[CT];
+#pragma unroll
+    for (int i = 0; i < RT; ++i) xr[i] = X + (size_t) min(mb + 16 * i + l16, M - 1) * ldx;
+#pragma unroll
+    for (int j = 0; j < CT; ++j) { const int n = min(nb + 16 * j + l16, N - 1); wr[j] = n < n0 ? W0 + (size_t) n * ldw : W1 + (size_t) (n - n0) * ldw; }
+    struct Tile { uint4 a[RT][8], b[CT][8]; };
+    auto load = [&](Tile& t, int k0) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+#pragma unroll
+            for (int i = 0; i < RT; ++i) t.a[i][q] = *reinterpret_cast<const uint4*>(xr[i] + k0 + 8 * q);
+#pragma unroll
+            for (int j = 0; j < CT; ++j) t.b[j][q] = *reinterpret_cast<const uint4*>(wr[j] + k0 + 8 * q);
+        }
+    };
+    f8 acc[RT][CT];
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int j = 0; j < CT; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    Tile cur, nxt;
+    load(cur, 0);
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        if (k0 + 64 < K) load(nxt, k0 + 64);
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+#pragma unroll
+            for (int i = 0; i < RT; ++i) {
+                const uint4 a0 = cur.a[i][2 * s], a1 = cur.a[i][2 * s + 1];
+                const uint32_t aw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+                for (int j = 0; j < CT; ++j) {
+                    const uint4 b0 = cur.b[j][2 * s], b1 = cur.b[j][2 * s + 1];
+                    const uint32_t bw[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+                    if constexpr (BF) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(hb16, aw), __builtin_bit_cast(hb16, bw), acc[i][j]);
+                    else acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(h16, aw), __builtin_bit_cast(h16, bw), acc[i][j]);
+                }
+            }
+        cur = nxt;
+    }
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int j = 0; j < CT; ++j) {
+            const int n = nb + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = mb + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    float* y = n < n0 ? Y0 + (size_t) m * ld0 + n : Y1 + (size_t) m * ld1 + (n - n0);
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#endif
+}
+// taken up to this many outputs (tokens x columns; STRATA_PF_SMALL: another number, 0 never).  Above it the large blocks, which read the weights
+// once for 128 tokens, are as fast: one 7900 XTX, 100 tokens: 260 x 8192 131 -> 53 us, 2048 x 4096 121 -> 46, 1024 x 2048 61 -> 16, 512 x 2048 43 -> 15
+static int64_t small_max() { static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_SMALL"); return e ? (int64_t) std::atoll(e) : (int64_t) 700000; }(); return v; }
+template <bool BF>
+static bool small_go(const uint16_t* X, int64_t ldx, const uint16_t* W0, const uint16_t* W1, int64_t n0, int64_t N, int64_t ldw, float* Y0, int64_t ld0, float* Y1,
+                     int64_t ld1, int64_t M, int64_t K, int accumulate, hipStream_t s) {
+    if (M * N > small_max() || K % 64 != 0) return false;
+#define PFG_SMALL(RT, CT) kernel_small<BF, RT, CT><<<(unsigned) (((M + 16 * RT - 1) / (16 * RT)) * ((N + 16 * CT - 1) / (16 * CT))), 32, 0, s>>>( \
+        X, (int) ldx, W0, W1, (int) n0, (int) N, (int) ldw, Y0, (int) ld0, Y1, (int) ld1, (int) M, (int) K, accumulate)
+    if (BF && M <= 512) PFG_SMALL(1, 1);   // (few columns, a long k: the wave waits for its reads)
+    else PFG_SMALL(2, 1);
+#undef PFG_SMALL
+    return true;
+}
+#endif
 }  // namespace pfg
 
 bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
@@ -658,6 +742,9 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
     if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
     if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (pfg::small_go<true>(X, ldx, Wd, Wi, nd, nd + ni, K, lo, nd, inj, ni, T, K, 0, static_cast<hipStream_t>(stream))) return hipGetLastError() == hipSuccess;
+#endif
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
     pfg::kernel_hcdown<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
@@ -691,6 +778,9 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     if (!strata_wmma_gfx11_device()) return false;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int acc = beta == 1.0f ? 1 : 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (pfg::small_go<false>(X, ldx, W, W, N, N, ldw, Y, ldy, Y, ldy, T, K, acc, s)) return hipGetLastError() == hipSuccess;
+#endif
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     // STRATA_PF_BK64=0: the BK 32 kernel for the wide shapes too (the A/B; the same bits)
     static const bool bk64 = [] { const char* v = std::getenv("STRATA_PF_BK64"); return !v || v[0] != '0'; }();
