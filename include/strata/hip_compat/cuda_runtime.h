@@ -16,6 +16,26 @@
 #undef __noinline__
 #endif
 #include "host_lock.hpp"   // cudaHostAlloc / cudaMallocHost blocks are mlock'ed; after the #undef above: it includes libstdc++ headers (#65)
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/platform/capture_gate.hpp"   // [claude 12-28] synchronous calls wait while another thread records a graph, and the other way round
+namespace strata::hip_compat {
+inline hipError_t sync_memcpy(void* d, const void* s, size_t n, hipMemcpyKind k) { const capture_gate::Sync g; return hipMemcpy(d, s, n, k); }
+inline hipError_t sync_memset(void* d, int v, size_t n) { const capture_gate::Sync g; return hipMemset(d, v, n); }
+inline hipError_t sync_device() { const capture_gate::Sync g; return hipDeviceSynchronize(); }
+inline hipError_t capture_begin(hipStream_t s, hipStreamCaptureMode m) {
+    capture_gate::capture_enter();
+    const hipError_t e = hipStreamBeginCapture(s, m);
+    if (e != hipSuccess) capture_gate::capture_leave();
+    return e;
+}
+inline hipError_t capture_end(hipStream_t s, hipGraph_t* g) {
+    const hipError_t e = hipStreamEndCapture(s, g);
+    capture_gate::capture_leave();
+    return e;
+}
+}  // namespace strata::hip_compat
+#define STRATA_CAPTURE_GATE 1
+#endif
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
@@ -27,7 +47,11 @@
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
 #define cudaDeviceProp hipDeviceProp_t
+#if defined(STRATA_CAPTURE_GATE)
+#define cudaDeviceSynchronize ::strata::hip_compat::sync_device
+#else
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#endif
 #define cudaDriverGetVersion hipDriverGetVersion
 #define cudaErrorNotReady hipErrorNotReady
 #define cudaErrorLaunchTimeout hipErrorLaunchTimeOut
@@ -92,7 +116,11 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #else
 #define cudaMemGetInfo hipMemGetInfo
 #endif
+#if defined(STRATA_CAPTURE_GATE)
+#define cudaMemcpy ::strata::hip_compat::sync_memcpy
+#else
 #define cudaMemcpy hipMemcpy
+#endif
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpyPeerAsync hipMemcpyPeerAsync
@@ -101,12 +129,20 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#if defined(STRATA_CAPTURE_GATE)
+#define cudaMemset ::strata::hip_compat::sync_memset
+#else
 #define cudaMemset hipMemset
+#endif
 #define cudaMemsetAsync hipMemsetAsync
 #define cudaPeekAtLastError hipPeekAtLastError
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaSetDevice hipSetDevice
+#if defined(STRATA_CAPTURE_GATE)
+#define cudaStreamBeginCapture ::strata::hip_compat::capture_begin
+#else
 #define cudaStreamBeginCapture hipStreamBeginCapture
+#endif
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
@@ -357,7 +393,11 @@ inline void report(std::FILE* f, const char* when) {
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
 #define cudaStreamDestroy hipStreamDestroy
 #endif
+#if defined(STRATA_CAPTURE_GATE)
+#define cudaStreamEndCapture ::strata::hip_compat::capture_end
+#else
 #define cudaStreamEndCapture hipStreamEndCapture
+#endif
 #define cudaStreamIsCapturing hipStreamIsCapturing
 #define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaStreamQuery hipStreamQuery
@@ -385,7 +425,15 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
     return hipGraphInstantiate(exec, graph, error, log, size);
 }
 #define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
+#if defined(STRATA_CAPTURE_GATE)
+#define cudaMemcpyToSymbol(symbol, ...) ::strata::capture_gate::synced([&] { return hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__); })
+#else
 #define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__)
+#endif
+#if defined(STRATA_CAPTURE_GATE)
+#define cudaMemcpyFromSymbol(dst, symbol, ...) ::strata::capture_gate::synced([&] { return hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__); })
+#else
 #define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__)
+#endif
 
 #include "intrinsics.hpp"

@@ -123,6 +123,9 @@ bool tp_flag_store(uint32_t* flag_h, uint32_t* flag_d, int dev, uint32_t value, 
 #if defined(STRATA_USE_HIP)
     const OnDevice on(dev);
     if (stream != nullptr) return hipMemsetD32Async((hipDeviceptr_t) flag_d, value, 1, (hipStream_t) stream) == hipSuccess;
+#if defined(STRATA_CAPTURE_GATE)
+    const strata::capture_gate::Sync gate;
+#endif
     return hipMemsetD32((hipDeviceptr_t) flag_d, value, 1) == hipSuccess;
 #else
     (void) value; (void) stream;
