@@ -25,6 +25,7 @@
 #include "tq_lut_i8.cuh"       // int8 copy of the trellis codebook (one global scale) for the dp4a dot
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <utility>
@@ -4803,7 +4804,14 @@ Q4fCtr* q4f_slot(cudaStream_t s) {
     for (auto& e : map)
         if (e.first.first == dev && e.first.second == s) slot = e.second;
     if (slot < 0) {
-        if (dev < 0 || dev >= 64 || next[dev] >= Q4F_SLOTS) return nullptr;
+        if (dev < 0 || dev >= 64 || next[dev] >= Q4F_SLOTS) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            static bool said = false;   // [claude 12-28] a slow path is never silent
+            if (!said) std::fprintf(stderr, "strata: more than %d GPU streams run experts on device %d: the further ones use the slower three-launch kernels\n", (int) Q4F_SLOTS, dev);
+            said = true;
+#endif
+            return nullptr;
+        }
         slot = next[dev]++;
         map.push_back({{dev, s}, slot});
     }
@@ -5577,6 +5585,13 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
         if (false) {} Q4F_K(11, 11) Q4F_K(11, 12) Q4F_K(11, 13) Q4F_K(10, 10) Q4F_K(10, 11) Q4F_K(10, 12) Q4F_K(14, 14)
 #undef Q4F_K
         if (ok) return true;
+    }
+    // [claude 12-28] a slow path is never silent: once a pair of types that fits the tile's shape has no tile of its own
+    if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512) {
+        static std::atomic<uint64_t> said[64];   // a bit a down type, a word a gate/up type
+        const unsigned g = (unsigned) L.gu_type & 63u; const uint64_t bit = 1ull << ((unsigned) L.d_type & 63u);
+        if ((said[g].load(std::memory_order_relaxed) & bit) == 0 && (said[g].fetch_or(bit) & bit) == 0)
+            std::fprintf(stderr, "strata: experts of ggml types %d (gate, up) and %d (down) run on the slower three-launch kernels\n", L.gu_type, L.d_type);
     }
 #endif
     if (!on || cap_groups < min_cap || L.n_embd != 2048 || L.n_ff != 512 || L.had_block > 0 || L.tail_off != 0) return false;
