@@ -335,8 +335,10 @@ struct BatchWide {
         on = false;
         if (A < 3 || A > 8) { turns += was; stay = good = 0; return; }
         const int k = drafts(A);
+        // [claude 12-28] the usual width is always timed first: a list went wide in its second window, so the guess below was never replaced (Q4 on one
+        // card, 1,360 experts out: 8 streams wide 42 ms against 17, 820 -> 645 tok/s)
         const double cost = n[A][0] >= 8 && n[A][1] >= 8 ? ms[A][1] / ms[A][0] : 1.0 + 0.5 * ((1.0 + k) / (1.0 + usual) - 1.0);
-        bool all = (1 + k) * A <= kMost && k > usual;
+        bool all = (1 + k) * A <= kMost && k > usual && n[A][0] >= 8;
         for (int a = 0; a < A && all; ++a) {
             const double q = std::min(0.999, hold[a]);
             auto tokens = [&](double d) { return (1.0 - std::pow(q, d + 1.0)) / (1.0 - q); };   // 1 + q + .. + q^d
@@ -4121,6 +4123,7 @@ int main(int argc, char** argv) {
                 if (o.batch > 4 && std::getenv("STRATA_BATCH_MTP_DIR") == nullptr)
                     std::fprintf(stderr, "strata generate: --batch %d without --batch-draft DIR: slower with more than 4 replies at once (docs/rdna3/QWEN4.md)\n", (int) o.batch);
             }
+            if (const char* ad = std::getenv("STRATA_BATCH_ADAPT"); o.batch > 1 && !(ad && ad[0] == '0')) setenv("STRATA_BATCH_ROWS_MAX", "32", 0);   // [claude 12-28] wide windows: with the router's 32-row fold (lists +1 %)
             if (const char* md = std::getenv("STRATA_BATCH_MTP_DIR"); md != nullptr && *md) {   // [claude 12-24] a draft for each of 16 streams: 32-row windows
                 setenv("STRATA_BATCH_ROWS_MAX", "32", 0);
                 setenv("STRATA_BATCH_DRAFT_SLOTS", "16", 0);
