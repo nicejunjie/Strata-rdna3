@@ -362,7 +362,7 @@ def expert(seed, shape):
     return np.random.default_rng(seed).standard_normal((N_EXPERT, *shape)).astype(np.float32)
 
 
-def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=Q.Q8_0, seed=0):
+def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=Q.Q8_0, seed=0, down1=Q.F32):
     """Writes the 4 shards; returns their paths."""
     gu, dn = (32, 32), (32, 32)
     router = [(f"blk.{l}.ffn_gate_inp.weight", np.full((N_EXPERT, 32), 0.5, np.float32), Q.F32) for l in (0, 1)]
@@ -370,7 +370,7 @@ def split_model(root, name="model", split_layer=True, dup=False, split_no=None, 
           for i, r in enumerate(("gate", "up", "down"))]
     l1_gu = [("blk.1.ffn_gate_exps.weight", expert(seed + 20, gu), gate1),
              ("blk.1.ffn_up_exps.weight", expert(seed + 21, gu), Q.Q8_0)]
-    l1_d = [("blk.1.ffn_down_exps.weight", expert(seed + 22, dn), Q.F32)]
+    l1_d = [("blk.1.ffn_down_exps.weight", expert(seed + 22, dn), down1)]
     shards = [[], router + l0 + (l1_d if split_layer else []), l1_gu + ([] if split_layer else l1_d),
               [("output_norm.weight", np.ones(32, np.float32), Q.F32)]]
     if dup:
@@ -473,6 +473,21 @@ class SplitArtifactTests(unittest.TestCase):
             paths[2].write_bytes(paths[2].read_bytes()[:-64])
             with self.assertRaisesRegex(ValueError, "truncated tensor"):
                 iq_pack.Model(paths[0])
+
+    def test_gate_and_up_of_two_types(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            paths = split_model(root, split_layer=False, gate1=Q.Q4_0, down1=Q.Q8_0)   # layer 1: gate Q4_0, up Q8_0
+            rc, log = run_pack(paths[0], root / "pack", "--experts-bin")
+            self.assertEqual(rc, 0, log)
+            head, line0, line1 = (root / "pack" / "native_experts.txt").read_text().splitlines()
+            self.assertTrue(head.startswith("# strata native experts v6: layer gu_type d_type"), head)   # an older engine refuses it
+            self.assertNotIn(",", line0.split()[1])
+            self.assertEqual(line1.split()[1], "2,8")
+            m = iq_pack.Model(paths[0])
+            self.assertEqual((root / "pack" / "experts.bin").read_bytes(), expected_experts(m))
+            self.assertEqual(int(line1.split()[4]) * N_EXPERT, sum(
+                m.bytes(f"blk.1.ffn_{r}_exps.weight").size for r in ("gate", "up", "down")))
 
     def test_wrong_type_or_shape_leaves_the_pack_alone(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

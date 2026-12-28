@@ -199,6 +199,8 @@ def check_split(files) -> None:
 
 
 ROLES = ("gate", "up", "down")
+# the ggml types a layer may mix (the engine's any-type expert kernels): Q4_0 Q4_1 Q5_0 Q5_1 Q8_0, Q2_K..Q6_K, IQ1..IQ4
+MIXED_TYPES = frozenset((2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29))
 N_EXPERT = 512
 ALIGN = 64
 NVFP4_TAIL = 16          # {s_gate, s_up, s_down, 0} after an NVFP4 expert blob
@@ -450,7 +452,7 @@ def expert_layout(model: Model, src: pathlib.Path):
             return "layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, n_expert)
         per = [t.expected_bytes() // n_expert for t in ts]
         mixed = ts[0].type_id != ts[1].type_id   # other publishers' files: gate and up of two types (native_experts.txt v6)
-        if mixed and any(t.type_name in ("NVFP4", "Q2_0") or t.type_id >= 144 for t in ts):
+        if mixed and any(t.type_id not in MIXED_TYPES for t in ts):
             return "layer %d: gate and up differ in type (%s, %s), which this layer's formats do not allow" % (
                 l, ts[0].type_name, ts[1].type_name)
         gu = "%d,%d" % (ts[0].type_id, ts[1].type_id) if mixed else "%d" % ts[0].type_id
