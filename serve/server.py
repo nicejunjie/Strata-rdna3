@@ -65,7 +65,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            thinking_enabled, tool_choice_of, unmark_think_literals)
+                            thinking_enabled, tool_choice_of, unknown_tool_turn, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
@@ -6515,6 +6515,10 @@ class Service:
                 budget = max(1, max_new - reserve)
         parser = self.parser_cls(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
                                  declared_only=declared_only)
+        # [claude 12-29] a call for a tool that does not exist (read_file, the tool is read) came back as text and an agent stopped there.  The
+        # model is told so and calls again; the client sees only the second call (not for a parser that rewrites the text: serve/dsml.py)
+        parser.ask_again = bool(tools) and self.parser_cls is OutputParser and unknown_tool_turn(self.template.source, "", ()) is not None
+        asked_again = 0
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -6758,6 +6762,8 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
+                                if parser.misnamed:
+                                    break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
@@ -6931,6 +6937,29 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if parser.misnamed and not cancel.is_set():
+                            wrote, extra = parser.misnamed, []
+                            for text, special in unknown_tool_turn(self.template.source, wrote[:80], parser.schemas):
+                                extra += self.tok.encode(text, parse_special=special)
+                            if max_new - n - len(extra) >= 64:
+                                asked_again += 1
+                                print(f"[strata] the model called a tool the request did not declare ({wrote[:80]!r}): it was told so and calls "
+                                      f"again ({asked_again})", flush=True)
+                                parser.drop_call()
+                                parser.ask_again = asked_again < 3      # (one that keeps doing it: as text again)
+                                n += len(extra)                 # they take room in the context like the model's own
+                                raw_ids += extra
+                                detok = Detokenizer(self.tok)
+                                prompt = prompt + seg + extra
+                                run_tok, run_len = None, 0
+                                continue
+                            parser.ask_again, parser.misnamed = False, None         # no room: text, as before
+                            for ev in cut(parser.feed("")):
+                                yield "event", ev
+                            if max_new - n < 1:
+                                break
+                            prompt = prompt + seg
+                            continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
