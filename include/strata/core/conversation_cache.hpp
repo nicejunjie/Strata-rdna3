@@ -469,7 +469,7 @@ public:
         return true;
     }
 
-private:
+protected:   // [claude 12-28] SpillingCache (conversation_spill.hpp)
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);

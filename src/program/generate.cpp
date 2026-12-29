@@ -34,6 +34,9 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/conversation_spill.hpp"
+#endif
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -7551,7 +7554,22 @@ int main(int argc, char** argv) {
                 // addresses for `cells`, memory for the first `open`: the rest once everything else is loaded, from the VRAM then measured (kvp_fill)
                 // [claude 12-27] not a whole seat's context: a pair whose experts fill the cards (UD-Q8_K_XL) could then not start with seats past 64K at
                 // all.  A pool that ends below a seat's context limits the seats to itself (below, after the fill); a longer request runs alone
-                const int64_t open = std::min<int64_t>(ctx, std::max<int64_t>(8 * RC, num("STRATA_KV_POOL_OPEN", vram_split_asked() ? 0 : 65536) / RC * RC));
+                // [claude 12-28] a whole context at once where the card has the room beside its experts and 6 GiB for all else: as before 65536
+                // became the start.  The same 260 requests on the IQ4 pair, three runs each: 238 s, live's build 238 s, with 65536 cells first 257 s (its runs
+                // spread over 236..284 s: not proven slower).  Less room: as much as there is, 65536 at least
+                int64_t begin = vram_split_asked() ? 0 : 65536;
+                if (!vram_split_asked()) {
+                    uint64_t all = 0;
+                    for (int64_t l = 0; l < g.n_layers; ++l) all += strata::kernels::cpu::expert_layout().blob_bytes(l) * (uint64_t) g.n_expert;
+                    int64_t room = ctx;
+                    for (int r = 0; r < kvp_cards; ++r) {
+                        const strata::core::OnDevice on_r(kvp_dev(r));
+                        const uint64_t fr = strata::core::device_free_bytes(), rest = all / (uint64_t) kvp_cards + (6ull << 30);
+                        room = std::min<int64_t>(room, all == 0 || fr <= rest ? 0 : (int64_t) ((fr - rest) / strata::core::kv_shared_cell_bytes(kvp_g(r), nq)));
+                    }
+                    begin = std::max(begin, room);
+                }
+                const int64_t open = std::min<int64_t>(ctx, std::max<int64_t>(8 * RC, num("STRATA_KV_POOL_OPEN", begin) / RC * RC));
                 bool ok = true;
                 // [claude 12-23] STRATA_KV_POOL_LANE=1 (step 2 of docs/MULTISTREAM-SOLO-POOL.md): the solo TP session's first cells are pool memory too
                 int64_t lane = num("STRATA_KV_POOL_LANE", 0) == 1 && ms_el && tp_on ? g_q4ctx_kv_floor / RC * RC : 0;
@@ -14567,9 +14585,41 @@ int main(int argc, char** argv) {
                 o.conversation_cache_mib = 0;
             }
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-28] owner: when RAM is short, parked conversations go to the SSD instead of being dropped.  STRATA_CONVERSATION_SSD=DIR: there
+        // (0: off; default $XDG_CACHE_HOME/strata or ~/.cache/strata), at most min(what every slot needs, an eighth of the disk's free space);
+        // STRATA_CONVERSATION_SSD_MIB: another limit.  The file has no name: nothing of a chat stays when the engine ends, however it ends
+        strata::core::SpillingCache conversations(
+#else
         strata::core::ConversationCache conversations(
+#endif
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (conversations.enabled()) {
+            const char* const v = std::getenv("STRATA_CONVERSATION_SSD");
+            std::string dir = v != nullptr ? v : "", why;
+            if (dir.empty()) {
+                const char *const x = std::getenv("XDG_CACHE_HOME"), *const h = std::getenv("HOME");
+                dir = x != nullptr && x[0] == '/' ? std::string(x) + "/strata" : h != nullptr && h[0] == '/' ? std::string(h) + "/.cache/strata" : "0";
+            }
+            if (dir != "0") {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                const auto sp = std::filesystem::space(dir, ec);
+                uint64_t most = ec ? 0 : (uint64_t) sp.available / 8;
+                const int64_t ctx = o.batch_context > 0 ? std::min(o.batch_context, o.max_context) : o.max_context;
+                if (g_kvp_cell_bytes > 0) most = (uint64_t) std::min((double) most, (double) o.conversation_cache_slots * (double) ctx * (double) g_kvp_cell_bytes * 2.0);
+                if (const char* m = std::getenv("STRATA_CONVERSATION_SSD_MIB"); m != nullptr && m[0]) most = std::min<uint64_t>(ec ? 0 : (uint64_t) sp.available, (uint64_t) std::max(0ll, std::atoll(m)) << 20);
+                auto store = strata::core::ConversationSpill::open(dir, most, why);
+                if (store) {
+                    std::fprintf(stderr, "strata serve: conversation cache: what does not fit into its RAM goes to %s (an unnamed file, at most %.0f GiB)\n", dir.c_str(),
+                                 (double) most / 1073741824.0);
+                    conversations.spill_to(std::move(store));
+                } else std::fprintf(stderr, "strata serve: conversation cache: RAM only (%s)\n", why.c_str());
+            }
+        }
+#endif
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -14836,6 +14886,13 @@ int main(int argc, char** argv) {
                              stored ? "parked" : "skipped", live.size(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+#if __has_include("strata/core/geometry_selected.hpp")
+                if (static size_t told = 0; conversations.spilled() != told) {
+                    told = conversations.spilled();
+                    std::fprintf(stderr, "strata serve: conversation cache: %zu of %zu parked conversations on the SSD (%.1f GiB there, %.1f GiB written so far)\n",
+                                 conversations.on_disk(), conversations.size(), (double) conversations.store()->used() / 1073741824.0, (double) conversations.store()->written() / 1073741824.0);
+                }
+#endif
             } catch (const std::bad_alloc&) {
                 // The active state has not been touched. Continue with normal
                 // prompt processing rather than killing a serving process.
@@ -22210,6 +22267,30 @@ int main(int argc, char** argv) {
             if (o.batch > 0 && slot_ck != nullptr && slot_tokens < kReuseFloor) { slot_source = -1; slot_tokens = 0; slot_ck = nullptr; }
             auto parked = conversations.best(ids, req_imgs, want_cvec);
             if (o.batch > 0 && !parked.live && parked.tokens < kReuseFloor) parked.tokens = 0;
+            // [claude 12-28] on the SSD: read back, unless reading the prompt again is quicker (2 GB/s against 5000 tokens/s: a long conversation
+            // for a short shared start) or the RAM for it is not there.  Bytes that do not come back as they were: gone, the next best one
+            while (parked.tokens > std::max(resume, slot_tokens)) {
+                const size_t cold = conversations.cold_bytes(parked.serial);
+                if (cold > 0) {
+                    const auto mem = strata::core::sample_host_memory();
+                    if ((double) cold / 2e9 > (double) (parked.tokens - std::max(resume, slot_tokens)) / 5000.0 ||
+                        !strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt, cold,
+                                                                 (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024)) {
+                        parked.tokens = 0;
+                        break;
+                    }
+                }
+                const auto tc = Clock::now();
+                std::string why;
+                if (conversations.load(parked.serial, why)) {
+                    if (cold > 0) std::fprintf(stderr, "strata serve: conversation cache: %.0f MiB read back from the SSD in %.0f ms\n", (double) cold / 1048576.0,
+                                               std::chrono::duration<double, std::milli>(Clock::now() - tc).count());
+                    break;
+                }
+                std::fprintf(stderr, "strata serve: conversation cache: a conversation on the SSD is lost (%s): read again from its tokens\n", why.c_str());
+                parked = conversations.best(ids, req_imgs, want_cvec);
+                if (o.batch > 0 && !parked.live && parked.tokens < kReuseFloor) parked.tokens = 0;
+            }
 #else
             const auto parked = conversations.best(ids, req_imgs, want_cvec);
 #endif
