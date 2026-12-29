@@ -202,6 +202,23 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <vector>
 
 
+// [claude 12-29] calls=: the first of a window's accepted outputs out[0..n) (rows row0.., the first one's input at `pos0`) that is no
+// name of the request's tools is drawn again among those that are, from its own row's logits.  Returns its index (the accepted run ends
+// with it), -1 when all fit.  `c` is not moved: the caller takes what it emits
+static int calls_redraw(const strata::core::CallNames& c, const strata::core::Verifier& v, int32_t* out, int n, int row0, int64_t pos0, uint64_t seed, double temperature) {
+    strata::core::CallNames at = c;
+    const int bad = strata::core::call_names_first_bad(at, out, n);
+    if (bad >= n) return -1;
+    static std::vector<float> row;
+    row.resize((size_t) v.vocab());
+    const int32_t was = out[bad];
+    if (v.copy_whole_logits(row0 + bad, row.data())) out[bad] = at.draw(row.data(), temperature, strata::core::call_names_u(seed, pos0 + bad));
+    else out[bad] = at.allowed()->front().first;   // (no logits: still a name there is)
+    static int64_t times = 0;
+    std::fprintf(stderr, "strata calls: position %lld: token %d is no name of the request's tools, %d taken (%lld so far)\n", (long long) (pos0 + bad), (int) was, (int) out[bad], (long long) ++times);
+    return bad;
+}
+
 namespace {
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-15] W16: rows of a multi-stream batch window (STRATA_BATCH_ROWS, default 8; up to kVerifyMaxT, which is 16
@@ -504,22 +521,6 @@ const strata::program::segment_plan::Thresholds& legacy_thresholds() { return th
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4ctx-20261208: the elastic K/V's start size (cells); a request never trims the K/V below it, so a short request
 // after a long one finds the 64K config's layout again (no unmap / re-create of the same chunks each request)
-// [claude 12-29] calls=: the first of a window's accepted outputs out[0..n) (rows row0.., the first one's input at `pos0`) that is no
-// name of the request's tools is drawn again among those that are, from its own row's logits.  Returns its index (the accepted run ends
-// with it), -1 when all fit.  `c` is not moved: the caller takes what it emits
-static int calls_redraw(const strata::core::CallNames& c, const strata::core::Verifier& v, int32_t* out, int n, int row0, int64_t pos0, uint64_t seed, double temperature) {
-    strata::core::CallNames at = c;
-    const int bad = strata::core::call_names_first_bad(at, out, n);
-    if (bad >= n) return -1;
-    static std::vector<float> row;
-    row.resize((size_t) v.vocab());
-    const int32_t was = out[bad];
-    if (v.copy_whole_logits(row0 + bad, row.data())) out[bad] = at.draw(row.data(), temperature, strata::core::call_names_u(seed, pos0 + bad));
-    else out[bad] = at.allowed()->front().first;   // (no logits: still a name there is)
-    static int64_t times = 0;
-    std::fprintf(stderr, "strata calls: position %lld: token %d is no name of the request's tools, %d taken (%lld so far)\n", (long long) (pos0 + bad), (int) was, (int) out[bad], (long long) ++times);
-    return bad;
-}
 static int64_t g_q4ctx_kv_floor = 0;
 // [claude ms-20261214] the cells each batch slot's session holds (--batch-context, else --max-context); set where they are carved
 static int64_t g_ms_slot_ctx = 0;
