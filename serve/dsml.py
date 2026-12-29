@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from serve.frontend import Event, OutputParser
+from serve.frontend import Event, OutputParser, param_types
 
 DSML = "｜DSML｜"
 _OPEN = "<" + DSML
@@ -221,7 +221,7 @@ class DsmlOutputParser(OutputParser):
             params["properties"] = props
             self.schemas[tool] = {**spec, "parameters": params}
         if self.scall is not None and self.scall.name == tool:
-            self.sdeclared[name] = (want or {}).get("type")
+            self.sdeclared[name] = param_types(want, params)
 
     def feed(self, delta: str):
         return self._watch(super().feed(self.dsml.feed(delta)))
