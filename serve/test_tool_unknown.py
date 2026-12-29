@@ -55,6 +55,28 @@ class AskAgain(T.ForcedToolChoice):
                 finish, calls, _ = self.call_of(*self.openai(max_tokens=2000), False)
                 self.assertEqual((finish, [c[0] for c in calls]), ("tool_calls", ["read"]))
 
+    def test_a_call_without_its_opening(self):
+        for form in ("=read>", "function=read>", "<=read>", "= read>"):
+            for stream in (False, True):
+                with self.subTest(form=form, stream=stream):
+                    self.model("", self.GOOD.replace("<function=read>", form))
+                    code, b = self.openai(stream=stream, max_tokens=2000)
+                    finish, calls, _ = self.call_of(code, b, stream)
+                    self.assertEqual((finish, calls), ("tool_calls", [("read", {"file_path": "C:\\a.js", "limit": 30})]))
+                    self.assertEqual(self.text_of(b, stream).strip(), "")
+                    self.assertEqual(len(self.prompts), 1)
+        self.model("", self.GOOD.replace("<function=read>", "=bash>"))
+        self.assertEqual([c[0] for c in self.call_of(*self.openai(max_tokens=2000), False)[1]], ["read"])
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_prose_about_the_tag_stays_text(self):
+        for text in ("I use a <tool_call> block for this.", "<tool_call> functions are > others", "<tool_call> x = read > 3", "<tool_call> <b>bold</b>"):
+            for stream in (False, True):
+                with self.subTest(text=text, stream=stream):
+                    self.model("", text)
+                    code, b = self.openai(stream=stream, max_tokens=2000)
+                    self.assertEqual(self.text_of(b, stream).strip(), text)
+
     def test_one_that_keeps_doing_it_ends_as_text(self):
         self.model("", stubborn=True)
         code, b = self.openai(max_tokens=3000)

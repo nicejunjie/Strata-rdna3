@@ -742,8 +742,9 @@ FUNC_START = "<function="
 FUNC_END = "</function>"
 # #3441: the opener a model writes when it drifts by a token inside the envelope the template documents:
 # `<=NAME>` (the word `function` dropped), `<function:NAME>`, `<function =NAME>`, or the bare `<NAME>`
-_LOOSE_OPEN = re.compile(r"<\s*(?:function\s*[=:]\s*|=\s*)?([A-Za-z0-9_.\-]+)\s*>")
-_LOOSE_PART = re.compile(r"<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*\s*$")
+# [claude 12-29] ... and without the `<` or the `<function` (`=read>`, `function=read>`)
+_LOOSE_OPEN = re.compile(r"(?:<\s*(?:function\s*[=:]\s*|=\s*)?|(?:function\s*)?[=:]\s*)([A-Za-z0-9_.\-]+)\s*>")
+_LOOSE_PART = re.compile(r"(?:<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*|(?:function[ \t]*)?[=:]\s*[A-Za-z0-9_.\-]*|f[a-z]{0,7}[ \t]*)\s*$")
 
 
 def param_end(text: str, final: bool = False) -> int:
@@ -1212,9 +1213,13 @@ class OutputParser:
         m = _LOOSE_OPEN.match(after)
         if m:
             name = m.group(1)
-            return (name, m.end()) if self._callable(name) else None
-        if ">" in after or "\n" in after or not after.startswith("<"):
+            told = self.ask_again and re.search("[=:]", m.group(0)) is not None     # an unknown name in a drifted call: asked again as well
+            return (name, m.end()) if self._callable(name) or told else None
+        if ">" in after or "\n" in after:
             return None
+        if not after.startswith("<"):
+            return "wait" if after and _LOOSE_PART.match(after) and (after[0] in "=:" or "function".startswith(after.strip())
+                                                                     or after.startswith("function")) else None
         if _LOOSE_PART.match(after):
             bare = after[1:].strip().lstrip("=").strip()
             if after[1:].lstrip().startswith(("=", "function")):
