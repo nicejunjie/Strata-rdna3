@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.call_names import call_names_key  # noqa: E402
+from serve.call_names import CallShape, engine_key  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 
 TURNS = ("{% for m in messages %}<|{{ m.role }}|>\n{{ m.content or '' }}{% for c in m.tool_calls or [] %}CALL{% endfor %}<|end|>\n{% endfor %}"
@@ -49,7 +49,9 @@ class Words:
 class CallNamesKey(unittest.TestCase):
     def key(self, path, names, end=-1):
         tpl, tok = ChatTemplate(path), Words()
-        return call_names_key(lambda m, t: tpl.render(m, t), tok.encode, tok.special, names, end), tok
+        shape = CallShape.of(lambda m, t: tpl.render(m, t), tok.encode, lambda ids: "".join(tok.words[i] for i in ids), tok.special)
+        ways = shape and shape.ways(tok.encode, tok.special, names)
+        return engine_key(shape, ways, end) if ways else "", tok
 
     def template(self, text):
         d = tempfile.mkdtemp()
@@ -66,7 +68,7 @@ class CallNamesKey(unittest.TestCase):
                 o, end, ways = rest.split(":")
                 self.assertEqual(("!" if strict else "") + tok.text(o), opening)
                 self.assertEqual(end, "-1")
-                self.assertEqual([tok.text(w) for w in ways.split(";")], [way, way.replace("read", "read_image"), way.replace("read", "edit")])
+                self.assertEqual(list(dict.fromkeys(tok.text(w) for w in ways.split(";"))), [way, way.replace("read", "read_image"), way.replace("read", "edit")])
 
     def test_one_tool(self):
         key, tok = self.key(self.template(TURNS.replace("CALL", FORMS["bracket"][0])), ["read"], 7)
@@ -79,7 +81,12 @@ class CallNamesKey(unittest.TestCase):
             with self.subTest(p=str(p)):
                 key, tok = self.key(p, ["read", "edit"])
                 o, _, ways = key.split(":")
-                self.assertEqual((tok.text(o), [tok.text(w) for w in ways.split(";")]), ("<tool_call>", ["\n<function=read>", "\n<function=edit>"]))
+                self.assertEqual((tok.text(o), list(dict.fromkeys(tok.text(w) for w in ways.split(";")))), ("<tool_call>", ["\n<function=read>", "\n<function=edit>"]))
+
+    def test_a_break_where_the_name_starts(self):
+        key, tok = self.key(self.template(TURNS.replace("CALL", FORMS["xml"][0])), ["read"])
+        words = [[tok.words[int(i)] for i in w.split(".")] for w in key.split(":")[2].split(";")]
+        self.assertEqual(words, [["\n", "<", "function", "=read", ">"], ["\n", "<", "function", "=", "read", ">"]])
 
     def test_nothing_is_restricted_when_it_cannot_be_said(self):
         self.assertEqual(self.key(self.template(TURNS.replace("CALL", "")), ["read"])[0], "")            # the template shows no call

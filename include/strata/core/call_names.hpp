@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,7 +18,7 @@ namespace strata::core {
 
 class CallNames {
 public:
-    bool on() const { return !kids_.empty(); }
+    bool on() const { return tree_ != nullptr; }
 
     static bool parse(const std::string& s, int64_t vocab, CallNames& out, std::string& err) {
         out = CallNames{};
@@ -48,12 +49,12 @@ public:
             if (*p == '\0') break;
             if (*p++ != ';') { err = "calls: expected ';'"; return false; }
         }
-        out.kids_ = std::move(t); out.open_ = std::move(open); out.strict_ = strict; out.end_ = (int32_t) end; out.thinking_ = end >= 0;
+        out.tree_ = std::make_shared<const std::vector<Node>>(std::move(t)); out.open_ = std::make_shared<const std::vector<int32_t>>(std::move(open)); out.strict_ = strict; out.end_ = (int32_t) end; out.thinking_ = end >= 0;
         return true;
     }
 
     /// The tokens allowed next; nullptr: any.
-    const std::vector<std::pair<int32_t, int>>* allowed() const { return at_ > 0 || (at_ == 0 && strict_) ? &kids_[(size_t) at_].next : nullptr; }
+    const std::vector<std::pair<int32_t, int>>* allowed() const { return at_ > 0 || (at_ == 0 && strict_) ? &(*tree_)[(size_t) at_].next : nullptr; }
 
     bool fits(int32_t tok) const {
         const auto* a = allowed();
@@ -66,14 +67,15 @@ public:
         if (thinking_) { if (tok == end_) thinking_ = false; return; }
         if (at_ >= 0) {
             int k = -1;
-            for (const auto& c : kids_[(size_t) at_].next) if (c.first == tok) k = c.second;
-            at_ = k < 0 || kids_[(size_t) k].last ? -1 : k;     // a name that begins another one: its `>` ends the sequence, so `last` has no children
+            for (const auto& c : (*tree_)[(size_t) at_].next) if (c.first == tok) k = c.second;
+            at_ = k < 0 || (*tree_)[(size_t) k].last ? -1 : k;     // a name that begins another one: its `>` ends the sequence, so `last` has no children
             if (k >= 0) { seen_.clear(); return; }
         }
         // the longest end of what was written that begins the opening (a call may open with several ordinary tokens)
+        if (open_->size() == 1) { if (tok == open_->front()) at_ = 0; return; }
         seen_.push_back(tok);
-        if (seen_.size() > open_.size()) seen_.erase(seen_.begin());
-        if (seen_ == open_) { at_ = 0; seen_.clear(); }
+        if (seen_.size() > open_->size()) seen_.erase(seen_.begin());
+        if (seen_ == *open_) { at_ = 0; seen_.clear(); }
     }
 
     /// Among the allowed tokens, drawn from this row's logits; temperature 0: the largest.  u in [0, 1).
@@ -92,8 +94,9 @@ public:
 
 private:
     struct Node { std::vector<std::pair<int32_t, int>> next; bool last = false; };
-    std::vector<Node> kids_;
-    std::vector<int32_t> open_, seen_;
+    std::shared_ptr<const std::vector<Node>> tree_;          // shared: a copy of the state is a few words
+    std::shared_ptr<const std::vector<int32_t>> open_;
+    std::vector<int32_t> seen_;
     int32_t end_ = -1;
     int at_ = -1;             // -1: outside a call; 0: right behind the opening token; else inside a name
     bool thinking_ = false, strict_ = false;
@@ -103,6 +106,14 @@ private:
 inline int call_names_first_bad(CallNames& c, const int32_t* outv, int n) {
     for (int i = 0; i < n; ++i) { if (!c.fits(outv[i])) return i; c.take(outv[i]); }
     return n;
+}
+
+/// u in [0, 1) for the second draw at a position: from the request's seed, so a reply is the same alone and beside others.
+inline double call_names_u(uint64_t seed, int64_t pos) {
+    uint64_t z = seed ^ (0x9E3779B97F4A7C15ull * (uint64_t) (pos + 1)) ^ 0x63616C6C73ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return (double) ((z ^ (z >> 31)) >> 11) * 0x1.0p-53;
 }
 
 }  // namespace strata::core

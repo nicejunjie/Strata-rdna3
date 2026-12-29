@@ -44,6 +44,8 @@ int main() {
     }
     ok(std::fabs(n[2] / double(N * N) - 2.0 / 3) < 0.003 && n.count(4) == 0, "the model's own distribution over the names");
     ok(c.draw(l.data(), 0.0, 0.9) == 2, "greedy: the largest");
+    double sum = 0; for (int p = 0; p < 10000; ++p) { const double u = strata::core::call_names_u(7, p); ok(u >= 0 && u < 1, "u"); sum += u; }
+    ok(std::fabs(sum / 10000 - 0.5) < 0.02 && strata::core::call_names_u(7, 5) == strata::core::call_names_u(7, 5), "u is even and repeats");
     for (const char* s : {"", "9", "9:8:", "9:8:1", "9:8:1.2;", "200:8:1.2", "9:8:1.200", "9:8:1.2x", "9.:8:1.2", ":8:1.2"}) ok(!CallNames::parse(s, 100, c, err), s);
     std::printf(bad ? "call names: %d failed\n" : "call names: all passed\n", bad); return bad != 0;
 }

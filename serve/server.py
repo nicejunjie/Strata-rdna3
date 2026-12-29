@@ -85,6 +85,7 @@ from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
+from serve import call_names  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve import admission  # noqa: E402
@@ -225,6 +226,8 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # continues from the live session.  Without it the engine ran a window or two past the cut, and the next pass read the
 # whole reasoning again from the checkpoint before it.  The server's own key in `sampling`, never a client's.
 HOLD_KEY = "_strata_hold"
+# [claude 12-29] The names a tool call may have, for an engine that says "calls" in READY: (opening, </think>'s id or -1, ways), serve/call_names.py.
+CALLS_KEY = "_strata_calls"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -1259,6 +1262,7 @@ class StrataEngine:
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
+        self.can_calls = False           # the engine takes calls=: a tool call names only the request's tools (READY <ctx> ... calls)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
@@ -1348,6 +1352,7 @@ class StrataEngine:
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
                 self.can_name_stop = "stopn" in f[2:]
+                self.can_calls = "calls" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -2026,6 +2031,7 @@ class StrataEngine:
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
             keys += f" hold={hold[0]}:{hold[1]}"
+        keys += StrataEngine.calls_key(sampling.get(CALLS_KEY))
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -2043,6 +2049,18 @@ class StrataEngine:
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+
+    @staticmethod
+    def calls_key(calls, out=()) -> str:
+        """` calls=...` for a pass (or a leg of one that has written `out` already).  calls_from: a name may be half written where the reply goes on
+        (a forced call's opening, a reply that left its slot), so the engine follows the prompt's last tokens first; what an earlier turn left there is
+        over at its end.  Not while the reply is in its thinking: an earlier </think> would end that."""
+        if not (isinstance(calls, tuple) and len(calls) == 3):
+            return ""
+        opening, end, ways = calls
+        if end in out:
+            end = -1
+        return f" calls={opening}:{end}:{ways}" + (" calls_from=64" if end < 0 else "")
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -2635,7 +2653,8 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        keys = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
+        calls = (sampling or {}).get(CALLS_KEY)
+        keys = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, CALLS_KEY)})   # (the hold's key goes on per leg: leg_keys below)
         # [claude 12-22] the batch windows sample without the penalties (Verifier::sample_rows) and have one logit bias for all rows:
         # such a request would get another reply in a slot than alone, so it runs on the solo path
         # (an engine that says slot_sampling=1 gives each slot its own: then it is a request like any other)
@@ -2656,8 +2675,8 @@ class StrataEngine:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
             once </think> is in `out` the hold is over and no key goes."""
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
-                return keys + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
-            return keys
+                return keys + self.calls_key(calls, out) + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+            return keys + self.calls_key(calls, out)
 
         def read_before() -> str:
             """[claude 12-25] a request that began on its own path and goes on in a slot: what it had read there.  The slot's own read is one
@@ -5106,6 +5125,7 @@ class Service:
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+        self._call_shape, self._call_ways, self._calls_lock = False, {}, threading.Lock()   # calls_of: read from the template once
         self.thinking_hold = False                    # opt-in ("thinking_hold": true): the budget's GEN / BGEN hold=N:ID (HOLD_KEY)
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.model_arch = None                        # the config's family ("qwen4exp", "qwen35moe"): None = no model-card defaults
@@ -6049,6 +6069,40 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    def calls_of(self, names, thinking: bool) -> tuple[str, int, str] | None:
+        """[claude 12-29] What CALLS_KEY says for a request with these tools; None: nothing (this model's calls cannot be told from its template)."""
+        with self._calls_lock:
+            if self._call_shape is False:
+                specials = set(getattr(self.tok, "special_tokens", None) or {})
+                try:
+                    self._call_shape = call_names.CallShape.of(
+                        lambda m, t: self.render_prompt(m, t, {}), lambda s: self.tok.encode(s, parse_special=True),
+                        self.tok.decode, lambda t: self.tok.decode([t]) in specials)
+                except Exception as e:                  # noqa: BLE001 - the calls stay unrestricted, the request is answered
+                    print(f"[strata] tool names: the template's calls could not be read: {e!r}", flush=True)
+                    self._call_shape = None
+                sh = self._call_shape
+                print("[strata] tool names: " + (f"a call opens with {self.tok.decode([sh.opening]) + sh.lead!r}; the engine writes declared names only" if sh else
+                                                 "this model's calls cannot be told from text; a call of an unknown tool is answered instead"), flush=True)
+            shape = self._call_shape
+            if shape is None:
+                return None
+            key = tuple(names)
+            if key not in self._call_ways:
+                if len(self._call_ways) >= 64:
+                    self._call_ways.pop(next(iter(self._call_ways)))
+                ways = shape.ways(lambda s: self.tok.encode(s, parse_special=True), lambda t: self.tok.decode([t]) in self.tok.special_tokens, names)
+                self._call_ways[key] = ways and call_names.engine_key(shape, ways)
+            text = self._call_ways[key]
+        if not text:
+            return None
+        opening, _, ways = text.split(":", 2)
+        end = -1
+        if shape.strict and thinking:                   # the thinking may name the opening alone; elsewhere a name written there is held to too (it may become a call)
+            te = self.tok.encode(THINK_END, parse_special=True)
+            end = te[0] if len(te) == 1 else -1
+        return opening, end, ways
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
@@ -6718,7 +6772,11 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}
+                        pass_sampling = {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, CALLS_KEY)}
+                        if tools and getattr(self.engine, "can_calls", False) is True:
+                            calls = self.calls_of(parser.schemas, parser.state == "reasoning")
+                            if calls is not None:
+                                pass_sampling[CALLS_KEY] = calls
                         held = hold_end is not None and budget is not None
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))

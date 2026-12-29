@@ -33,6 +33,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/serve_stop_bound.hpp"
+#include "strata/core/call_names.hpp"
 #include "strata/core/conversation_file.hpp"
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/core/conversation_spill.hpp"
@@ -503,6 +504,22 @@ const strata::program::segment_plan::Thresholds& legacy_thresholds() { return th
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4ctx-20261208: the elastic K/V's start size (cells); a request never trims the K/V below it, so a short request
 // after a long one finds the 64K config's layout again (no unmap / re-create of the same chunks each request)
+// [claude 12-29] calls=: the first of a window's accepted outputs out[0..n) (rows row0.., the first one's input at `pos0`) that is no
+// name of the request's tools is drawn again among those that are, from its own row's logits.  Returns its index (the accepted run ends
+// with it), -1 when all fit.  `c` is not moved: the caller takes what it emits
+static int calls_redraw(const strata::core::CallNames& c, const strata::core::Verifier& v, int32_t* out, int n, int row0, int64_t pos0, uint64_t seed, double temperature) {
+    strata::core::CallNames at = c;
+    const int bad = strata::core::call_names_first_bad(at, out, n);
+    if (bad >= n) return -1;
+    static std::vector<float> row;
+    row.resize((size_t) v.vocab());
+    const int32_t was = out[bad];
+    if (v.copy_whole_logits(row0 + bad, row.data())) out[bad] = at.draw(row.data(), temperature, strata::core::call_names_u(seed, pos0 + bad));
+    else out[bad] = at.allowed()->front().first;   // (no logits: still a name there is)
+    static int64_t times = 0;
+    std::fprintf(stderr, "strata calls: position %lld: token %d is no name of the request's tools, %d taken (%lld so far)\n", (long long) (pos0 + bad), (int) was, (int) out[bad], (long long) ++times);
+    return bad;
+}
 static int64_t g_q4ctx_kv_floor = 0;
 // [claude ms-20261214] the cells each batch slot's session holds (--batch-context, else --max-context); set where they are carved
 static int64_t g_ms_slot_ctx = 0;
@@ -17729,9 +17746,9 @@ int main(int argc, char** argv) {
 #endif
         char ready_buf[64];
 #if __has_include("strata/core/geometry_selected.hpp")
-        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb stopn\n", (long long) ready_ctx);   // "stopn": STOP <n> ends the request sent with req=<n>
+        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb stopn calls\n", (long long) ready_ctx);   // "stopn": STOP <n> ends the request sent with req=<n>
 #else
-        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) ready_ctx);   // "stop": this engine honours STOP
+        std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb calls\n", (long long) ready_ctx);   // "stop": this engine honours STOP
 #endif
         // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
         // staged limit configured at start (3072 keyless); production sizes it with its key (8705).  Once the planner has applied
@@ -18352,6 +18369,9 @@ int main(int argc, char** argv) {
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
             int64_t d_gave = 0, d_took = 0;   // [claude 12-24] drafts verified for this reply, and accepted
+            strata::core::CallNames calls;   ///< [claude 12-29] the names its tool calls may have, and where its reply stands
+            uint64_t calls_seed = 0;
+            double calls_temp = 0.0;
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
             Clock::time_point t0;
             // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
@@ -19948,6 +19968,17 @@ int main(int argc, char** argv) {
 #endif
             }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
+            const strata::core::Verifier& nver = tp_on ? tpv[0] : ver;
+#else
+            const strata::core::Verifier& nver = ver;
+#endif
+            for (int a = 0; a < A; ++a) {   // [claude 12-29] a call's name stays among the request's tools, before anything is committed
+                BSlot& sl = bs[(size_t) active[a]];
+                if (!sl.calls.on()) continue;
+                const int bad = calls_redraw(sl.calls, nver, outb + first[a], keep[active[a]], first[a], pos[first[a]], sl.calls_seed, sl.calls_temp);
+                if (bad >= 0) keep[active[a]] = bad + 1;
+            }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
             strata::core::Verifier& cver = tp_on ? tpv[0] : ver;   // [claude 12-15] TP batch: rank 0 commits both cards (next_)
             // [claude 12-24] a window whose drafts the batched MTP round makes: the round first (it reads the window's rows, not the committed state), the
             // commit behind it on the same queue, while the host prepares the next window.  Nothing between here and there reads a committed state
@@ -20050,6 +20081,7 @@ int main(int argc, char** argv) {
                     sl.ids.push_back(tok[first[t] + j]);
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
+                    sl.calls.take(y);
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
@@ -20791,7 +20823,8 @@ int main(int argc, char** argv) {
                         nan_flush = true;
                         continue;
                     }
-                    const int32_t y = outb[t];
+                    int32_t y = outb[t];
+                    if (sl.calls.on()) { calls_redraw(sl.calls, vk, &y, 1, t, sl.p, sl.calls_seed, sl.calls_temp); sl.calls.take(y); }
                     std::printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
                     ++bt_rows;
@@ -21406,6 +21439,11 @@ int main(int argc, char** argv) {
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
             long long req_hold_n = -1, req_hold_id = -1;
+            // [claude 12-29] calls=OPEN:THINK_END:sequences: the names a tool call may have (core/call_names.hpp); calls_from=N: the prompt's
+            // last N tokens are this reply's own (it goes on), so the rule follows them first.  Absent = as before
+            strata::core::CallNames req_calls;
+            std::string req_calls_text;
+            int64_t req_calls_from = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -21442,6 +21480,8 @@ int main(int argc, char** argv) {
                         req_pin = req_pin / 64 * 64;
 #endif
                     }
+                    else if (key == "calls") req_calls_text = tok.substr(eq + 1);
+                    else if (key == "calls_from") req_calls_from = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "hold") {
                         char* he = nullptr;
                         const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
@@ -21525,6 +21565,14 @@ int main(int argc, char** argv) {
             if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
+            }
+            if (!req_calls_text.empty()) {   // [claude 12-29]
+                std::string ce;
+                if (!strata::core::CallNames::parse(req_calls_text, (int64_t) n_vocab, req_calls, ce)) {
+                    std::printf("ERR bad request: %s\n", ce.c_str());
+                    continue;
+                }
+                for (size_t i = ids.size() - (size_t) std::min<int64_t>(req_calls_from, (int64_t) ids.size()); i < ids.size(); ++i) req_calls.take((int32_t) ids[i]);
             }
             const int64_t n = (int64_t) ids.size();
             req_imgs.clear();
@@ -26252,6 +26300,8 @@ int main(int argc, char** argv) {
                     chain_kind = 0;
                     int a = 0;
                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                    if (req_calls.on())
+                        if (const int bad = calls_redraw(req_calls, V1(A), outp.data(), a + 1, 0, A.p, req_sp.seed, req_sp.greedy ? 0.0 : (double) req_sp.temperature); bad >= 0) a = bad;
                     if (req_hold_on || commit_as_sent)   // (a hold bounds the commit: the server's next pass continues from it)
                         a = strata::core::serve_stop_bound(a + 1, !req_hold_on ? (int64_t) max_new - produced_n
                                                                : strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
@@ -26283,6 +26333,7 @@ int main(int argc, char** argv) {
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
+                        req_calls.take(outp[(size_t) i]);
                         if (req_hold_on && (int64_t) outp[(size_t) i] == req_hold_id) req_hold_on = false;
                         strata::core::progress_beat();
                         ++produced_n;
@@ -26752,6 +26803,10 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (req_calls.on()) {   // [claude 12-29] a call's name stays among the request's tools (a merged window gives out its last row only)
+                    const int r0 = merged ? T - 1 : 0;
+                    if (const int bad = calls_redraw(req_calls, dv, outv.data() + r0, a + 1 - r0, r0, p + r0, req_sp.seed, req_sp.greedy ? 0.0 : (double) req_sp.temperature); bad >= 0) a = r0 + bad;
+                }
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude 12-16] STRATA_DUMP_LOGIT_HASH=<path>: one line per committed position, "<request> <position> <FNV-1a 64 of
                 // the logits row>" appended to <path> (a bitwise comparison of two runs, every generated token; diagnostics only)
@@ -26913,6 +26968,7 @@ int main(int argc, char** argv) {
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
+                    req_calls.take(outv[(size_t) i]);
                     if (req_hold_on && (int64_t) outv[(size_t) i] == req_hold_id) req_hold_on = false;
                     strata::core::progress_beat();
                     ++produced_n;
@@ -27359,6 +27415,9 @@ int main(int argc, char** argv) {
                     sl.p = p;
                     sl.produced = 1;
                     sl.max_new = admit_max_new;
+                    sl.calls = req_calls;   // (it has followed the first token)
+                    sl.calls_seed = req_sp.seed;
+                    sl.calls_temp = req_sp.greedy ? 0.0 : (double) req_sp.temperature;
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, req_hold_on);   // the thinking budget goes on in the slot's windows (req_hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;

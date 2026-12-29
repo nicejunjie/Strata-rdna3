@@ -127,6 +127,8 @@ public:
     /// whole rows - another row's or an earlier window's values.  Returns the count copied (0: failed).
     int64_t copy_fresh_logits(int t, float* host) const;
 #endif
+    /// [claude 12-29] row t's logits over the whole vocabulary, also when each card of the pair holds its part of the rows.
+    bool copy_whole_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph

@@ -7507,6 +7507,19 @@ int64_t Verifier::copy_fresh_logits(int t, float* host) const {
 }
 #endif
 
+bool Verifier::copy_whole_logits(int t, float* host) const {
+    if (next_ != nullptr) return next_->copy_whole_logits(t, host);   // the head card
+    if (!(tp_ && tp_head_ && tp_head_row0_ > 0)) return copy_logits(t, host);
+    const Verifier* o = tp_peer_;
+    if (o == nullptr || o->tp_head_half_ == nullptr || o->head_logits_ == nullptr || head_logits_ == nullptr || t < 0) return false;
+    const size_t lo = (size_t) tp_head_row0_, hi = (size_t) o->tp_head_half_->rows();
+    if (lo + hi != (size_t) n_vocab_) return false;
+    { const OnDevice on(device_);
+      if (cudaMemcpy(host, head_logits_ + (size_t) t * lo, lo * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false; }
+    const OnDevice on(o->device_);
+    return cudaMemcpy(host + lo, o->head_logits_ + (size_t) t * hi, hi * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
 //
