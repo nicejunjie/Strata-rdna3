@@ -2567,6 +2567,14 @@ class StrataEngine:
         seats = getattr(self, "slot_seats", None) or []
         return len(seats) == self.batch and max(seats) > seats[slot]
 
+    @staticmethod
+    def _solo_turn_s() -> float:
+        """[claude 12-28] how long a reply too long for a slot decodes alone while others wait, before they get as long (0: to its end)."""
+        try:
+            return max(0.0, float(os.environ.get("STRATA_SOLO_TURN_S") or 15.0))
+        except ValueError:
+            return 15.0
+
     def _others_busy(self) -> bool:
         """[claude 12-22] a slot is in use, the full ones whose request waits for the solo path not counted (two of them would wait
         for each other).  The caller holds slot_cv."""
@@ -2689,6 +2697,7 @@ class StrataEngine:
         def seat_need():      # [claude 12-22] the cells this request asks its slot for
             return self._seat_need(len(prompt), left, embeddings)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        rest_from = rest_until = 0.0                              # [claude 12-28] too long for a slot, its turn is over: the others' turn lasts until then
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not side.holding:
@@ -2697,17 +2706,28 @@ class StrataEngine:
                         return
                     took()                              # (the engine it now has the control lines of)
                 fits = (full is None or longer()) and not solo_only and self._slot_room(len(prompt), left, embeddings) > 0
+                resting = time.monotonic() < rest_until
                 with self.slot_cv:
-                    alone = not self._others_busy() and (self._in_queue() == 0 or not fits)   # (solo only: whoever else waits)
+                    alone = not self._others_busy() and (self._in_queue() == 0 or not (fits or resting))   # (solo only: whoever else waits)
                 if not fits and not alone:
                     # wait for the slots to empty, without the control lines (a slot's read may need them), then run solo
                     if side.holding:
                         self.ctl.release()
                         side.holding = False
+                    beat = time.monotonic()
+                    # [claude 12-28] after its turn: the others go in first, for as long as its turn was (or until nobody is left)
+                    while not cancel.is_set() and time.monotonic() < rest_until:
+                        with self.slot_cv:
+                            if not self._others_busy() and self._in_queue() == 0 and time.monotonic() - rest_from >= 0.5:
+                                break
+                            self.slot_cv.wait(timeout=0.25)
+                        if time.monotonic() - beat >= 10.0:
+                            beat = time.monotonic()
+                            yield None
+                    rest_until = 0.0
                     with self.slot_cv:
                         self.solo_wanted = getattr(self, "solo_wanted", 0) + 1
                     try:
-                        beat = time.monotonic()
                         while not cancel.is_set():
                             with self.slot_cv:
                                 if not self._others_busy():
@@ -2758,10 +2778,22 @@ class StrataEngine:
                                 self._send(f"BYIELD {reserved}")
                     def promotable():     # [claude 12-22] still fits a slot with what it generated since
                         return others() and self._slot_room(len(ids) + len(out), int(max_new) - len(out), embeddings) > 0
-                    for x in self._control(cancel, pending.append, stop_when=promotable if fits else None, on_quiet=give_way):
+                    solo_from, turn_over = None, False
+
+                    def turn_ends():      # [claude 12-28] too long for a slot: it decodes alone, in turns while others wait (a reply of 188K tokens held everybody up for 430 s)
+                        nonlocal turn_over
+                        if turn_over or solo_from is None or time.monotonic() - solo_from < self._solo_turn_s():
+                            return False
+                        with self.slot_cv:
+                            turn_over = self._in_queue() > 0 or getattr(self, "solo_wanted", 0) > 0
+                        return turn_over
+                    in_turns = self._solo_turn_s() > 0 and not solo_only and not embeddings
+                    for x in self._control(cancel, pending.append, stop_when=promotable if fits else turn_ends if in_turns else None, on_quiet=give_way):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
+                            if solo_from is None:
+                                solo_from = time.monotonic()
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
                             give_way()
@@ -2794,6 +2826,10 @@ class StrataEngine:
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
+                        if not fits and turn_over:
+                            rest_from = time.monotonic()
+                            rest_until = rest_from + self._solo_turn_s()
+                            continue
                 while True:
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds

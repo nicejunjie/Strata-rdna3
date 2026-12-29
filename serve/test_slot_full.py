@@ -53,6 +53,39 @@ class SlotFull(FakeEngineCase):
         self.engine.slot_ctx = 60
         self.assertEqual(self.run_all([f"LONGREPLY number {i}" for i in range(6)], gap=0.03), [REPLY] * 6)
 
+    def test_a_reply_too_long_for_a_slot_takes_turns(self):
+        """[claude 12-28] It decoded alone to its end while everybody waited (188K tokens, 430 s): now in turns, with the same tokens."""
+        def run(turn):
+            with mock.patch.dict(os.environ, {"STRATA_SLOT_ROOM": "15", "STRATA_SOLO_TURN_S": turn}):
+                self.start(2, slot_cache=True)
+                self.engine.slot_ctx = 24                   # the long one's prompt alone fills a slot
+                ended, got = {}, {}
+
+                def one(name, text):
+                    got[name] = [t for t in self.engine.generate(list(text.encode()), 4000, {}, threading.Event()) if t is not None]
+                    ended[name] = time.monotonic()
+                ts = [threading.Thread(target=one, args=a, daemon=True) for a in
+                      (("long", "LONGREPLY that is much longer than a slot"), ("a", "hi a"), ("b", "hi b"), ("c", "hi c"))]
+                for i, t in enumerate(ts):
+                    t.start()
+                    time.sleep(0.15 if i == 0 else 0.01)
+                for t in ts:
+                    t.join(30)
+                self.assertFalse(any(t.is_alive() for t in ts), "a request hangs")
+                self.assertFalse(any(self.engine.slot_busy) or self.engine.slot_full or self.engine.slot_claims or getattr(self.engine, "solo_wanted", 0))
+                self.assertEqual(got["long"], REPLY)
+                n = sum(ln.startswith("GEN ") and int(ln.split()[2]) >= 39 for ln in self.log.read_text().splitlines())   # its parts
+                self.doCleanups()
+                self.setUp()
+                return got, all(ended[x] < ended["long"] for x in "abc"), n
+        before, first, parts = run("0")
+        self.assertFalse(first)                             # off: they wait for its end
+        self.assertEqual(parts, 1)
+        after, first, parts = run("0.1")
+        self.assertTrue(first)
+        self.assertGreaterEqual(parts, 2)
+        self.assertEqual(before, after)
+
     def test_a_slot_that_holds_the_reply_is_not_left(self):
         self.start(2, slot_cache=True)
         self.engine.slot_ctx = 200
