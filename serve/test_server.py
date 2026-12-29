@@ -2851,6 +2851,14 @@ class StartCrashReported(unittest.TestCase):
                      "'rocr::AMD::hsa_exception'\n", encoding="utf-8")
         self.assertTrue(transient_start_failure(str(p), 0, 3.0, -6))
 
+    def test_a_refused_kernel_launch_is_tried_once_more(self):
+        said_why = "strata serve: --draft dflash2: iq_embed_rows: invalid device function; no MTP layer is loaded"
+        text, said = self.run_fake(f"import sys\nprint('strata generate: loading', file=sys.stderr)\nprint({said_why!r}, file=sys.stderr)\nsys.exit(1)\n", retries=3)
+        self.assertEqual(said.count("starting it once more"), 1)            # once, not until the retries run out
+        self.assertIn("invalid device function", text)                     # and then the reason
+        text, said = self.run_fake("import sys\nprint('strata generate: no such pack', file=sys.stderr)\nsys.exit(1)\n", retries=3)
+        self.assertNotIn("starting it", said)
+
     @unittest.skipIf(os.name == "nt", "signals")
     def test_sigill_is_reported_not_retried(self):
         text, said = self.run_fake("import os, signal\nos.kill(os.getpid(), signal.SIGILL)\n")

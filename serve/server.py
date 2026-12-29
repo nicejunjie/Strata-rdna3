@@ -734,6 +734,25 @@ def batch_fit_remember(key: str, n: int) -> None:
         pass
 
 
+# [claude 12-29] HIP refused to launch a kernel this engine has (seen twice, in about 200 starts none): the same start works the next time
+LAUNCH_START_MARK = "invalid device function"
+
+
+def start_launch_failure(log: str | None, offset: int, rc: int | None) -> bool:
+    """The engine ended its start itself (exit 1) and its last line says that a kernel could not be launched: worth one more start."""
+    if not log or rc != 1:
+        return False
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(offset, f.tell() - 16 * 1024))
+            text = f.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+    lines = [x for x in text.splitlines() if x.strip() and not x.startswith("[strata]")]
+    return any(LAUNCH_START_MARK in x for x in lines[-2:])
+
+
 def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
     """True when the start that wrote the log from `offset` failed the transient way above: within 30 s, and its lines
     are only the launcher's own "engine started" line plus (optionally) a GPU runtime failure.  An exit with no line
@@ -1410,6 +1429,11 @@ class StrataEngine:
                           f"ready yet: starting it again in {wait_s:.0f} s (try {_attempt + 2} of {START_RETRIES + 1})",
                           flush=True)
                 time.sleep(wait_s)
+                StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
+                return
+            if not timed_out and _attempt == 0 and START_RETRIES and start_launch_failure(log, log_start, self.proc.returncode):
+                print("[strata] the GPU runtime could not launch one of the engine's kernels; starting it once more", flush=True)
+                time.sleep(2.0)
                 StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1)
                 return
             why = (f"the engine did not report READY within {ENGINE_READY_S:.0f} s" if timed_out else
