@@ -1971,6 +1971,9 @@ machine build your own from a builder run of your own prompts, or leave `--plann
 
 ## Missed experts in a verify window: the tail is skipped (on by default on CUDA, `STRATA_ROUTE_TAIL_SKIP`)
 
+> **Removed in Strata-rdna3 (2026-12-28).** It changed the answers for speed, so this engine has no such option any more: every routed expert is
+> computed, always, and `STRATA_ROUTE_TAIL_SKIP` is ignored with a line in the log. What follows describes the upstream engine.
+
 When a card cannot hold every routed expert, most of a decode token's waiting time is spent on the experts that are not in VRAM:
 their copy over PCIe or their rows on the CPU pool. In a verify window of several tokens, an expert that **every** token of the window
 routes at the bottom of its top 10 (rank 7 or lower, the smallest weights) adds little to any of them. **0.1.42: on by default on CUDA builds**:

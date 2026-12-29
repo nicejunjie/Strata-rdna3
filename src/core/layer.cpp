@@ -264,6 +264,10 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 // ---- resolve.  Every one of these was shape-checked by `check_layer` at load time, so a miss here is a
 //      NAME problem and not a geometry one, and the message says which name.
 const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = v.get("attn_gate.weight");    const WeightRef* w_out = v.get("ssm_out.weight");    const WeightRef* w_alpha = v.get("ssm_alpha.weight");    const WeightRef* w_beta = v.get("ssm_beta.weight");    const WeightRef* w_conv = v.get("ssm_conv1d.weight");    const WeightRef* w_norm = v.get("ssm_norm.weight");    const WeightRef* w_dt = v.get("ssm_dt.bias");    const WeightRef* w_a = v.get("ssm_a");    const char* missing = !w_qkv ? "attn_qkv.weight" : !w_gate ? "attn_gate.weight"                          : !w_out ? "ssm_out.weight" : !w_alpha ? "ssm_alpha.weight"                          : !w_beta ? "ssm_beta.weight" : !w_conv ? "ssm_conv1d.weight"                          : !w_norm ? "ssm_norm.weight" : !w_dt ? "ssm_dt.bias"                          : !w_a ? "ssm_a" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    WeightRef ab_img[2];   // [claude 12-28]
+    w_alpha = NativeDense::bf16_image(w_alpha, ab_img[0], 3, stream); w_beta = NativeDense::bf16_image(w_beta, ab_img[1], 4, stream);
+#endif
 // The conv kernel and the two norms are F32 source types, and the loader copied them verbatim - so their
 // device bytes ARE f32 and can be handed straight to the kernels that want `const float*`.
 const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    strata::kernels::SForm f_qkv, f_gate, f_out;    if (!sform_of(*w_qkv, f_qkv, v.name("attn_qkv.weight"), err)) return false;    if (!sform_of(*w_gate, f_gate, v.name("attn_gate.weight"), err)) return false;    if (!sform_of(*w_out, f_out, v.name("ssm_out.weight"), err)) return false;    Planes p_qkv, p_gate, p_out;    if (!plane_ptrs(*w_qkv, v.name("attn_qkv.weight"), p_qkv, err)) return false;    if (!plane_ptrs(*w_gate, v.name("attn_gate.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_out, v.name("ssm_out.weight"), p_out, err)) return false;    using namespace strata::kernels;    cudaStream_t st = (cudaStream_t) stream;
@@ -2579,6 +2583,10 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
         err = "lm_head: the output_hc_* weights have the wrong engine forms";
         return false;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    WeightRef img[2];   // [claude 12-28]
+    wd = NativeDense::bf16_image(wd, img[0], 0, stream); wu = NativeDense::bf16_image(wu, img[1], 1, stream);
+#endif
     const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     strata::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
                             (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
@@ -2709,6 +2717,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
 // ---- the two halves' GR tensors.  Both halves have the same four names with a different prefix, and the
 // prefix is the ONLY thing that distinguishes them - so it is built rather than written twice.
 const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    const WeightRef* w_down[2];    const WeightRef* w_up[2];    const WeightRef* w_inject[2];    for (int h = 0; h < 2; ++h) {        const std::string a = std::string(pre[h]) + "norm.weight";        const std::string d = std::string(pre[h]) + "down.weight";        const std::string u = std::string(pre[h]) + "up.weight";        const std::string i = std::string(pre[h]) + "inject.weight";        w_norm[h] = v.get(a.c_str());        w_down[h] = v.get(d.c_str());        w_up[h] = v.get(u.c_str());        w_inject[h] = v.get(i.c_str());        if (!w_norm[h] || !w_down[h] || !w_up[h] || !w_inject[h]) {            err = v.name((std::string(pre[h]) + "{norm,down,up,inject}.weight").c_str()) + " is missing";            return false;        }
+#if !__has_include("strata/core/geometry_selected.hpp")   // (there: image_half below, one half at a time)
         if (w_down[h]->data == nullptr && w_down[h]->hc_r8 != nullptr) {   // STRATA_GR_RDNA_Q8: dequantized BF16 images
             static thread_local WeightRef dl[2];
             dl[h] = *w_down[h]; dl[h].data = strata::kernels::rdna_r8_to_bf16((const int8_t*) w_down[h]->hc_r8, w_down[h]->ne1, w_down[h]->ne0, 0, stream);
@@ -2716,12 +2725,23 @@ const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    
         }
         if (w_up[h]->data == nullptr && w_up[h]->hc_r8 != nullptr) {
             static thread_local WeightRef ul[2];
-            ul[h] = *w_up[h]; ul[h].data = strata::kernels::rdna_r8_to_bf16((const int8_t*) w_up[h]->hc_r8, w_up[h]->ne1, w_up[h]->ne0, 1, stream);
+            ul[h] = *w_up[h];
+            ul[h].data = strata::kernels::rdna_r8_to_bf16((const int8_t*) w_up[h]->hc_r8, w_up[h]->ne1, w_up[h]->ne0, 1, stream);
             w_up[h] = &ul[h];
         }
+#endif
 // The GR weights are BF16 and the arena holds them re-rounded to 2 B/elem.  `gr_read` wants exactly
 // that; handing it f32 bytes would walk 2x the tensor inside the arena without faulting.
 if (w_down[h]->kind != WeightKind::Bf16InF32 || w_up[h]->kind != WeightKind::Bf16InF32 ||            w_inject[h]->kind != WeightKind::Bf16InF32 || w_norm[h]->kind != WeightKind::F32) {            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32, the other three bf16)";            return false;        }    }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-28] the file's own codes are on the card: BF16 images, made where a half reads them.  Both halves share one buffer per role;
+    // made in the loop above, the second half's matrices lay over the first's when one call ran both
+    WeightRef img[3];
+    auto image_half = [&](int h) {
+        w_down[h] = NativeDense::bf16_image(w_down[h], img[0], 0, stream); w_up[h] = NativeDense::bf16_image(w_up[h], img[1], 1, stream);
+        w_inject[h] = NativeDense::bf16_image(w_inject[h], img[2], 2, stream);
+    };
+#endif
 // ---- half 1: the mixer
 float* R = bb.R;
     // R0.11: WHICH STAGES TO RUN.  `stage_prefix == 0` means "as `half` says", so every caller that predates
@@ -2734,6 +2754,9 @@ float* R = bb.R;
     // and 0 is what every caller before this used.
     if (run0) {
 st_begin(layer, 0, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+    image_half(0);
+#endif
     if (fused) {
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = pending_ffn; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject2;
@@ -2757,6 +2780,9 @@ st_begin(layer, 0, stream);
     // the same contract `block_layer_post` has, and the reason the two are only meaningful in order.
     if (run3) {
 st_begin(layer, 3, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+    image_half(1);
+#endif
     if (fused) {
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = true; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject;

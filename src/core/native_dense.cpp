@@ -479,6 +479,30 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     for (const auto& tensor : gguf.tensors()) {
                         // Q8_0 and BF16 as stored; any other format ggml can dequantize (the Huihui packs' IQ3_S / IQ4_NL
                         // hc tensors) through to_float, then the BF16 path's per-32 quantization
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-28] the Q8_0 inject and alpha / beta rows: the file's own codes and scales, nothing else on the card
+                        // (the prompt path's matrix products get a BF16 image: bf16_image)
+                        if (!tensor.name.starts_with("output_hc_") && q8_as_stored(tensor.name, (int) tensor.type, tensor.shape)) {
+                            auto f = table.table_.find(tensor.name);
+                            const uint64_t ni = tensor.shape[0] * tensor.shape[1], so = (ni + 255) / 256 * 256, nb = so + ni / 32 * 2;
+                            if (f == table.table_.end() || f->second.hc_r8 != nullptr) continue;
+                            if (tensor.shape[0] != (uint64_t) f->second.ne0 || tensor.shape[1] != (uint64_t) f->second.ne1) { err = "native dense (STRATA_GR_RDNA_Q8): incompatible matrix " + tensor.name; return false; }
+                            const uint8_t* const file = (const uint8_t*) gguf.tensor_data(tensor);
+                            std::vector<uint8_t> h((size_t) nb, 0);
+                            for (uint64_t b = 0; b < ni / 32; ++b) { std::memcpy(h.data() + so + b * 2, file + b * 34, 2); std::memcpy(h.data() + b * 32, file + b * 34 + 2, 32); }
+                            void* p = nullptr;
+                            if (cudaMalloc(&p, nb) != cudaSuccess || cudaMemcpy(p, h.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                                err = "native dense (STRATA_GR_RDNA_Q8) upload " + tensor.name; return false;
+                            }
+                            f->second.hc_r8 = p;
+                            if (!strata::kernels::rdna_r8_scratch_role(tensor.name.ends_with("_inject.weight") ? 2 : tensor.name.ends_with("alpha.weight") ? 3 : 4, (long long) ni)) {
+                                err = "native dense (STRATA_GR_RDNA_Q8): scratch allocation"; return false;
+                            }
+                            weights_.push_back(p);
+                            hc_q8_bytes += nb;
+                            continue;
+                        }
+#endif
                         const auto* tt = (tensor.type != 8 && tensor.type != 30) ? ggml_get_type_traits((ggml_type) tensor.type) : nullptr;
                         const bool other = tt != nullptr && tt->to_float != nullptr && tt->blck_size > 0;
                         if ((tensor.type != 8 && tensor.type != 30 && !other) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2 ||
@@ -496,6 +520,28 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         if (n0 != (uint64_t) ref.ne0 || n1 != (uint64_t) ref.ne1 || n0 % 32 != 0) {
                             err = "native dense (STRATA_GR_RDNA_Q8): incompatible matrix " + tensor.name; return false;
                         }
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // [claude 12-28] a Q6_K (IQ4_XS) or Q4_K (IQ2_XXS, IQ1_S) up projection: the file's own bits, read as they are (rdna_gr_x6 / _x4.cuh)
+                        if ((tensor.type == 14 || tensor.type == 12) && n0 == 256 && tensor.name.ends_with("_up.weight")) {
+                            namespace K = strata::kernels;
+                            const bool six = tensor.type == 14;
+                            const uint8_t* const file = (const uint8_t*) gguf.tensor_data(tensor);
+                            const size_t xb = six ? K::hc_x6_bytes((size_t) n1) : K::hc_x4_bytes((size_t) n1);
+                            std::vector<uint8_t> x(xb), back((size_t) n1 * (six ? 210 : 144));
+                            (six ? K::hc_x6_pack : K::hc_x4_pack)(file, (size_t) n1, x.data());
+                            (six ? K::hc_x6_unpack : K::hc_x4_unpack)(x.data(), (size_t) n1, back.data());
+                            if (std::memcmp(back.data(), file, back.size()) != 0) { err = "native dense: " + tensor.name + " is not what its file holds"; return false; }
+                            void* p = nullptr;
+                            if (cudaMalloc(&p, xb) != cudaSuccess || cudaMemcpy(p, x.data(), xb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                                err = "native dense (STRATA_GR_RDNA_Q8) upload " + tensor.name; return false;
+                            }
+                            ref.hc_r8 = p; ref.hc_bits = six ? 6 : 4;
+                            weights_.push_back(p);
+                            hc_q8_bytes += xb;
+                            if (!K::rdna_r8_scratch_init((long long) n)) { err = "native dense (STRATA_GR_RDNA_Q8): scratch allocation"; return false; }
+                            continue;
+                        }
+#endif
                         const uint64_t soff = (n + 255) / 256 * 256, bytes = soff + n / 32 * 2;
                         std::vector<uint8_t> host((size_t) bytes, 0);
                         int8_t* q = (int8_t*) host.data();
@@ -658,6 +704,27 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 #if __has_include("strata/core/geometry_selected.hpp")
 bool NativeDense::bf16_served() { return g_bf16_served; }
+#endif
+
+#if __has_include("strata/core/geometry_selected.hpp")
+bool NativeDense::q8_as_stored(const std::string& name, int type, const std::vector<uint64_t>& shape) {
+    static const bool own = [] {
+        for (const char* k : {"STRATA_GR_RDNA", "STRATA_GR_RDNA_Q8", "STRATA_GR_RDNA_A8", "STRATA_GR_INJ_UP"}) { const char* v = std::getenv(k); if (!(v && v[0] == '1')) return false; }
+        return true;
+    }();
+    if (!own || type != 8 || shape.size() != 2 || shape[0] % 32 != 0) return false;
+    if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;
+    return name.rfind("blk.", 0) == 0 && (name.ends_with(".ssm_alpha.weight") || name.ends_with(".ssm_beta.weight") ||
+                                          name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_inject.weight"));
+}
+const WeightRef* NativeDense::bf16_image(const WeightRef* w, WeightRef& tmp, int role, void* stream) {
+    if (w == nullptr || w->data != nullptr || w->hc_r8 == nullptr) return w;
+    tmp = *w;
+    tmp.data = w->hc_bits == 6 ? strata::kernels::rdna_x6_to_bf16((const int8_t*) w->hc_r8, w->ne1, role, stream)
+             : w->hc_bits == 4 ? strata::kernels::rdna_x4_to_bf16((const int8_t*) w->hc_r8, w->ne1, role, stream)
+                               : strata::kernels::rdna_r8_to_bf16((const int8_t*) w->hc_r8, w->ne1, w->ne0, role, stream);
+    return &tmp;
+}
 #endif
 
 bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip) {

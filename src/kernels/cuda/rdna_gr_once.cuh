@@ -23,7 +23,7 @@ constexpr int ONCE_GRID = 160;   // 128 down blocks (32 slices of 256 values x 4
 // UF [claude 12-27]: the up matrix is BF16 (unsloth's UD-Q8_K_XL keeps hc_*_up so): the up blocks hold two rows' quarters a thread and
 // multiply them with the float lo of every token, in up_body<T>'s order (4 chains of 64 a row): bitwise rdna_gr_down_a8 + rdna_gr_up
 // RX = GrRecv [claude 12-24]: the blocks load their weights and own halves first, then wait for the peer's half of bo_prev and add it
-template <class RX, bool UF = false>
+template <class RX, bool UF = false, int XB = 0>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_once(RdnaGrOnce m, RX rx) { STRATA_KACQ();
     static_assert(kGrWideT == 16 && N == 2048 && HC == 4 && LR == 256 && TH == 256, "rdna_gr_once: q4_lite's shape");
     GR2_STH(0);
@@ -32,6 +32,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     uint32_t* const A = AB;                                  // [2 * H] the staged int8 slice [16 pieces of 16 values][16 tokens, turned by the piece][4 words] / two inject rows / the int8 lo
     float* const B = reinterpret_cast<float*>(AB + 2 * H);   // [8 * 16 * 16] the down tiles / g;  UF: A and B together hold the float lo of 16 tokens
     __shared__ float xd[8 * 16];                             // [group][token] scales
+    __shared__ int xo[XB == 4 ? 128 : 1];                   // (Q4_K) [group][token] the activation's own sum
     __shared__ float rsl[16 * HC];
     float* const part = m.fold; float* const ip = part + 16 * 32 * LR; float* const sq = ip + 16 * 32; uint32_t* const lq = reinterpret_cast<uint32_t*>(sq + 16 * 64); float* const ls = reinterpret_cast<float*>(lq + 16 * 64); float* const lf = ls + 16 * 12;
     const int b = blockIdx.x, t = threadIdx.x, lane = t & 31, wv = t >> 5;
@@ -40,7 +41,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const bool up = b < UB2;
     const int r16 = lane & 15, hi = lane >> 4, jn = r16;
     const int wuc = wv & 3, wx = wv >> 2;
-    go4 wu4[UF ? 1 : UQ][2]; uint4 wus;
+    go4 wu4[UF || XB ? 1 : UQ][2]; uint4 wus;
+    x6v4 x6w[XB ? 4 : 1][3]; uint32_t x6d = 0;                // X6 [claude 12-28]: a Q6_K up matrix (rdna_gr_x6.cuh); wus its 16 scales
     uint4 wf[2][UF ? UQ : 1];                                // UF: quarter t & 3 of rows (t >> 2) + 64 x of the block's 128 (stream row >> 5, column row & 31)
     const uint4* wfp[2];
     if constexpr (UF)
@@ -61,10 +63,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 const FusedGrArgs& a = m.a[to + x];   // (absent rows repeat row 0's arguments)
                 aR[x] = a.R; aA[x] = a.apply; aI[x] = a.apply ? a.inj_prev : a.R; aB[x] = a.apply ? a.bo_prev : a.R;
             }
-            uint4 wb[HQ]; float4 r[4], bb[4]; float gi[4];
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) ir * D + e0);
-#pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
+            float4 r[4], bb[4]; float gi[4];
+            const GrInj wb = inj_load(m.a[0].w_inject, m.a[0].q8_inj, ir, e0, lane);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
 #pragma unroll
             for (int x = 0; x < 4; ++x) {
@@ -99,17 +99,14 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
                 for (int qq = 0; qq < HQ; ++qq) {
                     const int i = (lane + 32 * qq) * 8;
-                    acc = dot8(wb[qq], *reinterpret_cast<const float4*>(o + i), *reinterpret_cast<const float4*>(o + i + 4), acc);
+                    acc = inj_dot(wb.v[qq], *reinterpret_cast<const float4*>(o + i), *reinterpret_cast<const float4*>(o + i + 4), acc);
                 }
                 const float s = wsum(acc);
                 if (lane == 0 && k < nt) ip[(k * 8 + slice) * 4 + ir] = s;
             }
 #else
             const int ir = wv & 3;
-            uint4 wb[HQ];
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) ir * D + e0);
-#pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
+            const GrInj wb = inj_load(m.a[0].w_inject, m.a[0].q8_inj, ir, e0, lane);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
             if constexpr (RX::on) gr_recv_wait(rx, m.bar + 14, false);
 #pragma unroll 1
@@ -137,7 +134,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
                     for (int qq = 0; qq < HQ; ++qq) {
                         const int i = (lane + 32 * qq) * 8;
-                        acc = dot8(wb[qq], *reinterpret_cast<const float4*>(&xsi[wv >> 2][i]), *reinterpret_cast<const float4*>(&xsi[wv >> 2][i + 4]), acc);
+                        acc = inj_dot(wb.v[qq], *reinterpret_cast<const float4*>(&xsi[wv >> 2][i]), *reinterpret_cast<const float4*>(&xsi[wv >> 2][i + 4]), acc);
                     }
                     const float s = wsum(acc);
                     if (lane == 0) ip[(k * 8 + slice) * 4 + ir] = s;
@@ -194,9 +191,9 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                     asm volatile("" :: "v"(v));
                 }
             } else {
-            const int8_t* q = m.a[0].r8_up + ((size_t) wuc * N + ub * UC2 + wx * 16 + r16) * LR;
+            const int8_t* q = m.a[0].r8_up + ((size_t) wuc * N + ub * UC2 + wx * 16 + r16) * (XB == 6 ? kX6P : XB == 4 ? kX4P : (size_t) LR);
 #pragma unroll 1
-            for (int u = 0; u < 4 && !gr_recv_here(m.bar + 14); ++u) {
+            for (int u = 0; u < (XB == 6 ? 3 : XB == 4 ? 2 : 4) && !gr_recv_here(m.bar + 14); ++u) {
                 const go4 v = *reinterpret_cast<const volatile go4*>(q + 64 * u);
                 asm volatile("" :: "v"(v));
             }
@@ -272,11 +269,23 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         const int8_t* qu = m.a[0].r8_up;
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const size_t row = (size_t) wuc * N + ub * UC2 + wx * 16 + r16;
+        if constexpr (XB == 4) {
+            const X4View v = x4_view(qu, D);
+            x4_load16(v, row, x6w);
+            wus = reinterpret_cast<const uint4*>(v.s)[row];
+            x6d = v.d[row];
+        } else if constexpr (XB == 6) {
+            const X6View v = x6_view(qu, D);
+            x6_load16(v, row, x6w);
+            wus = reinterpret_cast<const uint4*>(v.s)[row];
+            x6d = v.d[row];
+        } else {
 #pragma unroll
         for (int u = 0; u < UQ; ++u)
 #pragma unroll
             for (int p = 0; p < 2; ++p) wu4[u][p] = go_load(qu + row * LR + 32 * u + 16 * p);
         wus = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
+        }
     }
     GR2_STH(1);
     grid_barrier_ticket(reinterpret_cast<unsigned long long*>(m.bar + 8), gridDim.x);
@@ -422,14 +431,65 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         for (int i = 0; i < 8; ++i) { const int col = wx * 16 + hi + 2 * i; a2[i] = B[(wuc * UC2 + col) * 16 + ((jn + col) & 15)]; }
     } else {
     *reinterpret_cast<uint4*>(&A[(t & 15) * 64 + (((t >> 4) + (t & 15)) & 15) * 4]) = reinterpret_cast<const uint4*>(lq)[t];
+    if constexpr (XB == 4) {   // piece t & 15 of the token: the group's sum with its neighbour's
+        const uint4 v = reinterpret_cast<const uint4*>(lq)[t];
+        int o = dot8i(make_uint2(kX4One, kX4One), make_uint2(v.z, v.w), dot8i(make_uint2(kX4One, kX4One), make_uint2(v.x, v.y)));
+        o += __shfl_xor(o, 1);
+        if ((t & 1) == 0) xo[((t & 15) >> 1) * 16 + (t >> 4)] = o;
+    }
     if (t < 12 * 16) { const int k = t / 12, i = t - k * 12; const float v = ls[t]; if (i < 8) xd[i * 16 + k] = v; else rsl[k * 4 + i - 8] = v; }
     lds_barrier();
     float st1[8], st2[8], st4[8];   // the tree over the 8 groups: st1 / st2 / st4 the pending sums of 1, 2, 4
+    if constexpr (XB != 0) if (jn < nt) {   // R_out and g's other factors first, as in the BF16 form: 8 values stay across the dots
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float r = rv[i];
+            if (ap) { r = fmaf(bv[i], 2.0f * sigm(gu / (float) HC), r); ro[ru + 2 * i] = r; }
+            rv[i] = r * wn[i] * rsl[jn * 4 + wuc];
+        }
+    }
+    float xf[8], xm[XB == 4 ? 8 : 1]; uint32_t xs[8], xl[XB == 4 ? 8 : 1];   // d, dmin; the rows' scales, mins
+    if constexpr (XB != 0) go_scale(XB == 4 ? x6d & 0xffffu : x6d, hi, xf);
+    if constexpr (XB == 4) go_scale(x6d >> 16, hi, xm);
 #pragma unroll
     for (int u = 0; u < UQ; ++u) {
         const unsigned sw = u < 2 ? wus.x : u < 4 ? wus.y : u < 6 ? wus.z : wus.w;
-        float f[8]; go_scale((u & 1) ? sw >> 16 : sw & 0xffffu, hi, f);
+        float f[8];
+        if constexpr (XB == 4) { if ((u & 3) == 0) { x6_rows(u ? wus.y : wus.x, hi, xs); x6_rows(u ? wus.w : wus.z, hi, xl); } }
+        else if constexpr (XB == 0) go_scale((u & 1) ? sw >> 16 : sw & 0xffffu, hi, f);
+        else if ((u & 1) == 0) x6_rows(sw, hi, xs);
         const float ld = xd[u * 16 + jn];
+        if constexpr (XB == 4) {
+            go8 R = go8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int pc = 2 * u + p;
+                R = go_mma(x4_open16(x6w, u, p), *reinterpret_cast<const go4*>(&A[pc * 64 + ((jn + pc) & 15) * 4]), R);
+            }
+            const int sx = xo[u * 16 + jn];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float v = x4_leaf(xf[i], xm[i], x4_byte(xs[i], u & 3), x4_byte(xl[i], u & 3), R[i], sx, ld);
+                if (u & 1) { v = st1[i] + v; if (u & 2) { v = st2[i] + v; if (u & 4) a2[i] = st4[i] + v; else st4[i] = v; } else st2[i] = v; }
+                else st1[i] = v;
+            }
+            continue;
+        }
+        if constexpr (XB == 6) {
+            go8 H[2];
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int pc = 2 * u + p;
+                H[p] = go_mma(x6_open16(x6w, u, p), *reinterpret_cast<const go4*>(&A[pc * 64 + ((jn + pc) & 15) * 4]), go8{0, 0, 0, 0, 0, 0, 0, 0});
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float v = gr_leaf(0.25f * xf[i] * ld, x6_join(x6_scale(xs[i], 2 * (u & 1)), H[0][i], x6_scale(xs[i], 2 * (u & 1) + 1), H[1][i]));
+                if (u & 1) { v = st1[i] + v; if (u & 2) { v = st2[i] + v; if (u & 4) a2[i] = st4[i] + v; else st4[i] = v; } else st2[i] = v; }
+                else st1[i] = v;
+            }
+            continue;
+        }
         go8 R = go8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
@@ -450,7 +510,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int col = wx * 16 + hi + 2 * i;
-            if constexpr (UF) { B[(wuc * UC2 + col) * 16 + ((jn + col) & 15)] = rv[i] * sigm(a2[i]); continue; }
+            if constexpr (UF || XB) { B[(wuc * UC2 + col) * 16 + ((jn + col) & 15)] = rv[i] * sigm(a2[i]); continue; }
             float r = rv[i];
             if (ap) {
                 r = fmaf(bv[i], 2.0f * sigm(gu / (float) HC), r);

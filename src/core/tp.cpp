@@ -281,24 +281,46 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
         auto it = table_.table_.find(name);
         if (it == table_.table_.end()) { err = "tp: " + name + " is not in the table"; return false; }
         WeightRef& r = it->second;
-        if (r.data == nullptr) { err = "tp: " + name + " has no bytes on this card (the arena must hold every layer)"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+        const bool codes_only = r.data == nullptr && r.hc_r8 != nullptr;   // [claude 12-28] the file's own Q8_0 rows alone
+#else
+        constexpr bool codes_only = false;
+#endif
+        if (r.data == nullptr && !codes_only) { err = "tp: " + name + " has no bytes on this card (the arena must hold every layer)"; return false; }
         if (r.elements <= 0 || r.ne1 <= 0 || r.bytes % (uint64_t) r.elements != 0) { err = "tp: " + name + ": odd element size"; return false; }
         const uint64_t eb = r.bytes / (uint64_t) r.elements, row = (uint64_t) r.ne0 * eb;
         uint64_t total = 0;
         for (const Range& rg : rows) total += rg.count;
         if ((int64_t) total != want_ne1) { err = "tp: " + name + ": the slice does not add up"; return false; }
-        void* dst = take(total * row, err);
-        if (dst == nullptr) return false;
+        void* dst = codes_only ? nullptr : take(total * row, err);
+        if (dst == nullptr && !codes_only) return false;
         uint64_t off = 0;
         for (const Range& rg : rows) {
             if (rg.begin + rg.count > (uint64_t) r.ne1) { err = "tp: " + name + ": slice past the end"; return false; }
-            if (cudaMemcpy((uint8_t*) dst + off, (const uint8_t*) r.data + rg.begin * row, rg.count * row,
+            if (!codes_only && cudaMemcpy((uint8_t*) dst + off, (const uint8_t*) r.data + rg.begin * row, rg.count * row,
                            cudaMemcpyDeviceToDevice) != cudaSuccess) {
                 err = "tp: " + name + ": the slice copy failed";
                 return false;
             }
             off += rg.count * row;
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (r.hc_r8 != nullptr) {   // [claude 12-28] the file's Q8_0 rows (alpha / beta): codes, then scales, sliced the same
+            const uint64_t n0 = (uint64_t) r.ne0, sf = (n0 * (uint64_t) r.ne1 + 255) / 256 * 256, st = (total * n0 + 255) / 256 * 256;
+            uint8_t* q = (uint8_t*) take(st + total * n0 / 16, err);
+            if (q == nullptr) return false;
+            uint64_t o = 0;
+            for (const Range& rg : rows) {
+                if (cudaMemcpy(q + o * n0, (const uint8_t*) r.hc_r8 + rg.begin * n0, rg.count * n0, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                    cudaMemcpy(q + st + o * n0 / 16, (const uint8_t*) r.hc_r8 + sf + rg.begin * n0 / 16, rg.count * n0 / 16, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    err = "tp: " + name + ": the slice copy failed";
+                    return false;
+                }
+                o += rg.count;
+            }
+            r.hc_r8 = q;
+        }
+#endif
         r.data = dst;
         r.ne1 = want_ne1;
         r.elements = (int64_t) (total * (uint64_t) r.ne0);

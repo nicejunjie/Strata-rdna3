@@ -389,6 +389,16 @@ __device__ __forceinline__ int dot8i(uint2 w, uint2 a) {
 __device__ __forceinline__ int dot8i(uint2 w, uint2 a, int acc) {
     return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y, __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, acc, false), false);
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "rdna_gr_x6.cuh"
+#include "rdna_gr_x4.cuh"
+#define GR_X6_P , int XB = 0   // (the up kernels' forms of a matrix read as stored: 6 Q6_K, 4 Q4_K; other geometries keep their kernels as they were, names included)
+#define GR_X6_A , XB
+#else
+#define GR_X6_P
+#define GR_X6_A
+constexpr int XB = 0;
+#endif
 __device__ __forceinline__ float gr_leaf(float scale, int sum) { return fmaf(scale, (float) sum, 0.0f); }   // + 0.0f: never contracted into the tree's adds
 // The forms without fused2's ticket barrier (a card without room for its grid, GR_ROOM) take that order too, or a window of one row count
 // would round differently from the same row alone.  Only the geometry build has fused2; the other keeps its 8-value chains.
@@ -402,6 +412,43 @@ constexpr bool GR_LEAF_ORDER = false;
 // STRATA_GR_INJ_UP=1 (!INJ): the inject rows' slice dots in their own blocks (row group LR / 16, one per slice) with
 // no LDS - wave w takes (row, token) items w, w + 8, ...; each is the INJ kernel's lane chunks and dot8 order over
 // R'[c,h] * w_norm (the staging expressions), then wsum. The int8 blocks then need no float copy of the rows.
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-28] A lane's four chunks of 8 weights of inject row `row`, as numbers: BF16 as before, or a GGUF's Q8_0 rows with the file's own codes
+// and scales (int8 plane + fp16 scales, hc_r8's layout) - they were rounded to BF16 before.  One dot for both: dot8's order.
+struct GrInj { float v[HQ][8]; };
+__device__ __forceinline__ GrInj inj_load(const uint16_t* wi, bool q8, int row, int e0, int lane) {
+    GrInj o;
+    if (q8) {
+        const int8_t* const q = reinterpret_cast<const int8_t*>(wi) + (size_t) row * D + e0;
+        const uint16_t* const sc = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(wi) + r8_soff((size_t) HC * D)) + ((size_t) row * D + e0) / 32;
+        uint2 w[HQ]; uint16_t d[HQ];
+#pragma unroll
+        for (int qq = 0; qq < HQ; ++qq) { w[qq] = ntload2(reinterpret_cast<const uint2*>(q) + lane + 32 * qq); d[qq] = sc[(lane + 32 * qq) >> 2]; }
+#pragma unroll
+        for (int qq = 0; qq < HQ; ++qq) {
+            const float f = h2f(d[qq]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o.v[qq][i] = f * (float) (int8_t) ((i < 4 ? w[qq].x : w[qq].y) >> (8 * (i & 3)));
+        }
+        return o;
+    }
+    const uint4* const w4 = reinterpret_cast<const uint4*>(wi + (size_t) row * D + e0);
+    uint4 w[HQ];
+#pragma unroll
+    for (int qq = 0; qq < HQ; ++qq) w[qq] = ntload(w4 + lane + 32 * qq);
+#pragma unroll
+    for (int qq = 0; qq < HQ; ++qq) {
+        const uint32_t x[4] = {w[qq].x, w[qq].y, w[qq].z, w[qq].w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { o.v[qq][2 * i] = __uint_as_float(x[i] << 16); o.v[qq][2 * i + 1] = __uint_as_float(x[i] & 0xffff0000u); }
+    }
+    return o;
+}
+__device__ __forceinline__ float inj_dot(const float (&w)[8], const float4 a, const float4 b, float acc) {
+    acc = fmaf(w[0], a.x, acc); acc = fmaf(w[1], a.y, acc); acc = fmaf(w[2], a.z, acc); acc = fmaf(w[3], a.w, acc);
+    acc = fmaf(w[4], b.x, acc); acc = fmaf(w[5], b.y, acc); acc = fmaf(w[6], b.z, acc); return fmaf(w[7], b.w, acc);
+}
+#endif
 template <int T>
 __device__ __forceinline__ void inject_slice(const RdnaGr& m, int slice) {
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
@@ -410,9 +457,14 @@ __device__ __forceinline__ void inject_slice(const RdnaGr& m, int slice) {
         const FusedGrArgs& a = m.a[k];
         const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inject + (size_t) row * D + e0);
         const float gw = a.apply ? 2.0f * sigm(a.inj_prev[c] / (float) HC) : 0.0f;
+#if __has_include("strata/core/geometry_selected.hpp")
+        (void) w4;
+        const GrInj wb = inj_load(a.w_inject, a.q8_inj, row, e0, lane);
+#else
         uint4 wb[HQ];
 #pragma unroll
         for (int q = 0; q < HQ; ++q) wb[q] = ntload(w4 + lane + 32 * q);
+#endif
         float acc = 0.0f;
 #pragma unroll
         for (int q = 0; q < HQ; ++q) {
@@ -428,7 +480,11 @@ __device__ __forceinline__ void inject_slice(const RdnaGr& m, int slice) {
                 const float4 g = *reinterpret_cast<const float4*>(a.w_norm + e0 + i + 4 * u);
                 v[u] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
+#if __has_include("strata/core/geometry_selected.hpp")
+            acc = inj_dot(wb.v[q], v[0], v[1], acc);
+#else
             acc = dot8(wb[q], v[0], v[1], acc);
+#endif
         }
         const float s = wsum(acc);
         if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + LR + row] = s;
@@ -718,7 +774,7 @@ __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool Q8 = false, bool A8 = false GR_X6_P>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
@@ -734,11 +790,16 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
     uint4 w[UQ];
     uint2 w8[UQ];
+    uint32_t x6s = 0, x6d = 0;
     float d8[UQ];
     if constexpr (Q8) {
         const int8_t* qu = m.a[0].r8_up;
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (XB == 6) x6_load(x6_view(qu, D), (size_t) i, q, w8, x6s, x6d);
+        else if constexpr (XB == 4) x4_load(x4_view(qu, D), (size_t) i, q, w8, x6s, x6d); else
+#endif
 #pragma unroll
         for (int u = 0; u < UQ; ++u) { const int ch = LEAF ? UQ * q + u : q + 4 * u; w8[u] = ntload2(w2 + ch); d8[u] = h2f(su[(size_t) i * (LR / 32) + (ch >> 2)]); }
     } else {
@@ -780,18 +841,37 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         __syncthreads();
     }
     float acc[T];
+#if __has_include("strata/core/geometry_selected.hpp")
+    static_assert(XB == 0 || LEAF, "an up projection read as stored: fused2's order");
+    if constexpr (XB == 6) { x6_open(w8); d8[0] = d8[4] = 0.25f * h2f((uint16_t) x6d); }
+    if constexpr (XB == 4) { x4_open(w8); d8[0] = h2f((uint16_t) x6d); d8[4] = h2f((uint16_t) (x6d >> 16)); }   // d, dmin
+#endif
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
-        int isum[2] = {0, 0};   // LEAF: the groups 2 q and 2 q + 1
+        int isum[XB == 6 ? 4 : 2] = {};   // LEAF: the groups 2 q and 2 q + 1 (X6: their halves)
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
             const int j = (LEAF ? UQ * q + u : q + 4 * u) * 8;
-            if constexpr (LEAF) isum[u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[u >> 2]);
+            if constexpr (LEAF) isum[XB == 6 ? u >> 1 : u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[XB == 6 ? u >> 1 : u >> 2]);
             else if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (XB == 6)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) isum[h] = x6_join(x6_scale(x6s, 2 * h), isum[2 * h], x6_scale(x6s, 2 * h + 1), isum[2 * h + 1]);
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (XB == 4) {
+            int sx[2] = {};
+#pragma unroll
+            for (int u = 0; u < UQ; ++u) sx[u >> 2] = dot8i(make_uint2(kX4One, kX4One), *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]), sx[u >> 2]);
+            a = x4_leaf(d8[0], d8[4], x4_byte(x6s, 0), x4_byte(x6s, 2), isum[0], sx[0], lod[k][2 * q]) +
+                x4_leaf(d8[0], d8[4], x4_byte(x6s, 1), x4_byte(x6s, 3), isum[1], sx[1], lod[k][2 * q + 1]);
+        } else
+#endif
         if constexpr (LEAF) a = gr_leaf(d8[0] * lod[k][2 * q], isum[0]) + gr_leaf(d8[4] * lod[k][2 * q + 1], isum[1]);
         a += __shfl_xor(a, 1);
         a += __shfl_xor(a, 2);
@@ -823,7 +903,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 // [#20, superbaenawa b26c295d5] T2-T5 only: ss, partials and R issued before the DRAM weight rows, LDS-only barriers,
 // block 0 publishes lo / inject_out after the fold.  Same bits as up_body.  Measured per call: T2 -1.0, T3 -0.5, T4 -1.9,
 // T5 -1.7 us; T1 +0.6 us on one card (so it keeps up_body), T6+ see down_a8_body_lds.
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool Q8 = false, bool A8 = false GR_X6_P>
 __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
 
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
@@ -866,12 +946,17 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
     for (int k = 0; k < T; ++k) rv[k] = m.a[k].R[i];
     uint4 w[UQ];
     uint2 w8[UQ];
+    uint32_t x6s = 0, x6d = 0;
     float d8[UQ];
     uint16_t s8[UQ];
     if constexpr (Q8) {
         const int8_t* qu = m.a[0].r8_up;
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (XB == 6) x6_load(x6_view(qu, D), (size_t) i, q, w8, x6s, x6d);
+        else if constexpr (XB == 4) x4_load(x4_view(qu, D), (size_t) i, q, w8, x6s, x6d); else
+#endif
 #pragma unroll
         for (int u = 0; u < UQ; ++u) { const int ch = LEAF ? UQ * q + u : q + 4 * u; w8[u] = ntload2(w2 + ch); s8[u] = su[(size_t) i * (LR / 32) + (ch >> 2)]; }
     } else {
@@ -922,18 +1007,37 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
         for (int u = 0; u < UQ; ++u) d8[u] = h2f(s8[u]);
     }
     float acc[T];
+#if __has_include("strata/core/geometry_selected.hpp")
+    static_assert(XB == 0 || LEAF, "an up projection read as stored: fused2's order");
+    if constexpr (XB == 6) { x6_open(w8); d8[0] = d8[4] = 0.25f * h2f((uint16_t) x6d); }
+    if constexpr (XB == 4) { x4_open(w8); d8[0] = h2f((uint16_t) x6d); d8[4] = h2f((uint16_t) (x6d >> 16)); }   // d, dmin
+#endif
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
-        int isum[2] = {0, 0};   // LEAF: the groups 2 q and 2 q + 1
+        int isum[XB == 6 ? 4 : 2] = {};   // LEAF: the groups 2 q and 2 q + 1 (X6: their halves)
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
             const int j = (LEAF ? UQ * q + u : q + 4 * u) * 8;
-            if constexpr (LEAF) isum[u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[u >> 2]);
+            if constexpr (LEAF) isum[XB == 6 ? u >> 1 : u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[XB == 6 ? u >> 1 : u >> 2]);
             else if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (XB == 6)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) isum[h] = x6_join(x6_scale(x6s, 2 * h), isum[2 * h], x6_scale(x6s, 2 * h + 1), isum[2 * h + 1]);
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (XB == 4) {
+            int sx[2] = {};
+#pragma unroll
+            for (int u = 0; u < UQ; ++u) sx[u >> 2] = dot8i(make_uint2(kX4One, kX4One), *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]), sx[u >> 2]);
+            a = x4_leaf(d8[0], d8[4], x4_byte(x6s, 0), x4_byte(x6s, 2), isum[0], sx[0], lod[k][2 * q]) +
+                x4_leaf(d8[0], d8[4], x4_byte(x6s, 1), x4_byte(x6s, 3), isum[1], sx[1], lod[k][2 * q + 1]);
+        } else
+#endif
         if constexpr (LEAF) a = gr_leaf(d8[0] * lod[k][2 * q], isum[0]) + gr_leaf(d8[4] * lod[k][2 * q + 1], isum[1]);
         a += __shfl_xor(a, 1);
         a += __shfl_xor(a, 2);
@@ -962,15 +1066,15 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
     if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);   // STRATA_QFUSE
 }
 
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool Q8 = false, bool A8 = false GR_X6_P>
 __device__ __forceinline__ void up_any(const RdnaGr& m, const int bx) {
-    if constexpr (T >= 2 && T <= 5) up_body_lds<T, Q8, A8>(m, bx);
-    else up_body<T, Q8, A8>(m, bx);
+    if constexpr (T >= 2 && T <= 5) up_body_lds<T, Q8, A8 GR_X6_A>(m, bx);
+    else up_body<T, Q8, A8 GR_X6_A>(m, bx);
 }
 
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool Q8 = false, bool A8 = false GR_X6_P>
 __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) { STRATA_KACQ();
-    up_any<T, Q8, A8>(m, blockIdx.x);
+    up_any<T, Q8, A8 GR_X6_A>(m, blockIdx.x);
 }
 
 // STRATA_GR_FUSED=1: the down and up passes of the A8 read (inject rows in their own blocks) in ONE launch - every
@@ -1053,7 +1157,7 @@ __device__ __forceinline__ void grid_barrier_ticket(unsigned long long* cnt, uns
     __syncthreads();
     __threadfence();   // every wave: the other blocks' partials and sums
 }
-template <int T>
+template <int T, int XB = 0>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2(GrArgT<T> m) { STRATA_KACQ();
     GR2_ST(0);
     constexpr int RW2 = gr2_rw<T>(), NB2 = gr2_nbx<T>();
@@ -1135,6 +1239,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
         for (int x = 0; x < 2; ++x) {
             const size_t row = (size_t) ui + x * UC;
+            if constexpr (XB == 6) { x6_load(x6_view(qu, D), row, q, w8[x], s8[x].x, s8[x].y); continue; }
+            if constexpr (XB == 4) { x4_load(x4_view(qu, D), row, q, w8[x], s8[x].x, s8[x].y); continue; }
             const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
 #pragma unroll
             for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + UQ * q + u);   // lane quarter q: the 32-value groups 2 q, 2 q + 1
@@ -1146,10 +1252,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         // tokens' R'[c,h] * w_norm rows are staged in LDS a round at a time, the BF16 row stays in registers
         if (m.a[0].w_inject != nullptr) {
             const int ir = wv & 3;
-            uint4 wb[HQ];
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) ir * D + e0);
-#pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
+            const GrInj wb = inj_load(m.a[0].w_inject, m.a[0].q8_inj, ir, e0, lane);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
 #pragma unroll 1
             for (int k0 = 0; k0 < T; k0 += 2) {
@@ -1175,7 +1278,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
                     for (int qq = 0; qq < HQ; ++qq) {
                         const int i = (lane + 32 * qq) * 8;
-                        acc = dot8(wb[qq], *reinterpret_cast<const float4*>(&xsi[wv >> 2][i]), *reinterpret_cast<const float4*>(&xsi[wv >> 2][i + 4]), acc);
+                        acc = inj_dot(wb.v[qq], *reinterpret_cast<const float4*>(&xsi[wv >> 2][i]), *reinterpret_cast<const float4*>(&xsi[wv >> 2][i + 4]), acc);
                     }
                     const float s = wsum(acc);
                     if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + LR + ir] = s;
@@ -1302,22 +1405,38 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     float d8[2][2];
 #pragma unroll
     for (int x = 0; x < 2; ++x) {
+        if constexpr (XB == 6) { x6_open(w8[x]); d8[x][0] = d8[x][1] = 0.25f * h2f((uint16_t) s8[x].y); continue; }
+        if constexpr (XB == 4) { x4_open(w8[x]); d8[x][0] = h2f((uint16_t) s8[x].y); d8[x][1] = h2f((uint16_t) (s8[x].y >> 16)); continue; }   // d, dmin
         const unsigned w = q == 0 ? s8[x].x : q == 1 ? s8[x].y : q == 2 ? s8[x].z : s8[x].w;
         d8[x][0] = h2f((uint16_t) w); d8[x][1] = h2f((uint16_t) (w >> 16));
     }
     float acc[2][T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {   // token-major: a token's int8 lo chunks serve both rows, then die
-        int i0[2] = {0, 0}, i1[2] = {0, 0};
+        int i0[XB == 6 ? 4 : 2] = {}, i1[XB == 6 ? 4 : 2] = {};
+        int sx[2] = {};   // (Q4_K: the activation's own sums)
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
             const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]);
-            i0[u >> 2] = dot8i(w8[0][u], lq, i0[u >> 2]);
-            i1[u >> 2] = dot8i(w8[1][u], lq, i1[u >> 2]);
+            i0[XB == 6 ? u >> 1 : u >> 2] = dot8i(w8[0][u], lq, i0[XB == 6 ? u >> 1 : u >> 2]);
+            i1[XB == 6 ? u >> 1 : u >> 2] = dot8i(w8[1][u], lq, i1[XB == 6 ? u >> 1 : u >> 2]);
+            if constexpr (XB == 4) sx[u >> 2] = dot8i(make_uint2(kX4One, kX4One), lq, sx[u >> 2]);
         }
+        if constexpr (XB == 6)
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                i0[g] = x6_join(x6_scale(s8[0].x, 2 * g), i0[2 * g], x6_scale(s8[0].x, 2 * g + 1), i0[2 * g + 1]);
+                i1[g] = x6_join(x6_scale(s8[1].x, 2 * g), i1[2 * g], x6_scale(s8[1].x, 2 * g + 1), i1[2 * g + 1]);
+            }
         const float l0 = lod[k][2 * q], l1 = lod[k][2 * q + 1];
-        float a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
-        float a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
+        float a0, a1;
+        if constexpr (XB == 4) {
+            a0 = x4_leaf(d8[0][0], d8[0][1], x4_byte(s8[0].x, 0), x4_byte(s8[0].x, 2), i0[0], sx[0], l0) + x4_leaf(d8[0][0], d8[0][1], x4_byte(s8[0].x, 1), x4_byte(s8[0].x, 3), i0[1], sx[1], l1);
+            a1 = x4_leaf(d8[1][0], d8[1][1], x4_byte(s8[1].x, 0), x4_byte(s8[1].x, 2), i1[0], sx[0], l0) + x4_leaf(d8[1][0], d8[1][1], x4_byte(s8[1].x, 1), x4_byte(s8[1].x, 3), i1[1], sx[1], l1);
+        } else {
+            a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
+            a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
+        }
         a0 += STRATA_DPP(a0, 0xB1);   // = __shfl_xor(a, 1): quad_perm [1,0,3,2]
         a0 += STRATA_DPP(a0, 0x4E);   // = __shfl_xor(a, 2): quad_perm [2,3,0,1]
         a1 += STRATA_DPP(a1, 0xB1);
@@ -1397,7 +1516,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 // [T, 2T), one grid barrier over both (gridDim.x = 2 x fused2<T>'s).  GENERATED from rdna_gr_fused2's body (block -> half +
 // block, every m.a[k] / part / ss row shifted by the half's first row): each row's arithmetic is fused2<T>'s, which is the
 // same per row at any T (batched == solo) - exact.  fused2 itself is untouched.
-template <int T>
+template <int T, int XB = 0>
 __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_GR_WPE, 16))) rdna_gr_fused2h(GrArgT<2 * T> m) { STRATA_KACQ();   // [claude 12-19] RdnaGrWide for 2T > 8 (T <= 4: RdnaGr, code unchanged)
     GR2_STH(0);
     constexpr int RW2 = gr2_rw<T>(), NB2 = gr2_nbx<T>();
@@ -1480,6 +1599,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
         for (int x = 0; x < 2; ++x) {
             const size_t row = (size_t) ui + x * UC;
+            if constexpr (XB == 6) { x6_load(x6_view(qu, D), row, q, w8[x], s8[x].x, s8[x].y); continue; }
+            if constexpr (XB == 4) { x4_load(x4_view(qu, D), row, q, w8[x], s8[x].x, s8[x].y); continue; }
             const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
 #pragma unroll
             for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + UQ * q + u);   // lane quarter q: the 32-value groups 2 q, 2 q + 1
@@ -1491,10 +1612,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         // tokens' R'[c,h] * w_norm rows are staged in LDS a round at a time, the BF16 row stays in registers
         if (m.a[to + 0].w_inject != nullptr) {
             const int ir = wv & 3;
-            uint4 wb[HQ];
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[to + 0].w_inject + (size_t) ir * D + e0);
-#pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) wb[qq] = ntload(w4 + lane + 32 * qq);
+            const GrInj wb = inj_load(m.a[to + 0].w_inject, m.a[to + 0].q8_inj, ir, e0, lane);
             const float4 gn = *reinterpret_cast<const float4*>(m.a[to + 0].w_norm + e0 + 4 * t);
 #pragma unroll 1
             for (int k0 = 0; k0 < T; k0 += 2) {
@@ -1520,7 +1638,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 #pragma unroll
                     for (int qq = 0; qq < HQ; ++qq) {
                         const int i = (lane + 32 * qq) * 8;
-                        acc = dot8(wb[qq], *reinterpret_cast<const float4*>(&xsi[wv >> 2][i]), *reinterpret_cast<const float4*>(&xsi[wv >> 2][i + 4]), acc);
+                        acc = inj_dot(wb.v[qq], *reinterpret_cast<const float4*>(&xsi[wv >> 2][i]), *reinterpret_cast<const float4*>(&xsi[wv >> 2][i + 4]), acc);
                     }
                     const float s = wsum(acc);
                     if (lane == 0) (m.part + (size_t) to * 2 * HC * PR)[((size_t) k * 2 * HC + slice) * PR + LR + ir] = s;
@@ -1647,22 +1765,38 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     float d8[2][2];
 #pragma unroll
     for (int x = 0; x < 2; ++x) {
+        if constexpr (XB == 6) { x6_open(w8[x]); d8[x][0] = d8[x][1] = 0.25f * h2f((uint16_t) s8[x].y); continue; }
+        if constexpr (XB == 4) { x4_open(w8[x]); d8[x][0] = h2f((uint16_t) s8[x].y); d8[x][1] = h2f((uint16_t) (s8[x].y >> 16)); continue; }   // d, dmin
         const unsigned w = q == 0 ? s8[x].x : q == 1 ? s8[x].y : q == 2 ? s8[x].z : s8[x].w;
         d8[x][0] = h2f((uint16_t) w); d8[x][1] = h2f((uint16_t) (w >> 16));
     }
     float acc[2][T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {   // token-major: a token's int8 lo chunks serve both rows, then die
-        int i0[2] = {0, 0}, i1[2] = {0, 0};
+        int i0[XB == 6 ? 4 : 2] = {}, i1[XB == 6 ? 4 : 2] = {};
+        int sx[2] = {};   // (Q4_K: the activation's own sums)
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
             const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]);
-            i0[u >> 2] = dot8i(w8[0][u], lq, i0[u >> 2]);
-            i1[u >> 2] = dot8i(w8[1][u], lq, i1[u >> 2]);
+            i0[XB == 6 ? u >> 1 : u >> 2] = dot8i(w8[0][u], lq, i0[XB == 6 ? u >> 1 : u >> 2]);
+            i1[XB == 6 ? u >> 1 : u >> 2] = dot8i(w8[1][u], lq, i1[XB == 6 ? u >> 1 : u >> 2]);
+            if constexpr (XB == 4) sx[u >> 2] = dot8i(make_uint2(kX4One, kX4One), lq, sx[u >> 2]);
         }
+        if constexpr (XB == 6)
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                i0[g] = x6_join(x6_scale(s8[0].x, 2 * g), i0[2 * g], x6_scale(s8[0].x, 2 * g + 1), i0[2 * g + 1]);
+                i1[g] = x6_join(x6_scale(s8[1].x, 2 * g), i1[2 * g], x6_scale(s8[1].x, 2 * g + 1), i1[2 * g + 1]);
+            }
         const float l0 = lod[k][2 * q], l1 = lod[k][2 * q + 1];
-        float a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
-        float a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
+        float a0, a1;
+        if constexpr (XB == 4) {
+            a0 = x4_leaf(d8[0][0], d8[0][1], x4_byte(s8[0].x, 0), x4_byte(s8[0].x, 2), i0[0], sx[0], l0) + x4_leaf(d8[0][0], d8[0][1], x4_byte(s8[0].x, 1), x4_byte(s8[0].x, 3), i0[1], sx[1], l1);
+            a1 = x4_leaf(d8[1][0], d8[1][1], x4_byte(s8[1].x, 0), x4_byte(s8[1].x, 2), i1[0], sx[0], l0) + x4_leaf(d8[1][0], d8[1][1], x4_byte(s8[1].x, 1), x4_byte(s8[1].x, 3), i1[1], sx[1], l1);
+        } else {
+            a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
+            a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
+        }
         a0 += STRATA_DPP(a0, 0xB1);   // = __shfl_xor(a, 1): quad_perm [1,0,3,2]
         a0 += STRATA_DPP(a0, 0x4E);   // = __shfl_xor(a, 2): quad_perm [2,3,0,1]
         a1 += STRATA_DPP(a1, 0xB1);
@@ -1813,6 +1947,23 @@ bool gr_room_of(const void* kernel, int grid, int dev, const char* what) {
 }
 #define GR_ROOM(grid, ...) ([](int g_) { static signed char c_[64] = {}; int d_ = 0; if (cudaGetDevice(&d_) != cudaSuccess || d_ < 0 || d_ >= 64) return true; \
     if (c_[d_] == 0) c_[d_] = gr_room_of(reinterpret_cast<const void*>(&__VA_ARGS__), g_, d_, #__VA_ARGS__) ? 1 : 2; return c_[d_] == 1; }(grid))
+#if __has_include("strata/core/geometry_selected.hpp")
+template <int T, int XB>
+static void launch_stored(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int only) {   // [claude 12-28] a Q6_K up matrix: one order of sums, no switches
+    static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return v && v[0] == '1'; }();
+    if (only == 0 && m.bar != nullptr && GR_ROOM(gr2_nbx<T>() * 2 * HC, rdna_gr_fused2<T, XB>)) {
+        if constexpr (T % 2 == 0 && T >= 4)
+            if (half && GR_ROOM(gr2_nbx<T / 2>() * 2 * HC * 2, rdna_gr_fused2h<T / 2, XB>)) { rdna_gr_fused2h<T / 2, XB><<<gr2_nbx<T / 2>() * 2 * HC * 2, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return; }
+        rdna_gr_fused2<T, XB><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m);
+        if (sb) gpu_stamp(sb, si + 1, st);
+        return;
+    }
+    if (only != 2) rdna_gr_down_a8<T, 2, false><<<dim3(NBX, 2 * HC), TH, 0, st>>>(m);
+    if (sb) gpu_stamp(sb, si + 1, st);
+    if (only != 1) rdna_gr_up<T, true, true, XB><<<UB, TH, 0, st>>>(m);
+    return;
+}
+#endif
 template <int T>
 void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
     static const int only = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();   // bench: 1 down, 2 up
@@ -1824,7 +1975,8 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
     if (m.a[0].r8_down != nullptr && m.a[0].r8_up == nullptr && m.a[0].w_up != nullptr) {
         static const bool a8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
         if (only != 2) {
-            if (a8) rdna_gr_down_a8<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+            if (m.a[0].q8_inj) rdna_gr_down_a8<T, 2, false><<<dim3(NBX, 2 * HC), TH, 0, st>>>(m);   // (only that form reads Q8_0 inject rows)
+            else if (a8) rdna_gr_down_a8<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
             else rdna_gr_down_q8<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
         }
         if (sb) gpu_stamp(sb, si + 1, st);
@@ -1832,8 +1984,19 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
         return;
     }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (m.a[0].up_bits != 0 && m.a[0].r8_down != nullptr && m.a[0].r8_up != nullptr) {   // [claude 12-28] an up matrix read as stored: one order of sums, no switches
+        if (m.a[0].up_bits == 6) launch_stored<T, 6>(m, st, sb, si, only); else launch_stored<T, 4>(m, st, sb, si, only);
+        return;
+    }
+#endif
     if (m.a[0].r8_down != nullptr && m.a[0].r8_up != nullptr) {   // STRATA_GR_RDNA_Q8
-        static const bool a8 = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
+        static const bool a8_on = [] { const char* v = std::getenv("STRATA_GR_RDNA_A8"); return v && v[0] == '1'; }();
+#if __has_include("strata/core/geometry_selected.hpp")
+        const bool a8 = a8_on && !m.a[0].f32_act;
+#else
+        const bool a8 = a8_on;
+#endif
         if (a8) {
             static const bool inj_up = [] { const char* v = std::getenv("STRATA_GR_INJ_UP"); return v && v[0] == '1'; }();
             static const bool fused = [] { const char* v = std::getenv("STRATA_GR_FUSED"); return v && v[0] == '1'; }();
@@ -1902,8 +2065,114 @@ __global__ void r8_to_bf16_kernel(const int8_t* __restrict__ q, const uint16_t* 
     const uint32_t u = __float_as_uint(v);
     out[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // round to nearest even
 }
-uint16_t* g_r8_scratch[64][2] = {};
+#if __has_include("strata/core/geometry_selected.hpp")
+__global__ void x6_to_bf16_kernel(const int8_t* __restrict__ x, long long rows, uint16_t* __restrict__ out) {   // a block of 256: one row
+    const long long r = blockIdx.x;
+    const int t = threadIdx.x, g = t >> 4, i = t & 15;
+    const X6View v = x6_view(x, (size_t) rows);
+    const uint32_t* const b = reinterpret_cast<const uint32_t*>(v.p + r * kX6P) + 3 * g;
+    const uint32_t w = i < 12 ? b[i >> 2] & kX6V : x6_last(b[0], b[1], b[2]);
+    const int c = (int) (int8_t) (w >> (8 * (i & 3))) >> 2;
+    const float f = h2f(v.d[r]) * (float) x6_scale(v.s[r * 4 + (g >> 2)], g & 3) * (float) c;
+    const uint32_t u = __float_as_uint(f);
+    out[r * 256 + t] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+__global__ void x4_to_bf16_kernel(const int8_t* __restrict__ x, long long rows, uint16_t* __restrict__ out) {   // a block of 256: one row
+    const long long r = blockIdx.x;
+    const int t = threadIdx.x, u = t >> 5, i = t & 31;
+    const X4View v = x4_view(x, (size_t) rows);
+    const uint32_t w = reinterpret_cast<const uint32_t*>(v.p + r * kX4P)[(u >> 1) * 8 + (i >> 2)], d = v.d[r];
+    const int c = (int) ((w >> (8 * (i & 3) + 4 * (u & 1))) & 15);
+    const float s = h2f((uint16_t) d) * (float) x4_byte(v.s[r * 4 + (u >> 2)], u & 3), m = h2f((uint16_t) (d >> 16)) * (float) x4_byte(v.s[r * 4 + 2 + (u >> 2)], u & 3);
+    const float f = fmaf(s, (float) c, -m);   // s has 17 bits, s c 21: exact, one rounding as in ggml's s c - m
+    const uint32_t b = __float_as_uint(f);
+    out[r * 256 + t] = (uint16_t) ((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+}
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+constexpr int kR8Roles = 5;   // [claude 12-28] 0 down, 1 up, 2 inject, 3 alpha, 4 beta: the prompt path's BF16 images
+#else
+constexpr int kR8Roles = 2;
+#endif
+uint16_t* g_r8_scratch[64][kR8Roles] = {};
 }  // namespace
+
+#if __has_include("strata/core/geometry_selected.hpp")
+size_t hc_x4_bytes(size_t rows) { return rows * (kX4P + 20); }
+void hc_x4_pack(const uint8_t* src, size_t rows, uint8_t* out) {   // ggml's block: d, dmin, 12 bytes of scales and mins, 128 of nibbles
+    uint8_t *S = out + rows * kX4P, *Dv = S + rows * 16;
+    for (size_t r = 0; r < rows; ++r, src += 144) {
+        uint32_t a[3];
+        std::memcpy(a, src + 4, 12);
+        const uint32_t s[4] = {a[0] & 0x3f3f3f3fu, (a[2] & 0x0f0f0f0fu) | (((a[0] >> 6) & 0x03030303u) << 4),
+                               a[1] & 0x3f3f3f3fu, ((a[2] >> 4) & 0x0f0f0f0fu) | (((a[1] >> 6) & 0x03030303u) << 4)};
+        std::memcpy(S + r * 16, s, 16);
+        std::memcpy(Dv + r * 4, src, 4);
+        std::memcpy(out + r * kX4P, src + 16, kX4P);
+    }
+}
+void hc_x4_unpack(const uint8_t* in, size_t rows, uint8_t* src) {
+    const uint8_t *S = in + rows * kX4P, *Dv = S + rows * 16;
+    for (size_t r = 0; r < rows; ++r, src += 144) {
+        uint32_t s[4];
+        std::memcpy(s, S + r * 16, 16);
+        const uint32_t a[3] = {s[0] | (((s[1] >> 4) & 0x03030303u) << 6), s[2] | (((s[3] >> 4) & 0x03030303u) << 6), (s[1] & 0x0f0f0f0fu) | ((s[3] & 0x0f0f0f0fu) << 4)};
+        std::memcpy(src, Dv + r * 4, 4);
+        std::memcpy(src + 4, a, 12);
+        std::memcpy(src + 16, in + r * kX4P, kX4P);
+    }
+}
+size_t hc_x6_bytes(size_t rows) { return rows * (kX6P + 18); }
+void hc_x6_pack(const uint8_t* src, size_t rows, uint8_t* out) {
+    uint8_t *S = out + rows * kX6P, *Dv = S + rows * 16;
+    std::memset(out, 0, rows * kX6P);
+    for (size_t r = 0; r < rows; ++r, src += 210) {   // ql[128] qh[64] scales[16] d
+        for (int i = 0; i < 256; ++i) {
+            const int h = i >> 7, k = i & 127, l = k & 63;
+            const int lo = (src[64 * h + l] >> (k >> 6 << 2)) & 15, hi = (src[128 + 32 * h + (k & 31)] >> (2 * (k >> 5))) & 3;
+            const int c = (lo | hi << 4) ^ 32, j = i & 15;
+            uint8_t* const b = out + r * kX6P + 12 * (i >> 4);
+            if (j < 12) b[j] |= (uint8_t) (c << 2);
+            else for (int e = 0; e < 3; ++e) b[4 * e + (j & 3)] |= (uint8_t) ((c >> (2 * e)) & 3);
+        }
+        std::memcpy(S + r * 16, src + 192, 16);
+        std::memcpy(Dv + r * 2, src + 208, 2);
+    }
+}
+void hc_x6_unpack(const uint8_t* in, size_t rows, uint8_t* src) {
+    const uint8_t *S = in + rows * kX6P, *Dv = S + rows * 16;
+    std::memset(src, 0, rows * 210);
+    for (size_t r = 0; r < rows; ++r, src += 210) {
+        for (int i = 0; i < 256; ++i) {
+            const int h = i >> 7, k = i & 127, l = k & 63, j = i & 15;
+            const uint8_t* const b = in + r * kX6P + 12 * (i >> 4);
+            const int c = (j < 12 ? b[j] >> 2 : (b[j & 3] & 3) | (b[4 + (j & 3)] & 3) << 2 | (b[8 + (j & 3)] & 3) << 4) ^ 32;
+            src[64 * h + l] |= (uint8_t) ((c & 15) << (k >> 6 << 2));
+            src[128 + 32 * h + (k & 31)] |= (uint8_t) ((c >> 4) << (2 * (k >> 5)));
+        }
+        std::memcpy(src + 192, S + r * 16, 16);
+        std::memcpy(src + 208, Dv + r * 2, 2);
+    }
+}
+const uint16_t* rdna_x6_to_bf16(const int8_t* x6, long long rows, int role, void* stream) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    uint16_t* out = (dev >= 0 && dev < 64) ? g_r8_scratch[dev][role] : nullptr;
+    if (out == nullptr) strata::kernels::launch_failed("rdna_x6_to_bf16: no scratch on device %d\n", dev);
+    x6_to_bf16_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x6, rows, out);
+    return out;
+}
+const uint16_t* rdna_x4_to_bf16(const int8_t* x4, long long rows, int role, void* stream) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    uint16_t* out = (dev >= 0 && dev < 64) ? g_r8_scratch[dev][role] : nullptr;
+    if (out == nullptr) strata::kernels::launch_failed("rdna_x4_to_bf16: no scratch on device %d\n", dev);
+    x4_to_bf16_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x4, rows, out);
+    return out;
+}
+#endif
 
 bool rdna_r8_scratch_init(long long elems) {
     if (std::getenv("STRATA_GR_INJ_CHECK")) (void) inj_rec();   // debug buffer: mapped at load, not during a capture
@@ -1925,10 +2194,21 @@ bool rdna_r8_scratch_init(long long elems) {
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool rdna_r8_scratch_role(int role, long long elems) {
+    int dev = 0;
+    if (role < 2 || role >= kR8Roles || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static long long have[64][kR8Roles] = {};
+    if (g_r8_scratch[dev][role] != nullptr) return have[dev][role] >= elems;   // every layer's matrix of a role has one shape
+    if (cudaMalloc(&g_r8_scratch[dev][role], (size_t) elems * 2) != cudaSuccess) return false;
+    have[dev][role] = elems;
+    return true;
+}
+#endif
 const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols, int role, void* stream) {
     int dev = 0;
     cudaGetDevice(&dev);
-    uint16_t* out = (dev >= 0 && dev < 64) ? g_r8_scratch[dev][role & 1] : nullptr;
+    uint16_t* out = (dev >= 0 && dev < 64) ? g_r8_scratch[dev][role] : nullptr;
     if (out == nullptr) {
         strata::kernels::launch_failed("rdna_r8_to_bf16: no scratch on device %d\n", dev);
     }
@@ -1975,7 +2255,11 @@ void gr2_trace_go(int us, void* s) { gr2_go_kernel<<<1, 1, 0, (cudaStream_t) s>>
 void gr2_trace_read(unsigned long long* h) { cudaMemcpyFromSymbol(h, g_gr2_tr, sizeof(g_gr2_tr)); }   // harness only
 #endif
 template <int T>
-static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); }
+static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) {
+    if (m.a[0].up_bits == 6) rdna_gr_fused2h<T, 6><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m);
+    else if (m.a[0].up_bits == 4) rdna_gr_fused2h<T, 4><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m);
+    else rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m);
+}
 static thread_local bool g_wide_q8 = false;
 bool rdna_gr_wide_q8() { return g_wide_q8; }
 const void* rdna_gr_barrier_words(int dev) { return dev >= 0 && dev < 64 ? g_gr_bar[dev] : nullptr; }
@@ -2001,6 +2285,28 @@ static bool gr_receive_takes(const FusedGrArgs* a, int n_tok, void*) {
 }
 // [claude 12-24] STRATA_GR_ONCE32 (default on): a 17..32-row window's hc read in ONE rdna_gr_once32 launch (rdna_gr_once.cuh's
 // conditions).  false = not taken.  The rows' q8_1 images are written when row 0 names one (rdna_gr_wide_q8()).
+template <int XB>
+static bool launch_once32(const FusedGrArgs* a, int n_tok, const RdnaGrOnce32& m, void* stream) {
+    if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrRecv, XB>)) {
+        rdna_gr_once32<GrRecv, XB><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, t_recv);
+        t_recv_mine = nullptr;
+        return true;
+    }
+    gr_receive_settle(stream);
+    rdna_gr_once32<GrNoRecv, XB><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, GrNoRecv{});
+    return true;
+}
+template <int XB>
+static bool launch_once(const FusedGrArgs* a, int n_tok, const RdnaGrOnce& m, void* stream) {
+    if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE_GRID, rdna_gr_once<GrRecv, false, XB>)) {
+        rdna_gr_once<GrRecv, false, XB><<<ONCE_GRID, TH, 0, (cudaStream_t) stream>>>(m, t_recv);
+        t_recv_mine = nullptr;
+        return true;
+    }
+    gr_receive_settle(stream);
+    rdna_gr_once<GrNoRecv, false, XB><<<ONCE_GRID, TH, 0, (cudaStream_t) stream>>>(m, GrNoRecv{});
+    return true;
+}
 bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
     g_wide_q8 = false;
     static const bool on = [] {
@@ -2011,10 +2317,11 @@ bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
         const char* o = std::getenv("STRATA_GR_RDNA_ONLY");
         return !(o && std::atoi(o) != 0);
     }();
-    if (!on || n_tok <= kGrWideT || n_tok > kOnce32T || a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
+    if (!on || a[0].f32_act || n_tok <= kGrWideT || n_tok > kOnce32T || a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr) return false;
-    if (!GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrNoRecv>)) return false;   // (two rdna_gr_once launches)
+    const int bits = a[0].up_bits;
+    if (!(bits == 6 ? GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrNoRecv, 6>) : bits == 4 ? GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrNoRecv, 4>) : GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrNoRecv>))) return false;   // (two rdna_gr_once launches)
     if (g_gr_fold32[dev] == nullptr) return false;   // (rdna_r8_scratch_init: only where windows pass 16 rows)
     RdnaGrOnce32 m{};
     for (int t = 0; t < kOnce32T; ++t) {
@@ -2027,20 +2334,14 @@ bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
         r.lo = x.lo; r.rs = x.rs; r.inject_out = x.inject_out; r.mixed = x.mixed; r.q8 = x.q8_mixed;
         if (x.apply) m.apply |= 1u << t;
     }
-    m.w_norm = a[0].w_norm; m.w_inject = a[0].w_inject; m.r8_down = a[0].r8_down; m.r8_up = a[0].r8_up;
+    m.w_norm = a[0].w_norm; m.w_inject = a[0].w_inject; m.q8_inj = a[0].q8_inj ? 1 : 0; m.r8_down = a[0].r8_down; m.r8_up = a[0].r8_up;
     m.fold = g_gr_fold32[dev]; m.bar = g_gr_bar[dev]; m.n = n_tok; m.eps = a[0].eps; m.q8 = a[0].q8_mixed != nullptr ? 1 : 0;
     g_wide_q8 = m.q8 != 0;
-    if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrRecv>)) {
-        rdna_gr_once32<GrRecv><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, t_recv);
-        t_recv_mine = nullptr;
-        return true;
-    }
-    gr_receive_settle(stream);
-    rdna_gr_once32<GrNoRecv><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, GrNoRecv{});
-    return true;
+    return bits == 6 ? launch_once32<6>(a, n_tok, m, stream) : bits == 4 ? launch_once32<4>(a, n_tok, m, stream) : launch_once32<0>(a, n_tok, m, stream);
 }
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {
     g_wide_q8 = false;
+    if (a[0].f32_act) return false;   // (slices of 8 with the float activation)
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_WIDE"); return v != nullptr && v[0] == '1'; }();
     // [claude 12-19] STRATA_GR_HALF16 (default on; with STRATA_GR_HALF=1, which --batch sets): an even 10..16-row window's hc read in ONE
     // rdna_gr_fused2h<n/2> launch (two half-grids of fused2<n/2>'s blocks, one ticket barrier on its own counter) instead of two
@@ -2063,7 +2364,8 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     // [claude 12-24] STRATA_GR_ONCE (default on): rdna_gr_once for 9..16 rows (one kernel, the count an argument)
     static const bool once = [] { const char* v = std::getenv("STRATA_GR_ONCE"); return !(v && v[0] == '0'); }();
     if (once && half16 && half && a8 && inj_up && fused && gr2 && only == 0 && (n_tok > kFusedGrMaxT || t_recv_mine != nullptr) && n_tok <= 16 && scratch != nullptr &&
-        a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(ONCE_GRID, rdna_gr_once<GrNoRecv>)) {
+        a[0].r8_down != nullptr && a[0].r8_up != nullptr &&
+        (a[0].up_bits == 6 ? GR_ROOM(ONCE_GRID, rdna_gr_once<GrNoRecv, false, 6>) : a[0].up_bits == 4 ? GR_ROOM(ONCE_GRID, rdna_gr_once<GrNoRecv, false, 4>) : GR_ROOM(ONCE_GRID, rdna_gr_once<GrNoRecv>))) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr && g_gr_fold[dev] != nullptr) {
             RdnaGrOnce m{};
@@ -2071,14 +2373,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
             m.n = n_tok; m.fold = g_gr_fold[dev]; m.bar = g_gr_bar[dev];
             cudaStream_t st = (cudaStream_t) stream;
             g_wide_q8 = a[0].q8_mixed != nullptr;
-            if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE_GRID, rdna_gr_once<GrRecv>)) {
-                rdna_gr_once<GrRecv><<<ONCE_GRID, TH, 0, st>>>(m, t_recv);
-                t_recv_mine = nullptr;
-                return true;
-            }
-            gr_receive_settle(stream);
-            rdna_gr_once<GrNoRecv><<<ONCE_GRID, TH, 0, st>>>(m, GrNoRecv{});
-            return true;
+            return a[0].up_bits == 6 ? launch_once<6>(a, n_tok, m, stream) : a[0].up_bits == 4 ? launch_once<4>(a, n_tok, m, stream) : launch_once<0>(a, n_tok, m, stream);
         }
     }
     // [claude 12-27] an 8-bit down with a BF16 up matrix (unsloth UD-Q8_K_XL): rdna_gr_once's form of it from STRATA_GR_ONCE_UF rows on (0: never),
@@ -2104,7 +2399,8 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
         }
     }
     if (half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && (n_tok % 2 == 0 || odd) &&
-        scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(gr2_nbx<8>() * 2 * HC * 2, rdna_gr_fused2h<8>)) {
+        scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr &&
+        (a[0].up_bits == 6 ? GR_ROOM(gr2_nbx<8>() * 2 * HC * 2, rdna_gr_fused2h<8, 6>) : a[0].up_bits == 4 ? GR_ROOM(gr2_nbx<8>() * 2 * HC * 2, rdna_gr_fused2h<8, 4>) : GR_ROOM(gr2_nbx<8>() * 2 * HC * 2, rdna_gr_fused2h<8>))) {
         const int np = n_tok + (odd ? 1 : 0);
         RdnaGrWide m;
         for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
@@ -2141,7 +2437,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
         }
     }
     if (!on || !a8 || !inj_up || !fused || !gr2 || only != 0 || n_tok <= kFusedGrMaxT || n_tok > 14 || scratch == nullptr || !GR_ROOM(gr2_nbx<14>() * 2 * HC, rdna_gr_fused2<14>)) return false;
-    if (a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
+    if (a[0].r8_down == nullptr || a[0].r8_up == nullptr || a[0].up_bits != 0) return false;   // (an up matrix read as stored: slices of 8)
     RdnaGrWide m;
     for (int t = 0; t < n_tok; ++t) { m.a[t] = a[t]; m.a[t].q8_mixed = nullptr; }   // [claude 12-19] q8 image: the half path only
     m.part = scratch;

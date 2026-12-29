@@ -5348,13 +5348,21 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                core::WeightRef wd_l, wu_l, wi_l;   // [claude 12-28] the file's own codes are on the card: BF16 images for this half's matrix products
+                wd = core::NativeDense::bf16_image(wd, wd_l, 0, m.cs); wu = core::NativeDense::bf16_image(wu, wu_l, 1, m.cs);
+                wi = core::NativeDense::bf16_image(wi, wi_l, 2, m.cs);
+#else
                 core::WeightRef wd_l, wu_l;   // STRATA_GR_RDNA_Q8: BF16 images dequantized from the int8 copies
                 if (wd->data == nullptr && wd->hc_r8 != nullptr) {
                     wd_l = *wd; wd_l.data = strata::kernels::rdna_r8_to_bf16((const int8_t*) wd->hc_r8, wd->ne1, wd->ne0, 0, m.cs); wd = &wd_l;
                 }
                 if (wu->data == nullptr && wu->hc_r8 != nullptr) {
-                    wu_l = *wu; wu_l.data = strata::kernels::rdna_r8_to_bf16((const int8_t*) wu->hc_r8, wu->ne1, wu->ne0, 1, m.cs); wu = &wu_l;
+                    wu_l = *wu;
+                    wu_l.data = strata::kernels::rdna_r8_to_bf16((const int8_t*) wu->hc_r8, wu->ne1, wu->ne0, 1, m.cs);
+                    wu = &wu_l;
                 }
+#endif
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
                 if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
@@ -5464,6 +5472,10 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                                           *wsa = need(v, "ssm_a", err);
                     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    core::WeightRef wa_l, wb_l;
+                    wa = core::NativeDense::bf16_image(wa, wa_l, 3, m.cs); wb = core::NativeDense::bf16_image(wb, wb_l, 4, m.cs);
+#endif
                     pt.mark(kPfGdn, cs);
                     core::SessionState& gs = ((dp || tp) && dp_foreign_ != nullptr && !owns_gdn(ss, gdn_index)) ? *dp_foreign_ : ss;
                     float* state = STRATA_GDN_FLAT(gs) + (size_t) (gdn_index - gs.gdn_ord0) * gdn_floats;

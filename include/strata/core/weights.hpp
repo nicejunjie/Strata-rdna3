@@ -102,6 +102,9 @@ struct WeightRef {
     /// STRATA_GR_RDNA_Q8=1: the same projection as int8 [ne1][ne0] then fp16 scales [ne1][ne0/32] (at an offset rounded
     /// up to 256 bytes) - the RDNA read's layout (rdna_gr.cu), from the GGUF's Q8_0 or quantized from its BF16
     const void* hc_r8 = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    int hc_bits = 0;   ///< [claude 12-28] hc_r8 holds the GGUF's own bits: 6 = Q6_K (rdna_gr_x6.cuh), 4 = Q4_K (rdna_gr_x4.cuh); 0 = int8 + fp16 scales
+#endif
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;

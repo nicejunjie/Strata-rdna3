@@ -87,7 +87,7 @@ languages and an agent transcript, against Unsloth's Q8_0; RTX 3060 box):
 | Unsloth UD-IQ4_XS | 88.91% | 0.101 | 1.60 |
 | GSQ-RCO IQ3_S | 87.69% | 0.144 | 1.98 |
 
-The route tail skip moves the answers by more than the quantization itself, so it is off by default for NVFP4
+(Removed in Strata-rdna3.) The route tail skip moves the answers by more than the quantization itself, so it is off by default for NVFP4
 experts. `STRATA_ROUTE_TAIL_SKIP=7` turns it on: +7-25% decode on the RTX 3060, +47-55% on the RTX 5070 (64 GB).
 
 Decode experts (`nvfp4_decode_bench`, 64 distinct experts per call, the share of the card's DRAM bandwidth):

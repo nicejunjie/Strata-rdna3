@@ -79,7 +79,7 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
         {"STRATA_HC_UPMIX", "1"}, {"STRATA_HEAD_MIX_MULTI", "1"}, {"STRATA_KV_HOST_DMA", "1"}, {"STRATA_PA_FAST", "1"},
         {"STRATA_PF_F16", "2"}, {"STRATA_PF_FUSED", "1"}, {"STRATA_PF_GEMM", "1"}, {"STRATA_PF_HCDOWN", "1"},
         {"STRATA_PF_NO_GATED", "1"}, {"STRATA_PF_PAD", "1"}, {"STRATA_QFUSE", "1"}, {"STRATA_QSA_ROWS", "1"},
-        {"STRATA_RDNA_Q6K", "1"}, {"STRATA_ROUTE_PUBLISH", "1"}, {"STRATA_ROUTE_TAIL_SKIP", "0"}, {"STRATA_STAGER_RING", "64"},
+        {"STRATA_RDNA_Q6K", "1"}, {"STRATA_ROUTE_PUBLISH", "1"}, {"STRATA_STAGER_RING", "64"},
         {"STRATA_TOPK_SPLIT_MIN", "98304"}, {"STRATA_VERIFY_QDEDUP", "1"}, {"STRATA_WAIT_FUSE", "1"},
     };
     if (tensor_parallel && n_devices >= 2) {   // tier B: the TP pair

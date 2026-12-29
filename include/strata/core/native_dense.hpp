@@ -46,6 +46,14 @@ public:
     /// [claude] q8xl-20261214: a loaded projection is BF16 (native_type 30, native_data = the arena's BF16 rows): its
     /// readers take the FP32-activation BF16 GEMV (q4_lite geometry builds only; false elsewhere)
     static bool bf16_served();
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-28] is this Q8_0 matrix read as the file stores it by the windows' kernels (hc_r8), its BF16 row in the pack never loaded?
+    /// (hyper-connection inject rows, the linear attention's alpha / beta, the last mixer; layers' down / up have their own rule)
+    static bool q8_as_stored(const std::string& name, int type, const std::vector<uint64_t>& shape);
+    /// `w`, or - where only the file's codes are on the card - `tmp` = `w` with a BF16 image made for the next matrix product on `stream`.
+    /// role: 0 down, 1 up, 2 inject, 3 alpha, 4 beta (one buffer each)
+    static const WeightRef* bf16_image(const WeightRef* w, WeightRef& tmp, int role, void* stream);
+#endif
     static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the
     /// resident copy, or - when the row was skipped - the Q8_0 copy dequantized into a per-stream scratch (`slot` 0 / 1:

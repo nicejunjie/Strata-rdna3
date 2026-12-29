@@ -3755,7 +3755,7 @@ def unsloth_default_env(family: str, model: str, hip: bool, in_budget: bool) -> 
     STRATA_MMQ_KQ=1 (the K-quant MMQ prompt kernels) for UD-Q5_K_XL and UD-Q6_K_XL, where its prompt-path KL is equal
     or better than the FP16 path's; UD-Q4_K_XL keeps it opt-in.  STRATA_HC_Q8=1 on CUDA for the UD-* files (the
     GGUF's own Q8_0 hyper-connection projections, closer to the file and faster; the GSQ-RCO packs are untouched).
-    STRATA_ROUTE_TAIL_SKIP=0 where every expert is in RAM (the skip costs KL there); the RAM-budget mode keeps it."""
+    (No STRATA_ROUTE_TAIL_SKIP any more: this engine never skips an expert.)"""
     env = {}
     if family != "unsloth":
         return env
@@ -3763,8 +3763,6 @@ def unsloth_default_env(family: str, model: str, hip: bool, in_budget: bool) -> 
         env["STRATA_MMQ_KQ"] = "1"
     if not hip and model.startswith("UD-"):
         env["STRATA_HC_Q8"] = "1"
-    if not in_budget:
-        env["STRATA_ROUTE_TAIL_SKIP"] = "0"
     return env
 
 

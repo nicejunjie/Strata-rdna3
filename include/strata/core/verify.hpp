@@ -702,7 +702,6 @@ private:
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
-    unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     /// #12: the window graph's launcher (launch_window): inline, or on its persistent worker when the launch may block
     /// (HIP, a graph that may not fit the hardware queue).  While a threaded launch is pending the stream cs_ is

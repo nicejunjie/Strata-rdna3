@@ -96,9 +96,31 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3 + 2] = seq[2];
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#define GDN_AB_W const GdnAbW
+// [claude 12-28] weights at .. at + 7 of an alpha / beta matrix: the load (Q8_0: the codes and their scale), then the numbers
+__device__ __forceinline__ uint4 ab_raw(const GdnAbW& w, size_t at) {
+    if (w.sc == nullptr) return __ldg(reinterpret_cast<const uint4*>(w.w + at));
+    const uint2 c = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(w.w) + at));
+    return make_uint4(c.x, c.y, w.sc[at >> 5], 0);
+}
+__device__ __forceinline__ void ab_open(const GdnAbW& w, const uint4 r, float (&v)[8]) {
+    if (w.sc == nullptr) {
+        const uint32_t x[4] = {r.x, r.y, r.z, r.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { v[2 * i] = __uint_as_float(x[i] << 16); v[2 * i + 1] = __uint_as_float(x[i] & 0xffff0000u); }
+        return;
+    }
+    const float d = __half2float(__ushort_as_half((unsigned short) r.z));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = d * (float) (int8_t) ((i < 4 ? r.x : r.y) >> (8 * (i & 3)));
+}
+#else
+#define GDN_AB_W const uint16_t* __restrict__
+#endif
 template <int MAX_T = kVerifyMaxT, bool EXACT_T = false>
-__device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
-                                                          const uint16_t* __restrict__ wb,
+__device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, GDN_AB_W wa,
+                                                          GDN_AB_W wb,
                                                           const float* __restrict__ dt,
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                           float* __restrict__ beta, int n, int h_v, int T) {
@@ -106,16 +128,26 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
     const int r = is_beta ? row - h_v : row;
+#if __has_include("strata/core/geometry_selected.hpp")
+    const GdnAbW wr = is_beta ? wb : wa;
+#else
     const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
+#endif
     float acc[MAX_T];
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
     for (int j = lane; j < n / 8; j += 32) {
+#if __has_include("strata/core/geometry_selected.hpp")
+        float wf[8];
+        ab_open(wr, ab_raw(wr, (size_t) r * n + 8 * (size_t) j), wf);
+        const float w0 = wf[0], w1 = wf[1], w2 = wf[2], w3 = wf[3], w4f = wf[4], w5 = wf[5], w6 = wf[6], w7 = wf[7];
+#else
         const uint4 wv = __ldg(w4 + j);
         const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
         const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
         const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
         const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#endif
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             if (!EXACT_T && t >= T) break;
@@ -148,8 +180,8 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
 }
 
 template <int MAX_T = kVerifyMaxT, bool EXACT_T = false>
-__global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
-                                                          const uint16_t* __restrict__ wb,
+__global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restrict__ x, GDN_AB_W wa,
+                                                          GDN_AB_W wb,
                                                           const float* __restrict__ dt,
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                           float* __restrict__ beta, int n, int h_v, int T) {
@@ -163,7 +195,7 @@ template <int MAX_T, bool EXACT_T>
 __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
-                                                        const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                        GDN_AB_W wa, GDN_AB_W wb,
                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
                                                         float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) { STRATA_KACQ();
     const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
@@ -179,8 +211,8 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
 // load of the lane is issued before the first fmaf (the runtime-bounded loop waited on each iteration's loads in turn:
 // 8 dependent round trips at n 2048).  The same fmaf sequence per accumulator and the same xor tree: bitwise.
 template <int N>
-__device__ __forceinline__ void gdn_ab_body_split1(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
-                                                   const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+__device__ __forceinline__ void gdn_ab_body_split1(const int bx, const float* __restrict__ x, GDN_AB_W wa,
+                                                   GDN_AB_W wb, const float* __restrict__ dt,
                                                    const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                    float* __restrict__ beta, int h_v) {
     static_assert(N % 256 == 0, "gdn_ab_body_split1: whole lane rounds");
@@ -189,11 +221,11 @@ __device__ __forceinline__ void gdn_ab_body_split1(const int bx, const float* __
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
     const int r = is_beta ? row - h_v : row;
-    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * N);
+    const GdnAbW wr = is_beta ? wb : wa;
     uint4 wv[IT];
     float4 xa[IT], xb[IT];
 #pragma unroll
-    for (int i = 0; i < IT; ++i) wv[i] = __ldg(w4 + lane + 32 * i);
+    for (int i = 0; i < IT; ++i) wv[i] = ab_raw(wr, (size_t) r * N + 8 * (lane + 32 * i));
 #pragma unroll
     for (int i = 0; i < IT; ++i) {
         const int j = lane + 32 * i;
@@ -203,11 +235,9 @@ __device__ __forceinline__ void gdn_ab_body_split1(const int bx, const float* __
     float a = 0.0f;
 #pragma unroll
     for (int i = 0; i < IT; ++i) {
-        const uint4 w = wv[i];
-        const float w0 = __uint_as_float(w.x << 16), w1 = __uint_as_float(w.x & 0xffff0000u);
-        const float w2 = __uint_as_float(w.y << 16), w3 = __uint_as_float(w.y & 0xffff0000u);
-        const float w4f = __uint_as_float(w.z << 16), w5 = __uint_as_float(w.z & 0xffff0000u);
-        const float w6 = __uint_as_float(w.w << 16), w7 = __uint_as_float(w.w & 0xffff0000u);
+        float wf[8];
+        ab_open(wr, wv[i], wf);
+        const float w0 = wf[0], w1 = wf[1], w2 = wf[2], w3 = wf[3], w4f = wf[4], w5 = wf[5], w6 = wf[6], w7 = wf[7];
         a = fmaf(w0, xa[i].x, a); a = fmaf(w1, xa[i].y, a);
         a = fmaf(w2, xa[i].z, a); a = fmaf(w3, xa[i].w, a);
         a = fmaf(w4f, xb[i].x, a); a = fmaf(w5, xb[i].y, a);
@@ -229,7 +259,7 @@ template <int N>
 __global__ void __launch_bounds__(S) q4f_conv_ab1_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
                                                          const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
                                                          float eps, int t_begin, bool commit, const float* __restrict__ x,
-                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                         GDN_AB_W wa, GDN_AB_W wb,
                                                          const float* __restrict__ dt, const float* __restrict__ ssm_a,
                                                          float* __restrict__ gate, float* __restrict__ beta, int h_v) { STRATA_KACQ();
     const int ab_blocks = (2 * h_v + 1) / 2;
@@ -251,7 +281,7 @@ template <int SPLIT_N = 0>   // [claude] q4dec3: SPLIT_N = n_embd: gdn_ab_body_s
 __global__ void __launch_bounds__(S) q4f_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
-                                                        const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                        GDN_AB_W wa, GDN_AB_W wb,
                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
                                                         float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) { STRATA_KACQ();
     const int ab_blocks = (2 * h_v + 1) / 2;
@@ -1478,8 +1508,8 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 }
 
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
-                       float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
-                       const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
+                       float eps, int n_tok, int t_begin, bool commit, const float* x, GdnAbW w_alpha,
+                       GdnAbW w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
                        int h_v, void* stream) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT || n_embd % 8 != 0 ||
         (commit && (n_tok != 1 || t_begin != 0))) {
@@ -1535,7 +1565,7 @@ template <int SPLIT_N = 0>
 __global__ void __launch_bounds__(S) q4f_conv_ab_groups_kernel(int conv_blocks, GdnConvGroups gr, const float* __restrict__ qkv,
                                                                const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
                                                                float eps, bool commit, const float* __restrict__ x,
-                                                               const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                               GDN_AB_W wa, GDN_AB_W wb,
                                                                const float* __restrict__ dt, const float* __restrict__ ssm_a,
                                                                float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) { STRATA_KACQ();
     const int ab_blocks = (2 * h_v + 1) / 2;
@@ -1563,7 +1593,7 @@ __global__ void __launch_bounds__(S) gdn_conv_groups_kernel(GdnConvGroups gr, co
 }
 
 void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
-                        float eps, bool commit, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
+                        float eps, bool commit, const float* x, GdnAbW w_alpha, GdnAbW w_beta, const float* dt,
                         const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream, int part) {
     if (!qkv || !conv_w || !h || channels % S != 0 || n_rows < 1 || n_rows > kVerifyMaxT || n_rows > 32 || n_embd % 8 != 0 ||
         groups.n < 1 || groups.n > kGdnSlotsMax) {
@@ -1671,7 +1701,7 @@ bool gdn_commit_slots(const GdnCommitSlots& g, int64_t state_stride, const float
 }
 #endif
 
-void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+void gdn_ab_multi(const float* x, GdnAbW w_alpha, GdnAbW w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
         strata::kernels::launch_failed("gdn_ab_multi: invalid arguments\n");

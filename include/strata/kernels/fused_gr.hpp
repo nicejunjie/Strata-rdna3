@@ -25,6 +25,11 @@ struct FusedGrArgs {
     const float* R = nullptr;          ///< (hc, n_embd), read by `down`; `up` updates it in place when apply
     float* R_out = nullptr;            ///< == R for the in-place update
     bool apply = false;                ///< fold the previous half's gr_write
+#if __has_include("strata/core/geometry_selected.hpp")
+    int up_bits = 0;                   ///< [claude 12-28] r8_up holds a GGUF's own matrix: 6 = Q6_K (rdna_gr_x6.cuh), 4 = Q4_K (rdna_gr_x4.cuh); 0 = int8 + fp16 scales
+    bool f32_act = false;              ///< [claude 12-28] r8_down / r8_up against the float activation (the last mixer: nothing rounded), not its int8 image
+    bool q8_inj = false;               ///< [claude 12-28] w_inject holds a GGUF's Q8_0 rows (int8 [hc][hc*n_embd] + fp16 scales, r8_down's layout), not BF16
+#endif
     const float* bo_prev = nullptr;    ///< that half's block output, n_embd
     const float* inj_prev = nullptr;   ///< that half's injection, hc
     const float* w_norm = nullptr;     ///< (hc * n_embd) f32
@@ -96,8 +101,23 @@ bool rdna_gr_wide_q8();   // [claude 12-19] the last rdna_gr_read_wide that ran 
 bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream);   // [claude 12-24] 17..32 rows in one launch (rdna_gr_once32.cuh); false = not taken
 #endif
 bool rdna_r8_scratch_init(long long elems);
+#if __has_include("strata/core/geometry_selected.hpp")
+bool rdna_r8_scratch_role(int role, long long elems);   // [claude 12-28] roles 2 inject, 3 alpha, 4 beta: their images' buffers, made at load
+#endif
 /// a BF16 image of an hc_r8 matrix (rows x cols, row-major as stored) in this device's scratch for `role` (0 down, 1 up)
 const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols, int role, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-28] a GGUF's Q6_K up projection (rows of 256: one superblock each) in rdna_gr_x6.cuh's layout, its bits moved and nothing else;
+/// unpack gives the file's bytes back (the loader compares them); the same BF16 image as above for the prompt path.
+size_t hc_x6_bytes(size_t rows);
+void hc_x6_pack(const uint8_t* src, size_t rows, uint8_t* out);
+void hc_x6_unpack(const uint8_t* in, size_t rows, uint8_t* src);
+const uint16_t* rdna_x6_to_bf16(const int8_t* x6, long long rows, int role, void* stream);
+size_t hc_x4_bytes(size_t rows);   // the same for Q4_K (rdna_gr_x4.cuh)
+void hc_x4_pack(const uint8_t* src, size_t rows, uint8_t* out);
+void hc_x4_unpack(const uint8_t* in, size_t rows, uint8_t* src);
+const uint16_t* rdna_x4_to_bf16(const int8_t* x4, long long rows, int role, void* stream);
+#endif
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                         unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
