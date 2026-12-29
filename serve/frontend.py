@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import hashlib
+import ast
 import json
 import logging
 import os
@@ -900,6 +901,77 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
     return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
 
 
+_JSON_NAMES = {str: "string", bool: "boolean", int: "integer", float: "number", dict: "object", list: "array", type(None): "null"}
+
+
+def param_types(schema, root=None, depth: int = 0) -> frozenset:
+    """[claude 12-28] The JSON types a parameter's schema allows (`type` as a name or a list, enum / const, anyOf / oneOf / allOf, a local
+    $ref); empty when it names none."""
+    if not isinstance(schema, dict) or depth > 8:
+        return frozenset()
+    t = schema.get("type")
+    if isinstance(t, str):
+        return frozenset((t,))
+    if isinstance(t, list):
+        return frozenset(x for x in t if isinstance(x, str))
+    if isinstance(schema.get("enum"), list):
+        return frozenset(_JSON_NAMES.get(type(x), "object") for x in schema["enum"])
+    if "const" in schema:
+        return frozenset((_JSON_NAMES.get(type(schema["const"]), "object"),))
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        node = root
+        for key in ref[2:].split("/"):
+            node = node.get(key.replace("~1", "/").replace("~0", "~")) if isinstance(node, dict) else None
+        return param_types(node, root, depth + 1)
+    for key in ("anyOf", "oneOf"):
+        if isinstance(schema.get(key), list):
+            kinds = [param_types(x, root, depth + 1) for x in schema[key]]
+            return frozenset().union(*kinds) if all(kinds) else frozenset()    # one that may be anything: nothing is known
+    if isinstance(schema.get("allOf"), list):
+        for x in schema["allOf"]:
+            kinds = param_types(x, root, depth + 1)
+            if kinds:
+                return kinds
+    return frozenset()
+
+
+def tool_param_types(schema) -> dict:
+    """A declared tool -> {parameter: its types}."""
+    params = (schema or {}).get("parameters") or {}
+    props = params.get("properties") if isinstance(params, dict) else None
+    return {k: param_types(v, params) for k, v in props.items()} if isinstance(props, dict) else {}
+
+
+_PY_WORDS = {"True": "true", "False": "false", "None": "null"}
+
+
+def param_value(value: str, types: frozenset = frozenset()):
+    """[claude 12-28] A tool parameter as the model wrote it -> its value.  A string stays the text it is.  Anything else is JSON - or Python's
+    spelling of it (True, None, {'a': 1}), which models write as well and llama.cpp reads: a client that asked for a boolean got
+    the string "True".  What is neither stays text."""
+    if types == {"string"}:
+        return value
+    word = value.strip()
+    if types and types <= {"string", "null"}:            # an optional string: "123" and "true" are text
+        return None if word in ("null", "None") else value
+    try:
+        return json.loads(value)
+    except ValueError:
+        pass
+    if types and "string" not in types:
+        if word in _PY_WORDS:
+            return json.loads(_PY_WORDS[word])
+        if "boolean" in types and word.lower() in ("true", "false"):
+            return word.lower() == "true"
+    if word[:1] in ("{", "["):
+        try:
+            return json.loads(_RawValue().piece(word, final=True)[1])
+        except ValueError:
+            pass
+    return value
+
+
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
@@ -909,7 +981,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         raise ValueError("malformed tool call: it does not begin with <function=NAME>")   # (no text of the reply: it goes to the log)
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
-    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    types = tool_param_types(schema)
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
@@ -922,14 +994,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = (props.get(pname) or {}).get("type")
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = param_value(value, types.get(pname, frozenset()))
     return ToolCall(name=name, arguments=args)
 
 
@@ -1022,12 +1087,28 @@ class _RawValue:
                 out.append(c)
                 i += 1
                 continue                            # a string goes out as it closes, never before
+            if c == "'":                            # [claude 12-28] Python's quotes (JSON has none): out as a JSON string, once whole
+                j = i + 1
+                while j < n and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= n and not final:
+                    return i, "".join(out)
+                word = text[i:j + 1]
+                try:
+                    word = json.dumps(ast.literal_eval(word.replace("\n", "\\n").replace("\r", "\\r")), ensure_ascii=False)
+                except (ValueError, SyntaxError):
+                    pass
+                out.append(word)
+                i = min(j + 1, n)
+                if not final:
+                    return i, "".join(out)
+                continue
             j = i
             while j < n and text[j] not in self.DELIM:
                 j += 1
             if j == n and not final:
                 return i, "".join(out)              # the scalar may still be arriving
-            out.append(text[i:j])
+            out.append(_PY_WORDS.get(text[i:j], text[i:j]))    # (True / False / None: Python's words for JSON's)
             i = j
             if not final:
                 return i, "".join(out)              # the scalar is whole; the delimiter goes next round
@@ -1043,6 +1124,7 @@ class OutputParser:
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        self.stypes = frozenset()    # the types the schema gives the parameter being streamed
         self.schemas = {t.get("name"): t for t in tools or []}
         # #804/#3075: in the answer too, a call counts only for a tool the request declared.  With tools declared a
         # call for another name stays text (the Responses spelling `namespace__tool` of a `namespace.tool` counts as
@@ -1297,8 +1379,7 @@ class OutputParser:
                 if raw_name != raw_name.strip() and name not in self.schemas:
                     return out
                 self.scall = ToolCall(name=name, arguments={})
-                props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-                self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+                self.sdeclared = tool_param_types(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -1314,7 +1395,8 @@ class OutputParser:
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
-                    if self.sdeclared.get(pname) == "string":
+                    self.stypes = self.sdeclared.get(pname, frozenset())
+                    if self.stypes == {"string"}:
                         args('"')
                         self.ss, self.sval_started = "str", False
                     else:
@@ -1351,6 +1433,16 @@ class OutputParser:
                 return out
             elif self.ss == "raw":
                 end = param_end(rest)
+                if self.sraw is None and self.stypes and self.stypes <= {"string", "null"}:
+                    # an optional string: null, or text that leaves the stream like any other string
+                    word = (rest[:end] if end >= 0 else rest).strip()
+                    tag = word[4:].lstrip() if word[:4] in ("null", "None") else "-"      # null, then a closing tag still arriving or unconfirmed
+                    if end < 0 and (any(w.startswith(word) for w in ("null", "None")) or tag.startswith(PARAM_END) or PARAM_END.startswith(tag)):
+                        return out
+                    if end < 0 or word not in ("null", "None"):
+                        args('"')
+                        self.ss, self.sval_started = "str", False
+                        continue
                 if end < 0:
                     if self.sraw is None:
                         head = rest.lstrip()
@@ -1385,11 +1477,7 @@ class OutputParser:
                     value = value[1:]
                 if value.endswith("\n"):
                     value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
-                args(json.dumps(v, ensure_ascii=False))
+                args(json.dumps(param_value(value, self.stypes), ensure_ascii=False))
                 self.sp += end + len(PARAM_END)
                 self.ss = "between"
             else:
