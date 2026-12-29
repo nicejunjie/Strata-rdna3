@@ -820,6 +820,22 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     return "unknown", None
 
 
+def unknown_tool_turn(source: str, wrote: str, declared) -> list[tuple[str, bool]] | None:
+    """[claude 12-29] The model has just written `<tool_call>\\n<function=WROTE>` for a tool that does not exist -> the text that closes the call, answers
+    it as an agent would (no such tool, these exist) and opens the model's next turn, in the template's own form: (text, may hold special tokens) pieces.
+    None: a template this does not know."""
+    if "Reasoning effort is set to" in source and "<function={function-name}>" in source:      # Qwen4 (serve/qwen4_dialect.py)
+        head, tail = "<|im_start|>tool\n", "\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    elif "<tool_response>" in source and "<|im_start|>" in source:
+        head, tail = "<|im_start|>user\n<tool_response>\n", "\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    else:
+        return None
+    names = ", ".join(str(d) for d in declared)
+    return [("\n</function>\n</tool_call><|im_end|>\n" + head, True),
+            (f"Error: there is no tool named {wrote}. Nothing was run. The available tools are: {names}. "
+             "Make the call again with the right tool and its own parameters.", False), (tail, True)]
+
+
 def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     """`tool_choice` -> the text that opens the call the reply must make, or None (the model decides).
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
@@ -1143,6 +1159,10 @@ class OutputParser:
         self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
                         if len(names) == 1 and alias not in self.schemas}
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
+        # [claude 12-29] ask_again (the server sets it): a call for a tool the request did not declare is not text yet.  The parser stops in front
+        # of it with `misnamed` = the name written; the server tells the model and lets it call again (drop_call()).
+        self.ask_again = False
+        self.misnamed: str | None = None
         self.unread_names: list[str] = []   # the names (first few) of those that named a tool the request did not declare
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
@@ -1732,6 +1752,10 @@ class OutputParser:
                             self.buf = self.buf[j:]
                         return out
                     if gt >= 0 and (nl < 0 or gt < nl) and not self._callable(after[len(FUNC_START):gt].strip()):
+                        wrote = after[len(FUNC_START):gt].strip()
+                        if self.ask_again:
+                            self.misnamed = wrote
+                            return out
                         self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
                         if len(self.unread_names) < 5:
                             self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
@@ -1797,6 +1821,11 @@ class OutputParser:
                 out += self._finish_call(body)
                 if batch and out[-1].kind == "tool_call":
                     self.state, self.lead = "call", False
+
+    def drop_call(self) -> None:
+        """The call for a tool that does not exist is not part of the reply."""
+        self.buf = self.buf[:self.buf.index(CALL_START)]
+        self.misnamed = None
 
     def finish(self, reason: str | None = None) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content; one that was
