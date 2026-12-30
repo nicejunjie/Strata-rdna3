@@ -85,7 +85,7 @@ __global__ void post(const float* residual, const float* __restrict__ block_out,
 // `post` for n tokens (blockIdx.y = token): the same expression per element
 __global__ void post_multi(const float* residual, const float* __restrict__ block_out,
                            const float* __restrict__ inject, float* output, int n_embd, int hc, float scale,
-                           long long r_stride, long long b_stride, long long i_stride) {
+                           long long r_stride, long long b_stride, long long i_stride) { STRATA_KACQ();
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(n_embd) * hc) return;
     const long long t = blockIdx.y;

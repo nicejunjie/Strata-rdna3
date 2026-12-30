@@ -4312,13 +4312,61 @@ constexpr int Q4F_SLOTS = 16, Q4F_GMAX = 256;
 struct Q4fCtr { unsigned ticket, done, pad[2]; unsigned grp[Q4F_GMAX]; };
 __device__ Q4fCtr q4f_ctr[Q4F_SLOTS];
 
+__device__ __forceinline__ void q4f_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ void q4f_store_release_wg() {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    // gfx11 GL0/GL1 are write-through to GL2: draining vscnt(0) + LDS barrier publishes all
+    // workgroup stores to GL2 (agent scope) without invalidating GL1/GL0 via buffer_gl1_inv/buffer_gl0_inv.
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+    q4f_lds_barrier();
+#else
+    __threadfence();
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ uint32_t q4f_ld_gl2_u32(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint64_t q4f_ld_gl2_u64(const uint64_t* p) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ float q4f_ld_gl2_f32(const float* p) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    return __uint_as_float(__hip_atomic_load(reinterpret_cast<const uint32_t*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+#else
+    return *p;
+#endif
+}
+
+template<bool GL2 = false>
 __device__ __forceinline__ void q4f_swiglu_group(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                                  block_q8_1* __restrict__ y, long long i0, long long i1) {
 #pragma clang fp contract(off)
+    (void) h;   // h is unused internal scratch in the persistent q4f kernels (Down reads hq only)
     for (long long i = i0 + threadIdx.x; i < i1; i += 256) {   // i1 - i0 = entries x n_ff, a multiple of 256: whole warps
-        const float g = gate[i];
-        const float xi = (g / (1.0f + __expf(-g))) * up[i];
-        h[i] = xi;
+        const float g = GL2 ? q4f_ld_gl2_f32(gate + i) : gate[i];
+        const float u = GL2 ? q4f_ld_gl2_f32(up + i) : up[i];
+        const float xi = (g / (1.0f + __expf(-g))) * u;
         float amax = fabsf(xi), sum = xi;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -4893,8 +4941,35 @@ bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
 // into two 16-lane half-warps on Down so all 32 lanes stay active with weights prefetched before the hq wait.
 __device__ __forceinline__ int q4fi_apply_sign4(uint32_t g, uint32_t nib) {
     const uint32_t bits = __umul24(nib, 0x00204081u) & 0x01010101u;
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    // gfx11: LLVM folds (bits << 8) - bits into quarter-rate v_mul_lo_u32(bits, 0xff);
+    // v_perm_b32 maps each 0x00/0x01 byte in bits to 0x00/0xFF in one full-rate cycle.
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, bits);
+#else
     const uint32_t m = (bits << 8) - bits;   // bits has bit 24 set, so cannot use __umul24
+#endif
     return (int) ((g ^ m) + bits);
+}
+__device__ __forceinline__ uint32_t q4fi_lds_grid(const uint32_t* __restrict__ s_grid, uint32_t byte_off) {
+    return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(s_grid) + byte_off);
+}
+__device__ __forceinline__ int2 q4fi_iq4nl_lut8(uint32_t q4) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    // Register-immediate kvalues_iq4nl lookup (bit-exact with get_int_from_table_16(..., kvalues_iq4nl)):
+    // -127, -104, -83, -65 | -49, -35, -22, -10 | 1, 13, 25, 38 | 53, 69, 89, 113
+    constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
+    const uint32_t qe = q4, qo = q4 >> 4;
+    const uint32_t se = qe & 0x07070707u, so = qo & 0x07070707u;
+    const uint32_t el = __builtin_amdgcn_perm(t1, t0, se);
+    const uint32_t ol = __builtin_amdgcn_perm(t1, t0, so);
+    const uint32_t eh = __builtin_amdgcn_perm(t3, t2, se);
+    const uint32_t oh = __builtin_amdgcn_perm(t3, t2, so);
+    const uint32_t me = ((qe >> 1) & 0x04040404u) | 0x03020100u;
+    const uint32_t mo = ((qo >> 1) & 0x04040404u) | 0x03020100u;
+    return make_int2((int) __builtin_amdgcn_perm(eh, el, me), (int) __builtin_amdgcn_perm(oh, ol, mo));
+#else
+    return get_int_from_table_16((int) q4, kvalues_iq4nl);
+#endif
 }
 __device__ __forceinline__ uint32_t q4fi_ksign8(uint32_t v7) {
     const uint32_t s7 = v7 & 0x7fu;
@@ -4957,6 +5032,50 @@ template<> struct Q4fIqGrid<19> : Q4fIqGrid<29> {};   // IQ1_S: the same code bo
 #endif
 template<int TY> struct Q4fIqFmt;
 template<> struct Q4fIqFmt<21> {   // IQ3_S
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+    struct Raw { q4fi_u2_t qs_v; uint32_t sg_v, meta; };
+    struct W { int g[8]; float dws; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq3_s* bq3 = reinterpret_cast<const block_iq3_s*>(vbq) + kbx;
+        const uint8_t* bp = reinterpret_cast<const uint8_t*>(bq3);
+        // Each 4-lane quad (sb & 3 == 0..3) shares the same 110B block_iq3_s:
+        // lane 0 loads d (off 0), lane 1 loads qh[0..3]/qh[4..7] (off 66/70), lanes 2..3 load scales[0..3] (off 106).
+        const int q = sb & 3;
+        const int meta_off = q == 0 ? 0 : (q == 1 ? (66 + (sb & 4)) : 106);
+        Raw r;
+        r.qs_v = *reinterpret_cast<const q4fi_u2a2*>(bq3->qs + sb * 8);
+        r.sg_v = *reinterpret_cast<const q4fi_u1a2*>(bq3->signs + sb * 4);
+        r.meta = *reinterpret_cast<const q4fi_u1a2*>(bp + meta_off);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) {
+        const uint32_t d_w  = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.meta, 0x00, 0xf, 0xf, false);
+        const uint32_t qh_w = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.meta, 0x55, 0xf, 0xf, false);
+        const uint32_t sc_w = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.meta, 0xAA, 0xf, 0xf, false);
+        const uint32_t qh = (qh_w >> (8 * (sb & 3))) & 0xffu;
+        const int ls = 1 + 2 * (int) ((sc_w >> (4 * sb)) & 0x0fu);
+        const uint32_t qx = raw.qs_v.x, qy = raw.qs_v.y, sg = raw.sg_v;
+        W w;
+        const uint32_t g0 = q4fi_lds_grid(s_grid, ((qx <<  2) & 0x3FCu) | ((qh << 10) & 0x400u));
+        const uint32_t g1 = q4fi_lds_grid(s_grid, ((qx >>  6) & 0x3FCu) | ((qh <<  9) & 0x400u));
+        const uint32_t g2 = q4fi_lds_grid(s_grid, ((qx >> 14) & 0x3FCu) | ((qh <<  8) & 0x400u));
+        const uint32_t g3 = q4fi_lds_grid(s_grid, ((qx >> 22) & 0x3FCu) | ((qh <<  7) & 0x400u));
+        const uint32_t g4 = q4fi_lds_grid(s_grid, ((qy <<  2) & 0x3FCu) | ((qh <<  6) & 0x400u));
+        const uint32_t g5 = q4fi_lds_grid(s_grid, ((qy >>  6) & 0x3FCu) | ((qh <<  5) & 0x400u));
+        const uint32_t g6 = q4fi_lds_grid(s_grid, ((qy >> 14) & 0x3FCu) | ((qh <<  4) & 0x400u));
+        const uint32_t g7 = q4fi_lds_grid(s_grid, ((qy >> 22) & 0x3FCu) | ((qh <<  3) & 0x400u));
+        w.g[0] = q4fi_apply_sign4(g0, (sg >>  0) & 0xfu);
+        w.g[1] = q4fi_apply_sign4(g1, (sg >>  4) & 0xfu);
+        w.g[2] = q4fi_apply_sign4(g2, (sg >>  8) & 0xfu);
+        w.g[3] = q4fi_apply_sign4(g3, (sg >> 12) & 0xfu);
+        w.g[4] = q4fi_apply_sign4(g4, (sg >> 16) & 0xfu);
+        w.g[5] = q4fi_apply_sign4(g5, (sg >> 20) & 0xfu);
+        w.g[6] = q4fi_apply_sign4(g6, (sg >> 24) & 0xfu);
+        w.g[7] = q4fi_apply_sign4(g7, (sg >> 28));
+        w.dws = __half2float(__ushort_as_half((uint16_t) (d_w & 0xffffu))) * (float) ls;
+        return w;
+    }
+#else
     struct Raw { q4fi_u2_t qs_v; uint32_t sg_v; uint8_t qh, sc_b; uint16_t d_bits; };
     struct W { int g[8]; float dws; };
     __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
@@ -4985,6 +5104,7 @@ template<> struct Q4fIqFmt<21> {   // IQ3_S
         w.dws = __half2float(__ushort_as_half(raw.d_bits)) * (float) ls;
         return w;
     }
+#endif
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
 #pragma clang fp contract(off)
         int sumi = 0;
@@ -5005,17 +5125,29 @@ template<> struct Q4fIqFmt<18> {   // IQ3_XXS
         return r;
     }
     __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
-        const uint8_t* q3 = reinterpret_cast<const uint8_t*>(&raw.q3_v);
+        const uint32_t qx = raw.q3_v.x, qy = raw.q3_v.y, aux = raw.aux32;
         W w;
-#pragma unroll
-        for (int l0 = 0; l0 < 8; l0 += 2) {
-            const uint32_t g0 = s_grid[q3[l0 + 0]];
-            const uint32_t g1 = s_grid[q3[l0 + 1]];
-            const uint32_t s8 = q4fi_ksign8(raw.aux32 >> (7 * l0 / 2));
-            w.g[l0 + 0] = q4fi_apply_sign4(g0, s8 & 0xfu);
-            w.g[l0 + 1] = q4fi_apply_sign4(g1, s8 >> 4);
-        }
-        w.ls = (int) (raw.aux32 >> 28);
+        const uint32_t g0 = q4fi_lds_grid(s_grid, (qx <<  2) & 0x3FCu);
+        const uint32_t g1 = q4fi_lds_grid(s_grid, (qx >>  6) & 0x3FCu);
+        const uint32_t g2 = q4fi_lds_grid(s_grid, (qx >> 14) & 0x3FCu);
+        const uint32_t g3 = q4fi_lds_grid(s_grid, (qx >> 22) & 0x3FCu);
+        const uint32_t g4 = q4fi_lds_grid(s_grid, (qy <<  2) & 0x3FCu);
+        const uint32_t g5 = q4fi_lds_grid(s_grid, (qy >>  6) & 0x3FCu);
+        const uint32_t g6 = q4fi_lds_grid(s_grid, (qy >> 14) & 0x3FCu);
+        const uint32_t g7 = q4fi_lds_grid(s_grid, (qy >> 22) & 0x3FCu);
+        const uint32_t s0 = (aux >>  0) & 0x7fu;
+        const uint32_t s1 = (aux >>  7) & 0x7fu;
+        const uint32_t s2 = (aux >> 14) & 0x7fu;
+        const uint32_t s3 = (aux >> 21) & 0x7fu;
+        w.g[0] = q4fi_apply_sign4(g0, s0 & 0xfu);
+        w.g[1] = q4fi_apply_sign4(g1, (s0 >> 4) | ((__popc(s0) & 1u) << 3));
+        w.g[2] = q4fi_apply_sign4(g2, s1 & 0xfu);
+        w.g[3] = q4fi_apply_sign4(g3, (s1 >> 4) | ((__popc(s1) & 1u) << 3));
+        w.g[4] = q4fi_apply_sign4(g4, s2 & 0xfu);
+        w.g[5] = q4fi_apply_sign4(g5, (s2 >> 4) | ((__popc(s2) & 1u) << 3));
+        w.g[6] = q4fi_apply_sign4(g6, s3 & 0xfu);
+        w.g[7] = q4fi_apply_sign4(g7, (s3 >> 4) | ((__popc(s3) & 1u) << 3));
+        w.ls = (int) (aux >> 28);
         w.dw = __half2float(__ushort_as_half(raw.d_bits));
         return w;
     }
@@ -5153,10 +5285,10 @@ template<> struct Q4fIqFmt<23> {   // IQ4_XS
     }
     __device__ static W decode(const Raw& raw, int sb, const uint32_t*) {
         W w;
-        w.v[0] = get_int_from_table_16((int) raw.qv.x, kvalues_iq4nl);
-        w.v[1] = get_int_from_table_16((int) raw.qv.y, kvalues_iq4nl);
-        w.v[2] = get_int_from_table_16((int) raw.qv.z, kvalues_iq4nl);
-        w.v[3] = get_int_from_table_16((int) raw.qv.w, kvalues_iq4nl);
+        w.v[0] = q4fi_iq4nl_lut8(raw.qv.x);
+        w.v[1] = q4fi_iq4nl_lut8(raw.qv.y);
+        w.v[2] = q4fi_iq4nl_lut8(raw.qv.z);
+        w.v[3] = q4fi_iq4nl_lut8(raw.qv.w);
         const int sl = (int) ((raw.hdr.y >> (8 * (sb >> 1))) & 0xffu);
         const int sh = (int) (raw.hdr.x >> 16);
         const int ls = ((sl >> (4 * (sb & 1))) & 0x0F) | (((sh >> (2 * sb)) & 0x03) << 4);
@@ -5241,17 +5373,24 @@ template<> struct Q4fIqFmt<19> {   // IQ1_S
         w.dw = __half2float(__ushort_as_half(raw.d_bits)) * (float) (((raw.qh_v >> 11) & 0x0E) + 1);
         return w;
     }
+    __device__ static float apply_u_sumy(const W& r, const int (&u)[8], float d8, int sumy) {
+#pragma clang fp contract(off)
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        return (r.dw * d8) * ((float) sumi + r.delta * (float) sumy);
+    }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
 #pragma clang fp contract(off)
-        int sumi = 0, sumy = 0;
+        int sumy = 0;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi); sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy); }
-        return (r.dw * d8) * ((float) sumi + r.delta * (float) sumy);
+        for (int j = 0; j < 8; ++j) sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy);
+        return apply_u_sumy(r, u, d8, sumy);
     }
 };
 template<> struct Q4fIqFmt<12> {   // Q4_K, for the files that pair it with a code-book gate/up: one lane a 32-weight sub-block, as every type here
     struct Raw { q4fi_u4_t lo, hi; uint32_t sc[3], dm; };
-    struct W { int g[8]; int sc, m; float d, dmin; };
+    struct W { int g[8]; uint32_t scm, dm; };
     __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
         const block_q4_K* b = reinterpret_cast<const block_q4_K*>(vbq) + kbx;
         const uint8_t* q = b->qs + 32 * (sb >> 1);
@@ -5272,25 +5411,151 @@ template<> struct Q4fIqFmt<12> {   // Q4_K, for the files that pair it with a co
         w.g[6] = (int) ((raw.hi.z >> sh) & 0x0F0F0F0Fu); w.g[7] = (int) ((raw.hi.w >> sh) & 0x0F0F0F0Fu);
         const int b = 8 * (sb & 3);   // the 6-bit scale and min of a sub-block (ggml's get_scale_min_k4)
         const int s0 = (int) (raw.sc[0] >> b) & 0xFF, s4 = (int) (raw.sc[1] >> b) & 0xFF, s8 = (int) (raw.sc[2] >> b) & 0xFF;
-        w.sc = sb < 4 ? (s0 & 63) : (s8 & 0xF) | ((s0 >> 6) << 4);
-        w.m  = sb < 4 ? (s4 & 63) : (s8 >> 4) | ((s4 >> 6) << 4);
-        w.d    = __half2float(__ushort_as_half((uint16_t) (raw.dm & 0xffffu)));
-        w.dmin = __half2float(__ushort_as_half((uint16_t) (raw.dm >> 16)));
+        const int sc = sb < 4 ? (s0 & 63) : (s8 & 0xF) | ((s0 >> 6) << 4);
+        const int m  = sb < 4 ? (s4 & 63) : (s8 >> 4) | ((s4 >> 6) << 4);
+        w.scm = (uint32_t) sc | ((uint32_t) m << 16);
+        w.dm  = raw.dm;
         return w;
+    }
+    __device__ static float apply_u_sumy(const W& r, const int (&u)[8], float d8, int sumy) {
+#pragma clang fp contract(off)
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        const int sc = (int) (r.scm & 0xffffu), m = (int) (r.scm >> 16);
+        const float d    = __half2float(__ushort_as_half((uint16_t) (r.dm & 0xffffu)));
+        const float dmin = __half2float(__ushort_as_half((uint16_t) (r.dm >> 16)));
+        return d8 * (d * (float) __mul24(sumi, sc) - dmin * (float) __mul24(sumy, m));
     }
     __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
 #pragma clang fp contract(off)
-        int sumi = 0, sumy = 0;
+        int sumy = 0;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi); sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy); }
-        return d8 * (r.d * (float) __mul24(sumi, r.sc) - r.dmin * (float) __mul24(sumy, r.m));
+        for (int j = 0; j < 8; ++j) sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy);
+        return apply_u_sumy(r, u, d8, sumy);
     }
 };
 #endif
 
-template<int TG, int RG, int NC>
-__device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[RG], const block_q8_1* __restrict__ s_b,
-                                            int kbx, int sb, float (&s)[RG][GRP_NC]) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+#define Q4FI_LD(NT, ptr) ([&]() __attribute__((always_inline)) { if constexpr (NT) return __builtin_nontemporal_load(ptr); else return *(ptr); }())
+#else
+#define Q4FI_LD(NT, ptr) (*(ptr))
+#endif
+
+// Fast gfx11 fetch/decode adapter for q4f_iq_kernel: supports non-temporal (slc dlc) streaming
+// weight loads and DPP-packed Raw structs without changing Q4fIqFmt<12>::Raw used by expert_any.cuh.
+template<int TY, bool NT> struct Q4fIqFast {
+    using Raw = typename Q4fIqFmt<TY>::Raw;
+    using W   = typename Q4fIqFmt<TY>::W;
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) { return Q4fIqFmt<TY>::fetch(vbq, kbx, sb); }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) { return Q4fIqFmt<TY>::decode(raw, sb, s_grid); }
+};
+#if defined(__HIP_PLATFORM_AMD__) && defined(__GFX11__)
+template<bool NT> struct Q4fIqFast<21, NT> {   // IQ3_S
+    using Raw = typename Q4fIqFmt<21>::Raw;
+    using W   = typename Q4fIqFmt<21>::W;
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq3_s* bq3 = reinterpret_cast<const block_iq3_s*>(vbq) + kbx;
+        const uint8_t* bp = reinterpret_cast<const uint8_t*>(bq3);
+        const int q = sb & 3;
+        const int meta_off = q == 0 ? 0 : (q == 1 ? (66 + (sb & 4)) : 106);
+        Raw r;
+        r.qs_v = Q4FI_LD(NT, reinterpret_cast<const q4fi_u2a2*>(bq3->qs + sb * 8));
+        r.sg_v = Q4FI_LD(NT, reinterpret_cast<const q4fi_u1a2*>(bq3->signs + sb * 4));
+        r.meta = Q4FI_LD(NT, reinterpret_cast<const q4fi_u1a2*>(bp + meta_off));
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) {
+        return Q4fIqFmt<21>::decode(raw, sb, s_grid);
+    }
+};
+template<bool NT> struct Q4fIqFast<18, NT> {   // IQ3_XXS
+    using Raw = typename Q4fIqFmt<18>::Raw;
+    using W   = typename Q4fIqFmt<18>::W;
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq3_xxs* bq3 = reinterpret_cast<const block_iq3_xxs*>(vbq) + kbx;
+        Raw r;
+        r.q3_v   = Q4FI_LD(NT, reinterpret_cast<const q4fi_u2a2*>(bq3->qs + sb * 8));
+        r.aux32  = Q4FI_LD(NT, reinterpret_cast<const q4fi_u1a2*>(bq3->qs + 64 + sb * 4));
+        r.d_bits = Q4FI_LD(NT, reinterpret_cast<const uint16_t*>(&bq3->d));
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) {
+        return Q4fIqFmt<18>::decode(raw, sb, s_grid);
+    }
+};
+template<bool NT> struct Q4fIqFast<23, NT> {   // IQ4_XS: 2-lane DPP hdr (-1 VGPR/row, 2x fewer hdr bytes)
+    struct Raw { q4fi_u4_t qv; uint32_t hdr; };
+    using W = typename Q4fIqFmt<23>::W;
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq4_xs* bq4 = reinterpret_cast<const block_iq4_xs*>(vbq) + kbx;
+        Raw r;
+        r.qv  = Q4FI_LD(NT, reinterpret_cast<const q4fi_u4a4*>(bq4->qs + sb * 16));
+        r.hdr = Q4FI_LD(NT, reinterpret_cast<const uint32_t*>(bq4) + (sb & 1));
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t*) {
+        W w;
+        w.v[0] = q4fi_iq4nl_lut8(raw.qv.x);
+        w.v[1] = q4fi_iq4nl_lut8(raw.qv.y);
+        w.v[2] = q4fi_iq4nl_lut8(raw.qv.z);
+        w.v[3] = q4fi_iq4nl_lut8(raw.qv.w);
+        const uint32_t hx = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.hdr, 0x00, 0xf, 0xf, false);
+        const uint32_t hy = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.hdr, 0x55, 0xf, 0xf, false);
+        const int sl = (int) ((hy >> (8 * (sb >> 1))) & 0xffu);
+        const int sh = (int) (hx >> 16);
+        const int ls = ((sl >> (4 * (sb & 1))) & 0x0F) | (((sh >> (2 * sb)) & 0x03) << 4);
+        w.dws = __half2float(__ushort_as_half((uint16_t) (hx & 0xffffu))) * (float) (ls - 32);
+        return w;
+    }
+};
+#if __has_include("strata/core/geometry_selected.hpp")
+template<bool NT> struct Q4fIqFast<12, NT> {   // Q4_K: coalesced 16B/lane qs + 2-lane DPP swap + 4-lane DPP hdr (-28 VGPRs @ RD=4!)
+    struct Raw { q4fi_u4_t q16; uint32_t hdr; };
+    using W = typename Q4fIqFmt<12>::W;
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_q4_K* b = reinterpret_cast<const block_q4_K*>(vbq) + kbx;
+        Raw r;
+        r.q16 = Q4FI_LD(NT, reinterpret_cast<const q4fi_u4a4*>(b->qs + sb * 16));
+        r.hdr = Q4FI_LD(NT, reinterpret_cast<const uint32_t*>(b) + (sb & 3));
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t*) {
+        const uint32_t px = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.q16.x, 0xB1, 0xf, 0xf, false);
+        const uint32_t py = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.q16.y, 0xB1, 0xf, 0xf, false);
+        const uint32_t pz = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.q16.z, 0xB1, 0xf, 0xf, false);
+        const uint32_t pw = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.q16.w, 0xB1, 0xf, 0xf, false);
+        const bool odd = (sb & 1) != 0;
+        const uint32_t lx = odd ? px : raw.q16.x, ly = odd ? py : raw.q16.y;
+        const uint32_t lz = odd ? pz : raw.q16.z, lw = odd ? pw : raw.q16.w;
+        const uint32_t hx = odd ? raw.q16.x : px, hy = odd ? raw.q16.y : py;
+        const uint32_t hz = odd ? raw.q16.z : pz, hw = odd ? raw.q16.w : pw;
+        const int sh = 4 * (sb & 1);
+        W w;
+        w.g[0] = (int) ((lx >> sh) & 0x0F0F0F0Fu); w.g[1] = (int) ((ly >> sh) & 0x0F0F0F0Fu);
+        w.g[2] = (int) ((lz >> sh) & 0x0F0F0F0Fu); w.g[3] = (int) ((lw >> sh) & 0x0F0F0F0Fu);
+        w.g[4] = (int) ((hx >> sh) & 0x0F0F0F0Fu); w.g[5] = (int) ((hy >> sh) & 0x0F0F0F0Fu);
+        w.g[6] = (int) ((hz >> sh) & 0x0F0F0F0Fu); w.g[7] = (int) ((hw >> sh) & 0x0F0F0F0Fu);
+        const uint32_t dm  = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.hdr, 0x00, 0xf, 0xf, false);
+        const uint32_t sc0 = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.hdr, 0x55, 0xf, 0xf, false);
+        const uint32_t sc1 = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.hdr, 0xAA, 0xf, 0xf, false);
+        const uint32_t sc2 = (uint32_t) __builtin_amdgcn_update_dpp(0, (int) raw.hdr, 0xFF, 0xf, 0xf, false);
+        const int b = 8 * (sb & 3);
+        const int s0 = (int) (sc0 >> b) & 0xFF, s4 = (int) (sc1 >> b) & 0xFF, s8 = (int) (sc2 >> b) & 0xFF;
+        const int sc = sb < 4 ? (s0 & 63) : (s8 & 0xF) | ((s0 >> 6) << 4);
+        const int m  = sb < 4 ? (s4 & 63) : (s8 >> 4) | ((s4 >> 6) << 4);
+        w.scm = (uint32_t) sc | ((uint32_t) m << 16);
+        w.dm  = dm;
+        return w;
+    }
+};
+#endif
+#endif
+
+template<int TG, int RG, int Q0, int R, int NC>
+__device__ __forceinline__ void q4fi_gu_acc_slice(const typename Q4fIqFmt<TG>::W (&w)[R], const block_q8_1* __restrict__ s_b,
+                                                  int kbx, int sb, float (&s)[RG][GRP_NC]) {
 #pragma unroll
     for (int cc = 0; cc < NC; ++cc) {
         const block_q8_1* b8 = s_b + cc * 64 + kbx * 8 + sb;
@@ -5299,9 +5564,26 @@ __device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[
 #pragma unroll
         for (int j = 0; j < 8; ++j) u[j] = qp[j];
         const float d8 = __low2float(b8->ds);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (TG == 12 || TG == 19) {
+            int sumy = 0;
 #pragma unroll
-        for (int q = 0; q < RG; ++q) s[q][cc] += Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+            for (int j = 0; j < 8; ++j) sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy);
+#pragma unroll
+            for (int q = 0; q < R; ++q) s[Q0 + q][cc] += Q4fIqFmt<TG>::apply_u_sumy(w[q], u, d8, sumy);
+        } else
+#endif
+        {
+#pragma unroll
+            for (int q = 0; q < R; ++q) s[Q0 + q][cc] += Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+        }
     }
+}
+
+template<int TG, int RG, int NC>
+__device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[RG], const block_q8_1* __restrict__ s_b,
+                                            int kbx, int sb, float (&s)[RG][GRP_NC]) {
+    q4fi_gu_acc_slice<TG, RG, 0, RG, NC>(w, s_b, kbx, sb, s);
 }
 
 template<int TD, int RD, int NC>
@@ -5321,13 +5603,30 @@ __device__ __forceinline__ void q4fi_dn_acc_store(const typename Q4fIqFmt<TD>::W
 #pragma unroll
         for (int j = 0; j < 8; ++j) u[j] = qp[j];
         const float d8 = __low2float(b8->ds);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (TD == 12 || TD == 19) {
+            int sumy = 0;
 #pragma unroll
-        for (int q = 0; q < RD; ++q) {
-            float term = Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+            for (int j = 0; j < 8; ++j) sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy);
+#pragma unroll
+            for (int q = 0; q < RD; ++q) {
+                float term = Q4fIqFmt<TD>::apply_u_sumy(w[q], u, d8, sumy);
 #if defined(__HIPCC__)
-            asm("" : "+v"(term));   // no product joined with the sum's first add: that would differ by the number of columns (NC)
+                asm("" : "+v"(term));   // no product joined with the sum's first add: that would differ by the number of columns (NC)
 #endif
-            s[q][cc] = term;
+                s[q][cc] = term;
+            }
+        } else
+#endif
+        {
+#pragma unroll
+            for (int q = 0; q < RD; ++q) {
+                float term = Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+#if defined(__HIPCC__)
+                asm("" : "+v"(term));   // no product joined with the sum's first add: that would differ by the number of columns (NC)
+#endif
+                s[q][cc] = term;
+            }
         }
     }
     static_assert(RD == 4, "q4fi_dn_acc_store expects RD == 4");
@@ -5341,21 +5640,26 @@ __device__ __forceinline__ void q4fi_dn_acc_store(const typename Q4fIqFmt<TD>::W
     if (cc < NC) out[(size_t) ent_dst[e + cc] * Q4F_H + r0 + 16 * q] = sum;
 }
 
-template<int TG, int TD, int RG, int RD>
-__global__ void __launch_bounds__(256) q4f_iq_kernel(
+template<int TG, int TD, int RG, int RD, bool KACQ = false, bool NT = true>
+__global__ void __launch_bounds__(256)
+q4f_iq_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
     const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
     NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up, float* __restrict__ h, block_q8_1* __restrict__ hq,
-    float* __restrict__ out, Q4fCtr* __restrict__ c) {
+    float* __restrict__ out, Q4fCtr* __restrict__ c, int lag) { STRATA_KACQ_IF(KACQ);
+    static_assert(sizeof(block_q8_1) == 36, "q4f_iq_kernel expects 36-byte block_q8_1");
     constexpr int WG = Q4fIqGrid<TG>::WORDS;
     constexpr int WD = (TG == TD) ? 0 : Q4fIqGrid<TD>::WORDS;
     __shared__ uint32_t s_grid_g[WG > 0 ? WG : 1] __attribute__((aligned(16)));
     __shared__ uint32_t s_grid_d[WD > 0 ? WD : 1] __attribute__((aligned(16)));
-    __shared__ block_q8_1 s_b[GRP_NC * 64];
-    __shared__ int s_t, s_last;
+    __shared__ __align__(16) block_q8_1 s_b[GRP_NC * 64];
+    __shared__ int s_t[2], s_last;
+    const bool w0 = threadIdx.x < 32;
+    unsigned nxt = 0;
+    if (w0) nxt = atomicAdd(&c->ticket, 1u);
     if constexpr (WG > 0) Q4fIqGrid<TG>::stage(s_grid_g, (int) threadIdx.x);
     if constexpr (WD > 0) Q4fIqGrid<TD>::stage(s_grid_d, (int) threadIdx.x);
-    if constexpr (WG > 0 || WD > 0) __syncthreads();
+    if constexpr (WG > 0 || WD > 0) q4f_lds_barrier();
     const uint32_t* gg = WG > 0 ? s_grid_g : nullptr;
     const uint32_t* gd = (TG == TD) ? gg : (WD > 0 ? s_grid_d : nullptr);
 
@@ -5363,23 +5667,40 @@ __global__ void __launch_bounds__(256) q4f_iq_kernel(
     constexpr int ngu = (2 * Q4F_FF) / (GU_ROWS * RG);
     constexpr int nd  = Q4F_H / (16 * RD);
     const int tot_gu = G * ngu, tot = tot_gu + G * nd;
+    const int eff_lag = (lag > 0 && lag < G) ? lag : 0;
+    const int z1_end = eff_lag * ngu;
+    const int z2_end = z1_end + (G - eff_lag) * (nd + ngu);
     constexpr unsigned U = Q4F_WV;
-    const bool w0 = threadIdx.x < 32;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    unsigned nxt = 0;
-    if (w0) nxt = atomicAdd(&c->ticket, 1u);
+    int par = 0;
     for (;;) {
-        __syncthreads();
         if (w0) {
             const int cur = (int) (__builtin_amdgcn_readfirstlane(nxt) / U);
-            s_t = cur;
+            s_t[par] = cur;
             if (cur < tot) nxt = atomicAdd(&c->ticket, 1u);
         }
-        __syncthreads();
-        const int t = s_t;
+        q4f_lds_barrier();
+        const int t = s_t[par];
+        par ^= 1;
         if (t >= tot) break;
-        if (t < tot_gu) {
-            const int g = t / ngu, bx = t - g * ngu;
+        bool is_gu;
+        int g, bx;
+        if (eff_lag == 0) {
+            is_gu = t < tot_gu;
+            if (is_gu) { g = t / ngu; bx = t - g * ngu; }
+            else       { const int u = t - tot_gu; g = u / nd; bx = u - g * nd; }
+        } else if (t < z1_end) {
+            is_gu = true; g = t / ngu; bx = t - g * ngu;
+        } else if (t < z2_end) {
+            const int u = t - z1_end;
+            const int k = u / (nd + ngu), rem = u - k * (nd + ngu);
+            if (rem < nd) { is_gu = false; g = k; bx = rem; }
+            else          { is_gu = true;  g = k + eff_lag; bx = rem - nd; }
+        } else {
+            const int u = t - z2_end;
+            is_gu = false; g = (G - eff_lag) + u / nd; bx = u - (u / nd) * nd;
+        }
+        if (is_gu) {
             const int row0 = bx * GU_ROWS * RG + warp;
             const uint8_t* blob = q4x_gptr(grp_ptr[g]);
             const uint8_t* wr[RG];
@@ -5396,25 +5717,26 @@ __global__ void __launch_bounds__(256) q4f_iq_kernel(
             const int kbx0 = lane >> 3, kbx1 = (lane + 32) >> 3, sb = lane & 7;
             for (int e = e0; e < e1; e += GRP_NC) {
                 const int n = min(GRP_NC, e1 - e);
-                typename Q4fIqFmt<TG>::Raw raw0[RG], raw1[RG];
-#pragma unroll
-                for (int q = 0; q < RG; ++q) raw0[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx0, sb);
-                __syncthreads();
-                for (int i = threadIdx.x; i < n * 64; i += 256) {
-                    const int cc = i >> 6, jj = i & 63;
-                    memcpy(&s_b[cc * 64 + jj], &X[(size_t) ent_tok[e + cc] * 64 + jj], sizeof(block_q8_1));
+                if (e != e0) q4f_lds_barrier();
+                for (int cc = 0; cc < n; ++cc) {
+                    const q4fi_u4a4* x16 = reinterpret_cast<const q4fi_u4a4*>(&X[(size_t) ent_tok[e + cc] * 64]);
+                    if (threadIdx.x < 144)
+                        reinterpret_cast<q4fi_u4a4*>(s_b)[cc * 144 + (int) threadIdx.x] = x16[threadIdx.x];
                 }
-                __syncthreads();
+                typename Q4fIqFast<TG, NT>::Raw raw0[RG], raw1[RG];
+#pragma unroll
+                for (int q = 0; q < RG; ++q) raw0[q] = Q4fIqFast<TG, NT>::fetch(wr[q], kbx0, sb);
+                q4f_lds_barrier();
                 float s[RG][GRP_NC];
 #pragma unroll
                 for (int q = 0; q < RG; ++q)
 #pragma unroll
                     for (int cc = 0; cc < GRP_NC; ++cc) s[q][cc] = 0.0f;
-                typename Q4fIqFmt<TG>::W w[RG];
+                typename Q4fIqFast<TG, NT>::W w[RG];
 #pragma unroll
-                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFmt<TG>::decode(raw0[q], sb, gg);
+                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFast<TG, NT>::decode(raw0[q], sb, gg);
 #pragma unroll
-                for (int q = 0; q < RG; ++q) raw1[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx1, sb);
+                for (int q = 0; q < RG; ++q) raw1[q] = Q4fIqFast<TG, NT>::fetch(wr[q], kbx1, sb);
                 switch (n) {
                     case 1: q4fi_gu_acc<TG, RG, 1>(w, s_b, kbx0, sb, s); break;
                     case 2: q4fi_gu_acc<TG, RG, 2>(w, s_b, kbx0, sb, s); break;
@@ -5422,7 +5744,7 @@ __global__ void __launch_bounds__(256) q4f_iq_kernel(
                     default: q4fi_gu_acc<TG, RG, 4>(w, s_b, kbx0, sb, s); break;
                 }
 #pragma unroll
-                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFmt<TG>::decode(raw1[q], sb, gg);
+                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFast<TG, NT>::decode(raw1[q], sb, gg);
                 switch (n) {
                     case 1: q4fi_gu_acc<TG, RG, 1>(w, s_b, kbx1, sb, s); break;
                     case 2: q4fi_gu_acc<TG, RG, 2>(w, s_b, kbx1, sb, s); break;
@@ -5438,58 +5760,91 @@ __global__ void __launch_bounds__(256) q4f_iq_kernel(
                         if (j / GRP_NC == q && cc < n) (upq[q] ? up : gate)[(size_t) (e + cc) * Q4F_FF + rr[q]] = sum;
                 }
             }
-            __threadfence();
-            __syncthreads();
+            q4f_store_release_wg();
             if (w0) s_last = __builtin_amdgcn_readfirstlane(atomicAdd(&c->grp[g], 1u)) / U == (unsigned) (ngu - 1);
-            __syncthreads();
+            q4f_lds_barrier();
             if (s_last) {
-                __threadfence();
-                q4f_swiglu_group(gate, up, h, hq, (long long) e0 * Q4F_FF, (long long) e1 * Q4F_FF);
-                __threadfence();
-                __syncthreads();
+                q4f_swiglu_group<true>(gate, up, h, hq, (long long) e0 * Q4F_FF, (long long) e1 * Q4F_FF);
+                q4f_store_release_wg();
                 if (w0) atomicAdd(&c->grp[g], 1u);
             }
         } else {
-            const int u = t - tot_gu, g = u / nd, bx = u - g * nd;
             const int half = lane >> 4, k = lane & 15;
             const int kbx = k >> 3, sb = k & 7;
             const int r0 = bx * (16 * RD) + warp * 2 + half;
             const uint8_t* blob = q4x_gptr(grp_ptr[g]);
-            typename Q4fIqFmt<TD>::Raw raw[RD];
+            // Every warp checks c->grp[g] directly (with LAG=0, already ready -> single GL2 hit,
+            // saving a workgroup barrier and avoiding a VMEM FIFO stall behind weight DRAM loads).
+            while ((unsigned) __builtin_amdgcn_readfirstlane(__hip_atomic_load(&c->grp[g], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) <
+                   (unsigned) (ngu + 1) * U)
+                __builtin_amdgcn_s_sleep(1);
+            if constexpr (TD == 12) {
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                if (e0 < e1) {
+                    const int n0 = min(GRP_NC, e1 - e0);
+                    const uint64_t* hq64 = reinterpret_cast<const uint64_t*>(&hq[(size_t) e0 * 16]);
+                    uint64_t* sb64 = reinterpret_cast<uint64_t*>(s_b);
+                    for (int i = (int) threadIdx.x; i < n0 * 72; i += 256)
+                        sb64[i] = q4f_ld_gl2_u64(hq64 + i);
+                    typename Q4fIqFast<TD, NT>::Raw raw[RD];
 #pragma unroll
-            for (int q = 0; q < RD; ++q) {
-                const uint8_t* wr = blob + L.down_off + (size_t) (r0 + 16 * q) * L.d_row;
-                raw[q] = Q4fIqFmt<TD>::fetch(wr, kbx, sb);
-            }
-            typename Q4fIqFmt<TD>::W w[RD];
+                    for (int q = 0; q < RD; ++q) {
+                        const uint8_t* wr = blob + L.down_off + (size_t) (r0 + 16 * q) * L.d_row;
+                        raw[q] = Q4fIqFast<TD, NT>::fetch(wr, kbx, sb);
+                    }
+                    q4f_lds_barrier();
+                    typename Q4fIqFast<TD, NT>::W w[RD];
 #pragma unroll
-            for (int q = 0; q < RD; ++q) w[q] = Q4fIqFmt<TD>::decode(raw[q], sb, gd);
-            if (w0)
-                while ((unsigned) __builtin_amdgcn_readfirstlane(__hip_atomic_load(&c->grp[g], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) <
-                       (unsigned) (ngu + 1) * U)
-                    __builtin_amdgcn_s_sleep(1);
-            __syncthreads();
-            __threadfence();
-            const int e0 = grp_start[g], e1 = grp_start[g + 1];
-            for (int e = e0; e < e1; e += GRP_NC) {
-                const int n = min(GRP_NC, e1 - e);
-                if (e != e0) __syncthreads();
-                for (int i = threadIdx.x; i < n * 16; i += 256) {
-                    const int cc = i >> 4, jj = i & 15;
-                    memcpy(&s_b[cc * 16 + jj], &hq[(size_t) (e + cc) * 16 + jj], sizeof(block_q8_1));
+                    for (int q = 0; q < RD; ++q) w[q] = Q4fIqFast<TD, NT>::decode(raw[q], sb, gd);
+                    for (int e = e0; e < e1; e += GRP_NC) {
+                        const int n = min(GRP_NC, e1 - e);
+                        if (e != e0) {
+                            q4f_lds_barrier();
+                            const uint64_t* hq_e = reinterpret_cast<const uint64_t*>(&hq[(size_t) e * 16]);
+                            for (int i = (int) threadIdx.x; i < n * 72; i += 256)
+                                sb64[i] = q4f_ld_gl2_u64(hq_e + i);
+                            q4f_lds_barrier();
+                        }
+                        switch (n) {
+                            case 1: q4fi_dn_acc_store<TD, RD, 1>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                            case 2: q4fi_dn_acc_store<TD, RD, 2>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                            case 3: q4fi_dn_acc_store<TD, RD, 3>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                            default: q4fi_dn_acc_store<TD, RD, 4>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                        }
+                    }
                 }
-                __syncthreads();
-                switch (n) {
-                    case 1: q4fi_dn_acc_store<TD, RD, 1>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
-                    case 2: q4fi_dn_acc_store<TD, RD, 2>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
-                    case 3: q4fi_dn_acc_store<TD, RD, 3>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
-                    default: q4fi_dn_acc_store<TD, RD, 4>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+            } else {
+                typename Q4fIqFast<TD, NT>::Raw raw[RD];
+#pragma unroll
+                for (int q = 0; q < RD; ++q) {
+                    const uint8_t* wr = blob + L.down_off + (size_t) (r0 + 16 * q) * L.d_row;
+                    raw[q] = Q4fIqFast<TD, NT>::fetch(wr, kbx, sb);
+                }
+                asm volatile("" ::: "memory");
+                typename Q4fIqFast<TD, NT>::W w[RD];
+#pragma unroll
+                for (int q = 0; q < RD; ++q) w[q] = Q4fIqFast<TD, NT>::decode(raw[q], sb, gd);
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                uint32_t* sb32 = reinterpret_cast<uint32_t*>(s_b);
+                for (int e = e0; e < e1; e += GRP_NC) {
+                    const int n = min(GRP_NC, e1 - e);
+                    if (e != e0) q4f_lds_barrier();
+                    const uint32_t* hq32 = reinterpret_cast<const uint32_t*>(&hq[(size_t) e * 16]);
+                    for (int i = (int) threadIdx.x; i < n * 144; i += 256)
+                        sb32[i] = q4f_ld_gl2_u32(hq32 + i);
+                    q4f_lds_barrier();
+                    switch (n) {
+                        case 1: q4fi_dn_acc_store<TD, RD, 1>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                        case 2: q4fi_dn_acc_store<TD, RD, 2>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                        case 3: q4fi_dn_acc_store<TD, RD, 3>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                        default: q4fi_dn_acc_store<TD, RD, 4>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                    }
                 }
             }
         }
     }
+    q4f_store_release_wg();
     if (w0) {
-        __threadfence();
         if (__builtin_amdgcn_readfirstlane(atomicAdd(&c->done, 1u)) / U == gridDim.x - 1) {
             for (int g = (int) threadIdx.x; g < G; g += 32) atomicExch(&c->grp[g], 0u);
             __threadfence();
@@ -5501,16 +5856,31 @@ __global__ void __launch_bounds__(256) q4f_iq_kernel(
     }
 }
 
-template<int TG, int TD, int RG = (TG == 29 ? 2 : 4), int RD = 4>
+template<int TG, int TD, int RG = (TG == 29 ? 2 : 4), int RD = 4, bool KACQ = false, bool NT = true>
 bool q4f_iq_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                    const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
     if (cap_groups > Q4F_GMAX) return false;
     Q4fCtr* c = q4f_slot(s);
     if (c == nullptr) return false;
+    static const int occ_cap = q4e_env("STRATA_Q4F_IQ_OCC_CAP", 1);
+    static const int lag_env = q4e_env("STRATA_Q4F_IQ_LAG", 0);
+    static const int res_blocks = []() {
+        int dev = 0, sm = 0, bpc = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm <= 0) return 0;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&bpc, reinterpret_cast<const void*>(q4f_iq_kernel<TG, TD, RG, RD, KACQ, NT>), 256, 0) != hipSuccess || bpc <= 0) return 0;
+#else
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpc, q4f_iq_kernel<TG, TD, RG, RD, KACQ, NT>, 256, 0) != cudaSuccess || bpc <= 0) return 0;
+#endif
+        return sm * bpc;
+    }();
+    int max_blk = blocks;
+    if (occ_cap != 0 && res_blocks > 0 && res_blocks < max_blk) max_blk = res_blocks;
     const int64_t tiles = cap_groups * ((2 * L.n_ff) / (GU_ROWS * RG) + L.n_embd / (16 * RD));
-    const unsigned nb = (unsigned) std::min<int64_t>(blocks, tiles);
-    q4f_iq_kernel<TG, TD, RG, RD><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c);
+    const unsigned nb = (unsigned) std::min<int64_t>(max_blk, tiles);
+    q4f_iq_kernel<TG, TD, RG, RD, KACQ, NT><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c, lag_env);
     return true;
 }
 
@@ -5518,13 +5888,21 @@ template<int TG, int TD>
 bool q4f_iq_launch_rg(int rg_mode, const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                       const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
-    // rg_mode: 0 = adaptive (RG=2 for T=1..7 where finer tiles + lower VGPRs win; RG=4 for T=8 where tile count saturates), 2 or 4 = forced
-    const bool use_rg2 = (TG == 29) || (rg_mode == 2) || (rg_mode == 0 && cap_groups <= 56);
+    // rg_mode: 2 (default) = RG=2 (6 blks/WGP = 288 CTAs at W1..W8), 0 = adaptive, 3 = RG=2 for IQ3 at T=8, 4 = forced RG=4
+    const bool use_rg2 = (TG == 29) || (rg_mode == 2) || (rg_mode == 3 && (cap_groups <= 56 || TG == 21 || TG == 18)) || (rg_mode == 0 && cap_groups <= 56);
+    static const bool kacq = q4e_env("STRATA_Q4F_IQ_KACQ", 1) != 0;
+    constexpr bool kHotPair = (TG == 23 && TD == 12) || (TG == 21 && TD == 23) || (TG == 18 && TD == 21) || (TG == 21 && TD == 12);
     if constexpr (TG == 29) {
-        return q4f_iq_launch<29, TD, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+        return q4f_iq_launch<29, TD, 2, 4, false, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+    } else if constexpr (kHotPair) {
+        if (kacq && use_rg2) {
+            return q4f_iq_launch<TG, TD, 2, 4, true, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+        }
+        return use_rg2 ? q4f_iq_launch<TG, TD, 2, 4, false, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
+                       : q4f_iq_launch<TG, TD, 4, 4, false, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
     } else {
-        return use_rg2 ? q4f_iq_launch<TG, TD, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
-                       : q4f_iq_launch<TG, TD, 4, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+        return use_rg2 ? q4f_iq_launch<TG, TD, 2, 4, false, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
+                       : q4f_iq_launch<TG, TD, 4, 4, false, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
     }
 }
 
@@ -5538,7 +5916,7 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
                      lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
     static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
                      q4f_max = q4e_env("STRATA_Q4F_MAX", STRATA_Q4F_MAX_DEFAULT), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
-                     q4f_iq3 = q4e_env("STRATA_Q4F_IQ3", 1), q4f_iq3_rg = q4e_env("STRATA_Q4F_IQ3_RG", 0),
+                     q4f_iq3 = q4e_env("STRATA_Q4F_IQ3", 1), q4f_iq3_rg = q4e_env("STRATA_Q4F_IQ3_RG", 2),
                      q4f_q8 = q4e_env("STRATA_Q4F_Q8", 1);   // [claude 12-13] q8port: 0 = Q8_0 experts on the generic kernels
 #if __has_include("strata/core/geometry_selected.hpp")
     static const bool kQ4fQ4kDown = q4e_env("STRATA_Q4F_Q4KD", 1) != 0;

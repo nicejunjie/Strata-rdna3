@@ -42,7 +42,7 @@ std::atomic<bool> enabled{false};
 template<bool ZADD = false, bool GATED = false>
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
                         const float* __restrict__ shared, float* __restrict__ output,
-                        int64_t n_embd, int k, const float* __restrict__ sg = nullptr) {
+                        int64_t n_embd, int k, const float* __restrict__ sg = nullptr) { STRATA_KACQ();
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
@@ -78,22 +78,24 @@ __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float*
     output4 += tk * n4;
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
-    const float w0 = __ldg(weights + 0);
-    const float4 p0 = parts4[c4];
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+    float w[KU];
+#pragma unroll
+    for (int expert = 0; expert < KU; ++expert) w[expert] = __ldg(weights + expert);
+    float4 p[KU];
+#pragma unroll
+    for (int expert = 0; expert < KU; ++expert) p[expert] = parts4[int64_t(expert) * n4 + c4];
+    const float4 sh = shared4[c4];
+    float4 sum = make_float4(p[0].x * w[0], p[0].y * w[0], p[0].z * w[0], p[0].w * w[0]);
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
-        const float w = __ldg(weights + expert);
-        const float4 p = parts4[int64_t(expert) * n4 + c4];
         // the documented contract spelled out: the first product rounded, then one FMA per expert in order. Left to the
         // compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from the
         // scalar one, native_multi_parity)
-        sum.x = fmaf(p.x, w, sum.x);
-        sum.y = fmaf(p.y, w, sum.y);
-        sum.z = fmaf(p.z, w, sum.z);
-        sum.w = fmaf(p.w, w, sum.w);
+        sum.x = fmaf(p[expert].x, w[expert], sum.x);
+        sum.y = fmaf(p[expert].y, w[expert], sum.y);
+        sum.z = fmaf(p[expert].z, w[expert], sum.z);
+        sum.w = fmaf(p[expert].w, w[expert], sum.w);
     }
-    const float4 sh = shared4[c4];
     sum.x += sh.x;
     sum.y += sh.y;
     sum.z += sh.z;
@@ -300,7 +302,7 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
     if (k == KU && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_k10_vec4<<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        combine_k10_vec4<<<unsigned((n4 + 63) / 64), 64, 0, static_cast<cudaStream_t>(stream)>>>(
             reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
             reinterpret_cast<float4*>(output), n4);
     } else {
@@ -333,7 +335,7 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
     if (k == KU && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_k10_vec4<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        combine_k10_vec4<<<dim3(unsigned((n4 + 63) / 64), (unsigned) n_tok), 64, 0, static_cast<cudaStream_t>(stream)>>>(
             reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
             reinterpret_cast<float4*>(output), n4);
     } else {
