@@ -298,6 +298,26 @@ order give the same replies under any load.  Suffix drafts stay (copying a 4K-to
 `benchmarks/` context-sweep: `--warmups N` sends exactly N warm-up requests.  Without it the count follows the measured speed (until
 two agree within 5 %), and the engine learns across requests, so replies of two runs compare only with a fixed count.
 
+## Optional shared-expert WMMA on one RX 7900 XTX
+
+Set `STRATA_Q4_RSHARED_WMMA=1` before starting the engine to try 16-row integer WMMA tiles in
+the fused resident router and shared expert. The switch is off by default. It applies to 5–8
+verification columns, 2048 input and output features, 512 hidden features and exactly one visible
+HIP device (gfx1100). Partial and peer-send plans keep the existing path. `STRATA_Q80_WMMA=0`
+also disables these tiles. A column here is a token in a launch. The number of simultaneous
+requests can be different.
+
+To check a HIP `q4_lite` build, replace `build` with its build directory. The test uses synthetic
+inputs and needs no model. It checks which grid HIP captured, routing, and bitwise agreement
+with the separate shared-expert kernels for widths 1–8. Set `Q4S_BENCH=1` to time the fused
+launch in isolation.
+
+```sh
+cmake --build build --target hip_q4_shared_test
+STRATA_Q4_SHEXP_ROWS=8 STRATA_Q4_RSHARED_WMMA=0 build/hip_q4_shared_test --scalar
+STRATA_Q4_SHEXP_ROWS=8 STRATA_Q4_RSHARED_WMMA=1 build/hip_q4_shared_test --wmma
+```
+
 ## Concurrent requests
 
 Two cards, UD-Q4_K_M and UD-IQ4_XS, up to 16 concurrent requests, each with up to 256K tokens. (UD-Q8_K_XL: see [its section](#ud-q8_k_xl-2026-12-14).)
