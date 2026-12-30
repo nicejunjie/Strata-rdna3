@@ -37,7 +37,9 @@ python -m tools.nemochonk.serve_nc \
 ```
 
 Add `--expert-profile <file>` when a mixed expert profile is available. Use
-`STRATA_API_KEY` to require bearer authentication on the API routes.
+`STRATA_API_KEY` to require bearer authentication on the API routes. The server
+binds `127.0.0.1` by default; pass `--host 0.0.0.0` only on a trusted network
+and keep an API key configured. `smoke.py` sends `STRATA_API_KEY` when set.
 
 Check the UI, telemetry, model list, JSON chat and streaming reasoning with:
 

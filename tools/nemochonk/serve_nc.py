@@ -81,6 +81,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8095)
     parser.add_argument("--ctx", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=256)
@@ -101,9 +102,9 @@ def main():
         svc = NemoService(engine, tok)
         svc.api_key = server.api_key_of(os.environ.get("STRATA_API_KEY", ""))
         try:
-            with server.serve(svc, host="127.0.0.1", port=args.port) as httpd:
+            with server.serve(svc, host=args.host, port=args.port) as httpd:
                 signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-                print(f"NemoChonk ready at http://127.0.0.1:{httpd.server_port}", flush=True)
+                print(f"NemoChonk ready at http://{args.host}:{httpd.server_port}", flush=True)
                 try:
                     stopped.wait()
                 finally:

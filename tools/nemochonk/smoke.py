@@ -1,15 +1,20 @@
 """Live test for a local NemoChonk instance started by serve_nc."""
 import json
+import os
 import sys
 import urllib.request
 
 
 def smoke(port):
     root = f"http://127.0.0.1:{port}"
+    api_key = os.environ.get("STRATA_API_KEY", "")
 
     def open_path(path, data=None):
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(root + path, data=json.dumps(data).encode() if data else None,
-                                     headers={"Content-Type": "application/json"})
+                                     headers=headers)
         return urllib.request.urlopen(req, timeout=120)
 
     for path in ("/", "/health", "/props", "/metrics", "/v1/models"):
