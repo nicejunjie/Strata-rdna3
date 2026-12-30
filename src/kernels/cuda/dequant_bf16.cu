@@ -290,14 +290,18 @@ bool dequant_wide_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (g_dequant_wide >= 0) return g_dequant_wide != 0;
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40) and sm_86 (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%, bitwise)
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes: sm_61 (Tesla P40), sm_86 (RTX 3060 / A4000), and HIP gfx1100 (RX 7900 XTX, coalesced Q4_K/Q5_K/Q6_K/IQ4_XS dequant, bitwise)
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     if (!per_dev[dev]) {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        per_dev[dev] = (major == 11 && minor == 0) ? 2 : 1;
+#else
         per_dev[dev] = (major == 6 && minor == 1) || (major == 8 && minor == 6) ? 2 : 1;
+#endif
     }
     return per_dev[dev] == 2;
 }
