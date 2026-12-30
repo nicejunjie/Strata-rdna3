@@ -925,6 +925,7 @@ cudaError_t Verifier::commit_exec(cudaGraphExec_t graph) {
 cudaError_t Verifier::commit_launch(cudaGraphExec_t graph) {
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (last_batch_) return stream_op([graph, this] { return commit_exec(graph); });
+    if (od_ != nullptr) return stream_op([graph, this] { return od_->launch_watched(graph); });
 #endif
     cudaStream_t s = cs_;
     return stream_op([graph, s] { return cudaGraphLaunch(graph, s); });
