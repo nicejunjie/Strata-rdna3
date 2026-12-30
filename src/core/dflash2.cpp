@@ -8,6 +8,7 @@
 #include "strata/core/record.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/own_dispatch_mark.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -34,6 +35,18 @@
 #include "strata/core/own_dispatch.hpp"   // [claude] q4aql: the round graphs' own-packet dispatch
 #define DF2_EXEC (use_full_ ? exec_full_ : exec_)
 #define DF2_HEAD_ROWS (use_full_ && n_full_ > 0 ? n_full_ : n_dvocab_)
+namespace strata::kernels {
+bool df2_gemm_kv_ring_multi(int L, const Df2Mat* ks, const Df2Mat* vs, const float* const* gks, float* const* krings, float* const* vrings,
+                            const void* xq_in, const float* xd_in, int n_in, int ncols, const int32_t* pos, const float* table,
+                            int slots, float eps, uint32_t* cnt, void* stream);
+bool df2_gemm_swiglu_quant_v2(const Df2Mat& gate, const Df2Mat& up, const void* xq_in, const float* xd_in, int n_in,
+                              void* xq, float* xd, void* stream);
+bool df2_gemm_conv_rms_quant(const Df2Mat& m, const void* xq_in, const float* xd_in, int n_in, const float* dyn, int dyn_stride,
+                             const float* base, float* h, const float* gamma, float* xn, int H, int group, float eps,
+                             uint32_t* cnt, float* ss_buf, void* xq_out, float* xd_out, void* stream,
+                             void* xq_q81_out = nullptr, bool* did_q81 = nullptr);
+bool df2_solo_head_q6k(int head_type, const void* w, const void* x_q81, float* logits, int n_in, int rows, int ncols, void* stream);
+}  // namespace strata::kernels
 #else
 #define DF2_EXEC exec_
 #define DF2_HEAD_ROWS n_dvocab_
@@ -291,10 +304,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         }
     }
     // the draft round runs while the verifier's async commit still has work on the card: a high-priority stream keeps it from queueing behind that
-    // (CUDA by default; on HIP only with STRATA_DF2_PRIO=1, where the engine's other streams keep the default priority)
+    // (CUDA and HIP gfx1100 by default; STRATA_DF2_PRIO=0/1 overrides, where the engine's other streams keep the default priority)
     int prio_lo = 0, prio_hi = 0;
 #if defined(STRATA_USE_HIP)
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
+    const bool hi_prio = [&] {
+        if (const char* e = std::getenv("STRATA_DF2_PRIO"); e && e[0]) return e[0] != '0';
+        hipDeviceProp_t prop{};
+        return hipGetDeviceProperties(&prop, device_) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
+    }();
     if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
     if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
         hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
@@ -330,8 +347,9 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const size_t B = kRows;
+    const size_t kv_stride = B * (size_t) NKV_ * (size_t) HD_;
     bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&rt_ctx_, B * 128) && dev(&rt_blk_, B * 128) &&
-              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
+              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, (size_t) L_ * kv_stride) && dev(&vc_, (size_t) L_ * kv_stride) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
               dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) dyn_stride_) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, (size_t) kernels::kDf2MaxChunks * (size_t) std::max(NH_ * kRows, 8 * 32) * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
@@ -560,19 +578,38 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
         const int tap_n = (int) taps_.size() * N_;
         df2_rope_table(d_meta_ + 0, n, theta_, rt_ctx_, cs);
         stamp("df2_rope_table");
+        own_dispatch_mark(cs);   // disjoint from rt_ctx_; both drain at gemm:fc
         df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs);
         stamp("df2_quant_rows");
         gemm({"fc.weight"}, {fcy_}, n, cs, xqc_, xdc_);
         stamp("gemm:fc");
         df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, N_, eps_, xqc_, xdc_, cs);
         stamp("df2_rms_quant");
+#if __has_include("strata/core/geometry_selected.hpp")
+        const size_t kv_stride = (size_t) kRows * (size_t) NKV_ * (size_t) HD_;
+        if (fused_ && (fmask_ & 8) && !fork_ && L_ <= 8) {
+            Df2Mat ks[8], vs[8];
+            const float* gks[8];
+            for (int l = 0; l < L_; ++l) {
+                const std::string p = "layers." + std::to_string(l) + ".";
+                ks[l] = mat(p + "self_attn.k_proj.weight", kc_ + (size_t) l * kv_stride);
+                vs[l] = mat(p + "self_attn.v_proj.weight", vc_ + (size_t) l * kv_stride);
+                gks[l] = f32(p + "self_attn.k_norm.weight");
+            }
+            if (df2_gemm_kv_ring_multi(L_, ks, vs, gks, kring_, vring_, xqc_, xdc_, N_, n, d_meta_ + 0, rt_ctx_, kRing, eps_, fcnt_ + 256, cs)) {
+                stamp("gemm_kv_ring_multi");
+                return true;
+            }
+        }
+#endif
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
 #if __has_include("strata/core/geometry_selected.hpp")
             if (fused_ && (fmask_ & 8)) {   // [claude] q4dfuse: k / v and the ring write in one launch
-                df2_gemm_kv_ring(mat(kp, kc_), mat(vp, vc_), xqc_, xdc_, N_, n, f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l],
-                                 kRing, eps_, fcnt_ + 256, cs);
+                if (l > 0 && !fork_) own_dispatch_mark(cs);
+                df2_gemm_kv_ring(mat(kp, kc_ + (size_t) l * kv_stride), mat(vp, vc_ + (size_t) l * kv_stride), xqc_, xdc_, N_, n,
+                                 f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l], kRing, eps_, fcnt_ + 256 + l * 16, cs);
                 stamp("gemm_kv_ring");
                 if (fork_) cudaEventRecord(ev_ctx_[l], cs);
                 continue;
@@ -601,8 +638,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
     using namespace kernels;
     try {
         const int B = kRows;
+        if (!fork_ && !skip_part("ctx")) own_dispatch_mark(cs);   // disjoint from kv_ring (d_meta_ drained at record_context)
         df2_rope_table(d_meta_ + 8, B, theta_, rt_blk_, cs);
         stamp("df2_rope_table");
+        own_dispatch_mark(cs);   // disjoint from rt_blk_ (and kv_ring); all drain at df2_rms_quant
         embed_(d_meta_ + 24, B, h_, cs);
         stamp("embed_");
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
@@ -610,6 +649,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude] q4dfuse: 9 launches a layer instead of 14 (GEMM + its elementwise step fused, bitwise the same); the planar activations
         // alternate between xqp_ (A) and xqp2_ (B) so a fused launch never writes what its GEMM still reads
+        bool fused_q81 = false;
         for (int l = 0; fused_ && l < DF2_LAYERS(L_); ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const float* base_a = f32(p + "attention_conv.base_kernel");
@@ -629,27 +669,42 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);
             df2_attention_gqa(NKV_, NH_ / NKV_, qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, round_window_, part_, xqp_, xdp_, cs);   // -> A
             stamp("df2_attention");
-            gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
-            stamp("gemm:o_proj");
-            df2_conv_rms_quant(o_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_,
-                               xdp_, cs);   // -> A
+            if (!df2_gemm_conv_rms_quant(mat(p + "self_attn.o_proj.weight", o_), xqp_, xdp_, N_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_a + 2 * N_, h_,
+                                         f32(p + "post_attention_layernorm.weight"), xn_, N_, group_, eps_, fcnt_ + 456, reinterpret_cast<float*>(fcnt_ + 448),
+                                         xqp_, xdp_, cs)) {
+                gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
+                stamp("gemm:o_proj");
+                df2_conv_rms_quant(o_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_,
+                                   xdp_, cs);   // -> A
+            }
             stamp("df2_conv_rms_quant");
             if (fmask_ & 1) df2_gemm_conv_quant(mat(mkp, dyn_), xqp_, xdp_, N_, xn_, base_m, N_, group_, xqp2_, xdp2_, cs);   // A -> B
             else { gemm({mkp.c_str()}, {dyn_}, B, cs, xqp_, xdp_); df2_conv_quant(xn_, dyn_, dyn_stride_, base_m, B, N_, group_, xqp2_, xdp2_, cs); }
             stamp("gemm_conv_quant");
             const std::string gp = p + "mlp.gate_proj.weight", up = p + "mlp.up_proj.weight";
-            if (fmask_ & 4) df2_gemm_swiglu_quant(mat(gp, gate_), mat(up, up_), xqp2_, xdp2_, N_, fcnt_, xqp_, xdp_, cs);   // B -> A
-            else { gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp2_, xdp2_); df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs); }
+            if (!df2_gemm_swiglu_quant_v2(mat(gp, gate_), mat(up, up_), xqp2_, xdp2_, N_, xqp_, xdp_, cs)) {
+                if (fmask_ & 4) df2_gemm_swiglu_quant(mat(gp, gate_), mat(up, up_), xqp2_, xdp2_, N_, fcnt_, xqp_, xdp_, cs);   // B -> A
+                else { gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp2_, xdp2_); df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs); }
+            }
             stamp("gemm_swiglu_quant");
-            gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs, xqp_, xdp_);
-            stamp("gemm:mlp.down_proj");
-            const std::string next_gamma = l + 1 < DF2_LAYERS(L_) ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
-            df2_conv_rms_quant(mlp_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < DF2_LAYERS(L_) ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_,
-                               cs);   // -> A
+            const bool last_l = (l + 1 == DF2_LAYERS(L_));
+            const std::string next_gamma = !last_l ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
+            bool did_q81 = false;
+            if (!df2_gemm_conv_rms_quant(mat(p + "mlp.down_proj.weight", mlp_), xqp_, xdp_, I_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_m + 2 * N_, h_,
+                                         f32(next_gamma), !last_l ? xn_ : fn_, N_, group_, eps_, fcnt_ + 456, reinterpret_cast<float*>(fcnt_ + 448),
+                                         xqp_, xdp_, cs, last_l ? static_cast<void*>(xq_) : nullptr, &did_q81)) {
+                gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs, xqp_, xdp_);
+                stamp("gemm:mlp.down_proj");
+                df2_conv_rms_quant(mlp_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_m + 2 * N_, h_, f32(next_gamma), !last_l ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_,
+                                   cs);   // -> A
+            } else if (last_l && did_q81) {
+                fused_q81 = true;
+            }
             stamp("df2_conv_rms_quant");
         }
         for (int l = 0; !fused_ && l < DF2_LAYERS(L_); ++l) {
 #else
+        const bool fused_q81 = false;
         for (int l = 0; l < L_; ++l) {
 #endif
             const std::string p = "layers." + std::to_string(l) + ".";
@@ -688,11 +743,16 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + dyn_stride_ / 2, dyn_stride_, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < DF2_LAYERS(L_) ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
-        native_quantize_q8_1(fn_ + N_, xq_, N_, kDrafts, cs);   // rows 1..7, the head's format
-        df2_quant_rows(fn_ + N_, N_, kDrafts, xqp_, xdp_, cs);   // and the selector projection's
+        if (!fused_q81) native_quantize_q8_1(fn_ + N_, xq_, N_, kDrafts, cs);   // rows 1..7, the head's format
+        // Last layer's conv_rms_quant / gemm_wide_crq already wrote bit-exact planar Q8 of fn_[0..7] into xqp_/xdp_,
+        // so rows 1..7 already live at xqp_ + N_ / xdp_ + N_ / 32 (both 64B+ aligned); skip redundant quant_rows launch.
+        const bool reuse_fn_q = DF2_LAYERS(L_) > 0 && (fused_ || !skip_part("small"));
+        const uint8_t* sel_xq = reuse_fn_q ? (xqp_ + N_) : xqp_;
+        const float* sel_xd = reuse_fn_q ? (xdp_ + N_ / 32) : xdp_;
+        if (!reuse_fn_q) df2_quant_rows(fn_ + N_, N_, kDrafts, xqp_, xdp_, cs);   // and the selector projection's
 #if __has_include("strata/core/geometry_selected.hpp")
         if (wide_ && !use_full_) {   // [claude 12-15] the wide head: the head, top-k and selector run after every slot's round (draft_many)
-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, xqp_, xdp_);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, sel_xq, sel_xd);
             return true;
         }
 #endif
@@ -712,12 +772,18 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         } else
 #endif
         {
-        if (!skip_part("head")) native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) DF2_HEAD_ROWS, kDrafts, cs);
+        if (!skip_part("head")) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (!df2_solo_head_q6k(head_type_, head_w_, xq_, logits_, N_, (int) DF2_HEAD_ROWS, kDrafts, cs))
+#endif
+                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) DF2_HEAD_ROWS, kDrafts, cs);
+        }
         stamp("native_mmvq");
         df2_topk(logits_, (int) DF2_HEAD_ROWS, dvocab_, kDrafts, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         }
-        gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, xqp_, xdp_);
+        own_dispatch_mark(cs);   // runs beside 7-block topk_merge (sel_xq/sel_xd ready since last layer); both drain at df2_select
+        gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, sel_xq, sel_xd);
         stamp("gemm:candidate_selector.hidden_projection");
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, kDrafts, d_meta_ + 16, out_tok_,
@@ -745,6 +811,14 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
 #endif
     static const bool fork_on = [] { const char* e = std::getenv("STRATA_DF2_FORK"); return e && e[0] ? e[0] == '1' : fork_default; }();
     fork_ = fork_on && prof_ == nullptr && cs2_ != nullptr;
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    static const bool od_marks_on = [] {
+        const char* v = std::getenv("STRATA_DF2_OD_MARKS"), *w = std::getenv("STRATA_OD_BESIDE");
+        return !(v && v[0] == '0') && !(w && w[0] == '0');
+    }();
+    struct MarksGuard { ~MarksGuard() { strata::kernels::own_dispatch_marks(false); } } marks_guard;
+    strata::kernels::own_dispatch_marks(od_marks_on && own_dispatch_enabled() && !shared_ && prof_ == nullptr && !fork_);
+#endif
     if (fork_) {
         cudaEventRecord(ev_fork_, cs_);
         cudaStreamWaitEvent(cs2_, ev_fork_, 0);
@@ -1575,8 +1649,8 @@ bool Dflash2Drafter::set_wide(int idx, uint64_t stride, int64_t max_rows, std::s
             return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess && cudaMemset(*p, 0, n * sizeof(T)) == cudaSuccess;
         };
         bool ok = dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) &&
-                  dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) &&
-                  dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) && dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) dyn_stride_) &&
+                  dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, (size_t) L_ * B * NKV_ * HD_) &&
+                  dev(&vc_, (size_t) L_ * B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) && dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) dyn_stride_) &&
                   dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
                   dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) &&
                   dev(&mlp_, B * N_) && dev(&part_, (size_t) kernels::kDf2MaxChunks * (size_t) std::max(NH_ * kRows, 8 * 32) * 130) && dev(&fn_, B * N_);
