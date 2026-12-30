@@ -35,3 +35,12 @@ The prefill design of `ncx/ncx_expert_bw_big.inc` (one expert-grouped block-scal
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+## Krater benchmark prompts (MIT)
+
+The prompt files under `rdna3/nemochonk-tp/tools/fixtures/krater/prompts` are test
+inputs copied from the public Krater benchmark workload at
+https://github.com/syntstar/krater (snapshot `1058033972`). They contain excerpts of
+Krater source code as prompt text and are not part of the engine. Krater is MIT
+licensed, Copyright (c) 2026 Jesús Gulfo; the licence text is the same as the MIT
+licence reproduced above.
