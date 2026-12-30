@@ -18,10 +18,15 @@ __device__ __forceinline__ X6View x6_view(const int8_t* x, size_t rows) {
     return {p, reinterpret_cast<const uint32_t*>(p + rows * kX6P), reinterpret_cast<const uint16_t*>(p + rows * (kX6P + 16))};
 }
 /// Quarter q of a row into the first six of w's eight words; its four scales and d.
+template <bool NT = true>
 __device__ __forceinline__ void x6_load(const X6View& v, size_t row, int q, uint2 (&w)[8], uint32_t& s, uint32_t& d) {
-    const uint2* const a = reinterpret_cast<const uint2*>(v.p + row * kX6P + 48 * q);
+    const uint4* const a = reinterpret_cast<const uint4*>(v.p + row * kX6P + 48 * q);
 #pragma unroll
-    for (int u = 0; u < 6; ++u) w[u] = ntload2(a + u);
+    for (int u = 0; u < 3; ++u) {
+        const uint4 t = NT ? ntload(a + u) : a[u];
+        w[2 * u] = make_uint2(t.x, t.y);
+        w[2 * u + 1] = make_uint2(t.z, t.w);
+    }
     s = v.s[row * 4 + q];
     d = v.d[row];
 }
