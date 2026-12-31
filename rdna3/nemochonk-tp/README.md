@@ -43,6 +43,13 @@ tests, including 13 that execute GPU code.
 
 ## Run
 
+> **Checked by the maintainers (2026-12-31, 2x RX 7900 XTX 24 GiB):** the spilled setting
+> (`STRATA_NC_TP_SPILL=32`, `STRATA_NC_TP_SPILL_STAGE=16`, `STRATA_NC_SPILL_DECODE_RING=1`, chunk 192,
+> profile C, no MTP) passed chat, a 32K-token prompt and the server in `tools/nemochonk`. The resident setting
+> below ran out of VRAM while loading, and phase residency failed on the first decode
+> (`phase pool hipMemSetAccess(ext) failed: invalid argument`). This engine is a community contribution and is
+> not part of the Qwen4 / Flash-Next release tests.
+
 Measure a short resident request (profile C, chunk 256, no expert spill):
 
 ```sh
