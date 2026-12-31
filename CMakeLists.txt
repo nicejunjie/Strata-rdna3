@@ -2634,6 +2634,12 @@ if(STRATA_ENABLE_HIP)
   target_link_libraries(hip_peer_rows_transport_test PRIVATE strata_kernels strata_core ${_strata_gpu_runtime_target})
 endif()
 
+# GPU parity check for the resident Qwen4 shared expert. Run explicitly on gfx1100.
+if(STRATA_ENABLE_HIP AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+  add_executable(hip_q4_shared_test EXCLUDE_FROM_ALL tests/hip/q4_shared_test.cpp)
+  target_link_libraries(hip_q4_shared_test PRIVATE strata_engine)
+endif()
+
 # Optional RDNA3 selection path imported from xyzzing/Strata.
 set(STRATA_ROCWMMA_INCLUDE_DIR "" CACHE PATH "rocWMMA include directory for optional gfx1100 QSA selection")
 if(STRATA_ENABLE_HIP AND STRATA_ROCWMMA_INCLUDE_DIR)

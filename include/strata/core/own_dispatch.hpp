@@ -84,6 +84,11 @@ inline bool own_dispatch_log() {
     static const bool on = [] { const char* v = std::getenv("STRATA_OWN_DISPATCH_LOG"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// Re-probe `stream_` when ROCm dynamic graph queue collision resolution migrates `stream_` off `q_`.
+inline bool own_dispatch_reprobe_enabled() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_OWN_DISPATCH_REPROBE"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
 
 // [claude 12-24] STRATA_OWN_DISPATCH_PROF=PREFIX: every packet of a replayed window carries a signal of its own, whose start / end stamps
 // the packet processor writes; after 200 windows of one graph the per-packet means go to PREFIX.cardN.gM.csv (index, kernel, grid, group,
@@ -127,10 +132,28 @@ public:
     OwnDispatch& operator=(const OwnDispatch&) = delete;
     ~OwnDispatch() {   // (the verifier synchronized its stream first)
         { std::lock_guard<std::mutex> lk(all_mu()); all().erase(std::remove(all().begin(), all().end(), this), all().end()); }
+        if (probe_ != nullptr && stream_ != nullptr && (reprobe_pending_ || ((volatile unsigned long long*) probe_)[2] != 1))
+            (void) cudaStreamSynchronize(stream_);
         for (char* p : slabs_) (void) cudaFree(p);
         if (sig_ != nullptr) (void) cudaFree(sig_);
         if (probe_ != nullptr) (void) cudaFreeHost(probe_);
         for (void* p : stages_) (void) cudaFreeHost(p);
+    }
+
+    // Launches `graph` via HIP while watching whether `stream_` migrated off `q_`.
+    // When ROCm 10.2 reassigns `stream_` to another HSA queue during hipGraphLaunch, `q_`'s write index does not
+    // advance; an async probe is queued behind the launch so the next call refreshes `q_` without ever blocking here.
+    cudaError_t launch_watched(cudaGraphExec_t graph) {
+        (void) consume_probe();
+        hsa_queue_t* const q = cur_q();
+        if (!own_dispatch_reprobe_enabled() || broken_ || q == nullptr || reprobe_pending_)
+            return cudaGraphLaunch(graph, stream_);
+        const OwnDispatchHsa& h = OwnDispatchHsa::get();
+        const uint64_t w0 = h.load_write_index(q);
+        const cudaError_t err = cudaGraphLaunch(graph, stream_);
+        const uint64_t w1 = h.load_write_index(q);
+        if (err == cudaSuccess && w1 == w0) (void) schedule_reprobe();
+        return err;
     }
 
     // Launches `graph` (a verify window exec with `nodes` graph nodes) on the stream.  Returns false when the caller must
@@ -140,16 +163,27 @@ public:
     bool launch(cudaGraphExec_t graph, size_t nodes, cudaError_t& err, const std::function<bool(cudaGraphExec_t)>& alive) {
         if (nodes == 0) nodes = noted(graph);
         if (broken_ || nodes == 0) return false;
+        if (!consume_probe()) return false;   // async queue re-probe still in flight on stream_
         Tape& t = tapes_[graph];
-        if (t.dead) return false;
+        if (t.dead) {
+            if (own_dispatch_reprobe_enabled() && cur_q() != nullptr) {
+                err = launch_watched(graph);
+                return true;
+            }
+            return false;
+        }
         if (t.ready) return replay(t, err);
         ++t.launches;
         if (!setup()) return false;
         if (t.launches < kFirstCapture) {   // [claude 12-24] its kernels are learned from the first launch on (learn() checks every packet against the list)
-            if (seen_.count(graph) == 0) return false;
+            if (seen_.count(graph) == 0) {
+                if (!own_dispatch_reprobe_enabled()) return false;
+                err = launch_watched(graph);
+                return true;
+            }
             Tape one;
-            const bool got = snap(graph, one.cap, err);
-            const int nk = got && err == cudaSuccess ? kernel_prefix(one.cap) : -1;
+            const SnapRes sr = snap(graph, one.cap, err);
+            const int nk = sr == SnapRes::Ok && err == cudaSuccess ? kernel_prefix(one.cap) : -1;
             if (nk > 0 && (size_t) nk == nodes) {
                 one.cap.resize((size_t) nk);
                 if (snap_args(one.cap, one.cap_args)) learn(graph, one);
@@ -189,8 +223,10 @@ public:
     // `l` as the tape of `token`.  False: the caller captures a graph (why: a kernel not learned yet, no queue yet, ...)
     bool adopt(cudaGraphExec_t token, const LaunchList& l, const std::function<bool(cudaGraphExec_t)>& alive, std::string& why) {
         if (l.foreign != nullptr) { why = l.foreign; return false; }
-        if (broken_ || q_ == nullptr || l.v.empty()) { why = "the queue is not known yet"; return false; }
-        if (l.v.size() + 64 > q_->size) { why = "more packets than the queue holds"; return false; }
+        if (!consume_probe()) { why = "the queue is re-probing"; return false; }
+        hsa_queue_t* const q = cur_q();
+        if (broken_ || q == nullptr || l.v.empty()) { why = "the queue is not known yet"; return false; }
+        if (l.v.size() + 64 > q->size) { why = "more packets than the queue holds"; return false; }
         Tape t;
         t.cap.resize(l.v.size());
         t.cap_args.resize(l.v.size());
@@ -214,10 +250,15 @@ public:
     cudaError_t launch_tape(cudaGraphExec_t token) {
         const auto it = tapes_.find(token);
         if (it == tapes_.end() || !it->second.ready) return hipErrorInvalidResourceHandle;
+        if (reprobe_pending_) {
+            StallClock still(gpu_stall_s());
+            while (!consume_probe())
+                if (still.stuck(0)) return stalled("a queue re-probe did not finish");
+        }
         cudaError_t err = cudaSuccess;
         StallClock still(gpu_stall_s());   // for as long as the ring moves (it was 5 s in all, and a slow card ended every stream)
         while (!replay(it->second, err))
-            if (still.stuck(OwnDispatchHsa::get().load_read_index(q_))) return stalled("a full queue did not move");
+            if (still.stuck(OwnDispatchHsa::get().load_read_index(cur_q()))) return stalled("a full queue did not move");
         return err;
     }
     long long learned() const { return (long long) known_.size(); }
@@ -228,7 +269,7 @@ public:
         std::lock_guard<std::mutex> lk(all_mu());
         std::vector<hsa_queue_t*> done;
         for (OwnDispatch* d : all()) {
-            hsa_queue_t* const q = d->q_;
+            hsa_queue_t* const q = d->cur_q();
             if (q == nullptr || std::find(done.begin(), done.end(), q) != done.end()) continue;
             done.push_back(q);
             const uint64_t w = OwnDispatchHsa::get().load_write_index(q), r = OwnDispatchHsa::get().load_read_index(q);
@@ -262,6 +303,7 @@ private:
     static constexpr size_t kKargAlign = 256;
     struct Tape {
         int launches = 0;
+        int migrations = 0;
         bool dead = false, ready = false;
         std::vector<hsa_kernel_dispatch_packet_t> cap;     // the first capture's kernel packets
         std::vector<std::vector<uint8_t>> cap_args;        // their kernel arguments
@@ -274,14 +316,61 @@ private:
         int pn = 0;                                        // windows summed (-1: written)
         bool pending = false;
     };
+    hsa_queue_t* cur_q() const { return q_.load(std::memory_order_acquire); }
+
+    void enable_prof_on(hsa_queue_t* q) {
+        if (q == nullptr || own_dispatch_prof() == nullptr) return;
+        if (std::find(prof_qs_.begin(), prof_qs_.end(), q) != prof_qs_.end()) return;
+        auto on = (hsa_status_t (*)(hsa_queue_t*, int)) dlsym(dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD), "hsa_amd_profiling_set_profiler_enabled");
+        if (on == nullptr || on(q, 1) != HSA_STATUS_SUCCESS)
+            std::fprintf(stderr, "strata own-dispatch: the queue's profiling could not be enabled\n");
+        else
+            prof_qs_.push_back(q);
+    }
+
+    // Queue an async probe behind the launch that just ran on `stream_` (never waits on the GPU).
+    bool schedule_reprobe() {
+        if (!own_dispatch_reprobe_enabled() || reprobe_pending_ || probe_ == nullptr) return false;
+        probe_[0] = 0;
+        probe_[1] = 0;
+        probe_[2] = 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata::kernels::own_dispatch_probe(probe_, stream_);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        reprobe_pending_ = true;
+        return true;
+    }
+
+    // Poll a pending re-probe without blocking; returns true when no re-probe is in flight.
+    bool consume_probe() {
+        if (!reprobe_pending_) return true;
+        if (((volatile unsigned long long*) probe_)[2] != 1) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        auto* q = (hsa_queue_t*) (uintptr_t) probe_[0];
+        const uint64_t pkt = probe_[1];
+        reprobe_pending_ = false;
+        if (q != nullptr && q->base_address != nullptr && q->size != 0 && (q->size & (q->size - 1)) == 0 &&
+            pkt >= (uint64_t) (uintptr_t) q->base_address && pkt < (uint64_t) (uintptr_t) q->base_address + 64ull * q->size) {
+            hsa_queue_t* const prev = q_.load(std::memory_order_relaxed);
+            if (q != prev) {
+                q_.store(q, std::memory_order_release);
+                if (own_dispatch_log())
+                    std::fprintf(stderr, "strata own-dispatch: card %d: stream HSA queue migrated %p -> %p (%u packets)\n",
+                                 device_, (void*) prev, (void*) q, q->size);
+                if (prof_enabled_) enable_prof_on(q);
+            }
+        }
+        return true;
+    }
+
     // STRATA_OWN_DISPATCH_PROF: the window before is summed (when all of it has ended), its signals are armed again
     void prof_window(Tape& t) {
         const size_t n = t.pk.size();
         if (t.pn < 0) return;
         if (t.ps == nullptr) {
             if (cudaHostAlloc((void**) &t.ps, n * sizeof(amd_signal_t), cudaHostAllocMapped) != cudaSuccess) { t.ps = nullptr; t.pn = -1; return; }
-            auto on = (hsa_status_t (*)(hsa_queue_t*, int)) dlsym(dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD), "hsa_amd_profiling_set_profiler_enabled");
-            if (on == nullptr || on(q_, 1) != HSA_STATUS_SUCCESS) std::fprintf(stderr, "strata own-dispatch: the queue's profiling could not be enabled\n");
+            prof_enabled_ = true;
+            enable_prof_on(cur_q());
             t.run.assign(n, 0.0); t.gap.assign(n, 0.0);
         } else if (t.pending) {
             for (size_t i = 0; i + 1 < n; ++i) if (((volatile int64_t&) t.ps[i].value) != 0) return;   // still running: this window is not counted
@@ -319,7 +408,7 @@ private:
     // The stream's HSA queue: a probe kernel (queued on the stream ahead of an earlier window's launch, so it has run by
     // the time a later launch asks; nothing here waits for the GPU) reports its queue pointer and its packet's address.
     bool setup() {
-        if (q_ != nullptr) return true;
+        if (cur_q() != nullptr) return true;
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
         if (!h.ok) return fail("ROCr queue functions not found");
         if (probe_ == nullptr) {
@@ -336,7 +425,7 @@ private:
         if (q == nullptr || q->base_address == nullptr || q->size == 0 || (q->size & (q->size - 1)) != 0 ||
             pkt < (uint64_t) (uintptr_t) q->base_address || pkt >= (uint64_t) (uintptr_t) q->base_address + 64ull * q->size)
             return fail("the stream's queue was not identified");
-        q_ = q;
+        q_.store(q, std::memory_order_release);
         // the window's completion signal: a user signal in VRAM, counted down by one per window (never reset)
         if (cudaMalloc((void**) &sig_, sizeof(amd_signal_t)) != cudaSuccess) { sig_ = nullptr; return fail("signal"); }
         amd_signal_t s;
@@ -345,7 +434,7 @@ private:
         s.value = sig_next_ = (int64_t) 1 << 60;
         if (cudaMemcpy(sig_, &s, sizeof s, cudaMemcpyHostToDevice) != cudaSuccess) return fail("signal init");
         if (own_dispatch_log())
-            std::fprintf(stderr, "strata own-dispatch: card %d: the stream's HSA queue %p (%u packets)\n", device_, (void*) q_, q_->size);
+            std::fprintf(stderr, "strata own-dispatch: card %d: the stream's HSA queue %p (%u packets)\n", device_, (void*) q, q->size);
         return true;
     }
     bool fail(const char* why) {
@@ -591,17 +680,21 @@ private:
     }
 
     // the packets HIP wrote into the queue for one inline hipGraphLaunch
-    bool snap(cudaGraphExec_t graph, std::vector<hsa_kernel_dispatch_packet_t>& out, cudaError_t& err) {
+    enum class SnapRes { Ok, Migrated, Failed };
+    SnapRes snap(cudaGraphExec_t graph, std::vector<hsa_kernel_dispatch_packet_t>& out, cudaError_t& err) {
+        hsa_queue_t* const q = cur_q();
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
-        const uint64_t w0 = h.load_write_index(q_);
+        const uint64_t w0 = h.load_write_index(q);
         err = cudaGraphLaunch(graph, stream_);
-        const uint64_t w1 = h.load_write_index(q_);
+        const uint64_t w1 = h.load_write_index(q);
         out.clear();
-        if (err != cudaSuccess || w1 <= w0 || w1 - w0 > q_->size) return false;
-        const auto* ring = (const hsa_kernel_dispatch_packet_t*) q_->base_address;
+        if (err != cudaSuccess) return SnapRes::Failed;
+        if (w1 == w0) return schedule_reprobe() ? SnapRes::Migrated : SnapRes::Failed;
+        if (w1 < w0 || w1 - w0 > q->size) return SnapRes::Failed;
+        const auto* ring = (const hsa_kernel_dispatch_packet_t*) q->base_address;
         out.reserve(w1 - w0);
-        for (uint64_t k = w0; k < w1; ++k) out.push_back(ring[k & (q_->size - 1)]);
-        return true;
+        for (uint64_t k = w0; k < w1; ++k) out.push_back(ring[k & (q->size - 1)]);
+        return SnapRes::Ok;
     }
     // [claude q4reg 12-10, issue #31] true when every page of [lo, hi) is mapped in this process (mincore: ENOMEM for a hole;
     // one syscall, no /proc/self/maps).  A host read through hsa_memory_copy of an unmapped source is a plain memcpy -> SIGSEGV.
@@ -678,9 +771,15 @@ private:
     }
     bool capture(cudaGraphExec_t graph, Tape& t, size_t nodes, cudaError_t& err) {
         std::vector<hsa_kernel_dispatch_packet_t> p;
-        const bool got = snap(graph, p, err);
+        const SnapRes sr = snap(graph, p, err);
         if (err != cudaSuccess) return true;   // the launch itself failed: the caller reports it
-        const int nk = got ? kernel_prefix(p) : -1;
+        if (sr == SnapRes::Migrated) {
+            // ROCm 10.2 migrated stream_ to another HSA queue; an async re-probe is queued behind this launch.
+            // Do not burn a capture retry or mark the tape dead.
+            if (++t.migrations <= 16) --t.launches;
+            return true;
+        }
+        const int nk = sr == SnapRes::Ok ? kernel_prefix(p) : -1;
         auto give_up = [&](const char* why) {
             t.dead = true;
             t.cap.clear();
@@ -691,7 +790,9 @@ private:
             return true;
         };
         if (nk < 0 || (size_t) nk != nodes) {
-            // another stream's packets in the same queue, or a node HIP does not submit as one kernel packet: try once more
+            // another stream's packets in the same queue, a node HIP does not submit as one kernel packet, or a queue
+            // migration masked by another stream writing to stale q_: re-probe before retrying
+            (void) schedule_reprobe();
             if (t.launches < kFirstCapture + 3) return true;
             return give_up("its packets do not map one kernel packet per node");
         }
@@ -802,15 +903,16 @@ private:
         return hipErrorLaunchTimeOut;
     }
     bool replay(Tape& t, cudaError_t& err) {
+        hsa_queue_t* const q = cur_q();
         const OwnDispatchHsa& h = OwnDispatchHsa::get();
         const uint64_t n = t.pk.size();
         // room in the ring: the launch must never wait for the GPU (the window waits on host flags this thread serves)
-        if (h.load_write_index(q_) + n + 64 > h.load_read_index(q_) + q_->size) return false;
+        if (h.load_write_index(q) + n + 64 > h.load_read_index(q) + q->size) return false;
         if (own_dispatch_prof() != nullptr) prof_window(t);
-        const uint64_t w = h.add_write_index(q_, n);
+        const uint64_t w = h.add_write_index(q, n);
         {   // (another producer raced in: its packets drain on their own)
             StallClock still(gpu_stall_s());
-            for (uint64_t r; w + n > (r = h.load_read_index(q_)) + q_->size;)
+            for (uint64_t r; w + n > (r = h.load_read_index(q)) + q->size;)
                 if (still.stuck(r)) {
                     // the claimed slots can no longer be filled in order: nothing behind them ever runs, and every later wait (a destructor's
                     // too) would hang.  The process ends here; the server starts a new engine.
@@ -819,14 +921,14 @@ private:
                     std::_Exit(1);
                 }
         }
-        auto* ring = (hsa_kernel_dispatch_packet_t*) q_->base_address;
-        const uint64_t mask = q_->size - 1;
+        auto* ring = (hsa_kernel_dispatch_packet_t*) q->base_address;
+        const uint64_t mask = q->size - 1;
         for (uint64_t i = 0; i < n; ++i) {
             hsa_kernel_dispatch_packet_t* p = &ring[(w + i) & mask];
             std::memcpy(((char*) p) + 4, ((const char*) &t.pk[i]) + 4, sizeof(*p) - 4);
             __atomic_store_n((uint32_t*) p, t.hdr[i], __ATOMIC_RELEASE);
         }
-        h.store_doorbell(q_->doorbell_signal, (hsa_signal_value_t) (w + n - 1));
+        h.store_doorbell(q->doorbell_signal, (hsa_signal_value_t) (w + n - 1));
         --sig_next_;
         err = hipStreamWaitValue64(stream_, (void*) &sig_->value, (uint64_t) sig_next_, hipStreamWaitValueEq, ~0ull);
         return true;
@@ -835,7 +937,10 @@ private:
     int device_;
     cudaStream_t stream_;
     bool broken_ = false;
-    hsa_queue_t* q_ = nullptr;
+    std::atomic<hsa_queue_t*> q_{nullptr};
+    bool reprobe_pending_ = false;
+    bool prof_enabled_ = false;
+    std::vector<hsa_queue_t*> prof_qs_;
     amd_signal_t* sig_ = nullptr;
     int64_t sig_next_ = 0;
     unsigned long long* probe_ = nullptr;

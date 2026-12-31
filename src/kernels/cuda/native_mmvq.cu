@@ -1165,6 +1165,59 @@ __device__ __forceinline__ float q80s_tree(float v) {   // every lane ends with 
     v += __shfl_xor_sync(0xffffffffu, v, 16, 32);
     return v;
 }
+// [dense-shared] q80pf: the interleaved SUM32 chain `for (kbx = lane / 4; kbx < bpr; kbx += 8) { load; dot }` taken U
+// steps at a time: all U steps' weight loads (100% coalesced 272B/pass across 32 lanes, optional NT slc+dlc) issued
+// first, then per-u L0/L1 activation loads + exact q80s_acc chain.  Same dots, same order, same d1*d0: BIT-EXACT.
+typedef uint32_t q80_u2_a2 __attribute__((ext_vector_type(2), aligned(2)));
+template<int NC, int U = 4, bool NT = true>
+__device__ __forceinline__ void q80s_row_pf(const Q80Block* __restrict__ wr, const Q81Block* __restrict__ x, int x_stride,
+                                            int bpr, int lane, float (&acc)[NC]) {
+    const int kqs = 2 * (lane % 4);
+    struct Wr { int v0, v1; unsigned short dh; };
+    for (int k0 = lane / 4; k0 < bpr; k0 += 8 * U) {
+        Wr w[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int k = k0 + 8 * u < bpr ? k0 + 8 * u : k0;
+            const Q80Block* b = wr + k;
+            if constexpr (NT) {
+                const auto* qp = reinterpret_cast<const q80_u2_a2 __attribute__((address_space(1)))*>(
+                    reinterpret_cast<uintptr_t>(b->qs + 4 * kqs));
+                const auto* dp = reinterpret_cast<const unsigned short __attribute__((address_space(1)))*>(
+                    reinterpret_cast<uintptr_t>(&b->d));
+                const q80_u2_a2 qv = __builtin_nontemporal_load(qp);
+                w[u] = Wr{(int) qv[0], (int) qv[1], __builtin_nontemporal_load(dp)};
+            } else {
+                w[u] = Wr{load_int_b2(b->qs, kqs), load_int_b2(b->qs, kqs + 1),
+                          *reinterpret_cast<const unsigned short*>(&b->d)};
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            // a select, not a branch: a branch lets the compiler sink step u's loads under it, behind step u - 1's wait
+            const bool in = u == 0 || k0 + 8 * u < bpr;
+            const int k = in ? (k0 + 8 * u) : k0;
+            const float d0 = __half2float(__ushort_as_half(w[u].dh));
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + k;
+                const int* q = reinterpret_cast<const int*>(xb->qs) + kqs;
+                const float n = q80s_acc(acc[j], STRATA_DP4A(w[u].v1, q[1], STRATA_DP4A(w[u].v0, q[0], 0)),
+                                         __low2float(xb->ds) * d0);
+                acc[j] = in ? n : acc[j];
+            }
+        }
+    }
+}
+// STRATA_Q80_PF=1: opt-in U-step prefetch (default 0: legacy 47V loop beats 100V PF on Q3_K_XL); STRATA_Q80_NT=0: cached loads
+static bool q80_pf_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q80_PF"); return v != nullptr && v[0] != '0'; }();
+    return on;
+}
+static bool q80_nt_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q80_NT"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
 #endif
 
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -2127,7 +2180,7 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
 // Emulate the generic four-warp partial sums inside one wave's registers.
 // The partial and lane reduction order stays the same, without the LDS exchange
 // and block barrier. Mode 3 is experimental until bitwise and timing checks pass.
-template<typename F, int NCOLS>
+template<typename F, int NCOLS, bool PF = false, bool NT = false>
 __launch_bounds__(256)
 __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restrict__ w,
                                              const Q81Block* __restrict__ x,
@@ -2139,6 +2192,12 @@ __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restric
     const int x_stride = n_in / Q8K;
     float tmp[NCOLS][WARPS] = {};
 #if defined(STRATA_Q80_SUM32)
+    if constexpr (PF && std::is_same_v<F, SmallTraits<Q80Block, 8>>) {   // [dense-shared] q80pf (bitwise)
+        float a[NCOLS] = {};
+        q80s_row_pf<NCOLS, 4, NT>(w + std::size_t(row) * blocks_per_row, x, x_stride, blocks_per_row, lane, a);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) tmp[j][0] = a[j];
+    } else
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
         const int kqs = F::kqs(lane);
         for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 8) {
@@ -2252,6 +2311,15 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
 #endif
 #if defined(STRATA_Q4_SPLIT_BODY)
         if (wave_split_launch<F, NCOLS>(w, x, y, n_in, n_out, blocks, s)) return;
+#endif
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            if (q80_pf_on()) {
+                if (q80_nt_on()) native_mmvq_wave_exact_kernel<F, NCOLS, true, true><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+                else             native_mmvq_wave_exact_kernel<F, NCOLS, true, false><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+                return;
+            }
+        }
 #endif
         native_mmvq_wave_exact_kernel<F, NCOLS><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
         return;
@@ -3798,12 +3866,97 @@ bool rdna_mmvq_pair(int type, const void* w1, const void* w2, const void* xq, fl
 // Same expressions on the same values in the same order: every output is bitwise the five launches' (harness q4s).
 namespace {
 using Q4sF = SmallTraits<Q80Block, 8>;
+__device__ __forceinline__ void q4rs_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+__device__ __forceinline__ void q4rs_store_release_wg() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+    q4rs_lds_barrier();
+#else
+    __threadfence();
+    __syncthreads();
+#endif
+}
+__device__ __forceinline__ uint32_t q4rs_ld_gl2_u32(const uint32_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    uint32_t v;
+    const auto* gp = reinterpret_cast<const uint32_t __attribute__((address_space(1)))*>(reinterpret_cast<uintptr_t>(p));
+    // glc dlc bypasses BOTH GL0 (vL1D) and GL1 (SA L1) to read fresh GL2 coherently with ZERO buffer_gl1_inv!
+    asm volatile("global_load_b32 %0, %1, off glc dlc\n\ts_waitcnt vmcnt(0)"
+                 : "=&v"(v) : "v"(gp) : "memory");
+    return v;
+#else
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#endif
+}
+__device__ __forceinline__ float q4rs_ld_gl2_f32(const float* p) {
+    return __uint_as_float(q4rs_ld_gl2_u32(reinterpret_cast<const uint32_t*>(p)));
+}
+__device__ __forceinline__ void q4rs_wave_wait_ge(const uint32_t* flag, const uint32_t want) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    if (threadIdx.x < 32) {
+        for (;;) {
+            const uint32_t v = q4rs_ld_gl2_u32(flag);
+            if (__builtin_amdgcn_readfirstlane(v) >= want) break;
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    q4rs_lds_barrier();
+#else
+    wave_wait_ge<false>(flag, want);
+    __syncthreads();
+#endif
+}
+// Coalesced NT (slc dlc) split_load for Q8_0 (32 lanes read contiguous 272B per pass -> 100% coalesced, 0 L2 pollution).
+template<int BPR, bool NT>
+__device__ __forceinline__ void q4s_split_load_q80(SplitW<Q4sF, BPR>& r, const Q80Block* __restrict__ wr, int lane) {
+    if constexpr (!NT) {
+        split_load<Q4sF, BPR>(r, wr, lane);
+    } else {
+#pragma unroll
+        for (int g = 0; g < WARPS; ++g) {
+            const int tid = lane + g * WARP;
+            const int kqs = Q4sF::kqs(tid);
+#pragma unroll
+            for (int it = 0; it < SplitW<Q4sF, BPR>::IT; ++it) {
+                const int kbx = tid / Q4sF::T + it * Q4sF::BPI;
+                if (split_has<Q4sF, BPR>(g, it)) {
+                    const Q80Block* b = wr + kbx;
+                    const auto* qp = reinterpret_cast<const q80_u2_a2 __attribute__((address_space(1)))*>(
+                        reinterpret_cast<uintptr_t>(b->qs + 4 * kqs));
+                    const auto* dp = reinterpret_cast<const unsigned short __attribute__((address_space(1)))*>(
+                        reinterpret_cast<uintptr_t>(&b->d));
+                    const q80_u2_a2 qv = __builtin_nontemporal_load(qp);
+                    r.w[g][it].v[0] = (int) qv[0];
+                    r.w[g][it].v[1] = (int) qv[1];
+                    r.w[g][it].dh   = __builtin_nontemporal_load(dp);
+                }
+            }
+        }
+    }
+}
 // [claude] q4split: BPR > 0 (== bpr) = the split-load body (every weight load of the row first; pre: already loaded by the
 // caller)
 template<int NC, int BPR = 0>
 __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q81Block* __restrict__ x, int x_stride,
                                         int bpr, int lane, float (&v)[NC], const SplitW<Q4sF, (BPR > 0 ? BPR : 16)>* pre = nullptr) {
     float tmp[NC][WARPS] = {};
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (BPR < 0) {   // [dense-shared] q80pf: the interleaved chain one step ahead (bitwise)
+        float a[NC] = {};
+        q80s_row_pf<NC>(wr, x, x_stride, bpr, lane, a);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) v[j] = q80s_tree(a[j]);
+        return;
+    }
+#endif
     if constexpr (BPR > 0) {
         if (pre != nullptr) {
             split_apply<Q4sF, NC, BPR>(*pre, x, x_stride, lane, tmp);
@@ -3849,64 +4002,59 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
         v[j] = warp_sum(s);
     }
 }
-template<int NC, bool SPLIT = false>
-__device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
-                                            const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
-                                            const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
-                                            float* __restrict__ g, int gcpb = 0) {
-    if (bid >= n_ff / 4) {
-        // [claude 12-15] gcpb > 0 (STRATA_Q4S_GCPB): gate block (bid - n_ff / 4) takes columns [k0, k0 + gcpb) only - each
-        // column's FMAs, warp sums and partial sum exactly as below (bitwise); 0: one block, every column
-        const int k0 = gcpb > 0 ? (bid - n_ff / 4) * gcpb : 0, k1 = gcpb > 0 ? (k0 + gcpb < NC ? k0 + gcpb : NC) : NC;
-        // the scalar gate's dot (raw; the down kernel takes its sigmoid): bf16_f32_mmvf_multi_kernel<256, NC> / the
-        // single-row bf16_f32_mmvf_kernel<256> (the block size mmvf_block_size picks at n_embd 1024..): pairs, two ordered
-        // FMAs, the warp sum, the 8 warps' partials (the rest zero) summed by one warp
-        __shared__ float partials[NC][32];
-        const int t = int(threadIdx.x);
-        if (t < 32) {
+template<int NC>
+__device__ __forceinline__ void q4s_gate_body(int n_embd, const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
+                                              float* __restrict__ g, float (&partials)[NC][32], int k0, int k1) {
+    // the scalar gate's dot (raw; the down kernel takes its sigmoid): bf16_f32_mmvf_multi_kernel<256, NC> / the
+    // single-row bf16_f32_mmvf_kernel<256> (the block size mmvf_block_size picks at n_embd 1024..): pairs, two ordered
+    // FMAs, the warp sum, the 8 warps' partials (the rest zero) summed by one warp
+    const int t = int(threadIdx.x);
+    if (t < 32) {
 #pragma unroll
-            for (int k = 0; k < NC; ++k) partials[k][t] = 0.0f;
-        }
-        __syncthreads();
-        const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(wgi);
-        float acc[NC];
-#pragma unroll
-        for (int k = 0; k < NC; ++k) acc[k] = 0.0f;
-        for (int pair = t; pair < n_embd / 2; pair += 256) {
-            const uint32_t weight = weights2[pair];
-            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
-#pragma unroll
-            for (int k = 0; k < NC; ++k) {
-                if (k < k0 || k >= k1) continue;
-                const float2 input = reinterpret_cast<const float2*>(xf + std::size_t(k) * n_embd)[pair];
-                acc[k] = __fmaf_rn(w0, input.x, acc[k]);
-                acc[k] = __fmaf_rn(w1, input.y, acc[k]);
-            }
-        }
-#pragma unroll
-        for (int k = 0; k < NC; ++k) acc[k] = warp_sum(acc[k]);
-        if ((t & 31) == 0) {
-#pragma unroll
-            for (int k = 0; k < NC; ++k) partials[k][t / 32] = acc[k];
-        }
-        __syncthreads();
-        if (t < 32) {
-#pragma unroll
-            for (int k = 0; k < NC; ++k) acc[k] = warp_sum(partials[k][t]);
-        }
-        if (t == 0) {
-#pragma unroll
-            for (int k = 0; k < NC; ++k) if (k >= k0 && k < k1) g[k] = acc[k];
-        }
-        return;
+        for (int k = 0; k < NC; ++k) partials[k][t] = 0.0f;
     }
-    __shared__ float s_v[2][4][NC];
+    q4rs_lds_barrier();
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(wgi);
+    float acc[NC];
+#pragma unroll
+    for (int k = 0; k < NC; ++k) acc[k] = 0.0f;
+    for (int pair = t; pair < n_embd / 2; pair += 256) {
+        const uint32_t weight = weights2[pair];
+        const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+        for (int k = 0; k < NC; ++k) {
+            if (k < k0 || k >= k1) continue;
+            const float2 input = reinterpret_cast<const float2*>(xf + std::size_t(k) * n_embd)[pair];
+            acc[k] = __fmaf_rn(w0, input.x, acc[k]);
+            acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NC; ++k) acc[k] = warp_sum(acc[k]);
+    if ((t & 31) == 0) {
+#pragma unroll
+        for (int k = 0; k < NC; ++k) partials[k][t / 32] = acc[k];
+    }
+    q4rs_lds_barrier();
+    if (t < 32) {
+#pragma unroll
+        for (int k = 0; k < NC; ++k) acc[k] = warp_sum(partials[k][t]);
+    }
+    if (t == 0) {
+#pragma unroll
+        for (int k = 0; k < NC; ++k) if (k >= k0 && k < k1) g[k] = acc[k];
+    }
+}
+template<int NC, bool SPLIT = false, bool PF = false>
+__device__ __forceinline__ void q4s_gu_rows_body(const int bid, const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
+                                                 const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
+                                                 float (&s_v)[2][4][NC]) {
     const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
     const int bpr = n_embd / 32;
     const bool is_up = w >= 4;
     const int r = bid * 4 + (w & 3);
     float v[NC];
-    q4s_row<NC, SPLIT ? 64 : 0>((is_up ? wu : wg) + std::size_t(r) * bpr, x, n_embd / Q8K, bpr, lane, v);   // SPLIT: n_embd 2048
+    q4s_row<NC, SPLIT ? 64 : PF ? -1 : 0>((is_up ? wu : wg) + std::size_t(r) * bpr, x, n_embd / Q8K, bpr, lane, v);   // SPLIT: n_embd 2048
     if (lane == 0) {
 #pragma unroll
         for (int j = 0; j < NC; ++j) s_v[is_up][w & 3][j] = v[j];
@@ -3920,26 +4068,30 @@ __device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __res
     }
 }
 template<int NC, bool SPLIT = false>
+__device__ __forceinline__ void q4s_gu_body(const int bid, const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
+                                            const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
+                                            const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
+                                            float* __restrict__ g, int gcpb = 0) {
+    if (bid >= n_ff / 4) {
+        // [claude 12-15] gcpb > 0 (STRATA_Q4S_GCPB): gate block (bid - n_ff / 4) takes columns [k0, k0 + gcpb) only - each
+        // column's FMAs, warp sums and partial sum exactly as below (bitwise); 0: one block, every column
+        const int k0 = gcpb > 0 ? (bid - n_ff / 4) * gcpb : 0, k1 = gcpb > 0 ? (k0 + gcpb < NC ? k0 + gcpb : NC) : NC;
+        __shared__ float partials[NC][32];
+        q4s_gate_body<NC>(n_embd, xf, wgi, g, partials, k0, k1);
+        return;
+    }
+    __shared__ float s_v[2][4][NC];
+    q4s_gu_rows_body<NC, SPLIT>(bid, wg, wu, x, h, n_embd, n_ff, s_v);
+}
+template<int NC, bool SPLIT = false>
 __global__ void __launch_bounds__(256) q4s_gu_kernel(const Q80Block* __restrict__ wg, const Q80Block* __restrict__ wu,
                                                      const Q81Block* __restrict__ x, float* __restrict__ h, int n_embd, int n_ff,
                                                      const float* __restrict__ xf, const uint16_t* __restrict__ wgi,
                                                      float* __restrict__ g, int gcpb) { STRATA_KACQ();
     q4s_gu_body<NC, SPLIT>(int(blockIdx.x), wg, wu, x, h, n_embd, n_ff, xf, wgi, g, gcpb);
 }
-// SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
-// before its wait)
-template<int NC, bool SPLIT = false, int RPW = 1>
-__device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
-                                              const float* __restrict__ g, float* __restrict__ out, int n_embd,
-                                              int n_ff, int scale, const SplitW<Q4sF, 16>* pre = nullptr) {
-    __shared__ Q81Block s_x[NC * 16];   // n_ff 512: 16 q8_1 blocks a column
-    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
-    const int hb = n_ff / Q8K;
-    SplitW<Q4sF, 16> wpre;
-    if constexpr (SPLIT) {
-        if (pre != nullptr) wpre = *pre;
-        else split_load<Q4sF, 16>(wpre, wd + std::size_t(bid * 8 + w) * hb, lane);
-    }
+template<int NC>
+__device__ __forceinline__ void q4s_quant_hidden(const float* h, Q81Block* s_x, int hb, int lane, int w) {
     constexpr int PB = (NC * 16 + 7) / 8;   // q8_1 blocks a wave (n_ff 512), their values loaded first
     float hv[PB];
 #pragma unroll
@@ -3959,6 +4111,22 @@ __device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __r
         if (lane == 0) s_x[b].ds = q8_1_ds(d, sum);
     }
     __syncthreads();
+}
+// SPLIT (n_ff 512: one iteration): the row's weights are loaded before h is read and quantized (pre: or by the caller,
+// before its wait)
+template<int NC, bool SPLIT = false, int RPW = 1>
+__device__ __forceinline__ void q4s_down_body(const int bid, const Q80Block* __restrict__ wd, const float* __restrict__ h,
+                                              const float* __restrict__ g, float* __restrict__ out, int n_embd,
+                                              int n_ff, int scale, const SplitW<Q4sF, 16>* pre = nullptr) {
+    __shared__ Q81Block s_x[NC * 16];   // n_ff 512: 16 q8_1 blocks a column
+    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
+    const int hb = n_ff / Q8K;
+    SplitW<Q4sF, 16> wpre;
+    if constexpr (SPLIT) {
+        if (pre != nullptr) wpre = *pre;
+        else split_load<Q4sF, 16>(wpre, wd + std::size_t(bid * 8 + w) * hb, lane);
+    }
+    q4s_quant_hidden<NC>(h, s_x, hb, lane, w);
     // [claude 12-15] RPW > 1 (not SPLIT): a wave takes RPW consecutive rows - the block's h quantization above (the same
     // values in every block) is shared by 8 x RPW rows instead of 8; each row's dot is unchanged (bitwise)
 #pragma unroll
@@ -4029,46 +4197,756 @@ struct Q4sJob {
     const float* xf = nullptr;
     const uint16_t* wgi = nullptr;
 };
-struct Q4rsCtr { unsigned ticket, rows, gu, done; };
+struct alignas(128) Q4rsCtr {
+    unsigned ticket, rows, gu, done;
+    unsigned pair[16];
+    alignas(128) Q81Block hq[16 * 16];   // up to 16 cols x 16 Q8_1 blocks (n_ff = 512), quantized once by GU CTAs
+};
 constexpr int kQ4rsSlots = 64;
 __device__ Q4rsCtr g_q4rs_ctr[kQ4rsSlots];
-template<int NC, bool SPLIT = false>
+
+// Unioned shared memory across the mutually-exclusive router/plan/gate/GU/Down roles in q4_route_shared_kernel
+// (cuts LDS from 25.2 KB at NC=8 down to ~5.5 KB so all CTAs fit with high CU occupancy).
+struct alignas(16) Q4rsTopkSmem {
+    double s_ex[256];
+    double s_dred[8];
+    float s_red[8];
+    float s_p[256];
+    float s_w[32];
+    int s_wi[32];
+    float s_cp[256];
+    int s_ci[256];
+    float s_inv;
+};
+struct Q4rsPlanSmem {
+    int32_t s_ids[kQ4PlanMax];
+    int32_t s_excl[kQ4PlanMax];
+    int32_t s_wsum[kQ4PlanMax / 32];
+    int32_t s_excl2[kQ4PlanMax];
+    int32_t s_wsum2[kQ4PlanMax / 32];
+    int s_bad;
+};
+template<int NC>
+union Q4rsSmem {
+    Q4rsTopkSmem topk;
+    Q4rsPlanSmem plan;
+    float gate_partials[NC][32];
+    float gu_scalar[2][4][NC];
+    float wmma_gu[2][4][16][NC];   // 4 waves wg + 4 waves wu (P=2): 4 KB at NC=8
+    float wmma_dn[8][16][NC];      // 8 waves wd: 4 KB at NC=8
+};
+
+// Exact mirror of q4_topk_rank_body<256, 8> and q4_plan_body<kQ4PlanMax> (q4_route_bodies.cuh) backed by unioned smem.
+__device__ __forceinline__ void q4rs_topk_rank_body(const float* __restrict__ logits, int n_tokens,
+                                                    int* __restrict__ ids, float* __restrict__ weights,
+                                                    const int t, Q4rsTopkSmem& S) {
+    constexpr int NE = 256, k = 8, nw = NE / 32;
+    if (t >= n_tokens) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* l = logits + (size_t) t * NE;
+    const float lv = l[tid];
+    float mx = lv;
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if (lane == 0) S.s_red[warp] = mx;
+    q4rs_lds_barrier();
+    mx = S.s_red[0];
+#pragma unroll
+    for (int w = 1; w < nw; ++w) mx = fmaxf(mx, S.s_red[w]);
+    const double x = exp((double) lv - (double) mx);
+    S.s_ex[tid] = x;
+    double part = x;
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xffffffffu, part, off);
+    if (lane == 0) S.s_dred[warp] = part;
+    q4rs_lds_barrier();
+    double tot = 0.0;
+#pragma unroll
+    for (int w = 0; w < nw; ++w) tot += S.s_dred[w];
+    const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
+    const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
+    float inv;
+    if (tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {
+        inv = f_lo;
+    } else {
+        if (tid == 0) {
+            double sum = 0.0;
+            for (int e = 0; e < NE; ++e) sum += S.s_ex[e];
+            S.s_inv = (float) (1.0 / sum);
+        }
+        q4rs_lds_barrier();
+        inv = S.s_inv;
+    }
+    const float p = (float) (x * inv);
+    S.s_p[tid] = p;
+    q4rs_lds_barrier();
+    const bool nan_row = __syncthreads_or(p != p);
+    if (!nan_row) {
+        int c = 0;
+        const float4* p4 = reinterpret_cast<const float4*>(S.s_p + warp * 32);
+#pragma unroll
+        for (int j4 = 0; j4 < 8; ++j4) {
+            const float4 q = p4[j4];
+            const int j = 4 * j4;
+            c += (q.x > p || (q.x == p && j < lane)) ? 1 : 0;
+            c += (q.y > p || (q.y == p && j + 1 < lane)) ? 1 : 0;
+            c += (q.z > p || (q.z == p && j + 2 < lane)) ? 1 : 0;
+            c += (q.w > p || (q.w == p && j + 3 < lane)) ? 1 : 0;
+        }
+        constexpr int kc = k;
+        if (c < kc) { S.s_cp[warp * kc + c] = p; S.s_ci[warp * kc + c] = tid; }
+        q4rs_lds_barrier();
+        constexpr int nc = nw * kc;
+        if (tid < nc) {
+            const float cp = S.s_cp[tid];
+            int r = 0;
+            const float4* c4 = reinterpret_cast<const float4*>(S.s_cp);
+#pragma unroll
+            for (int j4 = 0; j4 < nc / 4; ++j4) {
+                const float4 q = c4[j4];
+                const int j = 4 * j4;
+                r += (q.x > cp || (q.x == cp && j < tid)) ? 1 : 0;
+                r += (q.y > cp || (q.y == cp && j + 1 < tid)) ? 1 : 0;
+                r += (q.z > cp || (q.z == cp && j + 2 < tid)) ? 1 : 0;
+                r += (q.w > cp || (q.w == cp && j + 3 < tid)) ? 1 : 0;
+            }
+            if (r < k) { S.s_w[r] = cp; S.s_wi[r] = S.s_ci[tid]; }
+        }
+        q4rs_lds_barrier();
+        if (tid < k) {
+            double s = 0.0;
+            for (int i = 0; i < k; ++i) s += (double) S.s_w[i];
+            const double sc = fmax(s, 6.103515625e-05);
+            ids[(size_t) t * k + tid] = S.s_wi[tid];
+            weights[(size_t) t * k + tid] = (float) ((double) S.s_w[tid] / sc);
+        }
+        return;
+    }
+    if (warp != 0) return;
+    constexpr int PER = NE / 32;
+    float pv[PER];
+    unsigned live = 0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) { pv[j] = S.s_p[lane + 32 * j]; live |= 1u << j; }
+    float my_w = 0.0f;
+    int my_id = 0, nsel = 0;
+    for (int i = 0; i < k; ++i) {
+        float bv = -INFINITY;
+        int bi = NE;
+#pragma unroll
+        for (int j = 0; j < PER; ++j)
+            if (((live >> j) & 1u) && pv[j] > bv) { bv = pv[j]; bi = lane + 32 * j; }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (bi >= NE) break;
+        if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
+        if (lane == i) { my_w = bv; my_id = bi; }
+        nsel = i + 1;
+    }
+    if (nsel == k) {
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) s += (double) __shfl_sync(0xffffffffu, my_w, i);
+        const double sc = fmax(s, 6.103515625e-05);
+        if (lane < k) {
+            ids[(size_t) t * k + lane] = my_id;
+            weights[(size_t) t * k + lane] = (float) ((double) my_w / sc);
+        }
+    } else {
+        if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
+        __threadfence();
+        if (lane == 0) {
+            double s = 0.0;
+            for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
+            const double sc = fmax(s, 6.103515625e-05);
+            for (int i = 0; i < k; ++i)
+                weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
+        }
+    }
+}
+__device__ __forceinline__ void q4rs_plan_body(const RouterPlanArgs& pa, Q4rsPlanSmem& S) {
+    constexpr int PM = kQ4PlanMax;
+    const int32_t* __restrict__ ids = pa.ids;
+    const int n = pa.n, k = pa.k;
+    const int32_t* __restrict__ res = pa.res;
+    const int n_expert = pa.n_expert;
+    const uint8_t* cache_base = pa.cache_base;
+    const unsigned long long* slot_off = pa.slot_off;
+    const long long blob = pa.blob;
+    int32_t* __restrict__ pl = pa.pl;
+    const long long capx = pa.capx;
+    uint32_t* skip = pa.skip;
+    const uint32_t ring = pa.ring;
+    volatile uint32_t* plan_err = pa.plan_err;
+    const bool partial = pa.partial;
+    const int tid = threadIdx.x;
+    const bool act = tid < PM;
+    if (tid == 0) S.s_bad = 0;
+    q4rs_lds_barrier();
+    int32_t eid = -1, slot = -1;
+    if (tid < n) {
+        eid = ids[tid];
+        S.s_ids[tid] = eid;
+        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        if (slot < 0 && !(partial && eid >= 0 && eid < n_expert)) atomicOr(&S.s_bad, 1);
+        if (pa.usage != nullptr && eid >= 0 && eid < n_expert) atomicAdd(pa.usage + eid, 1u);
+    }
+    q4rs_lds_barrier();
+    if (S.s_bad) {
+        if (tid == 0 && skip != nullptr) *skip = 0;
+        if (tid == 0 && skip == nullptr) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    int first_j = tid, rank_in_group = 0, count_same = 0;
+    if (tid < n) {
+        for (int j = 0; j < n; ++j) {
+            if (S.s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool split = pa.cold_from > 0, cold = split && slot >= pa.cold_from;
+    const bool first_any = (tid < n && first_j == tid && slot >= 0);
+    const bool is_first = first_any && !cold;
+    const int my_cnt = is_first ? count_same : 0;
+    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+    const int lane = tid & 31, warp = tid >> 5;
+    int pref = my_pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, pref, d);
+        if (lane >= d) pref += up;
+    }
+    if (act) S.s_excl[tid] = pref - my_pack;
+    if (act && lane == 31) S.s_wsum[warp] = pref;
+    if (split) {
+        const int pack2 = first_any && cold ? (count_same << 16) | 1 : 0;
+        int pref2 = pack2;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref2, d);
+            if (lane >= d) pref2 += up;
+        }
+        if (act) S.s_excl2[tid] = pref2 - pack2;
+        if (act && lane == 31) S.s_wsum2[warp] = pref2;
+    }
+    q4rs_lds_barrier();
+    if (!act) return;
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (is_first) {
+        int tot = S.s_excl[tid];
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) if (w < warp) tot += S.s_wsum[w];
+        const int grp_idx = tot & 0xffff, ent_start = tot >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    int res_sum = 0, cold_sum = 0;
+    if (split) {
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) { res_sum += S.s_wsum[w]; cold_sum += S.s_wsum2[w]; }
+    }
+    if (cold && tid < n) {
+        int tot = S.s_excl2[first_j];
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) if (w < (first_j >> 5)) tot += S.s_wsum2[w];
+        const int c = tot & 0xffff, e0 = (res_sum >> 16) + (tot >> 16);
+        dst[e0 + rank_in_group] = tid;
+        tok[e0 + rank_in_group] = tid / k;
+        if (first_j == tid) {
+            const unsigned long long from = (unsigned long long) (cache_base + (size_t) slot_off[slot]);
+            ptr[capx + c] = c < pa.stage_n ? pa.stage + (unsigned long long) c * (unsigned long long) pa.stage_stride : from;
+            if (c < pa.stage_n) ptr[capx - 1 - c] = from;
+            start2[c] = e0;
+        }
+    }
+    if (tid < n && slot >= 0 && !cold) {
+        const int fj_warp = first_j >> 5;
+        int fj_tot = S.s_excl[first_j];
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) if (w < fj_warp) fj_tot += S.s_wsum[w];
+        const int out_idx = (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / k;
+    }
+    if (tid == 0) {
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < PM / 32; ++w) sum += S.s_wsum[w];
+        const int groups = sum & 0xffff, entries = split ? (res_sum >> 16) + (cold_sum >> 16) : partial ? (sum >> 16) : n;
+        start[groups] = split ? res_sum >> 16 : entries;
+        start2[split ? cold_sum & 0xffff : 0] = entries;
+        counts[0] = groups;
+        counts[1] = entries;
+        counts[2] = split ? cold_sum & 0xffff : 0;
+        if (skip != nullptr) { __threadfence(); *skip = ring; }
+    }
+}
+
+__device__ __forceinline__ void q4rs_agent_acquire() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    asm volatile("s_gl1_inv\n\ts_dcache_inv" ::: "memory");
+#else
+    __threadfence();
+#endif
+}
+
+// Quantize one 32-element block p (0..15) of h[0..NC-1, 512] into c->hq once across the grid (exact q8_1_finite/quant/ds).
+// Reads j.h via glc (GL2 coherent) so zero buffer_gl1_inv fires during the GU phase!
+template<int NC>
+__device__ __forceinline__ void q4s_quant_block_to_hq(const float* __restrict__ h, Q81Block* __restrict__ hq, int p) {
+    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
+#pragma unroll
+    for (int c_idx = w; c_idx < NC; c_idx += 8) {
+        const float xi = q4rs_ld_gl2_f32(&h[std::size_t(c_idx) * 512 + std::size_t(p) * 32 + lane]);
+        const float amax = warp_max(fabsf(xi));
+        const float sum = warp_sum(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        hq[c_idx * 16 + p].qs[lane] = q8_1_quant(xi, d, amax);
+        if (lane == 0) hq[c_idx * 16 + p].ds = q8_1_ds(d, sum);
+    }
+}
+
+// [dense-shared] Compact GU (64 blocks for n_ff=512, 8 rows/block): each wave computes 1 gate + 1 up row sharing x loads
+// (halves x traffic!), U=4 batched coalesced NT weight loads (only 2 DRAM trips for n_embd=2048), zero SwiGLU LDS/barrier.
+// Bit-exact STRATA_Q80_SUM32 order.
+template<int NC, bool NT>
+__device__ __forceinline__ void q4s_gu_compact_body(const int bid, const Q80Block* __restrict__ wg,
+                                                    const Q80Block* __restrict__ wu, const Q81Block* __restrict__ x,
+                                                    float* __restrict__ h, int n_embd, int n_ff) {
+#if defined(STRATA_Q80_SUM32)
+    const int lane = int(threadIdx.x) & 31, w = __builtin_amdgcn_readfirstlane(int(threadIdx.x >> 5));
+    const int bpr = n_embd / 32, kqs = 2 * (lane % 4);
+    const int r = bid * 8 + w;
+    const Q80Block* __restrict__ wrg = wg + std::size_t(r) * bpr;
+    const Q80Block* __restrict__ wru = wu + std::size_t(r) * bpr;
+    float ga[NC] = {}, ua[NC] = {};
+    struct Wr { int v0, v1; unsigned short dh; };
+    auto ldw = [&](const Q80Block* wr, int k) -> Wr {
+        const Q80Block* b = wr + k;
+        if constexpr (NT) {
+            const auto* qp = reinterpret_cast<const q80_u2_a2 __attribute__((address_space(1)))*>(
+                reinterpret_cast<uintptr_t>(b->qs + 4 * kqs));
+            const auto* dp = reinterpret_cast<const unsigned short __attribute__((address_space(1)))*>(
+                reinterpret_cast<uintptr_t>(&b->d));
+            const q80_u2_a2 qv = __builtin_nontemporal_load(qp);
+            return Wr{(int) qv[0], (int) qv[1], __builtin_nontemporal_load(dp)};
+        } else {
+            return Wr{load_int_b2(b->qs, kqs), load_int_b2(b->qs, kqs + 1),
+                      *reinterpret_cast<const unsigned short*>(&b->d)};
+        }
+    };
+    constexpr int U = (NC <= 4 ? 4 : 2);
+    for (int k0 = lane / 4; k0 < bpr; k0 += 8 * U) {
+        Wr rg[U], ru[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int k = k0 + 8 * u < bpr ? k0 + 8 * u : k0;
+            rg[u] = ldw(wrg, k);
+            ru[u] = ldw(wru, k);
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const bool in = u == 0 || k0 + 8 * u < bpr;
+            const int k = in ? (k0 + 8 * u) : k0;
+            const float dg = __half2float(__ushort_as_half(rg[u].dh));
+            const float du = __half2float(__ushort_as_half(ru[u].dh));
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * bpr + k;
+                const int* q = reinterpret_cast<const int*>(xb->qs) + kqs;
+                const int q0 = q[0], q1 = q[1];
+                const float d1 = __low2float(xb->ds);
+                const float ng = q80s_acc(ga[j], STRATA_DP4A(rg[u].v1, q1, STRATA_DP4A(rg[u].v0, q0, 0)), d1 * dg);
+                const float nu = q80s_acc(ua[j], STRATA_DP4A(ru[u].v1, q1, STRATA_DP4A(ru[u].v0, q0, 0)), d1 * du);
+                ga[j] = in ? ng : ga[j];
+                ua[j] = in ? nu : ua[j];
+            }
+            // Prevent LLVM from hoisting u+1's NC*3 activation loads on top of u's (keeps <=96V = 4 CTAs/CU at N=5..8!).
+            if constexpr (NC > 4) asm volatile("" : "+v"(ga[0]), "+v"(ua[0]) :: "memory");
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        const float gv = q80s_tree(ga[j]);
+        const float uv = q80s_tree(ua[j]);
+        if (lane == j)
+            h[std::size_t(j) * n_ff + r] = __fmul_rn(__fdividef(gv, __fadd_rn(1.0f, __expf(-gv))), uv);
+    }
+#endif
+}
+
+// [dense-shared] Compact Down (128 blocks for n_embd=2048, 16 rows/block): each wave handles 2 rows using 100%-preloaded
+// wd registers (loaded before wait!) sharing c->hq loads across both rows (halves hq loads!). Bit-exact.
+template<int NC>
+__device__ __forceinline__ void q4s_down_compact_body(const int bid, const SplitW<Q4sF, 16>& pre0,
+                                                      const SplitW<Q4sF, 16>& pre1, const Q81Block* __restrict__ hq,
+                                                      const float* __restrict__ g, float* __restrict__ out,
+                                                      int n_embd, int scale) {
+#if defined(STRATA_Q80_SUM32)
+    const int lane = int(threadIdx.x) & 31, w = __builtin_amdgcn_readfirstlane(int(threadIdx.x >> 5));
+    const int r0 = bid * 16 + w, r1 = bid * 16 + 8 + w;
+    float a0[NC] = {}, a1[NC] = {};
+#pragma unroll
+    for (int g_idx = 0; g_idx < 2; ++g_idx) {   // n_ff = 512 -> 16 blocks -> 2 virtual warps (kbx = lane/4 and lane/4 + 8)
+        const int tid = lane + g_idx * WARP;
+        const int kqs = Q4sF::kqs(tid), kbx = tid / Q4sF::T;
+        const auto& w0 = pre0.w[g_idx][0];
+        const auto& w1 = pre1.w[g_idx][0];
+        const float d0 = __half2float(__ushort_as_half(w0.dh));
+        const float d1 = __half2float(__ushort_as_half(w1.dh));
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const Q81Block* xb = hq + std::size_t(j) * 16 + kbx;
+            const int* q = reinterpret_cast<const int*>(xb->qs) + kqs;
+            const int q0 = q[0], q1 = q[1];
+            const float dx = __low2float(xb->ds);
+            a0[j] = q80s_acc(a0[j], STRATA_DP4A(w0.v[1], q1, STRATA_DP4A(w0.v[0], q0, 0)), dx * d0);
+            a1[j] = q80s_acc(a1[j], STRATA_DP4A(w1.v[1], q1, STRATA_DP4A(w1.v[0], q0, 0)), dx * d1);
+        }
+        // Prevent LLVM from hoisting g_idx=1's NC*3 hq loads on top of g_idx=0's (keeps <=96V = 4 CTAs/CU at N=5..8!).
+        if constexpr (NC > 4) asm volatile("" : "+v"(a0[0]), "+v"(a1[0]) :: "memory");
+    }
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        const float v0 = q80s_tree(a0[j]);
+        const float v1 = q80s_tree(a1[j]);
+        if (lane == j) {
+            float o0 = v0, o1 = v1;
+            if (scale) {
+                const float sc = __fdividef(1.0f, 1.0f + __expf(-g[j]));
+                o0 *= sc;
+                o1 *= sc;
+            }
+            out[std::size_t(j) * n_embd + r0] = o0;
+            out[std::size_t(j) * n_embd + r1] = o1;
+        }
+    }
+#endif
+}
+
+template<int NC, bool SPLIT = false, bool PF = false>
+__device__ __forceinline__ void q4s_down_hq_body(const int bid, const Q80Block* __restrict__ wd,
+                                                 const Q81Block* __restrict__ hq, const float* __restrict__ g,
+                                                 float* __restrict__ out, int n_embd, int n_ff, int scale,
+                                                 const SplitW<Q4sF, 16>* pre = nullptr) {
+    const int lane = int(threadIdx.x) & 31, w = int(threadIdx.x) >> 5;
+    const int hb = n_ff / Q8K;
+    const int row = bid * 8 + w;
+    float v[NC];
+    if constexpr (SPLIT) q4s_row<NC, 16>(wd + std::size_t(row) * hb, hq, hb, hb, lane, v, pre);
+    else q4s_row<NC, PF ? -1 : 0>(wd + std::size_t(row) * hb, hq, hb, hb, lane, v);
+#pragma unroll
+    for (int j = 0; j < NC; ++j)
+        if (lane == j) {
+            float o = v[j];
+            if (scale) o *= __fdividef(1.0f, 1.0f + __expf(-g[j]));
+            out[std::size_t(j) * n_embd + row] = o;
+        }
+}
+
+#if defined(STRATA_Q80_SUM32)
+// Optimized 16-row GU WMMA tile (4 waves wg + 4 waves wu, contiguous P=2 with k0+8 prefetch, DPP row-share, 4 KB LDS,
+// and pairwise 1x Q8_1 quantization of h -> c->hq). Bit-identical to q4s_gu_body + q4s_quant_hidden.
+template<int NC>
+__device__ __forceinline__ void q4s_wmma_gu(int tile, Q4sJob j, Q4rsCtr* __restrict__ c,
+                                            float (&sums)[2][4][16][NC], unsigned& s_win) {
+#if defined(__gfx1100__)
+    using q80w::i4;
+    using q80w::i8;
+    typedef i4 unaligned4 __attribute__((aligned(2)));
+    typedef i4 aligned4 __attribute__((aligned(4)));
+    struct WRaw { i4 a, b; uint16_t dh; };
+    struct ARaw { i4 a, b; uint16_t dh; };
+    const int tid = int(threadIdx.x), lane = tid & 31, wv = tid >> 5;
+    const int m = wv >> 2, part = wv & 3, jb = part * 2, col = lane & 15, hi = lane >> 4;
+    const int row = 16 * tile + col;
+    const Q80Block* __restrict__ wrow = static_cast<const Q80Block*>(m == 0 ? j.wg : j.wu) + std::size_t(row) * 64;
+    const Q81Block* __restrict__ x = static_cast<const Q81Block*>(j.xq);
+    auto load_w = [&](int k) -> WRaw {
+        const Q80Block& wb = wrow[k];
+        return WRaw{*reinterpret_cast<const unaligned4*>(wb.qs), *reinterpret_cast<const unaligned4*>(wb.qs + 16),
+                    *reinterpret_cast<const uint16_t*>(&wb.d)};
+    };
+    auto load_a = [&](int k) -> ARaw {
+        if (col < NC) {
+            const Q81Block& xb = x[col * 64 + k];
+            return ARaw{*reinterpret_cast<const aligned4*>(xb.qs), *reinterpret_cast<const aligned4*>(xb.qs + 16),
+                        *reinterpret_cast<const uint16_t*>(&xb.ds)};
+        }
+        return ARaw{i4{0, 0, 0, 0}, i4{0, 0, 0, 0}, 0u};
+    };
+    auto compute_one = [&](const WRaw& rw, const ARaw& ra, float (&ac)[8]) {
+        float d0[8];
+        q80w::share8(q80w::turn(__half2float(__ushort_as_half(rw.dh)), hi), d0);
+        const float dx = __half2float(__ushort_as_half(ra.dh));
+        const i8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, rw.b, true, ra.b,
+                       __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, rw.a, true, ra.a, i8{}, false), false);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ac[i] = __fmaf_rn(d0[i] * dx, float(dot[i]), ac[i]);
+    };
+    float acc[2][8] = {};
+    WRaw rw0 = load_w(jb), rw1 = load_w(jb + 1);
+    ARaw ra0 = load_a(jb), ra1 = load_a(jb + 1);
+    for (int k0 = 0; k0 < 64; k0 += 8) {
+        const bool has_next = (k0 + 8 < 64);
+        WRaw nrw0, nrw1;
+        if (has_next) {
+            nrw0 = load_w(k0 + 8 + jb);
+            nrw1 = load_w(k0 + 8 + jb + 1);
+        }
+        compute_one(rw0, ra0, acc[0]);
+        if (has_next) ra0 = load_a(k0 + 8 + jb);
+        compute_one(rw1, ra1, acc[1]);
+        if (has_next) {
+            ra1 = load_a(k0 + 8 + jb + 1);
+            rw0 = nrw0;
+            rw1 = nrw1;
+        }
+    }
+    if (col < NC) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sums[m][part][2 * i + hi][col] = acc[0][i] + acc[1][i];
+    }
+    __syncthreads();
+    if (tid < 16 * NC) {
+        const int r = tid / NC, n = tid % NC;
+        const auto& pg = sums[0];
+        const auto& pu = sums[1];
+        const float gv = (pg[0][r][n] + pg[1][r][n]) + (pg[2][r][n] + pg[3][r][n]);
+        const float uv = (pu[0][r][n] + pu[1][r][n]) + (pu[2][r][n] + pu[3][r][n]);
+        j.h[n * 512 + 16 * tile + r] = __fmul_rn(__fdividef(gv, __fadd_rn(1.0f, __expf(-gv))), uv);
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(&c->pair[tile >> 1], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_win = prev == 1u ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_win) {
+        q4s_quant_block_to_hq<NC>(j.h, c->hq, tile >> 1);
+        if (tid == 0) __hip_atomic_store(&c->pair[tile >> 1], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __threadfence();
+        __syncthreads();
+    }
+#endif
+}
+
+// Optimized 16-row Down WMMA tile: preloads 100% of wd (blocks b and b+8) BEFORE wave_wait_ge, reads pre-quantized
+// c->hq directly from coherent L2 (zero 128x redundant quant, zero hidden LDS), uses DPP row-share. Bit-identical.
+template<int NC>
+__device__ __forceinline__ void q4s_wmma_down(int tile, Q4sJob j, Q4rsCtr* __restrict__ c, int sgu,
+                                              float (&sums)[8][16][NC]) {
+#if defined(__gfx1100__)
+    using q80w::i4;
+    using q80w::i8;
+    typedef i4 unaligned4 __attribute__((aligned(2)));
+    typedef i4 aligned4 __attribute__((aligned(4)));
+    const int tid = int(threadIdx.x), lane = tid & 31, b = tid >> 5, col = lane & 15, hi = lane >> 4;
+    const int row = 16 * tile + col;
+    const Q80Block* __restrict__ wrow = static_cast<const Q80Block*>(j.wd) + std::size_t(row) * 16;
+    // Preload ALL of wd (only 2 blocks per wave: b and b+8) BEFORE spinning on c->gu so wd overlaps with GU!
+    const Q80Block& wb0 = wrow[b];
+    const Q80Block& wb1 = wrow[b + 8];
+    const i4 a0 = *reinterpret_cast<const unaligned4*>(wb0.qs);
+    const i4 z0 = *reinterpret_cast<const unaligned4*>(wb0.qs + 16);
+    const uint16_t dh0 = *reinterpret_cast<const uint16_t*>(&wb0.d);
+    const i4 a1 = *reinterpret_cast<const unaligned4*>(wb1.qs);
+    const i4 z1 = *reinterpret_cast<const unaligned4*>(wb1.qs + 16);
+    const uint16_t dh1 = *reinterpret_cast<const uint16_t*>(&wb1.d);
+    wave_wait_ge<false>(&c->gu, unsigned(sgu));
+    __syncthreads();
+    q4rs_agent_acquire();
+    i4 lo0 = {}, up0 = {}, lo1 = {}, up1 = {};
+    uint16_t dxh0 = 0u, dxh1 = 0u;
+    if (col < NC) {
+        const Q81Block& xb0 = c->hq[col * 16 + b];
+        lo0 = *reinterpret_cast<const aligned4*>(xb0.qs);
+        up0 = *reinterpret_cast<const aligned4*>(xb0.qs + 16);
+        dxh0 = *reinterpret_cast<const uint16_t*>(&xb0.ds);
+        const Q81Block& xb1 = c->hq[col * 16 + b + 8];
+        lo1 = *reinterpret_cast<const aligned4*>(xb1.qs);
+        up1 = *reinterpret_cast<const aligned4*>(xb1.qs + 16);
+        dxh1 = *reinterpret_cast<const uint16_t*>(&xb1.ds);
+    }
+    float acc[8] = {};
+    {
+        float d0[8];
+        q80w::share8(q80w::turn(__half2float(__ushort_as_half(dh0)), hi), d0);
+        const float dx = __half2float(__ushort_as_half(dxh0));
+        const i8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, z0, true, up0,
+                       __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, lo0, i8{}, false), false);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = __fmaf_rn(d0[i] * dx, float(dot[i]), acc[i]);
+    }
+    {
+        float d0[8];
+        q80w::share8(q80w::turn(__half2float(__ushort_as_half(dh1)), hi), d0);
+        const float dx = __half2float(__ushort_as_half(dxh1));
+        const i8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, z1, true, up1,
+                       __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, lo1, i8{}, false), false);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = __fmaf_rn(d0[i] * dx, float(dot[i]), acc[i]);
+    }
+    if (col < NC) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sums[b][2 * i + hi][col] = acc[i];
+    }
+    __syncthreads();
+    if (tid < 16 * NC) {
+        const int r = tid / NC, n = tid % NC;
+        float v = ((sums[0][r][n] + sums[1][r][n]) + (sums[2][r][n] + sums[3][r][n])) +
+                  ((sums[4][r][n] + sums[5][r][n]) + (sums[6][r][n] + sums[7][r][n]));
+        if (j.scale) v *= __fdividef(1.0f, 1.0f + __expf(-j.g[n]));
+        j.out[n * 2048 + 16 * tile + r] = v;
+    }
+#endif
+}
+
+// Do not infer the number of devices from the router plan. TP may route on
+// just one rank. Leave the multi-device path unchanged, even with the opt-in.
+static bool q4s_wmma_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_Q4_RSHARED_WMMA");
+        if (!v || std::strcmp(v, "1") != 0 || !q80w::on()) return false;
+        int count = 0;
+        hipDeviceProp_t p{};
+        if (hipGetDeviceCount(&count) != hipSuccess || count != 1 ||
+            hipGetDeviceProperties(&p, 0) != hipSuccess) return false;
+        return std::strncmp(p.gcnArchName, "gfx1100", 7) == 0 &&
+               (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+    }();
+    return enabled;
+}
+static int q4s_wmma_min() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_Q4_RSHARED_WMMA_MIN");
+        const int n = e ? std::atoi(e) : 9;
+        return n < 1 ? 1 : n > 9 ? 9 : n;   // 9 = never: the hq scalar path beats WMMA at every N on gfx1100
+    }();
+    return v;
+}
+#endif
+template<int NC, bool SPLIT = false, bool WMMA = false, bool PF = false, bool COMPACT = false, bool NT = false>
 __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __restrict__ logits, int* __restrict__ ids,
                                                               float* __restrict__ weights, RouterPlanArgs pa, Q4sJob j,
                                                               Q4rsCtr* __restrict__ c, int sgu) { STRATA_KACQ();
     __shared__ unsigned s_tk, s_last;
+    __shared__ Q4rsSmem<NC> smem;
     const int tid = int(threadIdx.x);
     if (tid == 0) s_tk = atomicAdd(&c->ticket, 1u);
-    __syncthreads();
+    q4rs_lds_barrier();
     const int t = int(s_tk);
     if (t < NC) {
-        q4_topk_rank_body<256, 8>(logits, NC, ids, weights, t);
-        __threadfence();
-        __syncthreads();
+        q4rs_topk_rank_body(logits, NC, ids, weights, t, smem.topk);
+        q4rs_store_release_wg();
         if (tid == 0) s_last = atomicAdd(&c->rows, 1u) == unsigned(NC - 1) ? 1u : 0u;
-        __syncthreads();
+        q4rs_lds_barrier();
         if (s_last) {
-            __threadfence();   // every wave: the other rows' ids
-            q4_plan_body(pa);
+            q4rs_agent_acquire();   // every wave: the other rows' ids
+            q4rs_plan_body(pa, smem.plan);
         }
     } else if (t < NC + sgu) {
-        q4s_gu_body<NC, SPLIT>(t - NC, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
-                        static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff, j.xf, j.wgi, j.g);
-        __threadfence();
-        __syncthreads();
-        if (tid == 0) atomicAdd(&c->gu, 1u);
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (WMMA) {
+            if (t - NC < 32) {
+                q4s_wmma_gu<NC>(t - NC, j, c, smem.wmma_gu, s_last);
+            } else {
+                // The last block computes the scalar gate, exactly as in the dot launch.
+                q4s_gate_body<NC>(j.n_embd, j.xf, j.wgi, j.g, smem.gate_partials, 0, NC);
+                q4rs_store_release_wg();
+            }
+        } else if constexpr (COMPACT) {
+            const int bid = t - NC;
+            if (bid < 64) {
+                q4s_gu_compact_body<NC, NT>(bid, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
+                                            static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff);
+                q4rs_store_release_wg();
+                if (tid == 0) {
+                    const unsigned prev = __hip_atomic_fetch_add(&c->pair[bid >> 2], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    s_last = prev == 3u ? 1u : 0u;
+                }
+                q4rs_lds_barrier();
+                if (s_last) {
+                    q4s_quant_block_to_hq<NC>(j.h, c->hq, bid >> 2);
+                    if (tid == 0) __hip_atomic_store(&c->pair[bid >> 2], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    q4rs_store_release_wg();
+                }
+            } else {
+                q4s_gate_body<NC>(j.n_embd, j.xf, j.wgi, j.g, smem.gate_partials, 0, NC);
+                q4rs_store_release_wg();
+            }
+        } else
+#endif
+        {
+            const int bid = t - NC;
+            if (bid < j.n_ff / 4) {
+                q4s_gu_rows_body<NC, SPLIT, PF>(bid, static_cast<const Q80Block*>(j.wg), static_cast<const Q80Block*>(j.wu),
+                                            static_cast<const Q81Block*>(j.xq), j.h, j.n_embd, j.n_ff, smem.gu_scalar);
+                q4rs_store_release_wg();
+                if (tid == 0) {
+                    const unsigned prev = __hip_atomic_fetch_add(&c->pair[bid >> 3], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    s_last = prev == 7u ? 1u : 0u;
+                }
+                q4rs_lds_barrier();
+                if (s_last) {
+                    q4s_quant_block_to_hq<NC>(j.h, c->hq, bid >> 3);
+                    if (tid == 0) __hip_atomic_store(&c->pair[bid >> 3], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    q4rs_store_release_wg();
+                }
+            } else {
+                q4s_gate_body<NC>(j.n_embd, j.xf, j.wgi, j.g, smem.gate_partials, 0, NC);
+                q4rs_store_release_wg();
+            }
+        }
+        if (tid == 0) __hip_atomic_fetch_add(&c->gu, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     } else {
-        // [claude] q4split (SPLIT): the down tile's weights are loaded before it waits for the gate/up tiles
-        SplitW<Q4sF, 16> wpre;
-        if constexpr (SPLIT) split_load<Q4sF, 16>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * (j.n_ff / Q8K), tid & 31);
-        wave_wait_ge<false>(&c->gu, unsigned(sgu));
-        __syncthreads();
-        __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
-        q4s_down_body<NC, SPLIT>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0,
-                                 SPLIT ? &wpre : nullptr);
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (WMMA) q4s_wmma_down<NC>(t - NC - sgu, j, c, sgu, smem.wmma_dn);
+        else if constexpr (COMPACT) {
+            const int bid = t - NC - sgu;
+            const int lane = tid & 31, w = __builtin_amdgcn_readfirstlane(tid >> 5);
+            const Q80Block* __restrict__ wd = static_cast<const Q80Block*>(j.wd);
+            SplitW<Q4sF, 16> wpre0, wpre1;
+            q4s_split_load_q80<16, NT>(wpre0, wd + std::size_t(bid * 16 + w) * 16, lane);
+            q4s_split_load_q80<16, NT>(wpre1, wd + std::size_t(bid * 16 + 8 + w) * 16, lane);
+            q4rs_wave_wait_ge(&c->gu, unsigned(sgu));
+            q4rs_agent_acquire();   // every wave: c->hq (and g) as the gate/up tiles wrote them
+            q4s_down_compact_body<NC>(bid, wpre0, wpre1, c->hq, j.g, j.out, j.n_embd, j.scale ? 1 : 0);
+        } else
+#endif
+        {
+            // Preload wd (SplitW<16>, only 6 VGPRs!) before waiting for GU at ALL N (even when SPLIT==false for N=5..8!).
+            const bool pre_wd = (j.n_ff == 512);
+            SplitW<Q4sF, 16> wpre;
+            if (pre_wd) q4s_split_load_q80<16, NT>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * 16, tid & 31);
+            q4rs_wave_wait_ge(&c->gu, unsigned(sgu));
+            q4rs_agent_acquire();   // every wave: c->hq (and g) as the gate/up tiles wrote them
+            if (pre_wd) q4s_down_hq_body<NC, true, false>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), c->hq, j.g, j.out, j.n_embd, j.n_ff,
+                                                          j.scale ? 1 : 0, &wpre);
+            else q4s_down_hq_body<NC, SPLIT, PF>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), c->hq, j.g, j.out, j.n_embd, j.n_ff,
+                                                 j.scale ? 1 : 0, nullptr);
+        }
     }
     if (tid == 0) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+#else
         __threadfence();
+#endif
         if (atomicAdd(&c->done, 1u) == gridDim.x - 1) {   // every block has its ticket and is past its counters
             atomicExch(&c->ticket, 0u);
             atomicExch(&c->rows, 0u);
@@ -4159,16 +5037,63 @@ bool q4_route_shared_launch(const float* logits, int n_tokens, int* ids, float* 
     const int sgu = j.n_ff / 4 + (j.xf != nullptr ? 1 : 0), sdn = j.n_embd / 8;
     const unsigned nb = unsigned(n_tokens + sgu + sdn);
     const auto s = static_cast<cudaStream_t>(stream);
+#if defined(STRATA_Q80_SUM32)
+    // Optimized 16-row WMMA tiles (5.5 KB unioned LDS, 1x hq quant, wd preload): only from STRATA_Q4_RSHARED_WMMA_MIN
+    // (default 9 = never; the scalar hq path won at every N on gfx1100).
+    if (n_tokens >= q4s_wmma_min() && n_tokens <= 8 && j.n_embd == 2048 && j.n_ff == 512 &&
+        !plan->partial && !plan->xsend && q4s_wmma_enabled()) {
+        const int tiles = 32 + (j.xf != nullptr ? 1 : 0);
+        const unsigned grid = unsigned(n_tokens + tiles + 128);
+        switch (n_tokens) {
+#define Q4RSW(NC) case NC: q4_route_shared_kernel<NC, false, true><<<grid, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, tiles); break;
+            Q4RSW(1) Q4RSW(2) Q4RSW(3) Q4RSW(4) Q4RSW(5) Q4RSW(6) Q4RSW(7) Q4RSW(8)
+#undef Q4RSW
+        }
+        t_q4s_have = false;
+        launch_check();
+        return true;
+    }
+    // Compact grid (64 GU + 128 Down = 194..196 blocks <= 384 CU slots): wins N=1..3 (-12..-30 us);
+    // standard 92V grid with glc+dlc wait + Down SplitW<16> NT preload wins N=4..8 on gfx1100.
+    // Override via STRATA_Q4_RSHARED_COMPACT=0 (off) or =1 (all N<=8).
+    static const int compact_max = [] { const char* e = std::getenv("STRATA_Q4_RSHARED_COMPACT"); return !e ? 3 : (e[0] == '0' ? 0 : 8); }();
+    static const bool rnt        = [] { const char* e = std::getenv("STRATA_Q4_RSHARED_NT");      return !(e != nullptr && e[0] == '0'); }();
+    if (n_tokens <= compact_max && n_tokens <= 8 && j.n_embd == 2048 && j.n_ff == 512) {
+        const int csgu = 64 + (j.xf != nullptr ? 1 : 0);
+        const unsigned cgrid = unsigned(n_tokens + csgu + 128);
+        switch (n_tokens) {
+#define Q4RSC(NC) case NC: \
+            if (rnt) q4_route_shared_kernel<NC, false, false, false, true, true><<<cgrid, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, csgu); \
+            else     q4_route_shared_kernel<NC, false, false, false, true, false><<<cgrid, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, csgu); \
+            break;
+            Q4RSC(1) Q4RSC(2) Q4RSC(3) Q4RSC(4) Q4RSC(5) Q4RSC(6) Q4RSC(7) Q4RSC(8)
+#undef Q4RSC
+        }
+        t_q4s_have = false;
+        launch_check();
+        return true;
+    }
+#endif
+    static const bool rnt_fb = [] { const char* e = std::getenv("STRATA_Q4_RSHARED_NT"); return !(e != nullptr && e[0] == '0'); }();
     switch (n_tokens) {
 #define Q4RS(NC) case NC: \
-        if (q4s_split(j.n_embd, j.n_ff, NC)) q4_route_shared_kernel<NC, true><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
-        else q4_route_shared_kernel<NC, false><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+        if (q4s_split(j.n_embd, j.n_ff, NC)) { \
+            if (rnt_fb) q4_route_shared_kernel<NC, true, false, false, false, true><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+            else        q4_route_shared_kernel<NC, true, false, false, false, false><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+        } else { \
+            if (rnt_fb) q4_route_shared_kernel<NC, false, false, false, false, true><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+            else        q4_route_shared_kernel<NC, false, false, false, false, false><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+        } \
         break;
         Q4RS(1) Q4RS(2) Q4RS(3) Q4RS(4) Q4RS(5) Q4RS(6) Q4RS(7) Q4RS(8)
-#if STRATA_W16
-        Q4RS(9) Q4RS(10) Q4RS(11) Q4RS(12) Q4RS(13) Q4RS(14) Q4RS(15) Q4RS(16)
-#endif
 #undef Q4RS
+#if STRATA_W16
+#define Q4RS16(NC) case NC: \
+        q4_route_shared_kernel<NC, false, false, false, false, true><<<nb, 256, 0, s>>>(logits, ids, weights, *plan, j, base + sl, sgu); \
+        break;
+        Q4RS16(9) Q4RS16(10) Q4RS16(11) Q4RS16(12) Q4RS16(13) Q4RS16(14) Q4RS16(15) Q4RS16(16)
+#undef Q4RS16
+#endif
     }
     t_q4s_have = false;
     launch_check();
@@ -4202,11 +5127,11 @@ void q4_shared_flush(void* stream) {
 // the first matrix's rows, the rest the second's, and every row runs that kernel's body line for line (the same loads,
 // the same four virtual-warp partials, the same warp_sum) - so each output is bitwise its own native_mmvq call's.
 namespace {
-template<int NCOLS, int BPR>
+template<int NCOLS, int BPR, bool NT = false, bool KACQ = false>
 __launch_bounds__(256)
 __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, const Q80Block* __restrict__ w2,
                                            const Q81Block* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
-                                           int n_in, int n1, int n2, int b1) { STRATA_KACQ_IF(NCOLS < 7);   // [claude] q4aql: 7-8 columns keep the packet acquire (+1.5 us in-kernel)
+                                           int n_in, int n1, int n2, int b1) { STRATA_KACQ_IF(NCOLS < 7 || KACQ);
     using F = SmallTraits<Q80Block, 8>;
     const bool second = int(blockIdx.x) >= b1;
     const Q80Block* __restrict__ w = second ? w2 : w1;
@@ -4218,7 +5143,12 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
     float tmp[NCOLS][WARPS] = {};
-    if constexpr (BPR > 0) {   // [claude] q4split: the split-load body (STRATA_Q4_SPLIT; BPR == blocks_per_row), same sums, same order
+    if constexpr (BPR < 0) {   // [dense-shared] q80pf: U=4 coalesced weight prefetch + optional NT slc+dlc, bitwise
+        float a[NCOLS] = {};
+        q80s_row_pf<NCOLS, 4, NT>(w + std::size_t(row) * blocks_per_row, x, x_stride, blocks_per_row, lane, a);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) tmp[j][0] = a[j];
+    } else if constexpr (BPR > 0) {   // [claude] q4split: the split-load body (STRATA_Q4_SPLIT; BPR == blocks_per_row), same sums, same order
         SplitW<F, BPR> r;
         split_load<F, BPR>(r, w + std::size_t(row) * blocks_per_row, lane);
         split_apply<F, NCOLS, BPR>(r, x, x_stride, lane, tmp);
@@ -4264,18 +5194,18 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
         if (lane == 0) y[std::size_t(j) * n_out + row] = v;
     }
 }
-template<int BPR>
+template<int BPR, bool NT = false, bool KACQ = false>
 void q4_pair_launch(const Q80Block* a, const Q80Block* b, const Q81Block* x, float* y1, float* y2, int n_in, int n1, int n2,
                     int b1, int ncols, unsigned grid, cudaStream_t s) {
     switch (ncols) {
-        case 1: q4f_wave_exact_pair_kernel<1, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 2: q4f_wave_exact_pair_kernel<2, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 3: q4f_wave_exact_pair_kernel<3, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 4: q4f_wave_exact_pair_kernel<4, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 5: q4f_wave_exact_pair_kernel<5, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 6: q4f_wave_exact_pair_kernel<6, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        case 7: q4f_wave_exact_pair_kernel<7, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
-        default: q4f_wave_exact_pair_kernel<8, BPR><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 1: q4f_wave_exact_pair_kernel<1, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 2: q4f_wave_exact_pair_kernel<2, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 3: q4f_wave_exact_pair_kernel<3, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 4: q4f_wave_exact_pair_kernel<4, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 5: q4f_wave_exact_pair_kernel<5, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 6: q4f_wave_exact_pair_kernel<6, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        case 7: q4f_wave_exact_pair_kernel<7, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
+        default: q4f_wave_exact_pair_kernel<8, BPR, NT, KACQ><<<grid, 256, 0, s>>>(a, b, x, y1, y2, n_in, n1, n2, b1); break;
     }
 }
 }  // namespace
@@ -4284,6 +5214,9 @@ bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1,
                       int ncols, void* stream) {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_PAIR"); return v == nullptr || v[0] != '0'; }();
     static const int rr = [] { const char* v = std::getenv("STRATA_MMVQ_R"); return v ? std::atoi(v) : 1; }();
+    static const bool pkacq = [] { const char* v = std::getenv("STRATA_Q80_PAIR_KACQ"); return v == nullptr || v[0] != '0'; }();
+    static const bool pwmma = [] { const char* v = std::getenv("STRATA_Q80_PAIR_WMMA"); return v == nullptr || v[0] != '0'; }();
+    static const int pwmma_min = [] { const char* v = std::getenv("STRATA_Q80_PAIR_WMMA_MIN"); return v ? std::atoi(v) : 5; }();
     // only where both native_mmvq calls would run native_mmvq_wave_exact_kernel (small_mmvq's wave rule, not packed)
     auto wave_rows = [](int ni, int no) { return !g_wave_shapes || ni <= 1024 || (ni <= 2560 && no >= 1024); };
     if (!on || g_wave_off || !g_wave_exact || (ncols > 1 && (rr == 2 || rr == 4)) || ncols < 1 || ncols > 8 ||
@@ -4296,12 +5229,34 @@ bool q4_q80_wave_pair(const void* w1, const void* w2, const void* xq, float* y1,
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(xq);
     const auto s = static_cast<cudaStream_t>(stream);
+#if defined(STRATA_Q80_SUM32)
+    if (pwmma && ncols >= pwmma_min && q80w::on()) {
+        const unsigned wg = unsigned((n1 + 15) / 16 + (n2 + 15) / 16);
+        if (q80_nt_on()) q80w::kern32c<1, true, true><<<wg, 256, 0, s>>>(a, x, y1, n_in, n1, ncols, b, y2, n2);
+        else             q80w::kern32c<1, false, true><<<wg, 256, 0, s>>>(a, x, y1, n_in, n1, ncols, b, y2, n2);
+        launch_check();
+        return true;
+    }
+#endif
     const int b1 = (n1 + 7) / 8, b2 = (n2 + 7) / 8;
     const unsigned grid = unsigned(b1 + b2);
     switch (q4_split_on() && ncols <= kSplitMaxNc ? n_in / 32 : 0) {   // [claude] q4split: the row lengths carried (n_in 1024 / 2048)
         case 32: q4_pair_launch<32>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s); break;
         case 64: q4_pair_launch<64>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s); break;
-        default: q4_pair_launch<0>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s); break;
+        default:
+            if (q80_pf_on()) {
+                if (q80_nt_on()) {
+                    if (pkacq) q4_pair_launch<-1, true, true>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s);
+                    else       q4_pair_launch<-1, true, false>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s);
+                } else {
+                    if (pkacq) q4_pair_launch<-1, false, true>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s);
+                    else       q4_pair_launch<-1, false, false>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s);
+                }
+            } else {
+                if (pkacq) q4_pair_launch<0, false, true>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s);
+                else       q4_pair_launch<0, false, false>(a, b, x, y1, y2, n_in, n1, n2, b1, ncols, grid, s);
+            }
+            break;
     }
     launch_check();
     return true;

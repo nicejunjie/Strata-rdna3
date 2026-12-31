@@ -97,7 +97,7 @@ __device__ float norm_warp_sum(float value) {
     return value;
 }
 __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                               float* __restrict__ output) {
+                               float* __restrict__ output) { STRATA_KACQ();
     constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
     const int tid = threadIdx.x;
     const size_t row_offset = size_t(blockIdx.x) * N;
@@ -125,7 +125,7 @@ __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __r
 // the per-token path) divides: under --use_fast_math a division by the constant N may become a multiplication by its
 // rounded reciprocal, which is not bitwise the run-time division.
 __global__ void rms_rep_rt_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                                  float* __restrict__ output, int n_cols, float epsilon) {
+                                  float* __restrict__ output, int n_cols, float epsilon) { STRATA_KACQ();
     constexpr int BlockSize = 1024;
     const int tid = threadIdx.x;
     const size_t row_offset = size_t(blockIdx.x) * n_cols;
@@ -149,7 +149,7 @@ __global__ void rms_rep_rt_kernel(const float* __restrict__ input, const float* 
     const float scale = rsqrtf(mean + epsilon);
     for (int col = tid; col < n_cols; col += BlockSize) output[col] = scale * input[col] * gamma[col];
 }
-__global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
+__global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) { STRATA_KACQ();
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const size_t t = i / D, d = i % D;
@@ -157,7 +157,7 @@ __global__ void broadcast_batch_kernel(const float* value, const float* gate, fl
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
-                                           float* hidden, const float* gated, int T) {
+                                           float* hidden, const float* gated, int T) { STRATA_KACQ();
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const int t = int(i / D), c = int(i % D);
@@ -174,7 +174,7 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
-__global__ void history_batch_kernel(float* history, const float* normalized, int T) {
+__global__ void history_batch_kernel(float* history, const float* normalized, int T) { STRATA_KACQ();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float h[HISTORY];
@@ -189,7 +189,7 @@ __global__ void history_batch_kernel(float* history, const float* normalized, in
 
 // history_batch_kernel that also writes the history after each of the T tokens (`snap`, T x 9 x 10240): pure copies,
 // the values T history advances (ple_history_advance) leave
-__global__ void history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap) {
+__global__ void history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap) { STRATA_KACQ();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float h0[HISTORY];

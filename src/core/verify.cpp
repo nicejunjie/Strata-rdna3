@@ -47,6 +47,16 @@
 #include "strata/kernels/router_top10.hpp"   // [claude] q4topk: router_top10_attach_plan
 #include "strata/kernels/own_dispatch_mark.hpp"
 #include "strata/core/own_dispatch.hpp"      // [claude] q4aql: own-packet window dispatch
+#if defined(STRATA_USE_HIP)
+namespace strata::kernels {
+void gdn_ab_solo(const float* x, GdnAbW w_alpha, GdnAbW w_beta, const float* dt, const float* ssm_a,
+                 float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+bool gdn_conv_step_split(const float* state, const float* history, const float* qkv, const float* conv_w, float conv_eps,
+                         float* h, int conv_channels, const float* gate, const float* beta, const float* z,
+                         const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* stream,
+                         void* xq_out);
+}  // namespace strata::kernels
+#endif
 #endif
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -925,6 +935,7 @@ cudaError_t Verifier::commit_exec(cudaGraphExec_t graph) {
 cudaError_t Verifier::commit_launch(cudaGraphExec_t graph) {
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (last_batch_) return stream_op([graph, this] { return commit_exec(graph); });
+    if (od_ != nullptr) return stream_op([graph, this] { return od_->launch_watched(graph); });
 #endif
     cudaStream_t s = cs_;
     return stream_op([graph, s] { return cudaGraphLaunch(graph, s); });
@@ -1769,7 +1780,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         in_s = df_side_[1];
         inputs_pending = true;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // Extra solo AQL overlap marks (disjoint prologue copies, PLE post_multi beside key/val, df2_tap_rows beside mixer).
+    static const bool solo_extra_marks = [] {
+        const char* e = std::getenv("STRATA_SOLO_EXTRA_MARKS");
+        return !(e && e[0] == '0');
+    }();
+    if (solo_extra_marks && !br && !tp_ && !batch_rec_ && !prof_on_) strata::kernels::own_dispatch_mark(cs);
+#endif
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (solo_extra_marks && !br && !tp_ && !batch_rec_ && !prof_on_) strata::kernels::own_dispatch_mark(cs);
+#endif
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ) + kPosTail, in_s);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
@@ -1918,10 +1940,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* gated = hit_out_ + (size_t) tb * K * N;      // n x 10240
                 float* pgate = lo_ + (size_t) tb * g.hc_lr;         // n x 4
                 try {
-                    if (gr_native_mmvf_enabled())   // gr_write's native write for the n rows in one launch
+                    if (gr_native_mmvf_enabled()) {   // gr_write's native write for the n rows in one launch
+#if __has_include("strata/core/geometry_selected.hpp")
+                        // post_multi reads/writes Rt/bo_/inj2_, 100% disjoint from PLE key/value (ple_/xn_/z_).
+                        if (solo_extra_marks && ple_batch_kv && !prof_on_) strata::kernels::own_dispatch_mark(cs);
+#endif
                         native_gr_post_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, Rt(tb), (int) N, (int) HC, n, HC * N,
                                              N, HC, cs);
-                    else
+                    } else
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                     native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
                                                   ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
@@ -2068,6 +2094,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // norm (gr_read above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's
         // completed output after its FFN half instead (df2_tap_gr); each style writes the layer's own tap slot only.
 #if defined(STRATA_HAVE_DFLASH2)
+        bool tap_did = false;
 #if __has_include("strata/core/geometry_selected.hpp")
         // [claude ms-20261214] G4b: a batch window taps its rows too (set_batch_taps: the slots' DFlash2 drafters), row t at tap row t
         if (tap_on_ && tap_block_ && (!batch_rec_ || batch_taps_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
@@ -2077,11 +2104,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
+            tap_did = true;
         }
 #endif
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
+#if defined(STRATA_HAVE_DFLASH2) && __has_include("strata/core/geometry_selected.hpp")
+            // df2_tap_rows only reads mixed_ and writes tap_dev_; the next mixer projection only reads mixed_/xq_
+            // and never modifies mixed_ or reads tap_dev_, so it can run concurrently beside df2_tap_rows!
+            if (tap_did && solo_extra_marks && !batch_rec_ && !prof_on_ && !inputs_pending && !sidem && !br && dummy == 0)
+                strata::kernels::own_dispatch_mark(cs);
+#endif
         }
         if (inputs_pending) {   // the window's steps and positions, before the first mixer reads them
             join(1);
@@ -2292,6 +2326,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     df_side_[1]);
                     }
                     const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+                    // Solo GDN: run a/b beside qkv+z via own_dispatch_mark and fuse conv1d+L2 into the solo GDN recurrence.
+                    // STRATA_SOLO_GDN_AB_BESIDE: 0 = off, 1 = after qkv+z, 2 = before qkv+z (default, hides ab tail inside qkv+z).
+                    static const bool solo_conv_step_env = [] {
+                        const char* e = std::getenv("STRATA_SOLO_GDN_CONV_STEP");
+                        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+                        return !(e && e[0] == '0') && !(sp && sp[0] == '1');
+                    }();
+                    static const int solo_ab_beside_mode = [] {
+                        const char* g = std::getenv("STRATA_GDN_AB_BESIDE");
+                        if (g && g[0] == '0') return 0;
+                        const char* e = std::getenv("STRATA_SOLO_GDN_AB_BESIDE");
+                        return e ? std::atoi(e) : 2;
+                    }();
+                    const bool solo_conv_step = solo_conv_step_env && !batch_rec_ && fuse_ab && !self_commit && !side_proj &&
+                                                tb == 0 && te == T && T >= 1 && T <= 8 && (int) HV <= 64 &&
+                                                g.ssm_state_size == 128 && g.ssm_d_conv == 4 && C == g.ssm_state_size * (2 * HK + HV);
+                    if (solo_conv_step && solo_ab_beside_mode >= 2) {
+                        strata::kernels::gdn_ab_solo(xm, gdn_ab_w(wa), gdn_ab_w(wb), (const float*) wdt->data,
+                                                     (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs);
+                        strata::kernels::own_dispatch_mark(cs);
+                    }
+#endif
                     // STRATA_RDNA_PAIR: q/k/v and z (the same input) in one launch when they share an RDNA format and mm()
                     // would take native_mmvq for both (bitwise the two calls)
                     auto il_path = [&](const WeightRef* w, int n_out) {
@@ -2367,6 +2424,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                     } else
                     // a one-token window keeps its token: it advances the conv history and the state itself (commit)
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+                    if (solo_conv_step) {
+                        if (solo_ab_beside_mode < 2) {
+                            if (solo_ab_beside_mode == 1) strata::kernels::own_dispatch_mark(cs);
+                            strata::kernels::gdn_ab_solo(xm, gdn_ab_w(wa), gdn_ab_w(wb), (const float*) wdt->data,
+                                                         (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs);
+                        }
+                    } else
+#endif
                     if (fuse_ab)   // 143-amdk: the conv and the a/b projections in one launch
                         gdn_conv_ab_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, tb, self_commit,
                                           xm, gdn_ab_w(wa), gdn_ab_w(wb), (const float*) wdt->data,
@@ -2509,6 +2575,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
                         }
                     } else
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+                    if (solo_conv_step) {
+                        if (!strata::kernels::gdn_conv_step_split(state, conv, qkv, (const float*) wc->data, EPS, hb, (int) C,
+                                                                  gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                                                  (int) HV, T, cs, g_qfuse() ? (void*) xq_ : nullptr)) {
+                            gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb, self_commit);
+                            gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                                (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                        }
+                    } else
+#endif
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                     stamp(l, 6, grp);
@@ -2845,8 +2922,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bool q4nr = !sidem && !side_proj && !qbr && (!batch_rec_ || q4ap_b) && !fuse_nr && (qb || n == 1) && !st.kv_rot &&
                             !st.kv_hybrid && native_qsa_enabled() && native_rope_enabled() && wq->map_pitch == 0 &&
                             strata::kernels::q4_norm_rope3(nullptr, 0, (int) s.n_rot, EPS, rope_scaling(), cs);
+                auto il_of = [&](const WeightRef* w, int64_t no) { return g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, (int) no); };
+                static const bool solo_qsa_kvqi_env = [] {
+                    const char* e = std::getenv("STRATA_SOLO_QSA_KVQI");
+                    return !(e && e[0] == '0');
+                }();
+                // Launch small K(32) + V(32) + Q(128) BEFORE wide 640-blk idx(k+q) so K/V/Q start immediately on
+                // all 96 CUs instead of waiting ~6 us behind 640-blk idx in the AQL ring (all 4 are independent).
+                const bool kvqi_order = solo_qsa_kvqi_env && !batch_rec_ && q4nr && !prof_on_ && n <= 8 &&
+                                        !il_of(wk, NKV * HD) && !il_of(wv, NKV * HD) && !il_of(wq, NH * 2 * HD) &&
+                                        wk->native_type != 30 && wv->native_type != 30 && wq->native_type != 30;
                 bool q4ik = false;
-                if (q4nr) {
+                if (q4nr && !kvqi_order) {
                     // [claude 12-15] wide batch windows: 8 rows a launch (the rows are independent; each as before)
                     q4ik = true;
                     for (int64_t c0 = 0; q4ik && c0 < n; c0 += 8) {
@@ -2860,7 +2947,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         q4ik = ok;
                     }
                 }
-                if (!sidem && !q4ik) idx_key(cs);
+                if (!sidem && !q4ik && !kvqi_order) idx_key(cs);
 #else
                 if (!sidem) idx_key(cs);
 #endif
@@ -2871,22 +2958,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 {
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude 12-24] K, V and Q beside the indexer's projections: they read this layer's input only, each writes its own rows
-                auto il_of = [&](const WeightRef* w, int64_t no) { return g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, (int) no); };
                 const bool kvq_beside = q4nr && q4ik && !il_of(wk, NKV * HD) && !il_of(wv, NKV * HD) && wk->native_type != 30 && wv->native_type != 30 && !prof_on_;
                 if (kvq_beside) strata::kernels::own_dispatch_mark(cs);
 #endif
                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (kvq_beside) strata::kernels::own_dispatch_mark(cs);
+                if (kvq_beside || kvqi_order) strata::kernels::own_dispatch_mark(cs);
 #endif
                 mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (kvq_beside && wq->native_type != 30) strata::kernels::own_dispatch_mark(cs);   // (mm(wq) is the next launch: q4nr)
+                if ((kvq_beside && wq->native_type != 30 && !il_of(wq, NH * 2 * HD)) || kvqi_order) strata::kernels::own_dispatch_mark(cs);   // (mm(wq) is the next launch: q4nr)
 #endif
                 }
 #if __has_include("strata/core/geometry_selected.hpp")
                 if (q4nr) {
                     mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    if (kvqi_order) {
+                        strata::kernels::own_dispatch_mark(cs);
+                        q4ik = strata::kernels::q4_bf16_mmvf_pair(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID,
+                                                                  ID, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
+                                                                  IQ * ID, N, (int) n, cs);
+                        if (!q4ik && !sidem) idx_key(cs);
+                    }
                     if (q4ik) {
                     } else if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                                              IQ * ID, N, IQ * ID, n, cs);
@@ -4358,6 +4451,17 @@ bool Verifier::capture(int T, std::string& err) {
     if (exec_t != nullptr) return true;
     strata::kernels::qsa_topk_split_capture(long_);   // the record below picks the top-k kernels by it
     struct SplitReset { ~SplitReset() { strata::kernels::qsa_topk_split_capture(false); } } split_reset;
+#if __has_include("strata/core/geometry_selected.hpp")
+    // Solo own_dispatch_mark concurrency (QSA idx/K/V/Q, PLE key/val, GDN a/b beside qkv+z).
+    // Guarded by STRATA_SOLO_OD_MARKS (default ON) and STRATA_OD_BESIDE (default ON).
+    static const bool solo_od_marks = [] {
+        const char* v = std::getenv("STRATA_SOLO_OD_MARKS");
+        const char* b = std::getenv("STRATA_OD_BESIDE");
+        return !(v && v[0] == '0') && !(b && b[0] == '0');
+    }();
+    struct SoloMarksReset { ~SoloMarksReset() { strata::kernels::own_dispatch_marks(false); } } solo_marks_reset;
+    strata::kernels::own_dispatch_marks(solo_od_marks && own_dispatch_enabled() && !prof_on_);
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4ctx cycle: a short window (below STRATA_TOPK_SPLIT_MIN) never reaches past the threshold: its top-k is picked
     // for that reach, not the K/V's - so a K/V that grows or shrinks leaves these graphs as they are (the same kernel as

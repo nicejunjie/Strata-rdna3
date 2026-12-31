@@ -584,6 +584,682 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
 }
 
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// Lock-free last-block-arrives scratch for 128-block (h_v x 4 column blocks) single-launch GDN recurrence.
+// Zero-initialized device BSS (per GPU): each of the 4 column sub-blocks b writes its own dedicated 128B cacheline
+// wsum[head][b][t] and its own 128B-aligned 32-column slice of y; the 4th block to finish resets cnt[head] = 0
+// and runs the 4-wave RMS norm + SiLU(z) + optional Q8_1 quantization epilogue in place (bit-exact with
+// gdn_step_norm_multi_kernel).
+constexpr int kGdnSplitMaxHeads = 64;
+struct alignas(128) GdnHeadCnt {
+    unsigned cnt;
+    unsigned pad[31];
+};
+struct GdnSplitScratch {
+    GdnHeadCnt head_cnt[kGdnSplitMaxHeads];
+    float wsum[kGdnSplitMaxHeads][4][kVerifyMaxT];
+};
+static __device__ GdnSplitScratch g_gdn_split_scratch;
+
+template <bool Q>
+__device__ __forceinline__ void gdn_split_epilogue(int head, int lc, int rg, const float* __restrict__ z,
+                                                   const float* __restrict__ gamma, float eps, float* __restrict__ y,
+                                                   int h_v, int T, GdnQ81* __restrict__ xq) {
+    __shared__ bool is_last;
+    if (rg == 0) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#else
+        __threadfence();
+#endif
+        if (lc == 0) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            const unsigned prev = __hip_atomic_fetch_add(&g_gdn_split_scratch.head_cnt[head].cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+#else
+            const unsigned prev = atomicAdd(&g_gdn_split_scratch.head_cnt[head].cnt, 1u);
+#endif
+            const bool last = (prev == 3u);
+            is_last = last;
+            if (last) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __hip_atomic_store(&g_gdn_split_scratch.head_cnt[head].cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+                g_gdn_split_scratch.head_cnt[head].cnt = 0u;
+#endif
+            }
+        }
+    }
+    __syncthreads();
+    if (!is_last) return;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_gl1_inv\n\ts_dcache_inv" ::: "memory");
+#else
+    __threadfence();
+#endif
+    const int value_dim = S * h_v;
+    const int col_e = rg * GS_COLS + lc;
+    const float gam_e = gamma[col_e];
+    for (int t = 0; t < T; ++t) {
+        const float ss = g_gdn_split_scratch.wsum[head][0][t] +
+                         g_gdn_split_scratch.wsum[head][1][t] +
+                         g_gdn_split_scratch.wsum[head][2][t] +
+                         g_gdn_split_scratch.wsum[head][3][t];
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const float oc_e = y[(size_t) t * value_dim + head * S + col_e];
+        const float zz = z[(size_t) t * value_dim + head * S + col_e];
+        const float yv = oc_e * scale * gam_e * (1.0f / (1.0f + __expf(-zz)));
+        y[(size_t) t * value_dim + head * S + col_e] = yv;
+        if constexpr (Q) gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + col_e, yv);
+    }
+}
+
+// Single-launch 128-block (h_v x 4) split-column verify recurrence + fused RMS norm + optional Q8_1 store.
+// Saturates all 96 CUs on gfx1100 (4x the blocks of gdn_step_norm_multi_kernel) while keeping 1 launch,
+// STRATA_KACQ(), and bit-exact arithmetic with gdn_step_norm_multi_kernel<true, Q>.
+template <bool Q>
+__global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_fused_kernel(const float* __restrict__ state,
+                                                                            const float* __restrict__ hbuf, int C,
+                                                                            const float* __restrict__ gate,
+                                                                            const float* __restrict__ beta,
+                                                                            const float* __restrict__ z,
+                                                                            const float* __restrict__ gamma, float eps,
+                                                                            float* __restrict__ y, int h_k, int h_v,
+                                                                            int T, GdnQ81* __restrict__ xq) { STRATA_KACQ();
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[RG][GS_COLS];
+    __shared__ float red_o[RG][GS_COLS];
+    const int head = blockIdx.x;
+    const int b = blockIdx.y;
+    const int lc = threadIdx.x;
+    const int col = b * GS_COLS + lc;
+    const int rg = threadIdx.y;
+    const int tid = rg * GS_COLS + lc;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    if (T > 0) {
+        sk[0][tid] = hbuf[qk + qh * S + tid];
+        sq[0][tid] = hbuf[qh * S + tid];
+    }
+    float s[RPG];
+    const float* const base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = __ldg(&base[r * row_stride]);
+    for (int t = 0; t < T; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        if (t + 1 < T) {
+            const float* ht_next = ht + C;
+            sk[nxt][tid] = ht_next[qk + qh * S + tid];
+            sq[nxt][tid] = ht_next[qh * S + tid];
+        }
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        red_kv[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
+        }
+        red_o[rg][lc] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+            y[(size_t) t * value_dim + head * S + col] = oc;
+        }
+        // Keep shuffle unconditional across all waves (exact rounding match with gdn_step_norm_multi_kernel)
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && lc == 0) g_gdn_split_scratch.wsum[head][b][t] = sq_part;
+    }
+    gdn_split_epilogue<Q>(head, lc, rg, z, gamma, eps, y, h_v, T, xq);
+}
+
+// LDS-only workgroup barrier on gfx1100: orders shared memory without draining VMEM loads (vmcnt(0))
+// or invalidating the L0 vector cache (buffer_gl0_inv), so state DRAM loads stay in flight across
+// Pass 1 -> Pass 2 barriers and the recurrence loop avoids 8x L0 cache flushes.
+__device__ __forceinline__ void gdn_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+// Single-launch 32-block (h_v x 1, 512 thr = 16 waves) fused conv1d + L2 norm + 1-barrier-per-token recurrence
+// + 4x-parallel RMS norm + SiLU(z) + Q8_1 store + hbuf persistence.
+// Key properties:
+// - Fast L2 conv/gate/beta/gamma loads enter the VMEM FIFO FIRST, followed immediately by all 32 state DRAM loads
+//   (optionally NT via __builtin_nontemporal_load so 63 MB/window of read-once state does not thrash the 6 MB L2).
+//   Pass 1 + gdn_lds_barrier() + Pass 2 + gdn_lds_barrier() all run 100% overlapped with the 32 state DRAM loads!
+// - ZERO global loads, ZERO global stores, ZERO vscnt(0), and ZERO buffer_gl0_inv inside the recurrence loop.
+// - Double-buffered red_kv/red_o overlap token t-1 oc reduction with token t red_kv -> ONLY 1 s_barrier per token!
+// - z[t] prefetched before the final recurrence barrier; ZERO cross-block sync, ZERO global scratch, ZERO y reread.
+template <bool Q, bool NT = true>
+__global__ void __launch_bounds__(S * RG) gdn_conv_step_1blk_kernel(const float* __restrict__ state,
+                                                                    const float* __restrict__ hist,
+                                                                    const float* __restrict__ qkv,
+                                                                    const float* __restrict__ conv_w,
+                                                                    float ceps, float* __restrict__ hbuf, int C,
+                                                                    const float* __restrict__ gate,
+                                                                    const float* __restrict__ beta,
+                                                                    const float* __restrict__ z,
+                                                                    const float* __restrict__ gamma, float eps,
+                                                                    float* __restrict__ y, int h_k, int h_v,
+                                                                    int T, GdnQ81* __restrict__ xq) { STRATA_KACQ();
+    __shared__ __align__(16) float hk[8][S];
+    __shared__ __align__(16) float hq[8][S];
+    __shared__ __align__(16) float hv[8][S];
+    __shared__ __align__(16) float oc_lds[8][S];
+    __shared__ float red_kv[2][RG][S];
+    __shared__ float red_o[2][RG][S];
+    __shared__ float cpart[16][S / 32];
+    __shared__ float wsum[8][S / 32];
+    __shared__ float g_lds[8];
+    __shared__ float b_lds[8];
+
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int ck = qk + qh * S + col;
+    const int cq = qh * S + col;
+    const int cv = 2 * qk + head * S + col;
+
+    // 1. Issue ALL fast L2 loads FIRST so they sit at the front of the VMEM FIFO ahead of the 32 state DRAM loads.
+    // All address selection is branchless (uniform/select) and conv_w + Pass 1 FMAs are anchored AFTER state[0..31]
+    // so ZERO s_waitcnt vmcnt stalls ever occur before all 32 state DRAM loads are issued!
+    float g_in = 0.0f, b_in = 0.0f;
+    const bool load_gb = (rg == 0 && col < T);
+    if (rg == 0) {
+        const int tc = col < T ? col : 0;
+        g_in = gate[(size_t) tc * h_v + head];
+        b_in = beta[(size_t) tc * h_v + head];
+    }
+    const float gam = gamma[col];
+    float k0_0 = 0.0f, k0_1 = 0.0f, k0_2 = 0.0f, k0_3 = 0.0f;
+    float q0_0 = 0.0f, q0_1 = 0.0f, q0_2 = 0.0f, q0_3 = 0.0f;
+    float v0_0 = 0.0f, v0_1 = 0.0f, v0_2 = 0.0f, v0_3 = 0.0f;
+    float k1_0 = 0.0f, k1_1 = 0.0f, k1_2 = 0.0f, k1_3 = 0.0f;
+    float q1_0 = 0.0f, q1_1 = 0.0f, q1_2 = 0.0f, q1_3 = 0.0f;
+    float v1_0 = 0.0f, v1_1 = 0.0f, v1_2 = 0.0f, v1_3 = 0.0f;
+    const bool has0 = (rg < T);
+    const bool has1 = (rg + RG < T);
+    if (has0) {
+        const bool h0 = (rg < 3), h1 = (rg < 2), h2 = (rg < 1);
+        const float* const base0 = h0 ? (hist + rg)     : (qkv + (size_t) (h0 ? 0 : rg - 3) * C);
+        const float* const base1 = h1 ? (hist + rg + 1) : (qkv + (size_t) (h1 ? 0 : rg - 2) * C);
+        const float* const base2 = h2 ? (hist + rg + 2) : (qkv + (size_t) (h2 ? 0 : rg - 1) * C);
+        const float* const base3 = qkv + (size_t) rg * C;
+        const int st0 = h0 ? 3 : 1;
+        const int st1 = h1 ? 3 : 1;
+        const int st2 = h2 ? 3 : 1;
+
+        k0_0 = base0[(size_t) ck * st0]; k0_1 = base1[(size_t) ck * st1];
+        k0_2 = base2[(size_t) ck * st2]; k0_3 = base3[ck];
+        q0_0 = base0[(size_t) cq * st0]; q0_1 = base1[(size_t) cq * st1];
+        q0_2 = base2[(size_t) cq * st2]; q0_3 = base3[cq];
+        v0_0 = base0[(size_t) cv * st0]; v0_1 = base1[(size_t) cv * st1];
+        v0_2 = base2[(size_t) cv * st2]; v0_3 = base3[cv];
+    }
+    if (has1) {
+        const int j1 = rg + RG;   // >= 4: always reads qkv[j1 - 3 .. j1], never hist
+        const float* const b0 = qkv + (size_t) (j1 - 3) * C;
+        const float* const b1 = qkv + (size_t) (j1 - 2) * C;
+        const float* const b2 = qkv + (size_t) (j1 - 1) * C;
+        const float* const b3 = qkv + (size_t) j1 * C;
+        k1_0 = b0[ck]; k1_1 = b1[ck]; k1_2 = b2[ck]; k1_3 = b3[ck];
+        q1_0 = b0[cq]; q1_1 = b1[cq]; q1_2 = b2[cq]; q1_3 = b3[cq];
+        v1_0 = b0[cv]; v1_1 = b1[cv]; v1_2 = b2[cv]; v1_3 = b3[cv];
+    }
+    // Load conv_w (3x global_load_b128) right ahead of state[0..31] and outside if(has0) so LLVM cannot fold
+    // has0 FMAs above state[0..31].
+    float wk0 = conv_w[ck * 4], wk1 = conv_w[ck * 4 + 1], wk2 = conv_w[ck * 4 + 2], wk3 = conv_w[ck * 4 + 3];
+    float wq0 = conv_w[cq * 4], wq1 = conv_w[cq * 4 + 1], wq2 = conv_w[cq * 4 + 2], wq3 = conv_w[cq * 4 + 3];
+    float wv0 = conv_w[cv * 4], wv1 = conv_w[cv * 4 + 1], wv2 = conv_w[cv * 4 + 2], wv3 = conv_w[cv * 4 + 3];
+
+    // 2. Issue all 32 state DRAM loads AFTER fast L2 loads so s[0..31] stream in parallel with Pass 1 + Pass 2!
+    float s[RPG];
+    const float* const base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        if constexpr (NT) s[r] = __builtin_nontemporal_load(&base[r * row_stride]);
+        else s[r] = __ldg(&base[r * row_stride]);
+#else
+        s[r] = __ldg(&base[r * row_stride]);
+#endif
+    }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    // Anchor Pass 1 arithmetic AFTER all 32 state DRAM loads are issued (0 hardware instructions emitted).
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("" : "+v"(wk0), "+v"(wk1), "+v"(wk2), "+v"(wk3),
+                      "+v"(wq0), "+v"(wq1), "+v"(wq2), "+v"(wq3),
+                      "+v"(wv0), "+v"(wv1), "+v"(wv2), "+v"(wv3),
+                      "+v"(g_in), "+v"(b_in));
+#endif
+
+    // 3. Pass 1 compute (overlaps 100% with the 32 state DRAM loads behind it in the VMEM FIFO!).
+    if (load_gb) {
+        g_lds[col] = __expf(g_in);
+        b_lds[col] = b_in;
+    }
+    if (has0) {
+        const float sumk = k0_0 * wk0 + k0_1 * wk1 + k0_2 * wk2 + k0_3 * wk3;
+        const float yk = sumk / (1.0f + __expf(-sumk));
+        float sqk = yk * yk;
+        for (int o = 16; o > 0; o >>= 1) sqk += __shfl_xor_sync(0xffffffffu, sqk, o);
+        if ((col & 31) == 0) cpart[2 * rg][col >> 5] = sqk;
+        hk[rg][col] = yk;
+
+        const float sumq = q0_0 * wq0 + q0_1 * wq1 + q0_2 * wq2 + q0_3 * wq3;
+        const float yq = sumq / (1.0f + __expf(-sumq));
+        float sqq = yq * yq;
+        for (int o = 16; o > 0; o >>= 1) sqq += __shfl_xor_sync(0xffffffffu, sqq, o);
+        if ((col & 31) == 0) cpart[2 * rg + 1][col >> 5] = sqq;
+        hq[rg][col] = yq;
+
+        const float sumv = v0_0 * wv0 + v0_1 * wv1 + v0_2 * wv2 + v0_3 * wv3;
+        hv[rg][col] = sumv / (1.0f + __expf(-sumv));
+    }
+    if (has1) {
+        const int j1 = rg + RG;
+        const float sumk = k1_0 * wk0 + k1_1 * wk1 + k1_2 * wk2 + k1_3 * wk3;
+        const float yk = sumk / (1.0f + __expf(-sumk));
+        float sqk = yk * yk;
+        for (int o = 16; o > 0; o >>= 1) sqk += __shfl_xor_sync(0xffffffffu, sqk, o);
+        if ((col & 31) == 0) cpart[2 * j1][col >> 5] = sqk;
+        hk[j1][col] = yk;
+
+        const float sumq = q1_0 * wq0 + q1_1 * wq1 + q1_2 * wq2 + q1_3 * wq3;
+        const float yq = sumq / (1.0f + __expf(-sumq));
+        float sqq = yq * yq;
+        for (int o = 16; o > 0; o >>= 1) sqq += __shfl_xor_sync(0xffffffffu, sqq, o);
+        if ((col & 31) == 0) cpart[2 * j1 + 1][col >> 5] = sqq;
+        hq[j1][col] = yq;
+
+        const float sumv = v1_0 * wv0 + v1_1 * wv1 + v1_2 * wv2 + v1_3 * wv3;
+        hv[j1][col] = sumv / (1.0f + __expf(-sumv));
+    }
+    gdn_lds_barrier();
+
+    // 4. Pass 2: finish q/k L2 norm in LDS (still overlapped with state DRAM loads; zero vmcnt wait!).
+    if (has0) {
+        const float* const a = cpart[2 * rg];
+        const float* const bp = cpart[2 * rg + 1];
+        const float sa = a[0] + a[1] + a[2] + a[3];
+        const float sb = bp[0] + bp[1] + bp[2] + bp[3];
+        hk[rg][col] *= rsqrtf(sa + ceps);
+        hq[rg][col] *= rsqrtf(sb + ceps);
+    }
+    if (has1) {
+        const int j1 = rg + RG;
+        const float* const a = cpart[2 * j1];
+        const float* const bp = cpart[2 * j1 + 1];
+        const float sa = a[0] + a[1] + a[2] + a[3];
+        const float sb = bp[0] + bp[1] + bp[2] + bp[3];
+        hk[j1][col] *= rsqrtf(sa + ceps);
+        hq[j1][col] *= rsqrtf(sb + ceps);
+    }
+    gdn_lds_barrier();
+
+    // 5. Recurrence: ONLY 1 LDS-only s_barrier per token, ZERO global loads/stores, ZERO buffer_gl0_inv!
+    for (int t = 0; t < T; ++t) {
+        const int cur = t & 1;
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], hk[t][rg * RPG + r], kv);
+        red_kv[cur][rg][col] = kv;
+        gdn_lds_barrier();
+        if (t > 0 && rg == 0) {
+            const int prev = cur ^ 1;
+            oc_lds[t - 1][col] = (red_o[prev][0][col] + red_o[prev][1][col] + red_o[prev][2][col] + red_o[prev][3][col]) * rsqrtf((float) S);
+        }
+        const float g = g_lds[t];
+        const float kv_col = red_kv[cur][0][col] + red_kv[cur][1][col] + red_kv[cur][2][col] + red_kv[cur][3][col];
+        const float delta = (hv[t][col] - g * kv_col) * b_lds[t];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], hk[t][rg * RPG + r] * delta);
+            o = fmaf(s[r], hq[t][rg * RPG + r], o);
+        }
+        red_o[cur][rg][col] = o;
+    }
+    // Prefetch z[t] branchlessly BEFORE final recurrence barrier so L2 latency overlaps BOTH barriers + oc/sq_part reductions!
+    // Row 0 of z is always in-bounds (T >= 1), so both loads issue back-to-back with ZERO vmcnt(0) stalls before barriers.
+    const float zz0 = z[(size_t) (has0 ? rg : 0) * value_dim + head * S + col];
+    const float zz1 = z[(size_t) (has1 ? (rg + RG) : 0) * value_dim + head * S + col];
+    gdn_lds_barrier();
+
+    // 6. 4x-parallel epilogue: all 4 row groups process t = rg, rg + 4 simultaneously; 1 LDS barrier for all wsum!
+    float oc0 = 0.0f, oc1 = 0.0f;
+    {
+        float sq_part = 0.0f;
+        if (has0) {
+            if (rg < T - 1) oc0 = oc_lds[rg][col];
+            else {
+                const int last = (T - 1) & 1;
+                oc0 = (red_o[last][0][col] + red_o[last][1][col] + red_o[last][2][col] + red_o[last][3][col]) * rsqrtf((float) S);
+            }
+            sq_part = oc0 * oc0;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (has0 && (col & 31) == 0) wsum[rg][col >> 5] = sq_part;
+    }
+    {
+        const int t1 = rg + RG;
+        float sq_part = 0.0f;
+        if (has1) {
+            if (t1 < T - 1) oc1 = oc_lds[t1][col];
+            else {
+                const int last = (T - 1) & 1;
+                oc1 = (red_o[last][0][col] + red_o[last][1][col] + red_o[last][2][col] + red_o[last][3][col]) * rsqrtf((float) S);
+            }
+            sq_part = oc1 * oc1;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (has1 && (col & 31) == 0) wsum[t1][col >> 5] = sq_part;
+    }
+    gdn_lds_barrier();
+
+    if (has0) {
+        const float ss = wsum[rg][0] + wsum[rg][1] + wsum[rg][2] + wsum[rg][3];
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const float yv = oc0 * scale * gam * (1.0f / (1.0f + __expf(-zz0)));
+        y[(size_t) rg * value_dim + head * S + col] = yv;
+        if constexpr (Q) gdn_q8_1_store(xq, (size_t) rg * value_dim + head * S + col, yv);
+    }
+    if (has1) {
+        const int t1 = rg + RG;
+        const float ss = wsum[t1][0] + wsum[t1][1] + wsum[t1][2] + wsum[t1][3];
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const float yv = oc1 * scale * gam * (1.0f / (1.0f + __expf(-zz1)));
+        y[(size_t) t1 * value_dim + head * S + col] = yv;
+        if constexpr (Q) gdn_q8_1_store(xq, (size_t) t1 * value_dim + head * S + col, yv);
+    }
+    // Persist hbuf at the very end (zero duplicate stores, zero post-store barrier!).
+    if (has0) {
+        hbuf[(size_t) rg * C + cv] = hv[rg][col];
+        if (head < h_k) {
+            hbuf[(size_t) rg * C + ck] = hk[rg][col];
+            hbuf[(size_t) rg * C + cq] = hq[rg][col];
+        }
+    }
+    if (has1) {
+        const int t1 = rg + RG;
+        hbuf[(size_t) t1 * C + cv] = hv[t1][col];
+        if (head < h_k) {
+            hbuf[(size_t) t1 * C + ck] = hk[t1][col];
+            hbuf[(size_t) t1 * C + cq] = hq[t1][col];
+        }
+    }
+}
+
+// Single-launch 64-block (h_v x 2, 256 thr = 8 waves, 1 block/CU on 64 of 96 CUs -> zero 2-block CU tail!)
+// fused conv1d + L2 norm + 1-barrier-per-token recurrence + 1-shot post-loop 2-block RMS norm + Q8_1 + hbuf.
+constexpr int GS2_COLS = 64;
+template <bool Q>
+__global__ void __launch_bounds__(GS2_COLS * RG) gdn_conv_step_2blk_kernel(const float* __restrict__ state,
+                                                                           const float* __restrict__ hist,
+                                                                           const float* __restrict__ qkv,
+                                                                           const float* __restrict__ conv_w,
+                                                                           float ceps, float* __restrict__ hbuf, int C,
+                                                                           const float* __restrict__ gate,
+                                                                           const float* __restrict__ beta,
+                                                                           const float* __restrict__ z,
+                                                                           const float* __restrict__ gamma, float eps,
+                                                                           float* __restrict__ y, int h_k, int h_v,
+                                                                           int T, GdnQ81* __restrict__ xq) { STRATA_KACQ();
+    __shared__ __align__(16) float hk[8][S];
+    __shared__ __align__(16) float hq[8][S];
+    __shared__ __align__(16) float hv[8][GS2_COLS];
+    __shared__ __align__(16) float oc_lds[8][GS2_COLS];
+    __shared__ float red_kv[2][RG][GS2_COLS];
+    __shared__ float red_o[2][RG][GS2_COLS];
+    __shared__ float cpart[16][S / 32];
+    __shared__ float g_lds[8];
+    __shared__ float b_lds[8];
+    __shared__ bool is_last;
+
+    const int head = blockIdx.x;
+    const int b = blockIdx.y;            // 0 or 1
+    const int lc = threadIdx.x;          // 0..63
+    const int col = b * GS2_COLS + lc;   // 0..127
+    const int rg = threadIdx.y;          // 0..3
+    const int tid = rg * GS2_COLS + lc;  // 0..255
+    const int g2 = tid >> 7;             // 0 or 1 (2 groups of 128 threads)
+    const int c128 = tid & 127;          // 0..127
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int ck = qk + qh * S + c128;
+    const int cq = qh * S + c128;
+    const int cv = 2 * qk + head * S + col;
+
+    // Issue all 32 state loads FIRST so DRAM latency overlaps Pass 1 conv + SiLU.
+    float s[RPG];
+    const float* const base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = __ldg(&base[r * row_stride]);
+
+    if (tid < T) {
+        g_lds[tid] = __expf(gate[(size_t) tid * h_v + head]);
+        b_lds[tid] = beta[(size_t) tid * h_v + head];
+    }
+
+    // Pass 1a: k and q conv (2 tokens in parallel across g2 = 0, 1; uniform per warp).
+    if (g2 < T) {
+        const float wk0 = conv_w[ck * 4], wk1 = conv_w[ck * 4 + 1], wk2 = conv_w[ck * 4 + 2], wk3 = conv_w[ck * 4 + 3];
+        const float wq0 = conv_w[cq * 4], wq1 = conv_w[cq * 4 + 1], wq2 = conv_w[cq * 4 + 2], wq3 = conv_w[cq * 4 + 3];
+#pragma unroll
+        for (int j0 = 0; j0 < 4; ++j0) {
+            const int j = j0 * 2 + g2;
+            if (j >= T) break;
+            float v0, v1, v2, xv, sum;
+            v0 = j < 3 ? hist[ck * 3 + j] : qkv[(size_t) (j - 3) * C + ck];
+            v1 = j + 1 < 3 ? hist[ck * 3 + j + 1] : qkv[(size_t) (j - 2) * C + ck];
+            v2 = j + 2 < 3 ? hist[ck * 3 + j + 2] : qkv[(size_t) (j - 1) * C + ck];
+            xv = qkv[(size_t) j * C + ck];
+            sum = v0 * wk0 + v1 * wk1 + v2 * wk2 + xv * wk3;
+            const float yk = sum / (1.0f + __expf(-sum));
+            float sqk = yk * yk;
+            for (int o = 16; o > 0; o >>= 1) sqk += __shfl_xor_sync(0xffffffffu, sqk, o);
+            if ((c128 & 31) == 0) cpart[2 * j][c128 >> 5] = sqk;
+            hk[j][c128] = yk;
+
+            v0 = j < 3 ? hist[cq * 3 + j] : qkv[(size_t) (j - 3) * C + cq];
+            v1 = j + 1 < 3 ? hist[cq * 3 + j + 1] : qkv[(size_t) (j - 2) * C + cq];
+            v2 = j + 2 < 3 ? hist[cq * 3 + j + 2] : qkv[(size_t) (j - 1) * C + cq];
+            xv = qkv[(size_t) j * C + cq];
+            sum = v0 * wq0 + v1 * wq1 + v2 * wq2 + xv * wq3;
+            const float yq = sum / (1.0f + __expf(-sum));
+            float sqq = yq * yq;
+            for (int o = 16; o > 0; o >>= 1) sqq += __shfl_xor_sync(0xffffffffu, sqq, o);
+            if ((c128 & 31) == 0) cpart[2 * j + 1][c128 >> 5] = sqq;
+            hq[j][c128] = yq;
+        }
+    }
+    // Pass 1b: v conv (4 tokens in parallel across rg = 0..3).
+    if (rg < T) {
+        const float wv0 = conv_w[cv * 4], wv1 = conv_w[cv * 4 + 1], wv2 = conv_w[cv * 4 + 2], wv3 = conv_w[cv * 4 + 3];
+#pragma unroll
+        for (int j0 = 0; j0 < 2; ++j0) {
+            const int j = j0 * RG + rg;
+            if (j >= T) break;
+            const float v0 = j < 3 ? hist[cv * 3 + j] : qkv[(size_t) (j - 3) * C + cv];
+            const float v1 = j + 1 < 3 ? hist[cv * 3 + j + 1] : qkv[(size_t) (j - 2) * C + cv];
+            const float v2 = j + 2 < 3 ? hist[cv * 3 + j + 2] : qkv[(size_t) (j - 1) * C + cv];
+            const float xv = qkv[(size_t) j * C + cv];
+            const float sum = v0 * wv0 + v1 * wv1 + v2 * wv2 + xv * wv3;
+            hv[j][lc] = sum / (1.0f + __expf(-sum));
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: finish q/k L2 norm in LDS (zero global stores yet).
+#pragma unroll
+    for (int j0 = 0; j0 < 4; ++j0) {
+        const int j = j0 * 2 + g2;
+        if (j >= T) break;
+        const float* const a = cpart[2 * j];
+        const float* const bp = cpart[2 * j + 1];
+        const float sa = a[0] + a[1] + a[2] + a[3];
+        const float sb = bp[0] + bp[1] + bp[2] + bp[3];
+        hk[j][c128] *= rsqrtf(sa + ceps);
+        hq[j][c128] *= rsqrtf(sb + ceps);
+    }
+    __syncthreads();
+
+    // Recurrence: ONLY 1 __syncthreads() per token, ZERO global loads, ZERO global stores!
+    for (int t = 0; t < T; ++t) {
+        const int cur = t & 1;
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], hk[t][rg * RPG + r], kv);
+        red_kv[cur][rg][lc] = kv;
+        __syncthreads();
+        if (t > 0 && rg == 0) {
+            const int prev = cur ^ 1;
+            oc_lds[t - 1][lc] = (red_o[prev][0][lc] + red_o[prev][1][lc] + red_o[prev][2][lc] + red_o[prev][3][lc]) * rsqrtf((float) S);
+        }
+        const float g = g_lds[t];
+        const float kv_col = red_kv[cur][0][lc] + red_kv[cur][1][lc] + red_kv[cur][2][lc] + red_kv[cur][3][lc];
+        const float delta = (hv[t][lc] - g * kv_col) * b_lds[t];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], hk[t][rg * RPG + r] * delta);
+            o = fmaf(s[r], hq[t][rg * RPG + r], o);
+        }
+        red_o[cur][rg][lc] = o;
+    }
+    __syncthreads();
+
+    // 1-shot post-loop publish: all 4 RGs write this block's 64 cols of y and 2 warp sums per token in one burst.
+#pragma unroll
+    for (int j0 = 0; j0 < 2; ++j0) {
+        const int t = j0 * RG + rg;
+        float oc = 0.0f, sq_part = 0.0f;
+        if (t < T) {
+            if (t < T - 1) oc = oc_lds[t][lc];
+            else {
+                const int last = (T - 1) & 1;
+                oc = (red_o[last][0][lc] + red_o[last][1][lc] + red_o[last][2][lc] + red_o[last][3][lc]) * rsqrtf((float) S);
+                oc_lds[t][lc] = oc;
+            }
+            sq_part = oc * oc;
+            y[(size_t) t * value_dim + head * S + col] = oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (t < T && (lc & 31) == 0) g_gdn_split_scratch.wsum[head][b * 2 + (lc >> 5)][t] = sq_part;
+    }
+    // Drain all 8 waves' stores to L2 (agent scope) before block arrival atomic.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#else
+    __threadfence();
+#endif
+    __syncthreads();
+    if (tid == 0) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const unsigned prev = __hip_atomic_fetch_add(&g_gdn_split_scratch.head_cnt[head].cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const bool last = (prev == 1u);
+        is_last = last;
+        if (last) __hip_atomic_store(&g_gdn_split_scratch.head_cnt[head].cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+        const unsigned prev = atomicAdd(&g_gdn_split_scratch.head_cnt[head].cnt, 1u);
+        const bool last = (prev == 1u);
+        is_last = last;
+        if (last) g_gdn_split_scratch.head_cnt[head].cnt = 0u;
+#endif
+    }
+    __syncthreads();
+    if (!is_last) {
+        // Persist hbuf off the critical path of the atomic fence and exit!
+#pragma unroll
+        for (int j0 = 0; j0 < 2; ++j0) {
+            const int t = j0 * RG + rg;
+            if (t < T) hbuf[(size_t) t * C + cv] = hv[t][lc];
+        }
+        if (b == 0 && head < h_k) {
+#pragma unroll
+            for (int j0 = 0; j0 < 4; ++j0) {
+                const int t = j0 * 2 + g2;
+                if (t < T) {
+                    hbuf[(size_t) t * C + ck] = hk[t][c128];
+                    hbuf[(size_t) t * C + cq] = hq[t][c128];
+                }
+            }
+        }
+        return;
+    }
+
+    // Last (2nd) block: acquire other block's y + wsum from L2, reuse own 64 cols straight from LDS!
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_gl1_inv\n\ts_dcache_inv" ::: "memory");
+#else
+    __threadfence();
+#endif
+    const float gam = gamma[c128];
+    const bool mine = ((c128 >> 6) == b);
+    float oc_e[4], zz_e[4], ss_e[4];
+#pragma unroll
+    for (int j0 = 0; j0 < 4; ++j0) {
+        const int t = j0 * 2 + g2;
+        if (t >= T) break;
+        if (mine) oc_e[j0] = oc_lds[t][c128 & 63];
+        else oc_e[j0] = y[(size_t) t * value_dim + head * S + c128];
+        zz_e[j0] = z[(size_t) t * value_dim + head * S + c128];
+        ss_e[j0] = g_gdn_split_scratch.wsum[head][0][t] +
+                   g_gdn_split_scratch.wsum[head][1][t] +
+                   g_gdn_split_scratch.wsum[head][2][t] +
+                   g_gdn_split_scratch.wsum[head][3][t];
+    }
+#pragma unroll
+    for (int j0 = 0; j0 < 4; ++j0) {
+        const int t = j0 * 2 + g2;
+        if (t >= T) break;
+        const float scale = rsqrtf(ss_e[j0] / (float) S + eps);
+        const float yv = oc_e[j0] * scale * gam * (1.0f / (1.0f + __expf(-zz_e[j0])));
+        y[(size_t) t * value_dim + head * S + c128] = yv;
+        if constexpr (Q) gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + c128, yv);
+    }
+#pragma unroll
+    for (int j0 = 0; j0 < 2; ++j0) {
+        const int t = j0 * RG + rg;
+        if (t < T) hbuf[(size_t) t * C + cv] = hv[t][lc];
+    }
+    if (b == 0 && head < h_k) {
+#pragma unroll
+        for (int j0 = 0; j0 < 4; ++j0) {
+            const int t = j0 * 2 + g2;
+            if (t < T) {
+                hbuf[(size_t) t * C + ck] = hk[t][c128];
+                hbuf[(size_t) t * C + cq] = hq[t][c128];
+            }
+        }
+    }
+}
+#endif
+
 // S26: the state-only replay (the commit) with its per-token inputs prefetched - gate, beta and the v column of every
 // row up front, the next row's k / q while the current one computes. The arithmetic and its order are
 // gdn_step_split_kernel<false>'s (gfx1151 harness: state bitwise equal; 44.5 -> 39.1 us at 1 row, 47.4 -> 40.5 at 2,
@@ -1592,6 +2268,89 @@ __global__ void __launch_bounds__(S) gdn_conv_groups_kernel(GdnConvGroups gr, co
     gdn_conv_l2_body((int) blockIdx.x, r - f, gr.hist[g], qkv + (size_t) f * C, w, h + (size_t) f * C, C, qk_heads, eps, 0, commit);
 }
 
+// 64-thread a/b projection kernel (no idle threads when launched separately beside qkv+z via own_dispatch_mark).
+template <int SPLIT_N = 0>
+__global__ void __launch_bounds__(64) q4f_ab_only_kernel(const float* __restrict__ x, GDN_AB_W wa, GDN_AB_W wb,
+                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                         float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) { STRATA_KACQ();
+    const size_t t = (size_t) blockIdx.y;
+    if constexpr (SPLIT_N > 0)
+        gdn_ab_body_split1<SPLIT_N>((int) blockIdx.x, x + t * (size_t) SPLIT_N, wa, wb, dt, ssm_a,
+                                    gate + t * (size_t) h_v, beta + t * (size_t) h_v, h_v);
+    else
+        gdn_ab_body<1, true>((int) blockIdx.x, x + t * (size_t) n, wa, wb, dt, ssm_a,
+                             gate + t * (size_t) h_v, beta + t * (size_t) h_v, n, h_v, 1);
+}
+
+void gdn_ab_solo(const float* x, GdnAbW w_alpha, GdnAbW w_beta, const float* dt, const float* ssm_a,
+                 float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+    if (!x || !dt || !ssm_a || !gate || !beta || n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT || h_v <= 0) {
+        strata::kernels::launch_failed("gdn_ab_solo: invalid arguments\n");
+    }
+    const int ab_blocks = (2 * h_v + 1) / 2;
+    const dim3 grid((unsigned) ab_blocks, (unsigned) n_tok);
+    cudaStream_t st = (cudaStream_t) stream;
+    static const bool q4_abs = [] { const char* v = std::getenv("STRATA_Q4_ABSPLIT"); return v == nullptr || v[0] != '0'; }();
+    if (q4_abs && n_embd == 2048)
+        q4f_ab_only_kernel<2048><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+    else
+        q4f_ab_only_kernel<0><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+    check("gdn_ab_solo");
+}
+
+bool gdn_conv_step_split(const float* state, const float* history, const float* qkv, const float* conv_w, float conv_eps,
+                         float* h, int conv_channels, const float* gate, const float* beta, const float* z,
+                         const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* stream,
+                         void* xq_out) {
+    if (!state || !history || !qkv || !conv_w || !h || !gate || !beta || !z || !gamma || !y ||
+        h_k <= 0 || h_v <= 0 || h_v > kGdnSplitMaxHeads || h_v % h_k != 0 ||
+        conv_channels != S * (2 * h_k + h_v) || n_tok < 1 || n_tok > 8)
+        return false;
+    static const int gdn_mode = [] {
+        const char* v = std::getenv("STRATA_SOLO_GDN_MODE");
+        return v ? std::atoi(v) : 1;   // 1 = 32-blk (1 blk/head, zero cross-blk sync, default); 2 = 64-blk (2 blks/head)
+    }();
+    static const bool gdn_nt = [] {
+        const char* v = std::getenv("STRATA_SOLO_GDN_NT");
+        return !(v && v[0] == '0');    // default ON: NT state loads avoid thrashing 6 MB L2 with 63 MB read-once state
+    }();
+    cudaStream_t st = (cudaStream_t) stream;
+    if (gdn_mode == 1) {
+        const dim3 grid((unsigned) h_v), block(S, RG);
+        if (xq_out != nullptr) {
+            if (gdn_nt)
+                gdn_conv_step_1blk_kernel<true, true><<<grid, block, 0, st>>>(
+                    state, history, qkv, conv_w, conv_eps, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok,
+                    static_cast<GdnQ81*>(xq_out));
+            else
+                gdn_conv_step_1blk_kernel<true, false><<<grid, block, 0, st>>>(
+                    state, history, qkv, conv_w, conv_eps, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok,
+                    static_cast<GdnQ81*>(xq_out));
+        } else {
+            if (gdn_nt)
+                gdn_conv_step_1blk_kernel<false, true><<<grid, block, 0, st>>>(
+                    state, history, qkv, conv_w, conv_eps, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok,
+                    nullptr);
+            else
+                gdn_conv_step_1blk_kernel<false, false><<<grid, block, 0, st>>>(
+                    state, history, qkv, conv_w, conv_eps, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok,
+                    nullptr);
+        }
+    } else {
+        const dim3 grid((unsigned) h_v, S / GS2_COLS), block(GS2_COLS, RG);
+        if (xq_out != nullptr)
+            gdn_conv_step_2blk_kernel<true><<<grid, block, 0, st>>>(
+                state, history, qkv, conv_w, conv_eps, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok,
+                static_cast<GdnQ81*>(xq_out));
+        else
+            gdn_conv_step_2blk_kernel<false><<<grid, block, 0, st>>>(
+                state, history, qkv, conv_w, conv_eps, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok,
+                nullptr);
+    }
+    check("gdn_conv_step_split");
+    return true;
+}
+
 void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                         float eps, bool commit, const float* x, GdnAbW w_alpha, GdnAbW w_beta, const float* dt,
                         const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream, int part) {
@@ -1600,13 +2359,17 @@ void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const flo
         strata::kernels::launch_failed("gdn_conv_ab_groups: invalid arguments\n");
     }
     const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 1) / 2;
-    const dim3 grid((unsigned) (part == 1 ? ab_blocks : conv_blocks + ab_blocks), (unsigned) n_rows);
     cudaStream_t st = (cudaStream_t) stream;
     if (part == 2) {
         gdn_conv_groups_kernel<<<dim3((unsigned) conv_blocks, (unsigned) n_rows), S, 0, st>>>(groups, qkv, conv_w, h, channels, qk_heads, eps, commit);
         check("gdn_conv_groups");
         return;
     }
+    if (part == 1) {
+        gdn_ab_solo(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_rows, stream);
+        return;
+    }
+    const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_rows);
     static const bool q4_abs = [] { const char* v = std::getenv("STRATA_Q4_ABSPLIT"); return v == nullptr || v[0] != '0'; }();
     if (q4_abs && n_embd == 2048)
         q4f_conv_ab_groups_kernel<2048><<<grid, S, 0, st>>>(conv_blocks, groups, qkv, conv_w, h, channels, qk_heads, eps, commit, x,
@@ -1814,6 +2577,20 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     const dim3 g1((unsigned) h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+#if __has_include("strata/core/geometry_selected.hpp") && defined(__HIPCC__)
+    static const bool split_fused = [] { const char* v = std::getenv("STRATA_GDN_SPLIT_FUSED"); return v == nullptr || v[0] != '0'; }();
+    if (split_fused && all_out && h_v <= kGdnSplitMaxHeads) {
+        const dim3 sg((unsigned) h_v, S / GS_COLS), sb(GS_COLS, RG);
+        if (xq)
+            gdn_step_split_fused_kernel<true><<<sg, sb, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, xq);
+        else
+            gdn_step_split_fused_kernel<false><<<sg, sb, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr);
+        check("gdn_step_split_fused");
+        return;
+    }
+#endif
     if (xq && t_out_begin < n_tok) {
         if (all_out) gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
