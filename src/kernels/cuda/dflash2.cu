@@ -1851,7 +1851,7 @@ __device__ __forceinline__ void tk_update_warp(float& tv, int& ti, float& v15, i
     i15 = __shfl_sync(0xffffffffu, ti, 15);
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
+// [maintainers 12-31] the legacy bodies serve both builds: the Flash-Next build keeps its kernels as they were
 __device__ __forceinline__ void topk_part_legacy_body(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) { STRATA_KACQ();
     __shared__ float vals[TK_CHUNK_MAX];
     __shared__ float wv[8];
@@ -1926,9 +1926,6 @@ __device__ __forceinline__ void topk_merge_legacy_body(const float* __restrict__
 }
 
 __device__ __forceinline__ void topk_part_body(
-#else
-__global__ void __launch_bounds__(128) topk_part_kernel(
-#endif
 const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) { STRATA_KACQ();
     __shared__ float sv[4 * kDf2TopK];
     __shared__ int si[4 * kDf2TopK];
@@ -2006,11 +2003,7 @@ const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __re
     }
 }
 
-#if __has_include("strata/core/geometry_selected.hpp")
 __device__ __forceinline__ void topk_merge_body(
-#else
-__global__ void __launch_bounds__(256) topk_merge_kernel(
-#endif
 const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
                                   float* __restrict__ val, int32_t* __restrict__ tok) { STRATA_KACQ();
     static_assert(kDf2TopBlocks == 64 && kDf2TopK == 16, "topk_merge shape");
@@ -2127,6 +2120,11 @@ const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __
     }
 }
 
+#if !__has_include("strata/core/geometry_selected.hpp")
+__global__ void topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) { topk_part_legacy_body(logits, n, cval, cidx); }
+__global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
+                                  float* __restrict__ val, int32_t* __restrict__ tok) { topk_merge_legacy_body(cval, cidx, idx_map, val, tok); }
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-23] the three kernels over one slot (as before) and over a batched round's slots in one launch: the same bodies
 __global__ void __launch_bounds__(128) topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) { topk_part_body(logits, n, cval, cidx); }
@@ -2462,8 +2460,10 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
         check("topk_merge");
         return;
     }
-#endif
     topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 128, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
+#else
+    topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
+#endif
     check("topk_part");
     topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
