@@ -6989,7 +6989,12 @@ int main(int argc, char** argv) {
             // [claude 12-15] TP batch too: the pair's solo sessions keep the elastic K/V, the slots' fixed sessions beside them
             const bool batch_bounded = o.batch > 0 && (!multi_gpu || (tp_batch_ok && o.tensor_parallel == 2 && split_at.size() == 1)) &&
                                        o.batch_context > 0 && o.batch_context <= std::min<int64_t>(o.max_context, ms_past_floor() ? o.max_context : 65536);
-            const bool on = asked && (!multi_gpu || (o.tensor_parallel == 2 && split_at.size() == 1)) && o.kv_resident <= 0 &&
+            // [claude 12-31] the pair only when tensor parallel really starts (tp_on below: the MTP layer or DFlash2 alone, --spec >= 2,
+            // no --peer-device). With the drafter off it falls back to the layer split, which has no growth: the K/V grew past
+            // its first mapping in the prompt read and the GPU faulted (v2.1.0) or the read stood still at 65,536 tokens (dev)
+            const bool tp_will_start = o.tensor_parallel == 2 && split_at.size() == 1 && o.peer_device < 0 && o.spec >= 2 &&
+                                       (!o.mtp.empty() || (o.draft == "dflash2" && o.draft_fallback == "none" && o.serve));
+            const bool on = asked && (!multi_gpu || tp_will_start) && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             (o.batch == 0 || batch_bounded) && !o.vram_elastic && o.peer_device < 0;
