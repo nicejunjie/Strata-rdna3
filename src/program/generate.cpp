@@ -1697,7 +1697,7 @@ void usage() {
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
-                 "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
+                 "  --conversation-cache-slots N  --serve: at most N parked conversations (default 16 a stream; Flash-Next build: 4)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
                  "  --memory-limit-mib N  --serve: the total RAM (MiB) this engine's container or cgroup may use, when\n"
@@ -4349,8 +4349,11 @@ int main(int argc, char** argv) {
     // [claude 12-18] --batch N: N streams park their conversations together, so 4 parked slots evicted each other at C4 (an
     // agent's next turn read its whole prompt again).  Not given: 16 a stream (12-23; was 2) (the RAM budget, --conversation-cache-mib, still
     // decides how many fit; it evicts by bytes as before)
-    if (o.serve && o.batch > 0 && !g_conv_slots_given)
-        o.conversation_cache_slots = std::max(o.conversation_cache_slots, 16 * (int) o.batch);
+    // [claude 12-31] one stream too: an agent with sub-agents (and the client's side requests) keeps more than 4 conversations
+    // going, and with 4 slots each one's next turn found its state evicted (6 agents: 78% of the prompts reused, 157 s; 16 slots:
+    // 96%, 103 s).  The RAM budget still decides how many fit, and what does not fit goes to the SSD
+    if (o.serve && !g_conv_slots_given)
+        o.conversation_cache_slots = std::max(o.conversation_cache_slots, 16 * std::max(1, (int) o.batch));
 #endif
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
