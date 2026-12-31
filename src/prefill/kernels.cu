@@ -2687,7 +2687,9 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     }();
     if (!gfx11 || T <= 0) return false;
-    static const bool d32 = [] { const char* e = std::getenv("STRATA_HC_UPMIX_D32"); return e == nullptr || e[0] != '0'; }();
+    // [maintainers 12-31] default off: on 2x RX 7900 XTX (Qwen4 UD-IQ4_XS, a 13.6K-token prompt) it read the prompt 14% slower
+    // (one card 7,033 -> 6,006 tok/s, the pair 12,115 -> 10,486); STRATA_HC_UPMIX_D32=1 turns it on
+    static const bool d32 = [] { const char* e = std::getenv("STRATA_HC_UPMIX_D32"); return e != nullptr && e[0] == '1'; }();
     if (d32 && LR % 64 == 0 && N % 32 == 0 && T >= 32) {
         gr_upmix_d32_bk64_kernel<<<dim3(N / 32, (unsigned) ((T + 63) / 64)), 256, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);

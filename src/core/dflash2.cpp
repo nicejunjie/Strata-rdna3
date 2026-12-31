@@ -746,7 +746,11 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         if (!fused_q81) native_quantize_q8_1(fn_ + N_, xq_, N_, kDrafts, cs);   // rows 1..7, the head's format
         // Last layer's conv_rms_quant / gemm_wide_crq already wrote bit-exact planar Q8 of fn_[0..7] into xqp_/xdp_,
         // so rows 1..7 already live at xqp_ + N_ / xdp_ + N_ / 32 (both 64B+ aligned); skip redundant quant_rows launch.
+#if __has_include("strata/core/geometry_selected.hpp")
         const bool reuse_fn_q = DF2_LAYERS(L_) > 0 && (fused_ || !skip_part("small"));
+#else
+        const bool reuse_fn_q = false;   // [maintainers] the Flash-Next build has no fused_ and keeps its own launches
+#endif
         const uint8_t* sel_xq = reuse_fn_q ? (xqp_ + N_) : xqp_;
         const float* sel_xd = reuse_fn_q ? (xdp_ + N_ / 32) : xdp_;
         if (!reuse_fn_q) df2_quant_rows(fn_ + N_, N_, kDrafts, xqp_, xdp_, cs);   // and the selector projection's
