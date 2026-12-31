@@ -2180,7 +2180,11 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
 // Emulate the generic four-warp partial sums inside one wave's registers.
 // The partial and lane reduction order stays the same, without the LDS exchange
 // and block barrier. Mode 3 is experimental until bitwise and timing checks pass.
+#if defined(STRATA_Q80_SUM32)
 template<typename F, int NCOLS, bool PF = false, bool NT = false>
+#else   // [maintainers 12-31] the Flash-Next build keeps the kernel's name (and code) as it was
+template<typename F, int NCOLS>
+#endif
 __launch_bounds__(256)
 __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restrict__ w,
                                              const Q81Block* __restrict__ x,
