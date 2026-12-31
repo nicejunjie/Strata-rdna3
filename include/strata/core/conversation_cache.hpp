@@ -353,7 +353,7 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        auto stays = [&](size_t i) { return sticky(i); };   // #2255: only the newest pinned entry + the guarded donor stay
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -376,11 +376,22 @@ public:
     // gate in generate.cpp).  A ConversationBuffer is a list of 16 MiB segments and each segment is its
     // own allocation, far above glibc's mmap threshold, so dropping an entry returns the whole footprint
     // to the kernel at once - the next admission check reads it back from /proc/meminfo.
-    // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    // False when none can go (empty, or only the newest pinned entry and the guarded donor are left - #2255).
     bool evict_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        // pass 1: the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            bytes_ -= entries_[i].bytes();
+            erase(i);
+            ++evictions_;
+            return true;
+        }
+        // pass 2 (#2255, ported from upstream Niko1221/Strata): every entry is pinned.  Evict the oldest PINNED
+        // entry that is neither the newest pinned one nor the guarded donor.  Otherwise an agent that pins its
+        // prompt on every request fills every slot with pinned conversations and nothing parks again (starvation).
+        // The newest pinned entry stays, so the shared system-prompt prefix remains findable for the next chat.
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (sticky(i)) continue;
             bytes_ -= entries_[i].bytes();
             erase(i);
             ++evictions_;
@@ -473,6 +484,17 @@ protected:   // [claude 12-28] SpillingCache (conversation_spill.hpp)
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
+    }
+    // #2255 (ported from upstream Niko1221/Strata): only the NEWEST pinned entry, plus any guarded (borrowed)
+    // donor, is truly sticky.  Older pinned entries are evictable (see evict_oldest pass 2), so pinning a shared
+    // system-prompt prefix on every request no longer starves the cache.
+    size_t newest_pinned() const noexcept {
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i].pinned()) return i;
+        return SIZE_MAX;
+    }
+    bool sticky(size_t i) const noexcept {
+        return (entries_[i].pinned() && i == newest_pinned()) || (guarded_ != 0 && serials_[i] == guarded_);
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
