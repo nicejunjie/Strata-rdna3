@@ -1,0 +1,2 @@
+Our REST API sometimes returns duplicate orders when a client retries a POST. Explain the likely causes and design a fix with idempotency keys, including the database schema.
+(run 0.8624508153567833)

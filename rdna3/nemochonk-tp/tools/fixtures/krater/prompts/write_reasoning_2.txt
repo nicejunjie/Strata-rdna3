@@ -1,0 +1,2 @@
+A Python asyncio worker pool hangs on shutdown about once in 50 runs. List the probable reasons in order of likelihood and show a corrected implementation.
+(run 0.41569372364698065)

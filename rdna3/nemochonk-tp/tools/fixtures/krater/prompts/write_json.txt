@@ -1,0 +1,2 @@
+Generate 25 fictional customers as a JSON array with id, name, address (street, zip, city) and orders (item, quantity, price). JSON only.
+(run 0.3902637986760583)
