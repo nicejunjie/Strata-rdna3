@@ -2405,6 +2405,7 @@ __global__ void __launch_bounds__(NT) gr_upmix_kernel(const uint16_t* __restrict
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
 }
+#if __has_include("strata/core/geometry_selected.hpp")   // [maintainers 12-31] Qwen4 builds only: the Flash-Next build keeps its kernels as they were
 // BK=64 K-staged 32-col upmix (18 KB LDS -> 3 blocks/CU + 128B-aligned FP32 epilogue; bit-exact with gr_upmix_kernel)
 __global__ void __launch_bounds__(256) gr_upmix_d32_bk64_kernel(
     const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
@@ -2459,6 +2460,7 @@ __global__ void __launch_bounds__(256) gr_upmix_d32_bk64_kernel(
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
 }
+#endif
 #endif
 #if !defined(__HIPCC__)
 // S23 on CUDA (sm_80+; opt-in STRATA_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
@@ -2688,14 +2690,16 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     }();
     if (!gfx11 || T <= 0) return false;
     // [maintainers 12-31] default off: on 2x RX 7900 XTX (Qwen4 UD-IQ4_XS, a 13.6K-token prompt) it read the prompt 14% slower
-    // (one card 7,033 -> 6,006 tok/s, the pair 12,115 -> 10,486); STRATA_HC_UPMIX_D32=1 turns it on
+    // (one card 7,033 -> 6,015 tok/s, the pair 12,115 -> 10,486); STRATA_HC_UPMIX_D32=1 turns it on
     static const bool d32 = [] { const char* e = std::getenv("STRATA_HC_UPMIX_D32"); return e != nullptr && e[0] == '1'; }();
+#if __has_include("strata/core/geometry_selected.hpp")
     if (d32 && LR % 64 == 0 && N % 32 == 0 && T >= 32) {
         gr_upmix_d32_bk64_kernel<<<dim3(N / 32, (unsigned) ((T + 63) / 64)), 256, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
         check("gr_upmix");
         return true;
     }
+#endif
     static const int nt = [] { const char* e = std::getenv("STRATA_HC_UPMIX_NT"); return e && std::atoi(e) == 256 ? 256 : 512; }();
     if (nt == 256)
         gr_upmix_kernel<256><<<dim3(N / UM_D, (unsigned) ((T + 127) / 128)), 256, 0, (cudaStream_t) stream>>>(
