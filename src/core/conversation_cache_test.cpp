@@ -153,6 +153,25 @@ int main() {
         check(!cache.evict_oldest(), "the gate's loop can reach an empty cache: false");
         check(cache.size() == 0 && cache.evictions() == 2, "evict_oldest on an empty cache is a no-op");
     }
+    {   // #72 (upstream #2255): every slot holds a pinned conversation (an agent pins its prompt on every request).
+        // A new one still parks: the oldest pinned one goes, the newest pinned one stays.
+        auto pin = [](std::initializer_list<int32_t> ids) {
+            auto e = image(ids);
+            e.checkpoints.push_back(ConversationCheckpoint{});
+            e.checkpoints.back().ids = {ids.begin()[0], ids.begin()[1]};
+            e.checkpoints.back().pinned = true;
+            e.checkpoints.back().gdn.resize(64, 1);
+            return e;
+        };
+        ConversationCache cache(1 << 20, 3);
+        check(cache.put(pin({1, 2, 3})) && cache.put(pin({4, 5, 6})) && cache.put(pin({7, 8, 9})), "three pinned conversations fill three slots");
+        check(cache.put(image({10, 11, 12})) && cache.size() == 3, "a fourth parks: a pinned one made room");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 0}, {}, true).tokens == 0, "the oldest pinned conversation went");
+        check(cache.best(std::vector<int32_t>{7, 8, 9, 0}, {}, true).tokens == 3, "the newest pinned conversation stayed");
+        check(cache.evict_oldest() && cache.evict_oldest() && !cache.evict_oldest() && cache.size() == 1,
+              "eviction stops at the newest pinned conversation");
+        check(cache.best(std::vector<int32_t>{7, 8, 9, 0}, {}, true).tokens == 3, "and that one is the newest pinned one");
+    }
     {   // the RAM gate's eviction skips a conversation that holds a pinned shared prefix, and says so (false)
         ConversationCache cache(1 << 20, 4);
         auto pinned = image({1, 2, 3});
