@@ -926,6 +926,18 @@ print(r.choices[0].message.content)
   end-of-turn token with no `</think>`: the content is empty and an agent stops. `"reasoning_close_retry": true` in
   `strata-<model>.json` closes the thinking once (as the thinking budget does) and continues, once per request, only for
   a reply that ended that way with no answer and no tool call. Off by default.
+- **Thinking that goes round in circles is closed (on by default after v2.1.0).** In long agent sessions a model can
+  repeat the same few sentences in its thinking for tens of thousands of tokens ("Let me look at the code." again and
+  again) without ever calling the tool. The server watches the thinking every 512 tokens: when at least 90% of the
+  last 2,000 words lie inside 12-word passages seen three times, at 4 looks in a row, it closes the thinking the way
+  the thinking budget does (a short wrap-up and `</think>`), and the model answers or calls its tool with the client's
+  own sampling. The client sees the wrap-up sentence in the thinking; the request's log line and its
+  `reasoning_recoveries` count say that it happened. Nothing changes for a reply that never reaches the trigger:
+  measured on 40 replays of a 72K-token agent request, it fired only on the replies that looped for 24K+ tokens (and
+  on one that held the loop for ~2K tokens and got out alone), and closing the thinking got all 20 of 20 tries at 4
+  real loop states out in ~350 tokens. `"reasoning_loop_recovery"` in `strata-<model>.json`: `"recover"` (default),
+  `"stop"` (end the reply as `"length"` there) or `false` (off); `"reasoning_loop_coverage"` (0.9) and
+  `"reasoning_loop_checks"` (4) set the trigger. Only the thinking is watched, never the answer.
 - **A reply stuck on one token is ended (0.1.39, #606).** When a reply repeats the same token 256 times in a row, the
   server ends it there with `finish_reason` `"length"` and says so in its window: a model in a loop, or a broken
   state that answers one token forever (#606 saw 36,689 tokens of `!`). `"repeat_stop_tokens": N` in

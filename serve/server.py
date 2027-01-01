@@ -228,13 +228,26 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 HOLD_KEY = "_strata_hold"
 # [claude 12-29] The names a tool call may have, for an engine that says "calls" in READY: (opening, </think>'s id or -1, ways), serve/call_names.py.
 CALLS_KEY = "_strata_calls"
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
-HIGH_EFFORT = EFFORT_TEXT["xhigh"]
-LOW_EFFORT = EFFORT_TEXT["low"]
+# #728: handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
+# [claude 12-31] "reasoning_loop_recovery": "recover" (the default, or true) closes the thinking there the way the
+# thinking budget does (REASONING_WRAP_UP, then the model answers or calls a tool with the client's own sampling);
+# "stop" ends the reply as "length"; false turns both off.  Measured on the 4 real loop states of a reported agent
+# session (5 seeds each, 6,000 tokens to get out): closing the thinking got out 20/20 in ~350 tokens; raising the
+# temperature to 1.0 and the presence penalty to 1.5 (the old "recover") 14/20, often after ~5,000 tokens; going back
+# to where the repetition began 19/20; doing nothing 12/20.
+# The trigger is coverage >= LOOP_COVERAGE at LOOP_CHECKS looks in a row: on 40 replays of that 72K-token request (Q4
+# and Q8) the old single look at 0.25 fired on 16 replies, 14 of which ended well on their own; this one fired on the 2
+# replays that ran 24K+ tokens, the 3 looping turns of the session and one reply that got out alone, and nothing else.
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
-LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
+LOOP_COVERAGE = 0.9              # the share of the last 2,000 words inside 12-word passages seen three times ...
+LOOP_CHECKS = 4                  # ... at this many looks in a row (LOOP_CHECK_EVERY tokens apart, never time)
+# "recover" closes the thinking only where the engine holds (GEN hold=N:ID, as the thinking budget): it stops at
+# exactly that token, so the wrap-up continues its live session and the reply is the same alone, beside other
+# requests and from run to run.  A cut anywhere else makes the engine give back the tokens it ran ahead, a number that
+# depends on timing (measured: 1 of 4 replies differed beside 3 others).  The first hold is at LOOP_HOLD_FROM tokens
+# (no loop fires earlier: 2,000 words and 4 looks), then every LOOP_CHECK_EVERY * LOOP_CHECKS tokens, or at every look
+# while the last one was at or over the trigger.  A reply shorter than LOOP_HOLD_FROM never gets one.
+LOOP_HOLD_FROM = 4096
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
 LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period (#1753)
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
@@ -266,23 +279,6 @@ def reasoning_repeat_coverage(text):
             covered.update(range(i, i + width))
     return len(covered) / (len(words) - start)
 
-
-def focused_recovery_prompt(tok, ids, generated):
-    """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
-    every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
-    `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
-    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
-    end = tok.encode(IM_END, parse_special=True)
-    if len(end) != 1 or end[0] not in ids:
-        return None
-    head = ids[:ids.index(end[0])]
-    if not tok.decode(head).startswith("<|im_start|>system\n"):
-        return None
-    old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
-        if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
-    return None
 
 
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
@@ -5215,7 +5211,8 @@ class Service:
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
-        self.reasoning_loop_recovery = False
+        self.reasoning_loop_recovery = "recover"        # [claude 12-31] on by default (see LOOP_COVERAGE)
+        self.loop_coverage, self.loop_checks = LOOP_COVERAGE, LOOP_CHECKS
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -6630,6 +6627,8 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_run, loop_seen, loop_wrap = 0, [], False   # looks in a row over the trigger; every look; closing for it
+        loop_hold_at, pass_hold_end = LOOP_HOLD_FROM, None  # the next hold for a look; where this pass's hold ends
         raw_ids = []                                    # every generated id (STRATA_DEBUG_TEXT: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -6766,6 +6765,13 @@ class Service:
                             and not getattr(self.engine, "multi", 0)):
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
+                    loop_end = None                     # </think>'s id when "recover" can stop the engine at a look
+                    if (self.reasoning_loop_recovery == "recover" and thinking
+                            and getattr(self.engine, "can_hold", False) is True
+                            and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
+                            and not getattr(self.engine, "multi", 0)):
+                        te = self.tok.encode(THINK_END, parse_special=True)
+                        loop_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
                     no_room = 0                         # #48: how often this pass found no VRAM
@@ -6780,9 +6786,16 @@ class Service:
                         held = hold_end is not None and budget is not None
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                        pass_hold_end = None
+                        if (loop_end is not None and not recovery_count and parser.state == "reasoning"
+                                and max_new - n > max(1, max(loop_hold_at, next_loop_check) - n)):
+                            # at the first regular look at or after loop_hold_at (at least one token: not yet clean)
+                            left = max(1, max(loop_hold_at, next_loop_check) - n)
+                            if not held or left < pass_sampling[HOLD_KEY][0]:
+                                pass_sampling[HOLD_KEY] = (left, int(loop_end))
+                                held, pass_hold_end = True, n + left
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
-                        recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         wait_room = False               # #48: no VRAM for this prompt now
@@ -6846,19 +6859,23 @@ class Service:
                                     break
                                 if parser.misnamed:
                                     break
+                                # the engine stops after this token (an engine without holds: at any look, not exact)
+                                at_hold = n == pass_hold_end if loop_end is not None else True
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
+                                    loop_seen.append(round(repeat_coverage, 3))
+                                    loop_run = loop_run + 1 if repeat_coverage >= self.loop_coverage else 0
+                                    if loop_run >= self.loop_checks and self.reasoning_loop_recovery == "stop":
+                                        looped = True            # #728: end the reply here, as for a repeated token
+                                        break
+                                    if at_hold:
+                                        if loop_run >= self.loop_checks:
+                                            loop_wrap = wrap = True  # "recover": closed below as the budget closes it
                                             break
-                                        if not emb:              # "recover": not for a request with pictures
-                                            recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                            if recover_prompt is not None:
-                                                break
+                                        loop_hold_at = next_loop_check + LOOP_CHECK_EVERY * (0 if loop_run else self.loop_checks - 1)
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -6977,26 +6994,6 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
-                        if recover_prompt is not None and not cancel.is_set() and n < max_new:
-                            recovery_count += 1
-                            # Only the two settings that keep the same words coming are raised (temperature to at
-                            # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
-                            # touched, and its own request dict is copied, not changed.
-                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
-                                    max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
-                            if want != tuple(float((sampling or {}).get(k) or 0)
-                                             for k in ("temperature", "presence_penalty")):
-                                sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
-                            prompt = recover_prompt
-                            with self.status_lock:
-                                st["reasoning_recoveries"] = recovery_count
-                            if trace is not None:
-                                trace["reasoning_recoveries"] = recovery_count
-                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
-                            print(f"[strata] repeated reasoning detected at {n} tokens "
-                                  f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
-                                  "instruction (reasoning_loop_recovery)", flush=True)
-                            continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
@@ -7065,7 +7062,18 @@ class Service:
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                        if loop_wrap:
+                            loop_wrap, recovery_count = False, recovery_count + 1
+                            with self.status_lock:
+                                st["reasoning_recoveries"] = recovery_count
+                            if trace is not None:
+                                trace["reasoning_recoveries"] = recovery_count
+                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                            print(f"[strata] the thinking repeated the same passages at {n} tokens (coverage at the "
+                                  f"last looks {loop_seen[-self.loop_checks:]}): closing the thinking so the model "
+                                  "answers (reasoning_loop_recovery; false in strata-<model>.json turns this off)",
+                                  flush=True)
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
                                   flush=True)
                         for t in extra:
@@ -7083,9 +7091,9 @@ class Service:
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
-                        print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
-                              f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
-                              "strata-<model>.json; remove it to turn this off)", flush=True)
+                        print(f"[strata] the thinking repeated the same passages (coverage at the last looks "
+                              f"{loop_seen[-self.loop_checks:]}) at {n} tokens: ended as \"length\" "
+                              "(reasoning_loop_recovery: \"stop\" in strata-<model>.json)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -10404,13 +10412,21 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", "recover")   # #728: "recover" (default, or true) | "stop" | false
     if recovery is True:
         recovery = "recover"
     if recovery is not False and recovery not in ("stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    try:
+        svc.loop_coverage = float(cfg.get("reasoning_loop_coverage", LOOP_COVERAGE))
+        svc.loop_checks = int(cfg.get("reasoning_loop_checks", LOOP_CHECKS))
+        if not (0 < svc.loop_coverage <= 1 and svc.loop_checks >= 1):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise SystemExit("[strata] config \"reasoning_loop_coverage\" must be in (0, 1] and \"reasoning_loop_checks\" "
+                         "a whole number >= 1")
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
